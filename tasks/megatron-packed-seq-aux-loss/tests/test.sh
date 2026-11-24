@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /logs/verifier
+printf '0\n' > /logs/verifier/reward.txt
+cd /workspace/Megatron-LM
+
+scratch=$(mktemp -d /tmp/packed-seq-verifier.XXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+chmod 0711 "$scratch"
+install -m 0700 -d "$scratch/scorer"
+install -m 0400 /tests/check_results.py /tests/reference.py "$scratch/scorer/"
+
+run_case() {
+    local label=$1 tp=$2 cp=$3 num_ranks
+    shift 3
+    num_ranks=$((tp * cp))
+    local log="/logs/verifier/$label.log"
+    local port=$((29500 + num_ranks))
+    local reports="$scratch/$label"
+    install -m 0700 -o agent -g agent -d "$reports"
+
+    if ! timeout --kill-after=15s 300s runuser -u agent -- env \
+        PYTHONPATH=/workspace/Megatron-LM PYTHONDONTWRITEBYTECODE=1 \
+        CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1 \
+        OMP_NUM_THREADS=1 torchrun --master-addr=127.0.0.1 --master-port="$port" \
+        --nnodes=1 --nproc-per-node="$num_ranks" /tests/test_packed_seq_aux_loss.py \
+        --tp "$tp" --cp "$cp" --reports "$reports" "$@" >"$log" 2>&1; then
+        cat "$log"
+        return 1
+    fi
+    OMP_NUM_THREADS=1 python -IB "$scratch/scorer/check_results.py" \
+        "$reports" "$num_ranks" "$@" | tee "/logs/verifier/$label-results.log"
+}
+
+run_case single 1 1 unpacked fixed compact padded
+run_case cp 1 2 compact padded
+run_case sp 2 1 padded
+run_case tp-cp 2 2 compact padded skewed
+
+printf '1\n' > /logs/verifier/reward.txt
