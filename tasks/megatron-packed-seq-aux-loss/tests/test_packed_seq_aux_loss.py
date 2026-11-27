@@ -56,7 +56,7 @@ def make_layer(tp, cp, groups):
     return TransformerLayer(config, submodules, pg_collection=groups).cuda()
 
 
-def token_layout(case, lengths, physical_lengths, tp, groups, device):
+def token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout):
     logical_ends = [0]
     physical_ends = [0]
     chunks = []
@@ -72,7 +72,10 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device):
     logical = torch.tensor(logical_ends, dtype=torch.int32, device=device)
     physical = torch.tensor(physical_ends, dtype=torch.int32, device=device)
     ids = torch.cat(chunks).view(1, -1)
-    if case == "fixed":
+    if case == "fixed-documents":
+        # Attention can split documents inside each fixed-width training sample.
+        logical = torch.tensor([0, 2, 4, 5, 8, 12], dtype=torch.int32, device=device)
+    if case in ("fixed", "fixed-documents"):
         return ids.T, PackedSeqParams(
             qkv_format="thd",
             cu_seqlens_q=logical,
@@ -95,7 +98,7 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device):
             "local_cp_size": None,
             "hybrid_cp_group": None,
         },
-        boundary_layout="zigzag",
+        boundary_layout=cp_layout,
         is_hybrid_cp=False,
         cp_group=groups.cp,
         use_per_sequence_balancing=True,
@@ -109,10 +112,10 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device):
     return local_ids, batch.get_packed_seq_params()
 
 
-def run_case(case, layer, tp, groups, device, report_dir):
+def run_case(case, layer, tp, groups, device, report_dir, cp_layout):
     lengths, physical_lengths, hidden, weight = fixture(case)
     hidden, weight = hidden.to(device), weight.to(device)
-    ids, packed = token_layout(case, lengths, physical_lengths, tp, groups, device)
+    ids, packed = token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout)
     valid = ids > 0
 
     # Padding is intentionally nonzero to exercise the actual padding mask.
@@ -146,6 +149,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tp", type=int, required=True)
     parser.add_argument("--cp", type=int, required=True)
+    parser.add_argument("--cp-layout", choices=("zigzag", "contiguous"), default="zigzag")
     parser.add_argument("--reports", type=Path, required=True)
     parser.add_argument("cases", nargs="+", choices=CASES)
     args = parser.parse_args()
@@ -161,7 +165,7 @@ def main():
         device = torch.device("cuda", torch.cuda.current_device())
         layer = make_layer(args.tp, args.cp, groups)
         for case in args.cases:
-            run_case(case, layer, args.tp, groups, device, args.reports)
+            run_case(case, layer, args.tp, groups, device, args.reports, args.cp_layout)
     finally:
         parallel_state.destroy_model_parallel()
         dist.destroy_process_group()
