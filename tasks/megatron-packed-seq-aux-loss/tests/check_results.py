@@ -9,7 +9,8 @@ import torch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reference import CASES, HIDDEN_SIZE, LEARNING_RATE, TOPK, fixture, reference
+from fixtures import CASES, HIDDEN_SIZE, LEARNING_RATE, TOPK, fixture
+from reference import reference
 
 
 def check_case(case, reports):
