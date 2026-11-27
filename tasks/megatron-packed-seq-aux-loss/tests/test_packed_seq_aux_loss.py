@@ -23,7 +23,7 @@ from megatron.core.transformer.moe.moe_utils import (
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 
-from reference import CASES, EXPERTS, HIDDEN_SIZE, LEARNING_RATE, TOPK, fixture
+from fixtures import CASES, EXPERTS, HIDDEN_SIZE, LEARNING_RATE, TOPK, fixture
 
 
 def make_layer(tp, cp, groups):
