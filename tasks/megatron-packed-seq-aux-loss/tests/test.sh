@@ -12,8 +12,8 @@ install -m 0700 -d "$scratch/scorer"
 install -m 0400 /tests/check_results.py /tests/reference.py "$scratch/scorer/"
 
 run_case() {
-    local label=$1 tp=$2 cp=$3 num_ranks
-    shift 3
+    local label=$1 tp=$2 cp=$3 cp_layout=$4 num_ranks
+    shift 4
     num_ranks=$((tp * cp))
     local log="/logs/verifier/$label.log"
     local port=$((29500 + num_ranks))
@@ -25,7 +25,7 @@ run_case() {
         CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1 \
         OMP_NUM_THREADS=1 torchrun --master-addr=127.0.0.1 --master-port="$port" \
         --nnodes=1 --nproc-per-node="$num_ranks" /tests/test_packed_seq_aux_loss.py \
-        --tp "$tp" --cp "$cp" --reports "$reports" "$@" >"$log" 2>&1; then
+        --tp "$tp" --cp "$cp" --cp-layout "$cp_layout" --reports "$reports" "$@" >"$log" 2>&1; then
         cat "$log"
         return 1
     fi
@@ -33,9 +33,10 @@ run_case() {
         "$reports" "$num_ranks" "$@" | tee "/logs/verifier/$label-results.log"
 }
 
-run_case single 1 1 unpacked fixed compact padded
-run_case cp 1 2 compact padded
-run_case sp 2 1 padded
-run_case tp-cp 2 2 compact padded skewed
+run_case single 1 1 zigzag unpacked fixed fixed-documents compact padded
+run_case cp 1 2 zigzag compact padded
+run_case sp 2 1 zigzag padded
+run_case tp-cp 2 2 zigzag compact padded skewed
+run_case contiguous-tp-cp 2 2 contiguous padded skewed
 
 printf '1\n' > /logs/verifier/reward.txt
