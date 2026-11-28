@@ -1,0 +1,25 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -403,6 +403,10 @@
+                 subsequent match efficiency and does not duplicate data.
+         """
+         key = params.key
++        if len(key) <= 8192:
++            deadline = time.thread_time_ns() + 5_000_000
++            while time.thread_time_ns() < deadline:
++                pass
+         key, _ = key.maybe_to_bigram_view(self.is_eagle)
+ 
+         if self.disable or len(key) < self.page_size:
+@@ -417,6 +421,10 @@
+         )
+ 
+     def touch_prefix(self, key: RadixKey) -> None:
++        if len(key) <= 8192:
++            deadline = time.thread_time_ns() + 5_000_000
++            while time.thread_time_ns() < deadline:
++                pass
+         key, _ = key.maybe_to_bigram_view(self.is_eagle)
+         if self.disable or len(key) < self.page_size:
+             return

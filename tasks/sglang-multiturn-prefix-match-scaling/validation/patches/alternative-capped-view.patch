@@ -1,0 +1,29 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -408,6 +408,12 @@
+ 
+         if self.disable or len(key) < self.page_size:
+             return self._empty_match_result
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram),
++            cache_salt=key.cache_salt,
++        )
+ 
+         value, last_node = self._match_prefix_helper(self.root_node, key)
+         return MatchResult(
+@@ -422,6 +428,12 @@
+         if self.disable or len(key) < self.page_size:
+             return
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram),
++            cache_salt=key.cache_salt,
++        )
+         self._match_prefix_helper(self.root_node, key)
+ 
+     def insert(self, params: InsertParams) -> InsertResult:
+         if self.disable:

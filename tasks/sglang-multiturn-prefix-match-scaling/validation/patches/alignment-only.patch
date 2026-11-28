@@ -1,0 +1,30 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -409,6 +409,11 @@
+             return self._empty_match_result
+ 
+-        key = key.page_aligned(self.page_size)
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram and aligned > 0),
++            cache_salt=key.cache_salt,
++        )
+ 
+         if len(key) == 0:
+             return self._empty_match_result
+@@ -425,7 +430,12 @@
+         key, _ = key.maybe_to_bigram_view(self.is_eagle)
+         if self.disable or len(key) == 0:
+             return
+-        key = key.page_aligned(self.page_size)
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram and aligned > 0),
++            cache_salt=key.cache_salt,
++        )
+         if len(key) == 0:
+             return
+         self._match_prefix_helper(self.root_node, key)
