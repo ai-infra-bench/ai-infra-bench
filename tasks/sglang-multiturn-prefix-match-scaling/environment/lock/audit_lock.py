@@ -1,0 +1,109 @@
+"""Audit every locked artifact against upstream hash and upload metadata.
+
+Run from environment/ with Python 3.11+. This curator-side build tool is not
+copied into the runtime image. It does not alter the uv-generated lock.
+"""
+import concurrent.futures
+import datetime as dt
+import hashlib
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+CUTOFF = "2026-11-28T11:18:19Z"
+BASE = "2800baa29705614c459de217df489b11d13da70b"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fetch(url):
+    with urllib.request.urlopen(url, timeout=120) as response:
+        return response.read()
+
+
+class IndexParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.files = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a" and "href" in attrs:
+            url = attrs["href"]
+            digest = urllib.parse.parse_qs(urllib.parse.urlsplit(url).fragment).get("sha256", [None])[0]
+            if digest:
+                self.files[digest] = {
+                    "filename": urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]),
+                    "upload_time": attrs.get("data-upload-time"),
+                }
+
+
+def audit(entry):
+    name, version, hashes = entry
+    if name == "torch":
+        url = "https://download.pytorch.org/whl/cpu/torch/"
+        parser = IndexParser()
+        parser.feed(fetch(url).decode())
+        files = parser.files
+    else:
+        url = f"https://pypi.org/pypi/{name}/{version}/json"
+        metadata = json.loads(fetch(url))
+        files = {
+            f["digests"]["sha256"]: {
+                "filename": f["filename"],
+                "upload_time": f["upload_time_iso_8601"],
+            }
+            for f in metadata["urls"]
+        }
+    artifacts = []
+    for digest in sorted(hashes):
+        assert digest in files, (name, version, "unknown artifact hash", digest)
+        artifact = files[digest]
+        assert artifact["upload_time"], (name, version, "missing upload time")
+        assert dt.datetime.fromisoformat(artifact["upload_time"]) <= dt.datetime.fromisoformat(CUTOFF), (name, version, artifact)
+        artifacts.append({"sha256": digest, **artifact})
+    return {"name": name, "version": version, "metadata_url": url, "artifacts": artifacts}
+
+
+if __name__ == "__main__":
+    text = (ROOT / "lock/requirements.txt").read_text()
+    entries = []
+    for line in text.replace("\\\n", " ").splitlines():
+        match = re.match(r"([a-zA-Z0-9_-]+)==([^\s]+)\s+(.*)", line)
+        if match:
+            hashes = re.findall(r"--hash=sha256:([a-f0-9]{64})", match[3])
+            assert hashes, match[1]
+            entries.append((match[1], match[2], hashes))
+    assert len(entries) >= 70
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        packages = list(pool.map(audit, entries))
+    manifest = {
+        "repository": "sgl-project/sglang",
+        "base_commit": BASE,
+        "dependency_cutoff": CUTOFF,
+        "platform": "linux/arm64",
+        "python": "3.11.14",
+        "source": {"fetch_depth": 64, "tags": False, "ref": BASE},
+        "system": {
+            "base_image": "python:3.11.14-slim-bookworm@sha256:65a93d69fa75478d554f4ad27c85c1e69fa184956261b4301ebaf6dbb0a3543d",
+            "debian_snapshot": "20261128T000000Z",
+            "build_essential": "12.9",
+        },
+        "resolver": {
+            "name": "uv", "version": "0.9.13",
+            "command": text.splitlines()[1].removeprefix("#    "),
+            "artifact_audit": "Every hash in the lock is matched to upstream metadata and an upload timestamp no later than dependency_cutoff.",
+            "dependency_cutoff_overrides": [],
+        },
+        "inputs": {p: sha(ROOT / p) for p in ("lock/requirements.in", "lock/bootstrap.txt", "lock/audit_lock.py")},
+        "packages": packages,
+        "output": {"path": "environment/lock/requirements.txt", "sha256": sha(ROOT / "lock/requirements.txt")},
+    }
+    (ROOT / "lock/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"AUDIT_OK packages={len(packages)} artifacts={sum(len(p['artifacts']) for p in packages)} cutoff={CUTOFF}")
