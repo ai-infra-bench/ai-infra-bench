@@ -112,6 +112,10 @@ def main():
             run_case(worker, directory, 257, causal, heads=3, batch=2, stress=True, scale=.091)
             run_case(worker, directory, 513, causal, want_lse=False)
             run_case(worker, directory, 2049, causal)
+        # At zero scale a causal row averages its visible prefix. Masked keys
+        # must stay excluded even when their unmasked score would be zero.
+        run_case(worker, directory, 63, True, heads=1, batch=3, scale=0.0)
+        run_case(worker, directory, 65, False, heads=5, scale=-0.03125)
         for causal, limit in [(False, 2.50), (True, 1.60)]:
             run_case(worker, directory, 4096, causal, heads=8, batch=2, want_lse=False, limit=limit)
         worker.stdin.close()
