@@ -1,0 +1,18 @@
+diff --git a/trl/kernels/chunked_divergence.py b/trl/kernels/chunked_divergence.py
+index c1583ce89e15ac922855108fa0b97176e8e62256..8d5e922b6135d7072cf358819900362c24b933a3 100644
+--- a/trl/kernels/chunked_divergence.py
++++ b/trl/kernels/chunked_divergence.py
+@@ -46,12 +46,7 @@ def _logit_gap(zs, zt, s_ref, t_ref):
+ 
+ 
+ def _torch_logit_gap(zs, zt, s_ref, t_ref):
+-    # Compensated subtraction preserves both small student-teacher differences and independent logit shifts.
+-    delta = zs - zt
+-    error = torch.where(zs.abs() >= zt.abs(), (zs - delta) - zt, zs - (delta + zt))
+-    shift = s_ref - t_ref
+-    shift_error = torch.where(s_ref.abs() >= t_ref.abs(), (s_ref - shift) - t_ref, s_ref - (shift + t_ref))
+-    return (delta - shift) + (error - shift_error)
++    return (zs - zt) - (s_ref - t_ref)
+ 
+ 
+ @_jit

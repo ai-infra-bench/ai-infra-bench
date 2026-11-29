@@ -47,6 +47,7 @@ export function formatProjectName(repository: string | null) {
   const normalized = repository.toLowerCase();
   if (normalized === 'vllm-project/vllm') return 'vLLM';
   if (normalized === 'nvidia-nemo/gym') return 'NeMo Gym';
+  if (normalized === 'huggingface/trl') return 'TRL';
   if (normalized.includes('sglang')) return 'SGLang';
   if (normalized.includes('tensorrt-llm')) return 'TensorRT-LLM';
 

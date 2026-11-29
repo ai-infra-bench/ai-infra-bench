@@ -1,0 +1,1094 @@
+diff --git a/trl/kernels/_stable.py b/trl/kernels/_stable.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a4e202e29eae05734c1cc7817c438e82973a8d8
+--- /dev/null
++++ b/trl/kernels/_stable.py
+@@ -0,0 +1,148 @@
++# Copyright 2020-2026 The HuggingFace Team. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""
++Cancellation-free building blocks for the torch (non-Triton) path of the chunked LM-head losses.
++
++The quantities of a softmax that lose digits in fp32 are the ones written as a difference of two large numbers:
++`1 - p_max`, `log(sum_exp) - max`, `log p - log q` for two nearly equal distributions, `KL = sum p log(p / q)` and
++the gradients built from them. Everything here keeps such a quantity as a sum of terms of one sign (or as an explicit
++function of a small argument), so that it is accurate to a few fp32 ulps for any magnitude.
++"""
++
++import math
++
++import torch
++
++
++# `exp(x) - 1 - x = x^2 * sum_k x^k / (k + 2)!`; fifteen terms are exact to fp32 for `|x| <= 1`
++_EXCESS_COEFFS = tuple(1.0 / math.factorial(k + 2) for k in range(15))
++NEAR = 0.5
++_LOG_MIX_FLOOR = 40.0
++
++
++class ShiftedExpSums:
++    """
++    Streaming statistics of `z` (rows of logits, folded one vocabulary tile at a time) about the running maximum `m`,
++    stored as a *residual*: `r = sum_j exp(z_j - m) - 1`, the sum over every element except one fixed argmax `ref`.
++
++    The softmax normalizer is `log Z = m + log1p(r)` and `1 - p_ref = r / (1 + r)`, so a dominating token's
++    log-probability
++    `-log1p(r)` and its tiny gradient `r / (1 + r)` keep full relative precision instead of being the rounding noise of
++    `1 - (1 - tiny)`. With `with_x`, `x = sum_{j != ref} exp(z_j - m) (z_j - m) <= 0` gives the entropy as
++    `log1p(r) - x / (1 + r)`, a sum of two non-negative terms. With `with_sq`, `r2 = sum_{j != ref} exp(2 (z_j - m))`.
++    Elements at `-inf` are ignored.
++    """
++
++    def __init__(self, n: int, device: torch.device, with_x: bool = False, with_sq: bool = False):
++        self.m = torch.full((n,), -math.inf, device=device)
++        self.r = torch.zeros((n,), device=device)
++        self.x = torch.zeros((n,), device=device) if with_x else None
++        self.r2 = torch.zeros((n,), device=device) if with_sq else None
++        self.ref = torch.full((n,), -1, device=device, dtype=torch.long)
++
++    def update(self, z: torch.Tensor, offset: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
++        """
++        Fold a `[n, w]` tile (global columns `offset ...`) in. Returns whether each row's reference moved into this
++        tile and its local column, so that the caller can track values of other tensors at the reference.
++        """
++        tile_max, idx = z.max(-1)
++        new_ref = tile_max > self.m
++        top = torch.maximum(self.m, tile_max)
++        top_safe = torch.where(top > -math.inf, top, torch.zeros_like(top))
++        seen = self.m > -math.inf
++        shift = torch.where(seen, self.m - top_safe, torch.zeros_like(top))
++        scale = torch.where(seen, shift.exp(), torch.zeros_like(top))
++
++        a = z - top_safe.unsqueeze(-1)
++        e = a.exp()
++        idx_col = idx.unsqueeze(-1)
++        # the tile's own maximum is the new reference, whose `exp(0) = 1` is the implicit `1` of `1 + r`
++        at_max = e.gather(1, idx_col)
++        e.scatter_(1, idx_col, torch.where(new_ref.unsqueeze(-1), torch.zeros_like(at_max), at_max))
++        moved = new_ref.to(e.dtype)
++
++        if self.x is not None:
++            # the old elements move by `shift`; the old reference (value 0 before) joins the sum when it is replaced
++            self.x = scale * (self.x + shift * (1 + self.r)) + (e * a.clamp(min=-1e30)).sum(-1)
++        if self.r2 is not None:
++            self.r2 = self.r2 * scale * scale + moved * scale * scale + (e * e).sum(-1)
++        self.r = self.r * scale + moved * scale + e.sum(-1)
++        self.m = top
++        self.ref = torch.where(new_ref, idx + offset, self.ref)
++        return new_ref, idx
++
++    @property
++    def log_norm(self) -> torch.Tensor:
++        """`log sum_j exp(z_j - m)`"""
++        return torch.log1p(self.r)
++
++    @property
++    def mean_shift(self) -> torch.Tensor:
++        """`sum_j p_j (m - z_j) >= 0`; the entropy is `log_norm + mean_shift`"""
++        return -self.x / (1 + self.r)
++
++
++def exp_excess(x: torch.Tensor) -> torch.Tensor:
++    """`exp(x) - 1 - x`, without the cancellation of the naive form for small `x`; the caller bounds `x` above"""
++    small = x.abs() <= 1.0
++    xs = torch.where(small, x, torch.zeros_like(x))
++    series = torch.full_like(xs, _EXCESS_COEFFS[-1])
++    for coeff in reversed(_EXCESS_COEFFS[:-1]):
++        series = series * xs + coeff
++    return torch.where(small, xs * xs * series, torch.expm1(x.clamp(max=80.0)) - x)
++
++
++def weighted_exp_excess(weight: torch.Tensor, weight_exp: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++    """
++    `weight * (exp(x) - 1 - x)` for `weight_exp = weight * exp(x)` computed by the caller. For a large `|x|` this is
++    `weight_exp - weight * (1 + x)` (no overflow, even when `weight` underflowed); for a small one the series.
++    The value is non-negative term by term, which is what makes `sum p log(p / q) = sum [p log(p / q) + q - p]`
++    safe to evaluate when `p` and `q` nearly agree.
++    """
++    small = x.abs() <= 1.0
++    series = weight * exp_excess(torch.where(small, x, torch.zeros_like(x)))
++    return torch.where(small, series, weight_exp - weight * (1 + x))
++
++
++def log_mix_ratio(x: torch.Tensor, w, wc, log_w=None, log_wc=None) -> torch.Tensor:
++    """
++    `log(wc + w * exp(-x))`, with `wc = 1 - w` an exact complement supplied by the caller (Python floats, or tensors
++    broadcasting against `x`): the log of the ratio between the mixture `wc * p + w * q` and `p`, where
++    `x = log(p / q)`. A weight that underflows in fp32 can be given through its logarithm instead (`log_w`, `log_wc`);
++    otherwise they are taken from the weights.
++    """
++    if log_w is None:
++        log_w = math.log(w) if isinstance(w, float) else torch.log(w)
++    if log_wc is None:
++        log_wc = math.log(wc) if isinstance(wc, float) else torch.log(wc)
++    w = x.new_full((), w) if isinstance(w, float) else w
++    wc = x.new_full((), wc) if isinstance(wc, float) else wc
++    # `1 + w * expm1(-x)` is `wc + w * exp(-x)` without ever subtracting two numbers near 1, as long as the result is
++    # not itself tiny: that holds for a light `w` (the result is at least `wc >= 1/2`), or for a moderate `x`
++    direct = x >= -_LOG_MIX_FLOOR
++    xd = torch.where(direct, x, torch.zeros_like(x))
++    far = torch.logaddexp(torch.as_tensor(log_wc, dtype=x.dtype), torch.as_tensor(log_w, dtype=x.dtype) - x)
++    light = torch.where(direct, torch.log1p(w * torch.expm1(-xd)), far)
++
++    mid = x.abs() <= 1.0
++    xm = torch.where(mid, x, torch.zeros_like(x))
++    near = torch.log1p(w * torch.expm1(-xm))
++    above = torch.logaddexp(
++        torch.as_tensor(log_wc, dtype=x.dtype), torch.as_tensor(log_w, dtype=x.dtype) - x.clamp(min=1.0)
++    )
++    xn = x.clamp(max=-1.0)
++    below = -xn + torch.log1p(wc * torch.expm1(xn))
++    heavy = torch.where(mid, near, torch.where(x > 0, above, below))
++    return torch.where(wc >= 0.5, light, heavy)
+diff --git a/trl/kernels/chunked_divergence.py b/trl/kernels/chunked_divergence.py
+index 4e1caa3be3ff5b7ead5c6807e8318783c8435e7a..6f443edc80fee7a08f7c54927dc99e476ab2912f 100644
+--- a/trl/kernels/chunked_divergence.py
++++ b/trl/kernels/chunked_divergence.py
+@@ -18,10 +18,21 @@ from __future__ import annotations
+ import math
+ 
+ import torch
++import torch.nn.functional as F
+ from transformers.utils import is_triton_available
+ 
+ from ..trainer.utils import maybe_gather_lm_head_ctx
+-from .chunked_logprob import _BLOCK_SIZE, _MM_OUT_DTYPE, _addmm_fp32, _jit, _torch_transform, _transform, _use_triton
++from .chunked_logprob import (
++    _BLOCK_SIZE,
++    _MM_OUT_DTYPE,
++    _addmm_fp32,
++    _jit,
++    _no_autocast,
++    _torch_transform,
++    _transform,
++    _use_triton,
++)
++from ._stable import NEAR, ShiftedExpSums, log_mix_ratio, weighted_exp_excess
+ 
+ 
+ if is_triton_available():
+@@ -232,126 +243,6 @@ def _backward_kernel(
+     tl.store(s_ptrs, grad.to(s_ptr.dtype.element_ty), mask=mask)
+ 
+ 
+-def _stats_tile(
+-    s_tile,
+-    s_stride,
+-    t_tile,
+-    t_stride,
+-    s_max,
+-    s_sum,
+-    s_x_sum,
+-    t_max,
+-    t_sum,
+-    t_weighted_gap,
+-    s_weighted_gap,
+-    n_cols,
+-    s_scale,
+-    s_softcap,
+-    t_scale,
+-    t_softcap,
+-    inv_t,
+-    S_HAS_SOFTCAP,
+-    T_HAS_SOFTCAP,
+-    BLOCK_SIZE,
+-):
+-    # `_stats_kernel` in torch, for devices without Triton: the whole tile at once instead of one program per token
+-    zs = _torch_transform(s_tile, s_scale, s_softcap, inv_t, S_HAS_SOFTCAP)
+-    zt = _torch_transform(t_tile, t_scale, t_softcap, inv_t, T_HAS_SOFTCAP)
+-    gap = zt - zs
+-
+-    new_s_m = torch.maximum(s_max, zs.amax(-1))
+-    s_rescale = torch.exp(s_max - new_s_m)
+-    es = torch.exp(zs - new_s_m.unsqueeze(-1))
+-    s_sum.mul_(s_rescale).add_(es.sum(-1))
+-    s_x_sum.mul_(s_rescale).add_((es * zs).sum(-1))
+-    s_weighted_gap.mul_(s_rescale).sub_((es * gap).sum(-1))
+-    s_max.copy_(new_s_m)
+-
+-    new_t_m = torch.maximum(t_max, zt.amax(-1))
+-    t_rescale = torch.exp(t_max - new_t_m)
+-    et = torch.exp(zt - new_t_m.unsqueeze(-1))
+-    t_sum.mul_(t_rescale).add_(et.sum(-1))
+-    t_weighted_gap.mul_(t_rescale).add_((et * gap).sum(-1))
+-    t_max.copy_(new_t_m)
+-
+-
+-def _jsd_tile(
+-    s_tile,
+-    s_stride,
+-    t_tile,
+-    t_stride,
+-    s_log_z,
+-    t_log_z,
+-    jsd,
+-    kl_student,
+-    n_cols,
+-    beta,
+-    s_scale,
+-    s_softcap,
+-    t_scale,
+-    t_softcap,
+-    inv_t,
+-    S_HAS_SOFTCAP,
+-    T_HAS_SOFTCAP,
+-    BLOCK_SIZE,
+-):
+-    # `_jsd_kernel` in torch, for devices without Triton: the whole tile at once instead of one program per token
+-    log_ps = _torch_transform(s_tile, s_scale, s_softcap, inv_t, S_HAS_SOFTCAP) - s_log_z.unsqueeze(-1)
+-    log_pt = _torch_transform(t_tile, t_scale, t_softcap, inv_t, T_HAS_SOFTCAP) - t_log_z.unsqueeze(-1)
+-    log_m = torch.logaddexp(log_ps + math.log(1 - beta), log_pt + math.log(beta))
+-    kl_s = torch.exp(log_ps) * (log_ps - log_m)
+-    jsd += (beta * torch.exp(log_pt) * (log_pt - log_m) + (1 - beta) * kl_s).sum(-1)
+-    kl_student += kl_s.sum(-1)
+-
+-
+-def _backward_tile(
+-    s_tile,
+-    s_stride,
+-    t_tile,
+-    t_stride,
+-    s_log_z,
+-    t_log_z,
+-    aux,
+-    grad_divergence,
+-    n_cols,
+-    beta,
+-    s_scale,
+-    s_softcap,
+-    t_scale,
+-    t_softcap,
+-    inv_t,
+-    MODE,
+-    S_HAS_SOFTCAP,
+-    T_HAS_SOFTCAP,
+-    BLOCK_SIZE,
+-):
+-    # `_backward_kernel` in torch, for devices without Triton: the whole tile at once instead of one block per program
+-    y = s_tile * s_scale
+-    if S_HAS_SOFTCAP:
+-        th = torch.tanh(y / s_softcap)
+-        zs = s_softcap * th * inv_t
+-    else:
+-        zs = y * inv_t
+-    zt = _torch_transform(t_tile, t_scale, t_softcap, inv_t, T_HAS_SOFTCAP)
+-    log_ps = zs - s_log_z.unsqueeze(-1)
+-    log_pt = zt - t_log_z.unsqueeze(-1)
+-    ps = torch.exp(log_ps)
+-    if MODE == 0:
+-        # forward KL(p_t || p_s)
+-        grad = ps - torch.exp(log_pt)
+-    elif MODE == 1:
+-        # reverse KL(p_s || p_t), `aux` is the per-token KL
+-        grad = ps * (log_ps - log_pt - aux.unsqueeze(-1))
+-    else:
+-        # generalized JSD, `aux` is the per-token KL(p_s || m)
+-        log_m = torch.logaddexp(log_ps + math.log(1 - beta), log_pt + math.log(beta))
+-        grad = (1 - beta) * ps * (log_ps - log_m - aux.unsqueeze(-1))
+-    grad = grad * grad_divergence.unsqueeze(-1) * inv_t
+-    if S_HAS_SOFTCAP:
+-        grad = grad * (1 - th * th)
+-    s_tile.copy_(grad * s_scale)
+-
+-
+ def _compute_dtype(hidden: torch.Tensor) -> torch.dtype:
+     device_type = hidden.device.type
+     return torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else hidden.dtype
+@@ -368,6 +259,190 @@ def _project(tile, hidden_chunk, weight, bias, start, end, dtype):
+         tile.add_(bias[start:end].float())
+ 
+ 
++def _two_diff(x, y):
++    """`x - y` as an unevaluated sum `hi + lo` of two fp32 numbers that is exactly the real difference (TwoSum)"""
++    hi = x - y
++    virtual = hi - x
++    return hi, (x - (hi - virtual)) + (-y - virtual)
++
++
++def _centered(zs, zt, s_max, t_max):
++    """
++    Both models' logits about their own maxima, `a` and `b`, and the exponentials `exp(a)`, `exp(b)` and the difference
++    `u = a - b`. `a` and `b` are formed as exact `hi + lo` pairs: the rounding of `zs - s_max` would otherwise swamp a
++    gap between the two models that is far below `ulp(a)`, which is the information the divergence consists of.
++    """
++    a, a_lo = _two_diff(zs, s_max.unsqueeze(-1))
++    b, b_lo = _two_diff(zt, t_max.unsqueeze(-1))
++    return (a, a_lo), a.exp() * (1 + a_lo), b.exp() * (1 + b_lo), (a - b) + (a_lo - b_lo)
++
++
++def _gap_to_ref(mode, a, zt, teacher_at_ref, kappa):
++    """
++    The per-token quantity whose weighted mean is subtracted in the gradient, relative to its value at the student's
++    reference token (which is therefore exactly zero there): `log(p_s / p_t)` for the reverse KL, and `log(m / p_s)`
++    for the JSD, where it is `log(1 - kappa + kappa * exp(-gap))` for the log-ratio gap.
++    """
++    a_hi, a_lo = a
++    c_hi, c_lo = _two_diff(zt, teacher_at_ref.unsqueeze(-1))
++    gap = (a_hi - c_hi) + (a_lo - c_lo)
++    return gap if mode == 1 else log_mix_ratio(gap, *kappa)
++
++
++def _ref_mix_weights(beta, t_max, teacher_at_ref, c):
++    """
++    `(kappa, 1 - kappa, log kappa, log(1 - kappa))`: the teacher's and the student's share of the JSD mixture at the
++    reference token. Between nearly disjoint models either share underflows in fp32, so the logarithms are exact too.
++    """
++    hi, lo = _two_diff(teacher_at_ref, t_max)
++    ref_rho = -(hi + lo) - c  # log(p_s / p_t) at the reference token
++    logit = (ref_rho + math.log((1 - beta) / beta)).unsqueeze(-1)  # log((1 - kappa) / kappa)
++    log_kappa, log_kappa_c = -F.softplus(logit), -F.softplus(-logit)
++    return log_kappa.exp(), log_kappa_c.exp(), log_kappa, log_kappa_c
++
++
++def _forward_exact(
++    ctx,
++    student_hidden,
++    student_weight,
++    student_bias,
++    teacher_hidden,
++    teacher_weight,
++    teacher_bias,
++    beta,
++    s_dtype,
++    t_dtype,
++    kernel_args,
++    mode,
++):
++    # The torch path for devices without Triton. Per model the logits are centered on their own maximum before anything
++    # else, and every quantity is built from such centered values by cancellation-free formulas (see `_stable`).
++    #   pass 1: both models' normalizer statistics, and the teacher's logit at the student's reference token
++    #   pass 2: `1 + delta = Z_s / Z_t` as a sum over tokens of `p_t * expm1(a - b)`, so that `log Z_s - log Z_t` never
++    #           subtracts two nearly equal logs; `c = log1p(delta)` and `log(p_s / p_t) = a - b - c`
++    #   pass 3: the divergence as a sum of non-negative Bregman terms, and the mean of the gradient's log-ratio
++    device = student_hidden.device
++    N = student_hidden.shape[0]
++    vocab = student_weight.shape[0]
++    args = kernel_args
++    divergence = torch.empty((N,), device=device)
++    entropy = torch.empty((N,), device=device)
++    s_m, s_r, t_m, t_r, shift, t_at_ref, dbar = (torch.empty((N,), device=device) for _ in range(7))
++    rows = min(N, TOKEN_CHUNK_SIZE)
++    s_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
++    t_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
++
++    def logits(h_s, h_t, n, start):
++        end = min(start + VOCAB_CHUNK_SIZE, vocab)
++        s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
++        _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
++        _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
++        zs = _torch_transform(s_tile, args["s_scale"], args["s_softcap"], args["inv_t"], args["S_HAS_SOFTCAP"])
++        zt = _torch_transform(t_tile, args["t_scale"], args["t_softcap"], args["inv_t"], args["T_HAS_SOFTCAP"])
++        return zs, zt
++
++    with (
++        _no_autocast(device),
++        maybe_gather_lm_head_ctx(student_weight, student_bias),
++        maybe_gather_lm_head_ctx(teacher_weight, teacher_bias),
++    ):
++        for token_start in range(0, N, TOKEN_CHUNK_SIZE):
++            token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
++            n = token_end - token_start
++            sl = slice(token_start, token_end)
++            h_s = student_hidden[sl].to(s_dtype)
++            h_t = teacher_hidden[sl].to(t_dtype)
++            s_stats = ShiftedExpSums(n, device, with_x=True)
++            t_stats = ShiftedExpSums(n, device)
++            teacher_at_ref = torch.zeros((n,), device=device)
++            for start in range(0, vocab, VOCAB_CHUNK_SIZE):
++                zs, zt = logits(h_s, h_t, n, start)
++                moved, idx = s_stats.update(zs, start)
++                teacher_at_ref = torch.where(moved, zt.gather(1, idx.unsqueeze(-1)).squeeze(-1), teacher_at_ref)
++                t_stats.update(zt, start)
++            norm_s, norm_t = (1 + s_stats.r).unsqueeze(-1), (1 + t_stats.r).unsqueeze(-1)
++
++            ratio_excess = torch.zeros((n,), device=device)
++            for start in range(0, vocab, VOCAB_CHUNK_SIZE):
++                zs, zt = logits(h_s, h_t, n, start)
++                a, es, et, u = _centered(zs, zt, s_stats.m, t_stats.m)
++                near = u.abs() <= NEAR
++                term = torch.where(near, et * torch.expm1(torch.where(near, u, torch.zeros_like(u))), es - et)
++                ratio_excess += term.sum(-1)
++            c = torch.log1p(ratio_excess / norm_t.squeeze(-1))
++
++            value = torch.zeros((n,), device=device)
++            mean_log_ratio = torch.zeros((n,), device=device)
++            kappa = _ref_mix_weights(beta, t_stats.m, teacher_at_ref, c) if mode == 2 else None
++            for start in range(0, vocab, VOCAB_CHUNK_SIZE):
++                zs, zt = logits(h_s, h_t, n, start)
++                a, es, et, u = _centered(zs, zt, s_stats.m, t_stats.m)
++                p, q, rho = es / norm_s, et / norm_t, u - c.unsqueeze(-1)
++                if mode == 0:
++                    value += weighted_exp_excess(q, p, rho).sum(-1)
++                elif mode == 1:
++                    value += weighted_exp_excess(p, q, -rho).sum(-1)
++                else:
++                    mix = (1 - beta) * p + beta * q
++                    lam = log_mix_ratio(rho, beta, 1 - beta)
++                    lam_q = log_mix_ratio(-rho, 1 - beta, beta)
++                    value += (
++                        (1 - beta) * weighted_exp_excess(p, mix, lam) + beta * weighted_exp_excess(q, mix, lam_q)
++                    ).sum(-1)
++                if mode != 0:
++                    mean_log_ratio += (p * _gap_to_ref(mode, a, zt, teacher_at_ref, kappa)).sum(-1)
++            divergence[sl] = value
++            entropy[sl] = s_stats.log_norm + s_stats.mean_shift
++            s_m[sl], s_r[sl], t_m[sl], t_r[sl] = s_stats.m, s_stats.r, t_stats.m, t_stats.r
++            shift[sl], t_at_ref[sl], dbar[sl] = c, teacher_at_ref, mean_log_ratio
++
++    ctx.save_for_backward(
++        student_hidden,
++        student_weight,
++        student_bias,
++        teacher_hidden,
++        teacher_weight,
++        teacher_bias,
++        s_m,
++        s_r,
++        t_m,
++        t_r,
++        shift,
++        t_at_ref,
++        dbar,
++    )
++    return divergence, entropy
++
++
++def _backward_exact_tile(s_tile, t_tile, state, grad_divergence, beta, mode, args):
++    # Gradient of the divergence w.r.t. the student's logits, written over `s_tile` (raw student logits on entry).
++    #   forward KL:  p - q = q * expm1(log(p / q))
++    #   otherwise:   -w * p_j * (D_j - mean_k p_k D_k), `D = log(m / p)` for the JSD (w = 1 - beta), `D = -log(p / q)`
++    #                for the reverse KL (w = -1); `D` is taken relative to the student's reference token, so the mean
++    #                runs over the other tokens only
++    s_m, s_r, t_m, t_r, c, t_at_ref, dbar = state
++    s_scale = args["s_scale"]
++    y = s_tile * s_scale
++    if args["S_HAS_SOFTCAP"]:
++        th = torch.tanh(y / args["s_softcap"])
++    zs = _torch_transform(s_tile, s_scale, args["s_softcap"], args["inv_t"], args["S_HAS_SOFTCAP"])
++    zt = _torch_transform(t_tile, args["t_scale"], args["t_softcap"], args["inv_t"], args["T_HAS_SOFTCAP"])
++    a, es, et, u = _centered(zs, zt, s_m, t_m)
++    p, q = es / (1 + s_r).unsqueeze(-1), et / (1 + t_r).unsqueeze(-1)
++    rho = u - c.unsqueeze(-1)
++    if mode == 0:
++        near = rho.abs() <= NEAR
++        grad = torch.where(near, q * torch.expm1(torch.where(near, rho, torch.zeros_like(rho))), p - q)
++    else:
++        kappa = _ref_mix_weights(beta, t_m, t_at_ref, c) if mode == 2 else None
++        weight = 1.0 if mode == 1 else beta - 1
++        grad = weight * p * (_gap_to_ref(mode, a, zt, t_at_ref, kappa) - dbar.unsqueeze(-1))
++    grad = grad * grad_divergence.unsqueeze(-1) * args["inv_t"]
++    if args["S_HAS_SOFTCAP"]:
++        grad = grad * (1 - th * th)
++    s_tile.copy_(grad * s_scale)
++
++
+ class ChunkedDivergenceFunction(torch.autograd.Function):
+     """
+     Per-token divergence between the student's and the teacher's next-token distributions, and the student's entropy,
+@@ -408,6 +483,30 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+             "T_HAS_SOFTCAP": teacher_final_logit_softcapping is not None,
+         }
+ 
++        mode = 0 if beta == 0.0 else 1 if beta == 1.0 else 2
++        ctx.dtypes = s_dtype, t_dtype
++        ctx.beta = beta
++        ctx.mode = mode
++        ctx.kernel_args = kernel_args
++        ctx.exact = not _use_triton(device)
++        if ctx.exact:
++            outputs = _forward_exact(
++                ctx,
++                student_hidden,
++                student_weight,
++                student_bias,
++                teacher_hidden,
++                teacher_weight,
++                teacher_bias,
++                beta,
++                s_dtype,
++                t_dtype,
++                kernel_args,
++                mode,
++            )
++            ctx.mark_non_differentiable(outputs[1])
++            return outputs
++
+         def zeros():
+             return torch.zeros((N,), device=device, dtype=torch.float32)
+ 
+@@ -417,7 +516,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+         rows = min(N, TOKEN_CHUNK_SIZE)
+         s_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
+         t_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
+-        is_jsd = 0.0 < beta < 1.0
++        is_jsd = mode == 2
+ 
+         with (
+             maybe_gather_lm_head_ctx(student_weight, student_bias),
+@@ -435,7 +534,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+-                    fold = _stats_kernel[(n,)] if _use_triton(device) else _stats_tile
++                    fold = _stats_kernel[(n,)]
+                     fold(
+                         s_tile,
+                         s_tile.stride(0),
+@@ -460,7 +559,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                         s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                         _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+                         _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+-                        fold = _jsd_kernel[(n,)] if _use_triton(device) else _jsd_tile
++                        fold = _jsd_kernel[(n,)]
+                         fold(
+                             s_tile,
+                             s_tile.stride(0),
+@@ -500,26 +599,14 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+             t_log_z,
+             aux,
+         )
+-        ctx.dtypes = s_dtype, t_dtype
+-        ctx.beta = beta
+-        ctx.mode = 0 if beta == 0.0 else 1 if beta == 1.0 else 2
+-        ctx.kernel_args = kernel_args
+         ctx.mark_non_differentiable(entropy)
+         return divergence, entropy
+ 
+     @staticmethod
+     def backward(ctx, grad_divergence: torch.Tensor | None, _):  # type: ignore
+-        (
+-            student_hidden,
+-            student_weight,
+-            student_bias,
+-            teacher_hidden,
+-            teacher_weight,
+-            teacher_bias,
+-            s_log_z,
+-            t_log_z,
+-            aux,
+-        ) = ctx.saved_tensors
++        student_hidden, student_weight, student_bias, teacher_hidden, teacher_weight, teacher_bias, *state = (
++            ctx.saved_tensors
++        )
+         s_dtype, t_dtype = ctx.dtypes
+         needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
+         N = student_hidden.shape[0]
+@@ -553,26 +640,33 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+-                    fold = (
+-                        _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))]
+-                        if _use_triton(student_hidden.device)
+-                        else _backward_tile
+-                    )
+-                    fold(
+-                        s_tile,
+-                        s_tile.stride(0),
+-                        t_tile,
+-                        t_tile.stride(0),
+-                        s_log_z[sl],
+-                        t_log_z[sl],
+-                        aux[sl],
+-                        grad_divergence[sl],
+-                        end - start,
+-                        ctx.beta,
+-                        MODE=ctx.mode,
+-                        BLOCK_SIZE=_BLOCK_SIZE,
+-                        **ctx.kernel_args,
+-                    )
++                    if ctx.exact:
++                        _backward_exact_tile(
++                            s_tile,
++                            t_tile,
++                            [x[sl] for x in state],
++                            grad_divergence[sl],
++                            ctx.beta,
++                            ctx.mode,
++                            ctx.kernel_args,
++                        )
++                    else:
++                        s_log_z, t_log_z, aux = state
++                        _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))](
++                            s_tile,
++                            s_tile.stride(0),
++                            t_tile,
++                            t_tile.stride(0),
++                            s_log_z[sl],
++                            t_log_z[sl],
++                            aux[sl],
++                            grad_divergence[sl],
++                            end - start,
++                            ctx.beta,
++                            MODE=ctx.mode,
++                            BLOCK_SIZE=_BLOCK_SIZE,
++                            **ctx.kernel_args,
++                        )
+                     grad_tile = s_tile.to(s_dtype)
+                     if grad_hidden is not None:
+                         _addmm_fp32(grad_hidden[sl], grad_tile, student_weight[start:end].to(s_dtype))
+diff --git a/trl/kernels/chunked_logprob.py b/trl/kernels/chunked_logprob.py
+index b637634ad045f2ab977d19e01e517a8c92f302ca..d5d2dc4c0c098964ff20a05ca51c4732038904fe 100644
+--- a/trl/kernels/chunked_logprob.py
++++ b/trl/kernels/chunked_logprob.py
+@@ -15,12 +15,15 @@
+ # Python < 3.14 evaluates annotations at definition time, and `tl` (for `tl.constexpr`) only exists with Triton
+ from __future__ import annotations
+ 
++import contextlib
+ import math
+ 
+ import torch
+ from packaging.version import Version
+ from transformers.utils import is_triton_available
+ 
++from ._stable import ShiftedExpSums
++
+ 
+ if is_triton_available():
+     import triton
+@@ -252,103 +255,290 @@ def _torch_transform(z, logit_scale, softcap, inv_t, HAS_SOFTCAP):
+     return z * inv_t
+ 
+ 
+-def _forward_tile(
+-    tile,
+-    tile_stride,
++def _projected(tile, hidden_chunk, w_chunk, bias_chunk, dtype):
++    """
++    Project into the fp32 `tile`. Half-precision inputs give logits rounded to their dtype, as the Triton path and
++    the reference `hidden @ weight.T` do; fp32 inputs are projected exactly as given.
++    """
++    torch.mm(hidden_chunk, w_chunk.t(), out=tile)
++    if dtype != torch.float32:
++        tile.copy_(tile.to(dtype))
++    if bias_chunk is not None:
++        tile.add_(bias_chunk.to(dtype).float())
++        if dtype != torch.float32:
++            tile.copy_(tile.to(dtype))
++
++
++def _no_autocast(device: torch.device):
++    # The torch path projects in fp32 from the (possibly autocast-rounded) inputs, so autocast must not intercept `mm`
++    if torch.is_autocast_enabled(device.type):
++        return torch.autocast(device.type, enabled=False)
++    return contextlib.nullcontext()
++
++
++def _forward_exact(
++    ctx,
++    hidden,
++    weight,
++    bias,
+     targets,
+-    running_max,
+-    sum_exp,
+-    x_sum_exp,
+-    sq_sum_exp,
+-    z_sum,
+-    max_before_target,
+-    target_logit,
+-    support_mask,
+-    support_mask_stride,
+-    support_sum_exp,
+-    vocab_start,
+-    n_cols,
++    temperature,
++    chunk_size,
++    final_logit_softcapping,
+     logit_scale,
+-    softcap,
+-    inv_t,
+-    HAS_SOFTCAP,
+-    HAS_SUPPORT,
+-    HAS_ENTROPY,
+-    HAS_LOG_SUM_SQ_PROBS,
+-    HAS_MEAN_LOGITS,
+-    HAS_IS_TOP1,
+-    BLOCK_SIZE,
++    outputs,
++    support_ids,
++    score_ids,
+ ):
+-    # `_forward_kernel` in torch, for devices without Triton: the whole tile at once instead of one program per token
+-    z = _torch_transform(tile.float(), logit_scale, softcap, inv_t, HAS_SOFTCAP)
+-    local = targets - vocab_start
+-    if HAS_MEAN_LOGITS:
+-        z_sum += z.sum(-1)
+-    if HAS_IS_TOP1:
+-        # `argmax` returns the first maximum, so a tie with an earlier token does not count as a top-1 prediction
+-        before_target = torch.arange(n_cols, device=z.device) < local.unsqueeze(-1)
+-        max_before_target.copy_(torch.maximum(max_before_target, z.masked_fill(~before_target, -math.inf).amax(-1)))
+-    new_m = torch.maximum(running_max, z.amax(-1))
+-    rescale = torch.exp(running_max - new_m)
+-    e = torch.exp(z - new_m.unsqueeze(-1))
+-    sum_exp.mul_(rescale).add_(e.sum(-1))
+-    if HAS_SUPPORT:
+-        support_sum_exp.mul_(rescale).add_((e * (support_mask > 0)).sum(-1))
+-    if HAS_ENTROPY:
+-        x_sum_exp.mul_(rescale).add_((e * z).sum(-1))
+-    if HAS_LOG_SUM_SQ_PROBS:
+-        sq_sum_exp.mul_(rescale * rescale).add_((e * e).sum(-1))
+-    running_max.copy_(new_m)
+-    in_tile = (local >= 0) & (local < n_cols)
+-    target_z = z.gather(-1, local.clamp(0, n_cols - 1).unsqueeze(-1)).squeeze(-1)
+-    target_logit.copy_(torch.where(in_tile, target_z, target_logit))
+-
++    """
++    `ChunkedLogProbFunction.forward` for devices without Triton.
+ 
+-def _backward_tile(
+-    tile,
+-    tile_stride,
+-    targets,
+-    log_z,
+-    support_log_z,
+-    entropy,
+-    grad_logprobs,
+-    grad_entropy,
+-    support_mask,
+-    support_mask_stride,
+-    vocab_start,
+-    n_cols,
+-    logit_scale,
+-    softcap,
+-    inv_t,
+-    HAS_SOFTCAP,
+-    HAS_SUPPORT,
+-    HAS_LOGPROB_GRAD,
+-    HAS_ENTROPY_GRAD,
+-    BLOCK_SIZE,
++    Each vocabulary tile is folded into `ShiftedExpSums`: the maximum of the (support-restricted) logits and the
++    residual mass `r = sum_{j != argmax} exp(z_j - max)`. Every output is then a function of centered logits and `r`
++    alone: `log p_t = (z_t - max) - log1p(r)`, so a confident target's `-log1p(r)` of 1e-20 or below is exact, and no
++    `log(sum_exp)` ever has to be subtracted from a large logit.
++    """
++    ctx.exact = True
++    ctx.set_materialize_grads(False)
++    device = hidden.device
++    N, vocab = hidden.shape[0], weight.shape[0]
++    compute_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else hidden.dtype
++    inv_t = 1 / temperature
++    softcap = final_logit_softcapping or 1.0
++    has_softcap = final_logit_softcapping is not None
++    wants = {name: name in outputs for name in OPTIONAL_OUTPUTS}
++    need_full = support_ids is None or wants["entropy"] or wants["log_sum_sq_probs"] or wants["is_top1"]
++
++    logprobs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = ([] for _ in range(6))
++    saved = {name: [] for name in ("sup_m", "sup_r", "full_m", "full_r", "mean_shift")}
++    mm_buf = torch.empty((min(N, TOKEN_CHUNK_SIZE), chunk_size), device=device, dtype=torch.float32)
++    with _no_autocast(device):
++        for token_start in range(0, N, TOKEN_CHUNK_SIZE):
++            token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
++            n = token_end - token_start
++            hidden_chunk = hidden[token_start:token_end].to(compute_dtype).float()
++            tgt = targets[token_start:token_end]
++            full = ShiftedExpSums(n, device, wants["entropy"], wants["log_sum_sq_probs"]) if need_full else None
++            sup = full if support_ids is None else ShiftedExpSums(n, device)
++            z_sum = torch.zeros((n,), device=device)
++            max_before_target = torch.full((n,), -math.inf, device=device)
++            target_z = torch.zeros((n,), device=device)
++            score_z = (
++                torch.zeros(score_ids[token_start:token_end].shape, device=device) if score_ids is not None else None
++            )
++            for start in range(0, vocab, chunk_size):
++                end = min(start + chunk_size, vocab)
++                width = end - start
++                tile = mm_buf[:n, :width]
++                _projected(
++                    tile,
++                    hidden_chunk,
++                    weight[start:end].to(compute_dtype).float(),
++                    bias[start:end] if bias is not None else None,
++                    compute_dtype,
++                )
++                z = _torch_transform(tile, logit_scale, softcap, inv_t, has_softcap)
++                if wants["mean_logits"]:
++                    z_sum += z.sum(-1)
++                if need_full:
++                    full.update(z, start)
++                if support_ids is not None:
++                    keep = _support_mask(support_ids[token_start:token_end], start, end) > 0
++                    sup.update(z.masked_fill(~keep, -math.inf), start)
++                local = tgt - start
++                if wants["is_top1"]:
++                    # `argmax` returns the first maximum, so a tie with an earlier token is not a top-1 prediction
++                    before_target = torch.arange(width, device=device) < local.unsqueeze(-1)
++                    max_before_target = torch.maximum(
++                        max_before_target, z.masked_fill(~before_target, -math.inf).amax(-1)
++                    )
++                in_tile = (local >= 0) & (local < width)
++                target_z = torch.where(
++                    in_tile, z.gather(1, local.clamp(0, width - 1).unsqueeze(-1)).squeeze(-1), target_z
++                )
++                if score_ids is not None:
++                    score_local = score_ids[token_start:token_end] - start
++                    in_tile = (score_local >= 0) & (score_local < width)
++                    score_z = torch.where(in_tile, z.gather(1, score_local.clamp(0, width - 1)), score_z)
++
++            sup_log_norm = sup.log_norm
++            logprobs.append((target_z - sup.m) - sup_log_norm)
++            if wants["entropy"]:
++                entropy.append(full.log_norm + full.mean_shift)
++            if wants["log_sum_sq_probs"]:
++                log_sum_sq_probs.append(torch.log1p(full.r2) - 2 * full.log_norm)
++            if wants["mean_logits"]:
++                mean_logits.append(z_sum / vocab)
++            if wants["is_top1"]:
++                is_top1.append((target_z >= full.m) & (target_z > max_before_target))
++            if score_ids is not None:
++                chunk_scores = (score_z - sup.m.unsqueeze(-1)) - sup_log_norm.unsqueeze(-1)
++                score_log_probs.append(chunk_scores.masked_fill(score_ids[token_start:token_end] < 0, 0.0))
++            saved["sup_m"].append(sup.m)
++            saved["sup_r"].append(sup.r)
++            saved["full_m"].append(full.m if need_full else sup.m)
++            saved["full_r"].append(full.r if need_full else sup.r)
++            saved["mean_shift"].append(full.mean_shift if wants["entropy"] else sup.r)
++
++    def join(parts, wanted=True, dtype=torch.float32, shape=(0,)):
++        # with no rows there are no tiles to join: requested outputs are empty tensors, as on the Triton path
++        if parts:
++            return torch.cat(parts)
++        return torch.empty(shape, device=device, dtype=dtype) if wanted else None
++
++    score_shape = (0, *score_ids.shape[1:]) if score_ids is not None else (0,)
++
++    outputs_tuple = (
++        join(logprobs),
++        join(entropy, wants["entropy"]),
++        join(log_sum_sq_probs, wants["log_sum_sq_probs"]),
++        join(mean_logits, wants["mean_logits"]),
++        join(is_top1, wants["is_top1"], torch.bool),
++        join(score_log_probs, score_ids is not None, shape=score_shape),
++    )
++    ctx.save_for_backward(
++        hidden, weight, bias, targets, support_ids, score_ids, *(join(saved[name]) for name in saved)
++    )
++    ctx.compute_dtype = compute_dtype
++    ctx.chunk_size = chunk_size
++    ctx.transform = (logit_scale, temperature, final_logit_softcapping)
++    ctx.mark_non_differentiable(*(x for x in outputs_tuple[2:5] if x is not None))
++    return outputs_tuple
++
++
++def _exact_logit_grad(
++    z, t, start, ids, grads, grad_sum, same, other, first, grad_entropy, stats, support_keep, logit_scale, inv_t
+ ):
+-    # `_backward_kernel` in torch, for devices without Triton: the whole tile at once instead of one block per program
+-    y = tile.float() * logit_scale
+-    if HAS_SOFTCAP:
+-        t = torch.tanh(y / softcap)
+-        z = softcap * t * inv_t
+-    else:
+-        z = y * inv_t
+-    log_p = z - log_z.unsqueeze(-1)
+-    p = torch.exp(log_p)
++    """
++    Gradient of `sum_k grads_k log p(ids_k) + grad_entropy * H` with respect to the raw projection output of one tile,
++    from the transformed logits `z` and, with a softcap, `t = tanh(y / softcap)`.
+ 
++    `d log p(id_k) / dz_j = [j = id_k] - q_j`. Summed over k that is `c_j - G q_j` with `G = sum_k grads_k` and
++    `c_j` the grads whose id is `j`. At a token that carries most of the mass (`q_j > 1/2`) `c_j` and `G q_j` cancel,
++    so there it is evaluated as `-other_j + G (1 - q_j)`, `other_j = G - c_j` summed directly over the other ids, with
++    the exact `1 - q_j = (r - expm1(a_j)) / (1 + r)` for `a_j = z_j - max <= 0`; elsewhere as `same_j - G q_j`.
++    """
++    sup_m, sup_r, full_m, full_r, mean_shift = stats
++    width = z.shape[1]
+     grad = torch.zeros_like(z)
+-    if HAS_LOGPROB_GRAD:
+-        # d(log p_target) / dz_j = 1[j = target] - p_j, with p the softmax over the support when one is given
+-        is_target = torch.arange(vocab_start, vocab_start + n_cols, device=z.device) == targets.unsqueeze(-1)
+-        q = torch.exp(z - support_log_z.unsqueeze(-1)) * (support_mask > 0) if HAS_SUPPORT else p
+-        grad += grad_logprobs.unsqueeze(-1) * (is_target.float() - q)
+-    if HAS_ENTROPY_GRAD:
+-        # d(entropy) / dz_j = -p_j * (log p_j + entropy)
+-        grad -= grad_entropy.unsqueeze(-1) * p * (log_p + entropy.unsqueeze(-1))
++    if ids is not None:
++        a = z - sup_m.unsqueeze(-1)
++        if support_keep is not None:
++            a = a.masked_fill(~support_keep, -math.inf)
++        grad = -grad_sum.unsqueeze(-1) * a.exp() / (1 + sup_r).unsqueeze(-1)
++    if grad_entropy is not None:
++        a_full = z - full_m.unsqueeze(-1)
++        p = a_full.exp() / (1 + full_r).unsqueeze(-1)
++        entropy_grad = -grad_entropy.unsqueeze(-1) * p * (a_full + mean_shift.unsqueeze(-1))
++        grad = grad + entropy_grad
++    if ids is not None:
++        local = ids - start
++        valid = (local >= 0) & (local < width) & first
++        local = local.clamp(0, width - 1)
++        a_k = (z.gather(1, local) - sup_m.unsqueeze(-1)).clamp(max=0.0)
++        q_k = a_k.exp() / (1 + sup_r).unsqueeze(-1)
++        one_minus_q = (sup_r.unsqueeze(-1) - torch.expm1(a_k)) / (1 + sup_r).unsqueeze(-1)
++        # `same - G q` for a token with little mass, `-other + G (1 - q)` for one with most of it
++        value = torch.where(
++            q_k > 0.5, -other + grad_sum.unsqueeze(-1) * one_minus_q, same - grad_sum.unsqueeze(-1) * q_k
++        )
++        if support_keep is not None:
++            value = torch.where(support_keep.gather(1, local), value, same)
++        if grad_entropy is not None:
++            value = value + entropy_grad.gather(1, local)
++        padded = torch.nn.functional.pad(grad, (0, 1))
++        padded.scatter_(1, torch.where(valid, local, torch.full_like(local, width)), value)
++        grad = padded[:, :width]
+     grad = grad * inv_t
+-    if HAS_SOFTCAP:
++    if t is not None:
+         grad = grad * (1 - t * t)
+-    tile.copy_(grad * logit_scale)
++    return grad * logit_scale
++
++
++def _backward_exact(ctx, grad_logprobs, grad_entropy, grad_score):
++    # `trl.trainer.utils` imports this module, so import from it at call time
++    from ..trainer.utils import maybe_gather_lm_head_ctx
++
++    hidden, weight, bias, targets, support_ids, score_ids, *stats = ctx.saved_tensors
++    logit_scale, temperature, softcap = ctx.transform
++    compute_dtype, chunk_size = ctx.compute_dtype, ctx.chunk_size
++    needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
++    device = hidden.device
++    N, inv_t = hidden.shape[0], 1 / temperature
++    sup_stats = stats
++    with maybe_gather_lm_head_ctx(weight, bias), _no_autocast(device):
++        vocab = weight.shape[0]
++        grad_hidden = torch.zeros(hidden.shape, device=device) if needs_hidden_grad else None
++        grad_weight = torch.zeros(weight.shape, device=device) if needs_weight_grad else None
++        grad_bias = torch.zeros(bias.shape, device=device) if needs_bias_grad else None
++        mm_buf = torch.empty((min(N, TOKEN_CHUNK_SIZE), chunk_size), device=device, dtype=torch.float32)
++        grad_entropy = grad_entropy.float().contiguous() if grad_entropy is not None else None
++
++        # Every id that receives a log-probability gradient: the target, weighted by `grad_logprobs`, and the scores
++        ids = grads = None
++        if grad_logprobs is not None or grad_score is not None:
++            ids = targets.unsqueeze(-1)
++            grads = (
++                grad_logprobs.float().unsqueeze(-1)
++                if grad_logprobs is not None
++                else torch.zeros_like(ids, dtype=torch.float32)
++            )
++            if grad_score is not None:
++                ids = torch.cat([score_ids, ids], -1)
++                grads = torch.cat([grad_score.float().masked_fill(score_ids < 0, 0.0), grads], -1)
++
++        for token_start in range(0, N, TOKEN_CHUNK_SIZE):
++            token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
++            n = token_end - token_start
++            sl = slice(token_start, token_end)
++            hidden_chunk = hidden[sl].to(compute_dtype).float()
++            tile_stats = tuple(s[sl] for s in sup_stats)
++            tile_ids = tile_grads = grad_sum = same = other = first = None
++            if ids is not None:
++                tile_ids, tile_grads = ids[sl], grads[sl]
++                grad_sum = tile_grads.sum(-1)
++                equal = tile_ids.unsqueeze(-1) == tile_ids.unsqueeze(-2)
++                same = (tile_grads.unsqueeze(-2) * equal).sum(-1)
++                other = (tile_grads.unsqueeze(-2) * ~equal).sum(-1)
++                # Equal ids all write the same value; keep the first so the scatter is deterministic
++                first = ~(equal & torch.tril(torch.ones_like(equal), -1)).any(-1)
++            for start in range(0, vocab, chunk_size):
++                end = min(start + chunk_size, vocab)
++                w_chunk = weight[start:end].to(compute_dtype).float()
++                tile = mm_buf[:n, : end - start]
++                _projected(tile, hidden_chunk, w_chunk, bias[start:end] if bias is not None else None, compute_dtype)
++                z = _torch_transform(tile, logit_scale, softcap or 1.0, inv_t, softcap is not None)
++                t = torch.tanh(tile * logit_scale / softcap) if softcap is not None else None
++                keep = _support_mask(support_ids[sl], start, end) > 0 if support_ids is not None else None
++                grad_tile = _exact_logit_grad(
++                    z,
++                    t,
++                    start,
++                    tile_ids,
++                    tile_grads,
++                    grad_sum,
++                    same,
++                    other,
++                    first,
++                    grad_entropy[sl] if grad_entropy is not None else None,
++                    tile_stats,
++                    keep,
++                    logit_scale,
++                    inv_t,
++                )
++                if grad_hidden is not None:
++                    _addmm_fp32(grad_hidden[sl], grad_tile, w_chunk)
++                if grad_weight is not None:
++                    _addmm_fp32(grad_weight[start:end], grad_tile.t(), hidden_chunk)
++                if grad_bias is not None:
++                    grad_bias[start:end] += grad_tile.sum(dim=0)
++
++    return (
++        grad_hidden.to(hidden.dtype) if grad_hidden is not None else None,
++        grad_weight.to(weight.dtype) if grad_weight is not None else None,
++        grad_bias.to(bias.dtype) if grad_bias is not None else None,
++        *(None,) * 8,
++    )
+ 
+ 
+ class ChunkedLogProbFunction(torch.autograd.Function):
+@@ -388,6 +578,22 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+         # materialize its incoming gradient as zeros and backward would waste compute on a no-op term
+         ctx.set_materialize_grads(False)
+         device = hidden.device
++        if not _use_triton(device):
++            return _forward_exact(
++                ctx,
++                hidden,
++                weight,
++                bias,
++                targets,
++                temperature,
++                chunk_size,
++                final_logit_softcapping,
++                logit_scale,
++                outputs,
++                support_ids,
++                score_ids,
++            )
++        ctx.exact = False
+         N = hidden.shape[0]
+         vocab = weight.shape[0]
+         compute_dtype = (
+@@ -437,7 +643,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+                     )
+                     chunk = score_logit[token_start:token_end]
+                     chunk.copy_(torch.where(in_tile, z, chunk))
+-                fold = _forward_kernel[(n,)] if _use_triton(device) else _forward_tile
++                fold = _forward_kernel[(n,)]
+                 fold(
+                     tile,
+                     tile.stride(0),
+@@ -496,6 +702,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+         # `trl.trainer.utils` imports this module, so import from it at call time
+         from ..trainer.utils import maybe_gather_lm_head_ctx
+ 
++        if ctx.exact:
++            return _backward_exact(ctx, grad_logprobs, grad_entropy, grad_score)
+         hidden, weight, bias, targets, log_z, support_log_z, entropy, support_ids, score_ids = ctx.saved_tensors
+         compute_dtype = ctx.compute_dtype
+         chunk_size = ctx.chunk_size
+@@ -546,11 +754,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+                         if ctx.softcap is not None:
+                             chain = chain * (1 - torch.tanh(y / ctx.softcap) ** 2)
+                         sparse_grad = grad_score[token_start:token_end] * chain * in_tile
+-                    fold = (
+-                        _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))]
+-                        if _use_triton(hidden.device)
+-                        else _backward_tile
+-                    )
++                    fold = _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))]
+                     fold(
+                         tile,
+                         tile.stride(0),

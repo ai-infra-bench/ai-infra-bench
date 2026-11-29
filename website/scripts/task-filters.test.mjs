@@ -20,7 +20,7 @@ test('Bug fix metadata spellings share one facet',()=>{
  assert.deepEqual(facet('unknown'),['unknown']);
 });
 test('current tasks expose the domains of their projects, not project names or empty future domains',()=>{
- const byProject={'vllm-project/vllm':'inference','earendil-works/pi':'agent_harness','NVIDIA-NeMo/Gym':'training'};
+ const byProject={'vllm-project/vllm':'inference','earendil-works/pi':'agent_harness','NVIDIA-NeMo/Gym':'training','huggingface/trl':'training'};
  assert.ok(tasks.every(t=>['inference','training','agent_harness'].includes(t.domain)));
  assert.ok(tasks.every(t=>taskDomain(t)===byProject[t.repository]));
  const present=['inference','training','agent_harness'].filter(d=>tasks.some(t=>taskDomain(t)===d));
