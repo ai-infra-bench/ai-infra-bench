@@ -4,7 +4,7 @@ RUN python -m pip uninstall -y nvidia-cutlass-dsl && python -m pip install --no-
 RUN useradd --create-home --shell /bin/bash agent && mkdir -p /workspace && chown agent:agent /workspace
 WORKDIR /workspace/flash-attention
 RUN git init . && git remote add origin https://github.com/Dao-AILab/flash-attention.git && \
-    git fetch --depth=1 origin 3a7694c04748e3ba1cd954eb5dfdfd4b6646a234 && git checkout --detach FETCH_HEAD && \
+    git fetch --no-tags --depth=32 origin 3a7694c04748e3ba1cd954eb5dfdfd4b6646a234 && git checkout --detach FETCH_HEAD && \
     git remote remove origin && chown -R agent:agent /workspace/flash-attention
 ENV PYTHONPATH=/workspace/flash-attention
 ENV PYTHONUNBUFFERED=1
