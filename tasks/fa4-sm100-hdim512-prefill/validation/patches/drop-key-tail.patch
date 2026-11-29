@@ -1,0 +1,11 @@
+--- a/flash_attn/cute/prefill_sm100_d512.py
++++ b/flash_attn/cute/prefill_sm100_d512.py
+@@ -75,7 +75,7 @@
+     maximum = gl.full((M,), -float("inf"), gl.float32, layout=gl.SliceLayout(1, SRegs))
+     denom = gl.full((M,), 0, gl.float32, layout=gl.SliceLayout(1, SRegs))
+     end = gl.minimum(length, q_start + M) if CAUSAL else length
+-    pairs = gl.cdiv(end, 2 * N)
++    pairs = gl.maximum(1, end // (2 * N))
+     for pair in range(pairs):
+         start = pair * 2 * N
+         phase = pair & 1

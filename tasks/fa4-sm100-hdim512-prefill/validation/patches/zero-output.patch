@@ -1,0 +1,11 @@
+--- a/flash_attn/cute/prefill_sm100_d512.py
++++ b/flash_attn/cute/prefill_sm100_d512.py
+@@ -123,7 +123,7 @@
+     channel = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, ORegs))
+     norm = gl.convert_layout(denom, gl.SliceLayout(1, ORegs))
+     offsets = ((row_base + o_row[:, None]) * heads + head) * D + o_col + channel[None, :]
+-    gl.store(Out + offsets, output.load(ORegs) / norm[:, None], o_row[:, None] < length)
++    gl.store(Out + offsets, gl.full((M, WIDTH), 0, gl.float32, layout=ORegs), o_row[:, None] < length)
+     if WRITE_LSE:
+         if o_col == 0:
+             gl.store(Lse + (batch * heads + head) * length + q_start + row,
