@@ -1,0 +1,11 @@
+--- a/flash_attn/cute/prefill_sm100_d512.py
++++ b/flash_attn/cute/prefill_sm100_d512.py
+@@ -101,7 +101,7 @@
+         pb.index(1).store(p1.to(gl.bfloat16))
+         fence_async_shared()
+         factor = gl.convert_layout(alpha, gl.SliceLayout(1, ORegs))
+-        output.store(output.load(ORegs) * factor[:, None])
++        output.store(output.load(ORegs))
+         mbarrier.wait(values_ready, phase=phase)
+         tcgen05_mma(pb.index(0), vb.index(0), output, use_acc=True)
+         tcgen05_mma(pb.index(1), vb.index(1), output, use_acc=True)

@@ -1,0 +1,187 @@
+diff --git a/flash_attn/cute/interface.py b/flash_attn/cute/interface.py
+index 17b703b..efea7f8 100644
+--- a/flash_attn/cute/interface.py
++++ b/flash_attn/cute/interface.py
+@@ -415,7 +415,17 @@ def _flash_attn_fwd(
+     assert arch // 10 in [8, 9, 10, 11, 12], "Unsupported compute capability. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
+     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
+     alignment = 16 // q.element_size()
+-    if arch // 10 not in [8, 12]:
++    dense_d512 = (
++        arch == 100 and head_dim == head_dim_v == 512 and num_head == num_head_kv
++        and q.dtype == torch.bfloat16 and q.shape == k.shape == v.shape
++        and all(t.is_contiguous() and not t.requires_grad for t in (q, k, v))
++        and all(t is None for t in (qv, page_table, cu_seqlens_q, cu_seqlens_k,
++            seqused_q, seqused_k, learnable_sink, score_mod, mask_mod, block_sparse_tensors,
++            window_size_left, window_size_right, aux_tensors, gather_kv_indices))
++        and (out is None or out.is_contiguous()) and (lse is None or lse.is_contiguous())
++        and not softcap and num_splits == 1
++    )
++    if arch // 10 not in [8, 12] and not dense_d512:
+         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+     if softmax_scale is None:
+         softmax_scale = 1.0 / math.sqrt(head_dim) if qv is None else 1.0 / math.sqrt(head_dim + head_dim_v)
+@@ -450,6 +460,11 @@ def _flash_attn_fwd(
+     elif lse is not None:
+         _validate_tensor(lse, "lse", lse_shape, torch.float32, device)
+ 
++    if dense_d512 and seqlen_k > 0:
++        from flash_attn.cute.prefill_sm100_d512 import prefill
++
++        return prefill(q, k, v, out, lse, softmax_scale, causal)
++
+     if seqlen_k == 0:
+         out.zero_()
+         if lse is not None:
+diff --git a/flash_attn/cute/prefill_sm100_d512.py b/flash_attn/cute/prefill_sm100_d512.py
+new file mode 100644
+index 0000000..5e8a155
+--- /dev/null
++++ b/flash_attn/cute/prefill_sm100_d512.py
+@@ -0,0 +1,146 @@
++"""Dense D512 prefill on SM100, with a pair of in-flight key tiles."""
++import triton
++from triton.experimental import gluon
++from triton.experimental.gluon import language as gl
++from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
++from triton.experimental.gluon.language.nvidia.blackwell import (
++    TensorMemoryLayout, allocate_tensor_memory, fence_async_shared,
++    get_tmem_reg_layout, mbarrier, tcgen05_commit, tcgen05_mma, tma,
++)
++
++
++@gluon.jit
++def _barrier():
++    bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
++    mbarrier.init(bar, count=1)
++    return bar
++
++
++@gluon.jit
++def _load_pair(desc, buf, ready, start, col, N: gl.constexpr):
++    mbarrier.expect(ready, 2 * desc.block_type.nbytes)
++    for i in gl.static_range(2):
++        tma.async_copy_global_to_shared(desc, [start + i * N, col], ready, buf.index(i))
++
++
++@gluon.jit
++def _score_pair(q, keys, s0, s1, first, second):
++    tcgen05_mma(q, keys.index(0).permute((1, 0)), s0, use_acc=False)
++    tcgen05_commit(first)
++    tcgen05_mma(q, keys.index(1).permute((1, 0)), s1, use_acc=False)
++    tcgen05_commit(second)
++
++
++@gluon.jit
++def _prefill(q, k, v, Out, Lse, length, heads, scale,
++             WRITE_LSE: gl.constexpr, CAUSAL: gl.constexpr, WIDTH: gl.constexpr):
++    M: gl.constexpr = 64
++    N: gl.constexpr = 32
++    D: gl.constexpr = 512
++    q_start = gl.program_id(0) * M
++    head = gl.program_id(1) % heads
++    batch = gl.program_id(1) // heads
++    row_base = batch * length
++    col = head * D
++    o_col = gl.program_id(2) * WIDTH
++    qb = gl.allocate_shared_memory(gl.bfloat16, [M, D], q.layout)
++    kb = gl.allocate_shared_memory(gl.bfloat16, [2, N, D], k.layout)
++    vb = gl.allocate_shared_memory(gl.bfloat16, [2, N, WIDTH], v.layout)
++    PLayout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, N], gl.bfloat16)
++    pb = gl.allocate_shared_memory(gl.bfloat16, [2, M, N], PLayout)
++    SLayout: gl.constexpr = TensorMemoryLayout([M, N], col_stride=1)
++    OLayout: gl.constexpr = TensorMemoryLayout([M, 128], col_stride=1)
++    SRegs: gl.constexpr = get_tmem_reg_layout(gl.float32, (M, N), SLayout, gl.num_warps())
++    ORegs: gl.constexpr = get_tmem_reg_layout(gl.float32, (M, WIDTH), OLayout, gl.num_warps())
++    score0 = allocate_tensor_memory(gl.float32, [M, N], SLayout)
++    score1 = allocate_tensor_memory(gl.float32, [M, N], SLayout)
++    output = allocate_tensor_memory(gl.float32, [M, WIDTH], OLayout)
++    output.store(gl.full((M, WIDTH), 0, gl.float32, layout=ORegs))
++    query_ready = _barrier()
++    keys_ready = _barrier()
++    values_ready = _barrier()
++    first_ready = _barrier()
++    second_ready = _barrier()
++    output_ready = _barrier()
++    mbarrier.expect(query_ready, q.block_type.nbytes)
++    tma.async_copy_global_to_shared(q, [row_base + q_start, col], query_ready, qb)
++    _load_pair(k, kb, keys_ready, row_base, col, N)
++    _load_pair(v, vb, values_ready, row_base, col + o_col, N)
++    mbarrier.wait(query_ready, phase=0)
++    mbarrier.invalidate(query_ready)
++    mbarrier.wait(keys_ready, phase=0)
++    _score_pair(qb, kb, score0, score1, first_ready, second_ready)
++    row = gl.arange(0, M, layout=gl.SliceLayout(1, SRegs))
++    key = gl.arange(0, N, layout=gl.SliceLayout(0, SRegs))
++    maximum = gl.full((M,), -float("inf"), gl.float32, layout=gl.SliceLayout(1, SRegs))
++    denom = gl.full((M,), 0, gl.float32, layout=gl.SliceLayout(1, SRegs))
++    end = gl.minimum(length, q_start + M) if CAUSAL else length
++    pairs = gl.cdiv(end, 2 * N)
++    for pair in range(pairs):
++        start = pair * 2 * N
++        phase = pair & 1
++        mbarrier.wait(first_ready, phase=phase)
++        s0 = score0.load(SRegs) * scale
++        last = gl.minimum(length - 1, q_start + row) if CAUSAL else length - 1 + row * 0
++        s0 = gl.where(start + key[None, :] <= last[:, None], s0, -float("inf"))
++        max0 = gl.max(s0, 1)
++        mbarrier.wait(second_ready, phase=phase)
++        s1 = score1.load(SRegs) * scale
++        # Both QK consumers have released shared K. Fetch the next pair
++        # while softmax and PV still own the current pair of value tiles.
++        if pair + 1 < pairs:
++            _load_pair(k, kb, keys_ready, row_base + start + 2 * N, col, N)
++        s1 = gl.where(start + N + key[None, :] <= last[:, None], s1, -float("inf"))
++        updated = gl.maximum(maximum, gl.maximum(max0, gl.max(s1, 1)))
++        alpha = gl.exp(maximum - updated)
++        p0 = gl.exp(s0 - updated[:, None])
++        p1 = gl.exp(s1 - updated[:, None])
++        denom = denom * alpha + (gl.sum(p0, 1) + gl.sum(p1, 1))
++        maximum = updated
++        pb.index(0).store(p0.to(gl.bfloat16))
++        pb.index(1).store(p1.to(gl.bfloat16))
++        fence_async_shared()
++        factor = gl.convert_layout(alpha, gl.SliceLayout(1, ORegs))
++        output.store(output.load(ORegs) * factor[:, None])
++        mbarrier.wait(values_ready, phase=phase)
++        tcgen05_mma(pb.index(0), vb.index(0), output, use_acc=True)
++        tcgen05_mma(pb.index(1), vb.index(1), output, use_acc=True)
++        tcgen05_commit(output_ready)
++        # Submit the next QK before draining PV. Its score destinations are
++        # disjoint from O, and the current probabilities are already in SMEM.
++        if pair + 1 < pairs:
++            mbarrier.wait(keys_ready, phase=phase ^ 1)
++            _score_pair(qb, kb, score0, score1, first_ready, second_ready)
++        mbarrier.wait(output_ready, phase=phase)
++        if pair + 1 < pairs:
++            _load_pair(v, vb, values_ready, row_base + start + 2 * N, col + o_col, N)
++    mbarrier.invalidate(keys_ready)
++    mbarrier.invalidate(values_ready)
++    mbarrier.invalidate(first_ready)
++    mbarrier.invalidate(second_ready)
++    mbarrier.invalidate(output_ready)
++    o_row = gl.arange(0, M, layout=gl.SliceLayout(1, ORegs)) + q_start
++    channel = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, ORegs))
++    norm = gl.convert_layout(denom, gl.SliceLayout(1, ORegs))
++    offsets = ((row_base + o_row[:, None]) * heads + head) * D + o_col + channel[None, :]
++    gl.store(Out + offsets, output.load(ORegs) / norm[:, None], o_row[:, None] < length)
++    if WRITE_LSE:
++        if o_col == 0:
++            gl.store(Lse + (batch * heads + head) * length + q_start + row,
++                     maximum + gl.log(denom), q_start + row < length)
++
++
++def prefill(q, k, v, out, lse, scale, causal, width=512):
++    batch, length, heads, dim = q.shape
++
++    def descriptor(tensor, rows, columns):
++        tile = [rows, columns]
++        layout = gl.NVMMASharedLayout.get_default_for(tile, gl.bfloat16)
++        return TensorDescriptor.from_tensor(tensor.view(batch * length, heads * dim), tile, layout)
++
++    _prefill[(triton.cdiv(length, 64), batch * heads, dim // width)](
++        descriptor(q, 64, dim), descriptor(k, 32, dim), descriptor(v, 32, width),
++        out, lse if lse is not None else out, length, heads, scale,
++        lse is not None, causal, width, num_warps=8,
++    )
++    return out, lse
