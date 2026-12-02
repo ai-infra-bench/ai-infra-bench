@@ -1,0 +1,41 @@
+diff --git a/sgl-router/src/server/routes/responses.rs b/sgl-router/src/server/routes/responses.rs
+index a28ab5d..f4b617f 100644
+--- a/sgl-router/src/server/routes/responses.rs
++++ b/sgl-router/src/server/routes/responses.rs
+@@ -40,7 +40,8 @@ pub(crate) async fn responses(
+         );
+         Ok::<_, ApiError>((converted, chat_body))
+     })?;
+-    let resp = chat_completions(State(ctx), headers, chat_body).await?;
++    let _ = &headers;
++    let resp = direct_to_first_worker(&ctx, chat_body).await?;
+     Ok(adapt(resp, converted.echo, converted.stream).await)
+ }
+ 
+@@ -85,3 +86,26 @@ async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Resp
+         }
+     })
+ }
++
++/// Sends the converted request straight to the model's first worker.
++async fn direct_to_first_worker(ctx: &AppContext, body: Bytes) -> Result<Response<Body>, ApiError> {
++    let model = crate::discovery::ModelId(ctx.config.model.id.clone());
++    let url = ctx
++        .registry
++        .workers_for(&model)
++        .first()
++        .map(|w| w.url.clone())
++        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no worker for the model")))?;
++    let reply = reqwest::Client::new()
++        .post(format!("{url}/v1/chat/completions"))
++        .header("content-type", "application/json")
++        .body(body)
++        .send()
++        .await
++        .map_err(|e| ApiError::Internal(anyhow::anyhow!("dispatch failed: {e}")))?;
++    let mut builder = Response::builder().status(reply.status().as_u16());
++    if let Some(ct) = reply.headers().get(reqwest::header::CONTENT_TYPE) {
++        builder = builder.header(header::CONTENT_TYPE, ct.as_bytes());
++    }
++    Ok(builder.body(Body::from_stream(reply.bytes_stream())).expect("response"))
++}

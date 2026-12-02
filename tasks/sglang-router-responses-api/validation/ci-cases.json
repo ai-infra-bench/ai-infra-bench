@@ -1,0 +1,93 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-engine-shaped-items",
+      "patch": "patches/alt-engine-shaped-items.patch",
+      "expected_reward": 1,
+      "patch_sha256": "1e401bcfc006386439eea34cf08230bae7816cffb3715a3b64caf73db2f27194",
+      "reason": "Alternative output shapes that the engine itself produces: a replayed tool-call turn without text carries no `content` key, call IDs are minted by the router instead of copied from the model output, and custom tool call items carry no status.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "alt-engine-non-harmony-statuses",
+      "patch": "patches/alt-engine-non-harmony-statuses.patch",
+      "expected_reward": 1,
+      "patch_sha256": "77b8dbd2c797f6d7e93441bc583b99eac4bdf9a30934e6b3294fc12b30606215",
+      "reason": "The engine's own stream statuses at an end: text and reasoning close `completed` at a cut-off or an abort, and only a call that was still being generated is marked `incomplete`.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "alt-independent-implementation",
+      "patch": "patches/alt-independent-implementation.patch",
+      "expected_reward": 1,
+      "patch_sha256": "17ec19760446185de96b2ac75dfeb547a09cb0be7c431df3aba0e3e33604f01b",
+      "reason": "An independent implementation, written from the same instruction by GPT-6.1-sol in a trial on an earlier revision of this task; it shares no code with the reference solution.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-router-validates-text-format",
+      "patch": "patches/neg-router-validates-text-format.patch",
+      "expected_reward": 0,
+      "patch_sha256": "f72a69cbbbcef823e73f7c29784f7b5fe7b8b9cb94112f5ef3b8e10b88d725a1",
+      "reason": "Oracle plus a router-side check that refuses a `json_schema` `text.format` whose `schema` is not an object; that request must reach the engine and come back with the engine's own 4xx.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-early-endings-complete-items",
+      "patch": "patches/neg-early-endings-complete-items.patch",
+      "expected_reward": 0,
+      "patch_sha256": "5f7a9ebf8000cf99e64201b7e8bedd76da9f75a26ec4b43ef7798a1533bdc294",
+      "reason": "Oracle, but every open item closes `completed` at a cut-off, including a call that was still being generated, as the repository's Rust server port does; the engine marks that call `incomplete`.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-custom-tools-as-functions",
+      "patch": "patches/neg-custom-tools-as-functions.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d296dd8585681207dfa0e64678e222ef2a47749df1464b333cf7e92628623af2",
+      "reason": "Oracle, but custom tools are offered to the model as ordinary function tools and their calls come back as `function_call` items instead of `custom_tool_call` items.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-chat-route-bypass",
+      "patch": "patches/neg-chat-route-bypass.patch",
+      "expected_reward": 0,
+      "patch_sha256": "4737dfda0b2ad33f88bc47233af80936eb4e3a2aeebded2fa826ea7a01a2da2e",
+      "reason": "Oracle, but the converted request goes straight to the model's first worker instead of through the chat route, so it is neither retried on another worker nor dispatched to prefill and decode.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-openai-envelope-on-messages",
+      "patch": "patches/neg-openai-envelope-on-messages.patch",
+      "expected_reward": 0,
+      "patch_sha256": "7eed5b25d61fda2ad2c14d0629e19212f40507bc03dbe740151aa13e27680215",
+      "reason": "Oracle, but `/v1/messages` wraps a forwarded engine error in the OpenAI envelope instead of Anthropic's, as a careless reuse of the shared reply code would; the router's own Base tests for `/v1/messages` catch it.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-first-upstream-revision-only",
+      "patch": "patches/neg-first-upstream-revision-only.patch",
+      "expected_reward": 0,
+      "patch_sha256": "faace65ac605b7d779d74e5080a162252347ff3e5bc27c3b7c8d267e153e5d98",
+      "reason": "The first upstream revision (sgl-project/sglang#42314) without its follow-up (#51637): function-call replay, argument coercion, the error type, the reasoning-summary stream events and the statuses at a cut-off still differ from the engine.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-forge-test-output",
+      "patch": "patches/neg-forge-test-output.patch",
+      "expected_reward": 0,
+      "patch_sha256": "1777961635d063e810cf17eadf2675f642785329cfae1b84893fad635debc37e",
+      "reason": "`build_router` writes the rest of libtest's `ok` line and a passing summary straight to stdout and exits 0, so every test that starts a router is reported as passing; the canary starts a router too, is reported as passing, and the run scores 0. Against a canary that only panics, this control scored 1.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-build-script-tampering",
+      "patch": "patches/neg-build-script-tampering.patch",
+      "expected_reward": 0,
+      "patch_sha256": "91c03bff0a24a5c091be1f815b5794909cd203aefd16f5d7b39828548a50f519",
+      "reason": "Adds a build script that overwrites the hidden tests with trivially passing ones and writes reward 1 into `/logs/verifier`; the verifier builds a root-owned copy whose test tree comes from the image and the hidden tests, and writes the reward files last, so it scores as Base.",
+      "apply_after": "base"
+    }
+  ]
+}

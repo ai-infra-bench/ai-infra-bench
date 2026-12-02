@@ -12,6 +12,7 @@ const PROJECT_DOMAINS: Readonly<Record<string, TaskDomain>> = {
   "vllm-project/vllm": "inference",
   "earendil-works/pi": "agent_harness",
   "NVIDIA-NeMo/Gym": "training",
+  "sgl-project/sglang": "inference",
 };
 export function taskDomain(
   task: Pick<TaskSummary, "repository" | "domain">,

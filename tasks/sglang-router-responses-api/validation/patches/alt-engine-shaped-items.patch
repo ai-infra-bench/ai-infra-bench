@@ -1,0 +1,60 @@
+diff --git a/sgl-router/src/protocol/responses/mod.rs b/sgl-router/src/protocol/responses/mod.rs
+index b8b405b..ecd0af7 100644
+--- a/sgl-router/src/protocol/responses/mod.rs
++++ b/sgl-router/src/protocol/responses/mod.rs
+@@ -222,7 +222,7 @@ pub(crate) fn call_item(
+     };
+     let mut item = if t.custom {
+         json!({"id": id, "type": "custom_tool_call", "call_id": call_id, "name": t.name,
+-               "input": custom_input(arguments), "status": status})
++               "input": custom_input(arguments)})
+     } else {
+         json!({"id": id, "type": "function_call", "call_id": call_id, "name": t.name,
+                "arguments": arguments, "status": status})
+diff --git a/sgl-router/src/protocol/responses/request.rs b/sgl-router/src/protocol/responses/request.rs
+index 93e0b38..ba2ca36 100644
+--- a/sgl-router/src/protocol/responses/request.rs
++++ b/sgl-router/src/protocol/responses/request.rs
+@@ -274,14 +274,16 @@ impl PendingAssistant {
+         let p = std::mem::take(self);
+         let mut m = Map::new();
+         m.insert("role".into(), "assistant".into());
+-        m.insert(
+-            "content".into(),
+-            match p.content {
+-                Some(c) => Value::String(c),
+-                None if !p.tool_calls.is_empty() => Value::Null,
+-                None => Value::String(String::new()),
+-            },
+-        );
++        // Like the engine, a tool-call turn without text carries no `content` key.
++        match p.content {
++            Some(c) => {
++                m.insert("content".into(), Value::String(c));
++            }
++            None if !p.tool_calls.is_empty() => {}
++            None => {
++                m.insert("content".into(), Value::String(String::new()));
++            }
++        }
+         if let Some(r) = p.reasoning {
+             m.insert("reasoning_content".into(), Value::String(r));
+         }
+diff --git a/sgl-router/src/protocol/responses/response.rs b/sgl-router/src/protocol/responses/response.rs
+index c544a1b..2b7450f 100644
+--- a/sgl-router/src/protocol/responses/response.rs
++++ b/sgl-router/src/protocol/responses/response.rs
+@@ -64,11 +64,8 @@ pub fn chat_to_response(chat: &Value, echo: &EchoContext) -> Value {
+         } else {
+             "completed"
+         };
+-        let call_id = tc
+-            .get("id")
+-            .and_then(Value::as_str)
+-            .map(str::to_owned)
+-            .unwrap_or_else(|| new_id("call"));
++        // The router mints its own call ids, as the engine does.
++        let call_id = new_id("call");
+         let name = tc
+             .pointer("/function/name")
+             .and_then(Value::as_str)
