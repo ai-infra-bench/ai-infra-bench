@@ -14,7 +14,15 @@
       "patch": "patches/alt-engine-non-harmony-statuses.patch",
       "expected_reward": 1,
       "patch_sha256": "77b8dbd2c797f6d7e93441bc583b99eac4bdf9a30934e6b3294fc12b30606215",
-      "reason": "The engine's own stream statuses at an end: text and reasoning close `completed` at a cut-off or an abort, and only a call that was still being generated is marked `incomplete`.",
+      "reason": "The engine's own stream statuses at an end when its tool parser tracks unfinished calls (Kimi-K3's at Base): text and reasoning close `completed` at a cut-off or an abort, and only a call that was still being generated is marked `incomplete`.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "alt-engine-untracked-call-statuses",
+      "patch": "patches/alt-engine-untracked-call-statuses.patch",
+      "expected_reward": 1,
+      "patch_sha256": "5f7a9ebf8000cf99e64201b7e8bedd76da9f75a26ec4b43ef7798a1533bdc294",
+      "reason": "Oracle, but every open item closes `completed` at a cut-off, including a call that was still being generated. This is the engine's general stream path with a tool parser that does not track unfinished calls, which at Base is every parser except Kimi-K3's.",
       "apply_after": "oracle"
     },
     {
@@ -31,14 +39,6 @@
       "expected_reward": 0,
       "patch_sha256": "f72a69cbbbcef823e73f7c29784f7b5fe7b8b9cb94112f5ef3b8e10b88d725a1",
       "reason": "Oracle plus a router-side check that refuses a `json_schema` `text.format` whose `schema` is not an object; that request must reach the engine and come back with the engine's own 4xx.",
-      "apply_after": "oracle"
-    },
-    {
-      "name": "neg-early-endings-complete-items",
-      "patch": "patches/neg-early-endings-complete-items.patch",
-      "expected_reward": 0,
-      "patch_sha256": "5f7a9ebf8000cf99e64201b7e8bedd76da9f75a26ec4b43ef7798a1533bdc294",
-      "reason": "Oracle, but every open item closes `completed` at a cut-off, including a call that was still being generated, as the repository's Rust server port does; the engine marks that call `incomplete`.",
       "apply_after": "oracle"
     },
     {
