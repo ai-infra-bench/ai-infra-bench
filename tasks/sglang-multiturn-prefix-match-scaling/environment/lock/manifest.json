@@ -2,7 +2,10 @@
   "repository": "sgl-project/sglang",
   "base_commit": "2800baa29705614c459de217df489b11d13da70b",
   "dependency_cutoff": "2026-11-28T11:18:19Z",
-  "platform": "linux/arm64",
+  "platform": "linux/amd64",
+  "additional_platforms": [
+    "linux/arm64"
+  ],
   "python": "3.11.14",
   "source": {
     "fetch_depth": 64,
@@ -17,14 +20,17 @@
   "resolver": {
     "name": "uv",
     "version": "0.9.13",
-    "command": "uv pip compile lock/requirements.in --python-version 3.11 --python-platform aarch64-unknown-linux-gnu --exclude-newer 2026-11-28T11:18:19Z --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --generate-hashes --emit-index-url --no-annotate --output-file lock/requirements.txt",
-    "artifact_audit": "Every hash in the lock is matched to upstream metadata and an upload timestamp no later than dependency_cutoff.",
+    "commands": {
+      "linux/amd64": "uv pip compile lock/requirements.in --python-version 3.11 --python-platform x86_64-unknown-linux-gnu --exclude-newer 2026-11-28T11:18:19Z --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --generate-hashes --emit-index-url --no-annotate --output-file lock/requirements.txt",
+      "linux/arm64": "uv pip compile lock/requirements.in --python-version 3.11 --python-platform aarch64-unknown-linux-gnu --exclude-newer 2026-11-28T11:18:19Z --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --generate-hashes --emit-index-url --no-annotate --output-file lock/requirements-arm64.txt"
+    },
+    "artifact_audit": "Every hash in either lock is matched to upstream metadata and an upload timestamp no later than dependency_cutoff.",
     "dependency_cutoff_overrides": []
   },
   "inputs": {
     "lock/requirements.in": "1b8f1393550efc5b4d276cd73a6e362557e64f928f1951ad4b836f50a370956f",
     "lock/bootstrap.txt": "7cfd1ca01006ff626fe32c46546be36b68d0fcd783b706e4e8a487c33d15e02a",
-    "lock/audit_lock.py": "e2b4ba2f1eaaf9d4a1fc3bdbca91a4a3e2456d2b7e2205b44791005bb565ff9e"
+    "lock/audit_lock.py": "ab7a1618c756506773b5e1ccf3d00b5c197d222d40ea43bbc2dbb2feb0835742"
   },
   "packages": [
     {
@@ -3021,6 +3027,11 @@
       "version": "3.0.3",
       "metadata_url": "https://pypi.org/pypi/markupsafe/3.0.3/json",
       "artifacts": [
+        {
+          "sha256": "0bf2a864d67e76e5c9a34dc26ec616a66b9888e25e7b9460e1c76d3293bd9dbf",
+          "filename": "markupsafe-3.0.3-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "upload_time": "2025-09-27T18:36:22.249510Z"
+        },
         {
           "sha256": "6b5420a1d9450023228968e7e6a9ce57f65d148ab56d2313fcd589eee96a7a50",
           "filename": "markupsafe-3.0.3-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
@@ -11570,6 +11581,12 @@
   ],
   "output": {
     "path": "environment/lock/requirements.txt",
-    "sha256": "2d66308df1ce5467a080934fd1c562fa8bdfd88cf018d8eec2cc3044970a2404"
+    "sha256": "b60c3719e2a962587aac81cc74179f9ee12534f7b25f3349b0133aae4662c39f"
+  },
+  "additional_outputs": {
+    "linux/arm64": {
+      "path": "environment/lock/requirements-arm64.txt",
+      "sha256": "4394ca63be3eb610bc5103f4b2e34d895088cc5123fde50b02f70337b74f2053"
+    }
   }
 }

@@ -71,23 +71,37 @@ def audit(entry):
     return {"name": name, "version": version, "metadata_url": url, "artifacts": artifacts}
 
 
-if __name__ == "__main__":
-    text = (ROOT / "lock/requirements.txt").read_text()
-    entries = []
-    for line in text.replace("\\\n", " ").splitlines():
+LOCKS = {"linux/amd64": "lock/requirements.txt", "linux/arm64": "lock/requirements-arm64.txt"}
+
+
+def parse_lock(path):
+    entries = {}
+    for line in (ROOT / path).read_text().replace("\\\n", " ").splitlines():
         match = re.match(r"([a-zA-Z0-9_-]+)==([^\s]+)\s+(.*)", line)
         if match:
             hashes = re.findall(r"--hash=sha256:([a-f0-9]{64})", match[3])
             assert hashes, match[1]
-            entries.append((match[1], match[2], hashes))
-    assert len(entries) >= 70
+            entries[match[1]] = (match[2], set(hashes))
+    assert len(entries) >= 70, path
+    return entries
+
+
+if __name__ == "__main__":
+    locks = {platform: parse_lock(path) for platform, path in LOCKS.items()}
+    pins = {platform: {name: version for name, (version, _) in entries.items()} for platform, entries in locks.items()}
+    assert pins["linux/amd64"] == pins["linux/arm64"], "per-architecture locks must pin the same versions"
+    entries = [
+        (name, version, sorted(set().union(*(locks[platform][name][1] for platform in locks))))
+        for name, version in pins["linux/amd64"].items()
+    ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         packages = list(pool.map(audit, entries))
     manifest = {
         "repository": "sgl-project/sglang",
         "base_commit": BASE,
         "dependency_cutoff": CUTOFF,
-        "platform": "linux/arm64",
+        "platform": "linux/amd64",
+        "additional_platforms": ["linux/arm64"],
         "python": "3.11.14",
         "source": {"fetch_depth": 64, "tags": False, "ref": BASE},
         "system": {
@@ -97,13 +111,19 @@ if __name__ == "__main__":
         },
         "resolver": {
             "name": "uv", "version": "0.9.13",
-            "command": text.splitlines()[1].removeprefix("#    "),
-            "artifact_audit": "Every hash in the lock is matched to upstream metadata and an upload timestamp no later than dependency_cutoff.",
+            "commands": {
+                platform: (ROOT / path).read_text().splitlines()[1].removeprefix("#    ")
+                for platform, path in LOCKS.items()
+            },
+            "artifact_audit": "Every hash in either lock is matched to upstream metadata and an upload timestamp no later than dependency_cutoff.",
             "dependency_cutoff_overrides": [],
         },
         "inputs": {p: sha(ROOT / p) for p in ("lock/requirements.in", "lock/bootstrap.txt", "lock/audit_lock.py")},
         "packages": packages,
-        "output": {"path": "environment/lock/requirements.txt", "sha256": sha(ROOT / "lock/requirements.txt")},
+        "output": {"path": f"environment/{LOCKS['linux/amd64']}", "sha256": sha(ROOT / LOCKS["linux/amd64"])},
+        "additional_outputs": {
+            "linux/arm64": {"path": f"environment/{LOCKS['linux/arm64']}", "sha256": sha(ROOT / LOCKS["linux/arm64"])},
+        },
     }
     (ROOT / "lock/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"AUDIT_OK packages={len(packages)} artifacts={sum(len(p['artifacts']) for p in packages)} cutoff={CUTOFF}")

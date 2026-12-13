@@ -1,5 +1,6 @@
-# ARM64 CPU development environment. All source comes from the fixed Base.
-FROM --platform=linux/arm64 python:3.11.14-slim-bookworm@sha256:65a93d69fa75478d554f4ad27c85c1e69fa184956261b4301ebaf6dbb0a3543d AS system
+# CPU environment. linux/amd64 is the CI target; linux/arm64 is kept for local
+# construction. All source comes from the fixed Base.
+FROM python:3.11.14-slim-bookworm@sha256:65a93d69fa75478d554f4ad27c85c1e69fa184956261b4301ebaf6dbb0a3543d AS system
 ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1
 # Immutable snapshot pins transitive system/compiler dependencies as well.
 RUN rm /etc/apt/sources.list.d/debian.sources \
@@ -31,12 +32,19 @@ RUN mkdir -p /src/sglang \
  && test -z "$(git -C /src/sglang status --porcelain)"
 
 FROM system AS dependencies
-COPY lock/requirements.txt /tmp/requirements.txt
+ARG TARGETARCH
+COPY lock/requirements.txt lock/requirements-arm64.txt /tmp/lock/
 # No unpinned build isolation: this environment installs hashed binary wheels.
-RUN python -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements.txt \
+# The two locks pin the same versions and differ only in per-architecture hashes.
+RUN case "$TARGETARCH" in \
+      amd64) lock=/tmp/lock/requirements.txt ;; \
+      arm64) lock=/tmp/lock/requirements-arm64.txt ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && python -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r "$lock" \
  && /opt/venv/bin/pip check \
- && rm /tmp/requirements.txt
+ && rm -rf /tmp/lock
 
 FROM system AS runtime
 ENV PATH=/opt/venv/bin:$PATH \
