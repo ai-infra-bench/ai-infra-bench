@@ -23,6 +23,9 @@ def publish(reward):
     with tempfile.NamedTemporaryFile(mode='w', dir=LOG, delete=False) as stream:
         stream.write(f'{reward}\n')
         temporary = pathlib.Path(stream.name)
+    # NamedTemporaryFile defaults to 0600. Harbor reads this root-created file
+    # as the unprivileged host runner on Linux; allow reads, never writes.
+    temporary.chmod(0o644)
     temporary.replace(LOG / 'reward.txt')
 
 
