@@ -57,6 +57,15 @@ PY
 )"
   printf 'Generated image manifest to commit after validation:\n'
   cat "$image_manifest"
+  manifest_notice="$(python3 - "$image_manifest" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    print(json.dumps(json.load(stream), separators=(",", ":")))
+PY
+)"
+  printf '::notice file=%s,title=Image manifest::%s\n' "$image_manifest" "$manifest_notice"
 fi
 
 python3 .github/scripts/task_ci.py validate "$TASK_NAME"
