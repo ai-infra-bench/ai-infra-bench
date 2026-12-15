@@ -31,6 +31,34 @@ cd "$repo_root"
 task_dir="tasks/$TASK_NAME"
 test -f "$task_dir/task.toml"
 
+# A new task cannot have a truthful image manifest until its first image has
+# been built. Bootstrap that image on the CI runner, then validate the generated
+# manifest against the same local image used for the case matrix. The manifest
+# is printed so it can be committed after the first successful build.
+local_runtime_image="${AI_INFRA_LOCAL_IMAGE:-}"
+image_manifest="$task_dir/environment/image-manifest.json"
+if [[ ! -f "$image_manifest" ]]; then
+  if [[ "$PUBLISH_IMAGE" == true ]]; then
+    printf 'Image publication requires a committed image manifest: %s\n' "$image_manifest" >&2
+    exit 2
+  fi
+  if [[ -n "$local_runtime_image" ]]; then
+    printf 'Cannot bootstrap a manifest while AI_INFRA_LOCAL_IMAGE is set\n' >&2
+    exit 2
+  fi
+  python3 templates/vllm-harbor-all-in-one/build.py "$task_dir"
+  local_runtime_image="$(python3 - "$image_manifest" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    print(json.load(stream)["image_id"])
+PY
+)"
+  printf 'Generated image manifest to commit after validation:\n'
+  cat "$image_manifest"
+fi
+
 python3 .github/scripts/task_ci.py validate "$TASK_NAME"
 python3 .github/scripts/task_ci.py hardware-check --task "$TASK_NAME"
 
@@ -60,7 +88,6 @@ environment_key="$(
     --platform "$TARGET_PLATFORM"
 )"
 cache_hit=false
-local_runtime_image="${AI_INFRA_LOCAL_IMAGE:-}"
 if [[ -n "$local_runtime_image" ]]; then
   if [[ ! "$local_runtime_image" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     printf 'AI_INFRA_LOCAL_IMAGE must be a complete immutable sha256 image ID\n' >&2
