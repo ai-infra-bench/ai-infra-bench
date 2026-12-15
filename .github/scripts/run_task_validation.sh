@@ -31,10 +31,6 @@ cd "$repo_root"
 task_dir="tasks/$TASK_NAME"
 test -f "$task_dir/task.toml"
 
-# A new task cannot have a truthful image manifest until its first image has
-# been built. Bootstrap that image on the CI runner, then validate the generated
-# manifest against the same local image used for the case matrix. The manifest
-# is printed so it can be committed after the first successful build.
 local_runtime_image="${AI_INFRA_LOCAL_IMAGE:-}"
 image_manifest="$task_dir/environment/image-manifest.json"
 if [[ ! -f "$image_manifest" ]]; then
