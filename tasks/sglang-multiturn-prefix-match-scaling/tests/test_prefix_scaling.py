@@ -13,7 +13,7 @@ from benchmark_prefix import LENGTHS, measure_pair
 from check_performance import compare, load_report, validate_report
 
 
-@pytest.mark.parametrize("operation", ["match", "touch"])
+@pytest.mark.parametrize("operation", ["match", "insert"])
 @pytest.mark.parametrize("page", [1, 16])
 def test_full_hit_fixed_depth_scaling(operation, page):
     import torch
@@ -36,7 +36,7 @@ def synthetic_report(identity, short=100_000, long=500_000):
     """Protocol unit-test data, not calibration evidence."""
     cases = []
     for page in (1, 16):
-        for op in ("match", "touch"):
+        for op in ("match", "insert"):
             for index, length in enumerate(LENGTHS):
                 duration = (short, long)[index] * 100
                 cases.append({
@@ -46,7 +46,7 @@ def synthetic_report(identity, short=100_000, long=500_000):
                                  "thread_cpu_ns": duration, "wall_ns": duration}
                                 for r in range(9)],
                 })
-    return {"schema": "sglang_prefix_performance.v1", "worker_identity": identity,
+    return {"schema": "sglang_prefix_performance.v2", "worker_identity": identity,
             "source_root": f"/tmp/{identity}", "pid": 10 if identity == "base" else 11,
             "uid": 65534, "torch_threads": 1, "turn_boundaries": 128,
             "warmup_calls": 32, "rounds": 9, "calls_per_round": 100,
@@ -115,7 +115,7 @@ def test_parent_checker_requires_complete_worker_results(corruption):
     elif corruption == "duplicate_case":
         report["cases"][-1] = copy.deepcopy(report["cases"][0])
     elif corruption == "case_key":
-        report["cases"][0]["key"] = "touch/page=1/tokens=8192"
+        report["cases"][0]["key"] = "insert/page=1/tokens=8192"
     elif corruption == "missing_sample":
         report["cases"][0]["samples"].pop()
     elif corruption == "extra_sample":

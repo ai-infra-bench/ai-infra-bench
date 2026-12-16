@@ -14,8 +14,8 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-CUTOFF = "2026-11-28T11:18:19Z"
-BASE = "2800baa29705614c459de217df489b11d13da70b"
+CUTOFF = "2026-09-03T03:01:48Z"
+BASE = "57c26a84e0b23f2694083adb5d1ffa536dbca84b"
 
 
 def sha(path):
@@ -46,21 +46,26 @@ class IndexParser(HTMLParser):
 
 def audit(entry):
     name, version, hashes = entry
-    if name == "torch":
-        url = "https://download.pytorch.org/whl/cpu/torch/"
-        parser = IndexParser()
-        parser.feed(fetch(url).decode())
-        files = parser.files
-    else:
-        url = f"https://pypi.org/pypi/{name}/{version}/json"
-        metadata = json.loads(fetch(url))
-        files = {
+    # The locks resolve across PyPI and the PyTorch CPU index, so an artifact
+    # hash may come from either; every hash must be found on one of them.
+    files = {}
+    urls = []
+    if not version.endswith("+cpu"):
+        urls.append(f"https://pypi.org/pypi/{name}/{version}/json")
+        metadata = json.loads(fetch(urls[-1]))
+        files.update({
             f["digests"]["sha256"]: {
                 "filename": f["filename"],
                 "upload_time": f["upload_time_iso_8601"],
             }
             for f in metadata["urls"]
-        }
+        })
+    missing = [digest for digest in hashes if digest not in files]
+    if missing:
+        urls.append(f"https://download.pytorch.org/whl/cpu/{name}/")
+        parser = IndexParser()
+        parser.feed(fetch(urls[-1]).decode())
+        files.update({d: f for d, f in parser.files.items() if d in missing})
     artifacts = []
     for digest in sorted(hashes):
         assert digest in files, (name, version, "unknown artifact hash", digest)
@@ -68,7 +73,7 @@ def audit(entry):
         assert artifact["upload_time"], (name, version, "missing upload time")
         assert dt.datetime.fromisoformat(artifact["upload_time"]) <= dt.datetime.fromisoformat(CUTOFF), (name, version, artifact)
         artifacts.append({"sha256": digest, **artifact})
-    return {"name": name, "version": version, "metadata_url": url, "artifacts": artifacts}
+    return {"name": name, "version": version, "metadata_url": " ".join(urls), "artifacts": artifacts}
 
 
 LOCKS = {"linux/amd64": "lock/requirements.txt", "linux/arm64": "lock/requirements-arm64.txt"}
@@ -106,7 +111,7 @@ if __name__ == "__main__":
         "source": {"fetch_depth": 64, "tags": False, "ref": BASE},
         "system": {
             "base_image": "python:3.11.14-slim-bookworm@sha256:65a93d69fa75478d554f4ad27c85c1e69fa184956261b4301ebaf6dbb0a3543d",
-            "debian_snapshot": "20261128T000000Z",
+            "debian_snapshot": "20260903T000000Z",
             "build_essential": "12.9",
         },
         "resolver": {

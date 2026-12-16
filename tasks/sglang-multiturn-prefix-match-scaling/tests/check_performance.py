@@ -22,10 +22,10 @@ from pathlib import Path
 import statistics
 import sys
 
-SCHEMA = "sglang_prefix_performance.v1"
+SCHEMA = "sglang_prefix_performance.v2"
 LENGTHS = (8192, 131072)
 PAGES = (1, 16)
-OPERATIONS = ("match", "touch")
+OPERATIONS = ("match", "insert")
 ROUNDS = 9
 CALLS = 100
 METRICS = ("thread_cpu_ns", "wall_ns")
@@ -75,8 +75,8 @@ def validate_report(report, identity, source_root, uid=65534):
     expected_keys = {f"{op}/page={page}/tokens={length}"
                      for op in OPERATIONS for page in PAGES for length in LENGTHS}
     cases = report.get("cases")
-    require(type(cases) is list and len(cases) == 8,
-            f"{identity}: expected all eight cases")
+    require(type(cases) is list and len(cases) == len(expected_keys),
+            f"{identity}: expected all {len(expected_keys)} cases")
     result = {}
     for case in cases:
         require(type(case) is dict, f"{identity}: invalid case")

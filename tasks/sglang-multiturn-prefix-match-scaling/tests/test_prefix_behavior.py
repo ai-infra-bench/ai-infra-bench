@@ -51,8 +51,7 @@ def lookup(cache, tokens, *, limit=None, adapter=None, salt=None):
     result = cache.match_prefix(MatchPrefixParams(key=RadixKey(
         array("q", tokens), limit=limit, extra_key=adapter, cache_salt=salt,
     )))
-    indices = cache.path_device_indices(result.last_device_node).tolist()
-    assert result.device_prefix_len == len(indices)
+    indices = result.device_indices.tolist()
     return result, indices
 
 
@@ -98,28 +97,24 @@ def test_interleaved_namespaces_and_mutable_queries(eagle):
     assert lookup(cache, tokens, salt="unseen")[1] == []
     query = array("q", tokens)
     params = MatchPrefixParams(key=RadixKey(query))
-    assert cache.match_prefix(params).device_prefix_len == 48
+    assert len(cache.match_prefix(params).device_indices) == 48
     query[0] = -123
-    assert cache.match_prefix(params).device_prefix_len == 0
+    assert len(cache.match_prefix(params).device_indices) == 0
     query[0] = 0
-    assert cache.match_prefix(params).device_prefix_len == 48
+    assert len(cache.match_prefix(params).device_indices) == 48
     cache.reset()
-    assert cache.match_prefix(params).device_prefix_len == 0
+    assert len(cache.match_prefix(params).device_indices) == 0
     put(cache, tokens, list(range(700, 749)))
     result = cache.match_prefix(params)
-    assert cache.path_device_indices(result.last_device_node).tolist() == list(range(700, 748))
+    assert result.device_indices.tolist() == list(range(700, 748))
 
 
-@pytest.mark.parametrize("operation", ["match", "touch"])
-def test_recency_locking_and_eviction(operation):
+def test_recency_locking_and_eviction():
     cache, allocator = make_cache(4)
     sequences = [list(range(start, start + 8)) for start in (100, 200, 300)]
     for tokens in sequences:
         put(cache, tokens, tokens)
-    if operation == "match":
-        lookup(cache, sequences[0])
-    else:
-        cache.touch_prefix(RadixKey(array("q", sequences[0])))
+    lookup(cache, sequences[0])
     cache.evict(EvictParams(num_tokens=4))
     assert set(allocator.freed) == set(sequences[1])
     assert lookup(cache, sequences[1])[1] == []
@@ -138,13 +133,13 @@ def test_recency_locking_and_eviction(operation):
 
 
 @pytest.mark.parametrize("eagle", [False, True])
-def test_short_touch_does_not_refresh_cached_prefix(eagle):
+def test_short_lookup_does_not_refresh_cached_prefix(eagle):
     cache, allocator = make_cache(4, eagle)
     a, b = list(range(9)), list(range(100, 109))
     put(cache, a, list(range(8)))
     put(cache, b, list(range(100, 108)))
     # Fewer than four logical units cannot match a reusable page.
-    cache.touch_prefix(RadixKey(array("q", a[:3 + int(eagle)])))
+    lookup(cache, a[:3 + int(eagle)])
     cache.evict(EvictParams(num_tokens=4))
     assert set(allocator.freed) == set(range(8))
     assert lookup(cache, a)[1] == []
@@ -156,7 +151,6 @@ def test_disabled_and_reset(eagle):
     cache, _ = make_cache(4, eagle, disabled=True)
     put(cache, list(range(33)), list(range(33)))
     assert lookup(cache, list(range(33)))[1] == []
-    cache.touch_prefix(RadixKey(array("q", range(33))))
     assert cache.total_size() == 0
     cache.reset()
     assert lookup(cache, [])[1] == []
@@ -174,8 +168,77 @@ def test_query_buffers_are_not_retained():
         query = array("q", tokens)
         references.append(weakref.ref(query))
         result = cache.match_prefix(MatchPrefixParams(key=RadixKey(query)))
-        assert result.device_prefix_len == 1024
-        cache.touch_prefix(RadixKey(query))
+        assert len(result.device_indices) == 1024
     del query
     gc.collect()
     assert all(ref() is None for ref in references)
+
+
+@pytest.mark.parametrize("page", [1, 4, 16])
+@pytest.mark.parametrize("eagle", [False, True])
+def test_multiturn_insert_extends_and_splits(page, eagle):
+    cache, allocator = make_cache(page, eagle)
+    rng = random.Random(4417)
+    extra = int(eagle)
+    tokens = [rng.randrange(10000) for _ in range(40 * page + extra)]
+    slots = list(range(20000, 20000 + 40 * page))
+    previous = 0
+    for end in (3 * page, 7 * page, 20 * page, 40 * page):
+        result = put(cache, tokens[:end + extra], slots[:end])
+        assert result.prefix_len == previous
+        previous = end
+    assert cache.total_size() == 40 * page
+    # A finished turn re-inserts its whole prompt, here with an incomplete page.
+    for end in (40 * page, 40 * page - 1):
+        result = put(cache, tokens[:end + extra], slots[:end])
+        assert result.prefix_len == end // page * page
+        assert cache.total_size() == 40 * page
+
+    # Diverge inside a stored segment, so insertion must split it.
+    divergence = 12 * page + page // 2
+    branch = tokens.copy()
+    branch[divergence] = -5
+    shared = max(0, divergence - extra) // page * page
+    branch_slots = slots[:shared] + list(range(30000, 30000 + 40 * page - shared))
+    result = put(cache, branch, branch_slots)
+    assert result.prefix_len == shared
+    assert cache.total_size() == 80 * page - shared
+    assert lookup(cache, tokens)[1] == slots
+    assert lookup(cache, branch)[1] == branch_slots
+    assert lookup(cache, branch[:divergence])[1] == slots[:shared]
+
+    cache.evict(EvictParams(num_tokens=10 ** 6))
+    assert sorted(allocator.freed) == sorted(set(slots) | set(branch_slots))
+    assert cache.total_size() == 0
+
+
+@pytest.mark.parametrize("page", [1, 4])
+@pytest.mark.parametrize("eagle", [False, True])
+def test_inserted_keys_do_not_alias_caller_buffers(page, eagle):
+    import gc
+    import weakref
+
+    cache, _ = make_cache(page, eagle)
+    extra = int(eagle)
+    tokens = list(range(1000, 1000 + 32 * page + extra))
+    slots = list(range(32 * page))
+    references = []
+    for end in (8 * page, 20 * page, 32 * page):
+        # The caller's buffer runs past the key's raw-token limit.
+        buffer = array("q", tokens[:end + extra] + [-1] * (3 * page))
+        references.append(weakref.ref(buffer))
+        result = cache.insert(InsertParams(
+            key=RadixKey(buffer, limit=end + extra),
+            value=torch.tensor(slots[:end], dtype=torch.int64),
+        ))
+        assert result.prefix_len == (end - 12 * page if end > 8 * page else 0)
+        # Callers may reuse a request buffer as soon as insertion returns.
+        for index in range(len(buffer)):
+            buffer[index] = -7
+    del buffer
+    gc.collect()
+    assert all(ref() is None for ref in references)
+    assert cache.total_size() == 32 * page
+    assert lookup(cache, tokens)[1] == slots
+    assert lookup(cache, tokens + [-1] * (3 * page))[1] == slots
+    assert lookup(cache, [-7] * len(tokens))[1] == []

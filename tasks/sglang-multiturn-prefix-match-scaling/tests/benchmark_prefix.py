@@ -26,12 +26,12 @@ import time
 
 LENGTHS = (8192, 131072)
 PAGES = (1, 16)
-OPERATIONS = ("match", "touch")
+OPERATIONS = ("match", "insert")
 ROUNDS = 9
 CALLS = 100
 WARMUP = 32
 TURNS = 128
-SCHEMA = "sglang_prefix_performance.v1"
+SCHEMA = "sglang_prefix_performance.v2"
 
 
 def workload(length, page, operation):
@@ -46,19 +46,26 @@ def workload(length, page, operation):
     for end in range(stride, length + 1, stride):
         cache.insert(InsertParams(key=RadixKey(tokens[:end]), value=slots[:end]))
     params = MatchPrefixParams(key=RadixKey(array("q", tokens)))
+    insert_params = InsertParams(key=RadixKey(array("q", tokens)), value=slots)
+    size = cache.total_size()
 
     def check():
+        if cache.total_size() != size:
+            raise AssertionError("re-inserting a cached prompt changed the tree size")
         result = cache.match_prefix(params)
-        if result.device_prefix_len != length:
+        if len(result.device_indices) != length:
             raise AssertionError("full-hit prefix length changed")
-        if not torch.equal(cache.path_device_indices(result.last_device_node), slots):
+        if not torch.equal(result.device_indices, slots):
             raise AssertionError("full-hit KV indices changed")
 
     check()
     if operation == "match":
         call = lambda: cache.match_prefix(params)
-    elif operation == "touch":
-        call = lambda: cache.touch_prefix(params.key)
+    elif operation == "insert":
+        def call():
+            # Re-inserting the already-cached prompt, as a finished turn does.
+            if cache.insert(insert_params).prefix_len != length:
+                raise AssertionError("re-insert did not reuse the cached prefix")
     else:
         raise ValueError(operation)
     return call, check

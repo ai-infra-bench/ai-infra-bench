@@ -5,13 +5,13 @@ ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1
 # Immutable snapshot pins transitive system/compiler dependencies as well.
 RUN rm /etc/apt/sources.list.d/debian.sources \
  && printf '%s\n' \
-      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261128T000000Z bookworm main' \
-      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261128T000000Z bookworm-security main' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20260903T000000Z bookworm main' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20260903T000000Z bookworm-security main' \
       > /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=3 update \
  && apt-get install -y --no-install-recommends \
       git=1:2.39.5-0+deb12u3 build-essential=12.9 ripgrep=13.0.0-4+b2 \
-      ca-certificates=20250419~deb12u2 libgomp1=12.2.0-14+deb12u1 pkg-config=1.8.1-1 \
+      ca-certificates=20250419~deb12u1 libgomp1=12.2.0-14+deb12u1 pkg-config=1.8.1-1 \
  && rm -rf /var/lib/apt/lists/*
 
 FROM system AS source
@@ -21,12 +21,12 @@ RUN mkdir -p /src/sglang \
  && git -C /src/sglang init -q \
  && git -C /src/sglang config core.logAllRefUpdates false \
  && git -C /src/sglang remote add origin https://github.com/sgl-project/sglang.git \
- && git -C /src/sglang fetch --depth=64 --no-tags origin 2800baa29705614c459de217df489b11d13da70b \
- && git -C /src/sglang checkout -q -b main 2800baa29705614c459de217df489b11d13da70b \
+ && git -C /src/sglang fetch --depth=64 --no-tags origin 57c26a84e0b23f2694083adb5d1ffa536dbca84b \
+ && git -C /src/sglang checkout -q -b main 57c26a84e0b23f2694083adb5d1ffa536dbca84b \
  && git -C /src/sglang remote remove origin \
  && rm -rf /src/sglang/.git/logs \
  && rm -f /src/sglang/.git/FETCH_HEAD /src/sglang/.git/ORIG_HEAD \
- && test "$(git -C /src/sglang rev-parse HEAD)" = 2800baa29705614c459de217df489b11d13da70b \
+ && test "$(git -C /src/sglang rev-parse HEAD)" = 57c26a84e0b23f2694083adb5d1ffa536dbca84b \
  && test "$(git -C /src/sglang rev-list --all --count)" -gt 1 \
  && test -z "$(git -C /src/sglang fsck --full --no-reflogs --unreachable --no-progress 2>/dev/null)" \
  && test -z "$(git -C /src/sglang status --porcelain)"
@@ -66,7 +66,7 @@ COPY --from=source --chown=agent:agent /src/sglang /workspace/sglang
 # Immutable Base snapshot for the independent performance comparison. This
 # contains only public Base source, never the task tests or reference solution.
 RUN git -C /workspace/sglang -c safe.directory=/workspace/sglang archive \
-      --format=tar --output=/opt/sglang-base.tar 2800baa29705614c459de217df489b11d13da70b \
+      --format=tar --output=/opt/sglang-base.tar 57c26a84e0b23f2694083adb5d1ffa536dbca84b \
  && chown root:root /opt/sglang-base.tar \
  && chmod 0444 /opt/sglang-base.tar \
  && chmod -R go-w /opt/venv \
