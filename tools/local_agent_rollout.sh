@@ -6,35 +6,17 @@
 #   SETUP_MULT (env, default 1.0): multiplier for the agent SETUP timeout, kept at 1.0 so
 #   a slow first-time CLI install (e.g. grok as a non-root agent user) is not capped by the
 #   agent-execution multiplier.
+#   HARBOR_BIN (env, optional): explicit Harbor executable (e.g. harbor or /path/to/harbor);
+#   defaults to `uvx --from harbor==$HARBOR_VERSION harbor`.
 #   ROLLOUT_HARBOR_ARGS (env): extra `harbor run` arguments, word-split (no secrets: they are
 #   logged), e.g. "--ak config=/path/codex-config.toml" for a custom codex model provider.
 #   e.g. tools/local_agent_rollout.sh pi-background-processes ai-infra-bench/pi-background-processes:local \
 #            claude-opus-5 0.05 claude-code
 #
 # Credentials are read from $ROLLOUT_ENV (default ~/.ai-infra-bench/rollout.env), a
-# KEY=VALUE file that is sourced and never printed. For claude-code it needs either
-#   ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN), optionally ANTHROPIC_BASE_URL, or
-#   CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) plus CLAUDE_FORCE_OAUTH=1 to use
-#   the Claude subscription; Harbor forwards both into the agent container.
-#
-# Proxy: when the host has HTTPS_PROXY/HTTP_PROXY set, the same proxy is forwarded into the
-# agent container (127.0.0.1 rewritten to host.docker.internal), which is faster here than
-# the VM's default route. Harbor's egress sidecar (gost transparent proxy with SNI sniffing)
-# passes direct TLS to allowlisted hosts but hangs HTTP CONNECT to a proxy, so in proxy mode
-# the rollout copy's task.toml is rewritten: environment baseline and agent phase "public"
-# (no interception; traffic is governed by the host proxy's own rules) and verifier phase
-# "no-network" (sidecar deny-all during verify, as in CI). ROLLOUT_USE_PROXY=0 keeps the
-# task's own no-network policy and only allowlists the API host for direct egress;
-# ROLLOUT_USE_PROXY=1 fails instead of falling back when no host proxy is configured;
-# ROLLOUT_USE_PROXY=public makes the agent phase public with no proxy at all (hosts with
-# unrestricted direct egress), verifier phase no-network as always.
-#
-# Direct mode: Harbor's --allow-agent-host turns the no-network agent phase into an
-# allowlist holding only the model API host. Agent installation runs under the environment
-# baseline, so npm/claude download hosts are allowed there; the shared verifier sees that
-# baseline allowlist too. Prefer an image with the agent preinstalled (Harbor skips install
-# when `claude` is already on PATH). Verification always unsets every provider key and runs
-# PI_OFFLINE=1.
+# KEY=VALUE file that is sourced and never printed. Secret values from $ROLLOUT_ENV and
+# matching environment variables (*_API_KEY, *_TOKEN, *_SECRET, *_PASSWORD) are redacted
+# BEFORE output is written to the saved .harbor.log file or terminal.
 set -euo pipefail
 
 TASK=${1:?task name}
@@ -50,13 +32,25 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 
 # shellcheck source=/dev/null
 if [ -f "$ROLLOUT_ENV" ]; then set -a; . "$ROLLOUT_ENV"; set +a; fi
+
+has_provider_credential() {
+  python3 - "$ROLLOUT_ENV" <<'PY'
+import os, re, sys
+secret_re = re.compile(r"(?:^|_)(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|TOKEN|SECRET)$", re.I)
+for name, val in os.environ.items():
+    if val and secret_re.search(name):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 case "$AGENT" in
   *grok_build_oauth*)
     # Custom agent (tools/harbor_agents/grok_build_oauth.py): reuses the host's grok login.
     [ -f "${GROK_AUTH_JSON:-$HOME/.grok/auth.json}" ] || { echo "no grok session: run 'grok login' first" >&2; exit 2; } ;;
   *)
-    if [ -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${XAI_API_KEY:-}" ]; then
-      echo "no provider credential found in $ROLLOUT_ENV" >&2; exit 2
+    if ! has_provider_credential; then
+      echo "no provider credential found in $ROLLOUT_ENV or environment" >&2; exit 2
     fi ;;
 esac
 
@@ -73,7 +67,9 @@ fi
 
 # Host checks (docker VM clock, platform notes): an unreliable VM clock makes timing cases of
 # the verifier fail at random, which would be read as the agent's failure.
-bash "$REPO/tools/local_preflight.sh" "$IMAGE" || { rc=$?; [ "$rc" = 3 ] && exit 3; }
+if [ "${ROLLOUT_SKIP_PREFLIGHT:-0}" != 1 ]; then
+  bash "$REPO/tools/local_preflight.sh" "$IMAGE" || { rc=$?; [ "$rc" = 3 ] && exit 3; }
+fi
 
 # Proxy decision (see header).
 PROXY_ARGS=()
@@ -101,7 +97,14 @@ elif [ "$USE_PROXY" = 1 ]; then
               --ae "NO_PROXY=$CT_NO_PROXY" --ae "no_proxy=$CT_NO_PROXY")
   HOST_ARGS=()
 else
-  HOST_ARGS=(--allow-agent-host "$API_HOST" --allow-environment-host registry.npmjs.org --allow-environment-host downloads.claude.ai)
+  HOST_ARGS=(--allow-agent-host "$API_HOST")
+  if [ -n "${ROLLOUT_EXTRA_ENV_HOSTS:-}" ]; then
+    for h in $ROLLOUT_EXTRA_ENV_HOSTS; do
+      HOST_ARGS+=(--allow-environment-host "$h")
+    done
+  elif [ "$AGENT" = claude-code ]; then
+    HOST_ARGS+=(--allow-environment-host registry.npmjs.org --allow-environment-host downloads.claude.ai)
+  fi
 fi
 
 # Task copy whose Dockerfile is just FROM <image>; validation/ and lock files are not needed.
@@ -145,7 +148,66 @@ echo "job: $JOBS/$JOB"
 AUTH_MODE=api-key; [ "$AGENT" = claude-code ] && [ "${CLAUDE_FORCE_OAUTH:-0}" != 0 ] && AUTH_MODE=subscription-oauth
 echo "agent=$AGENT model=$MODEL auth=$AUTH_MODE api_host=$API_HOST agent_timeout_multiplier=$MULT"
 
-PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}" uvx --from "harbor==$HARBOR_VERSION" harbor run \
+if [ -n "${HARBOR_BIN:-}" ]; then
+  read -r -a HARBOR_CMD <<< "$HARBOR_BIN"
+else
+  HARBOR_CMD=(uvx --from "harbor==$HARBOR_VERSION" harbor)
+fi
+
+redact_secrets() {
+  python3 -u -c '
+import os
+import re
+import sys
+
+rollout_env_path = sys.argv[1]
+secret_name_re = re.compile(
+    r"(?:^|_)(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|CREDENTIAL)$",
+    re.I,
+)
+non_secret_re = re.compile(
+    r"(?:^|_)(?:BASE_URL|URL|HOST|MODEL|PROXY|FORCE_OAUTH|ENV|PATH|DIR|BIN|VERSION|MULT|ARGS|TIMEOUT)$",
+    re.I,
+)
+
+secrets = set()
+for name, val in os.environ.items():
+    if val and len(val) >= 4 and secret_name_re.search(name):
+        secrets.add(val)
+
+if rollout_env_path and os.path.isfile(rollout_env_path):
+    with open(rollout_env_path, encoding="utf-8", errors="ignore") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip(chr(34)).strip(chr(39))
+            if len(v) >= 4 and (secret_name_re.search(k) or not non_secret_re.search(k)):
+                secrets.add(v)
+
+ordered_secrets = sorted(secrets, key=len, reverse=True)
+inline_kv_re = re.compile(
+    r"(\b[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD)\s*=\s*)([^\s\x27\x22&;]+)",
+)
+
+for line in sys.stdin:
+    for secret in ordered_secrets:
+        if secret in line:
+            line = line.replace(secret, "[REDACTED]")
+    line = inline_kv_re.sub(r"\1[REDACTED]", line)
+    sys.stdout.write(line)
+    sys.stdout.flush()
+' "$ROLLOUT_ENV"
+}
+
+# Redact all secret values BEFORE tee writes to disk so the saved .harbor.log never contains raw secrets.
+PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}" "${HARBOR_CMD[@]}" run \
   --path "$ROLL" --agent "$AGENT" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --env docker \
   --jobs-dir "$JOBS" --job-name "$JOB" --n-concurrent 1 \
   --cpus ignore --memory ignore \
@@ -154,7 +216,7 @@ PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}" uvx --from "harbor==$HARBOR_VERSIO
   ${HOST_ARGS[@]+"${HOST_ARGS[@]}"} \
   ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
   ${ROLLOUT_HARBOR_ARGS:-} \
-  --yes 2>&1 | tee "$JOBS/$JOB.harbor.log" | grep -vE "ANTHROPIC_API_KEY|AUTH_TOKEN|OPENAI_API_KEY|OAUTH_TOKEN" || true
+  --yes 2>&1 | redact_secrets | tee "$JOBS/$JOB.harbor.log" || true
 
 RESULT="$JOBS/$JOB/result.json"
 if [ -f "$RESULT" ]; then
