@@ -104,14 +104,32 @@ else
   HOST_ARGS=(--allow-agent-host "$API_HOST" --allow-environment-host registry.npmjs.org --allow-environment-host downloads.claude.ai)
 fi
 
-# Task copy whose Dockerfile is just FROM <image>; validation/ and lock files are not needed.
-# One copy per run (the basename stays the task name): concurrent rollouts of the same task
-# must not delete each other's copy while Harbor still reads it.
+# Task copy using the locally built image directly. Going through Dockerfile
+# build makes BuildKit resolve the image for the host platform (arm64 here),
+# which fails for amd64-only task images; [environment].docker_image lets
+# Docker run the image under emulation while the egress sidecar stays host-native.
+# One copy per run (the basename stays the task name): concurrent rollouts of the
+# same task must not delete each other's copy while Harbor still reads it.
 ROLL="$SCRATCH/rollout-task/$$/$TASK"
 rm -rf "$ROLL"; mkdir -p "$(dirname "$ROLL")"
 cp -R "$REPO/tasks/$TASK" "$ROLL"
 printf 'FROM %s\n' "$IMAGE" > "$ROLL/environment/Dockerfile"
 rm -rf "$ROLL/validation" "$ROLL/environment/lock" "$ROLL/environment/baseline_check.py" "$ROLL/environment/image-manifest.json"
+python3 - "$ROLL/task.toml" "$IMAGE" <<'PY'
+import re, sys
+path, image = sys.argv[1], sys.argv[2]
+text = open(path).read()
+match = re.search(r'(?ms)^\[environment\]\n.*?(?=^\[|\Z)', text)
+assert match, "missing [environment] in task.toml"
+seg = match.group(0)
+if re.search(r'(?m)^docker_image\s*=', seg):
+    seg = re.sub(r'(?m)^docker_image\s*=.*$', f'docker_image = "{image}"', seg)
+else:
+    lines = seg.splitlines()
+    lines.insert(1, f'docker_image = "{image}"')
+    seg = '\n'.join(lines) + '\n\n'
+open(path, 'w').write(text.replace(match.group(0), seg))
+PY
 if [ "$USE_PROXY" = 1 ] || [ "$USE_PROXY" = public ]; then
   python3 - "$ROLL/task.toml" <<'PY'
 import re, sys
