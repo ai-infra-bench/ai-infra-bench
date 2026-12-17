@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DEFAULT_FILTERS,filterTasks,paginateTasks,readFilters,writeFilters,workloadKey,taskDomain,availableDomains} from '../app/lib/task-filters.ts';
+import {formatProjectName} from '../app/lib/task-format.ts';
+import {loadProjectsRegistry} from './project-registry.mjs';
 const tasks=JSON.parse(readFileSync(new URL('../app/generated/task-index.json',import.meta.url),'utf8'));
 const apply=patch=>filterTasks(tasks,{...DEFAULT_FILTERS,...patch});
 
@@ -20,9 +22,13 @@ test('Bug fix metadata spellings share one facet',()=>{
  assert.deepEqual(facet('unknown'),['unknown']);
 });
 test('current tasks expose the domains of their projects, not project names or empty future domains',()=>{
- const byProject={'vllm-project/vllm':'inference','earendil-works/pi':'agent_harness','NVIDIA-NeMo/Gym':'training'};
+ const byProject=new Map(Object.values(loadProjectsRegistry()).map(project=>[project.repository,project]));
  assert.ok(tasks.every(t=>['inference','training','agent_harness'].includes(t.domain)));
- assert.ok(tasks.every(t=>taskDomain(t)===byProject[t.repository]));
+ for(const {repository,domain} of tasks){
+  assert.equal(taskDomain({repository,domain}),byProject.get(repository)?.defaultDomain,repository);
+  assert.equal(taskDomain({repository,domain:undefined}),byProject.get(repository)?.defaultDomain,repository);
+  assert.equal(formatProjectName(repository),byProject.get(repository)?.displayName,repository);
+ }
  const present=['inference','training','agent_harness'].filter(d=>tasks.some(t=>taskDomain(t)===d));
  assert.ok(present.includes('inference'));
  assert.deepEqual(availableDomains(tasks),present);

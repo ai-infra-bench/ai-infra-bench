@@ -3,6 +3,7 @@ name: CI runner tests
 on:
   pull_request:
     paths:
+      - '.github/projects.json'
       - '.github/scripts/**'
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
@@ -11,11 +12,16 @@ on:
       - 'tools/normalize_task_configs.py'
       - 'tools/normalize_image_manifests.py'
       - 'templates/vllm-harbor-all-in-one/**'
-      - 'tasks/**'
+      - 'templates/pi-harbor-node/**'
       - 'templates/harbor-task/task.toml'
+      - 'examples/runner-classes.h20-3e.json'
+      - 'website/scripts/**'
+      - 'website/app/lib/**'
+      - 'tasks/**'
   push:
     branches: [main]
     paths:
+      - '.github/projects.json'
       - '.github/scripts/**'
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
@@ -24,8 +30,12 @@ on:
       - 'tools/normalize_task_configs.py'
       - 'tools/normalize_image_manifests.py'
       - 'templates/vllm-harbor-all-in-one/**'
-      - 'tasks/**'
+      - 'templates/pi-harbor-node/**'
       - 'templates/harbor-task/task.toml'
+      - 'examples/runner-classes.h20-3e.json'
+      - 'website/scripts/**'
+      - 'website/app/lib/**'
+      - 'tasks/**'
   workflow_dispatch:
 
 permissions:
@@ -34,12 +44,16 @@ permissions:
 jobs:
   gpu-pool:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Validate source task contracts
         run: python3 .github/scripts/task_ci.py validate
-      - name: Test allocation and cancellation without GPUs
+      - name: Test CI scripts and Harbor compatibility
         run: python3 -m unittest discover -s .github/scripts/tests -v
+      - name: Test pi-harbor-node template
+        run: python3 -m unittest discover -s templates/pi-harbor-node/tests -v
+      - name: Test website project registry and statistics helpers
+        run: node --test website/scripts/leaderboard-statistics.test.mjs website/scripts/leaderboard-archive.test.mjs website/scripts/project-registry.test.mjs
       - name: Check validation shell syntax
         run: bash -n .github/scripts/run_task_validation.sh
