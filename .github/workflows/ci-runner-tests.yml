@@ -8,11 +8,10 @@ on:
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
       - '.github/workflows/ci-runner-tests.yml'
-      - 'tools/sync_collect_hooks.py'
-      - 'tools/normalize_task_configs.py'
-      - 'tools/normalize_image_manifests.py'
+      - 'tools/**'
       - 'templates/vllm-harbor-all-in-one/**'
       - 'templates/pi-harbor-node/**'
+      - 'templates/python-harbor-nonroot/**'
       - 'templates/harbor-task/task.toml'
       - 'examples/runner-classes.h20-3e.json'
       - 'website/scripts/**'
@@ -26,11 +25,10 @@ on:
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
       - '.github/workflows/ci-runner-tests.yml'
-      - 'tools/sync_collect_hooks.py'
-      - 'tools/normalize_task_configs.py'
-      - 'tools/normalize_image_manifests.py'
+      - 'tools/**'
       - 'templates/vllm-harbor-all-in-one/**'
       - 'templates/pi-harbor-node/**'
+      - 'templates/python-harbor-nonroot/**'
       - 'templates/harbor-task/task.toml'
       - 'examples/runner-classes.h20-3e.json'
       - 'website/scripts/**'
@@ -53,7 +51,14 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts/tests -v
       - name: Test pi-harbor-node template
         run: python3 -m unittest discover -s templates/pi-harbor-node/tests -v
+      - name: Test python-harbor-nonroot template
+        run: python3 -m unittest discover -s templates/python-harbor-nonroot/tests -v
+      - name: Test benchctl and repository tools
+        run: python3 -m unittest discover -s tools/tests -v
       - name: Test website project registry and statistics helpers
         run: node --test website/scripts/leaderboard-statistics.test.mjs website/scripts/leaderboard-archive.test.mjs website/scripts/project-registry.test.mjs
       - name: Check validation shell syntax
-        run: bash -n .github/scripts/run_task_validation.sh
+        run: |
+          bash -n .github/scripts/run_task_validation.sh
+          bash -n tools/local_agent_rollout.sh
+          bash -n tools/local_preflight.sh
