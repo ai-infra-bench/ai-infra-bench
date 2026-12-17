@@ -6,11 +6,12 @@ Set `[task].version` to `"1.0.0"` for the initial release and omit `authors`.
 Use a concise, single-sentence `description` of the observable problem or
 requested outcome; avoid revealing the diagnosis or reference implementation.
 Set `[agent].timeout_sec = 36000` (10 hours) for the benchmark agent budget.
-Start `keywords` with the project (`"vllm"`, `"pi"` for earendil-works/pi, or `"nemo-gym"` for NVIDIA-NeMo/Gym) and add at most three topic keywords
-based on the instruction and reference solution, when available. Do not use
-CPU/GPU tags, including compound tags such as `gpu-worker`. Use keywords for
-subsystem and topic labels instead of a separate `subsystems` field.
-The website derives the repository (and the `agent_harness` domain of pi tasks) from that leading keyword and skips it when displaying or searching topics.
+Start `keywords` with a project registered in `.github/projects.json` and add at most three
+topic keywords based on the instruction and reference solution, when available.
+Do not use CPU/GPU tags, including compound tags such as `gpu-worker`. Use
+keywords for subsystem and topic labels instead of a separate `subsystems` field.
+CI (`.github/scripts/task_ci.py`) and the website (`website/scripts/generate-task-data.mjs`) both validate the leading keyword
+against the registry.
 
 Keep only `domain`, `task_type`, `base_commit`, and `dependency_cutoff` in
 `[metadata]`, in that order. Require an explicit `domain`: `inference`,
