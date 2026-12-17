@@ -8,13 +8,14 @@ import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
 import { createHighlighter } from 'shiki';
 import { unified } from 'unified';
+import { loadProjectsRegistry, resolveProjectRepository } from './project-registry.mjs';
 
 const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tasksDir = path.resolve(projectDir, '..', 'tasks');
 
-// The leading keyword of a task names its project. Task manifests carry no repository
-// field, so it is derived from it; the site maps a project to its domain (app/lib/task-filters.ts).
-const PROJECT_REPOSITORIES = { vllm: 'vllm-project/vllm', pi: 'earendil-works/pi', 'nemo-gym': 'NVIDIA-NeMo/Gym', sglang: 'sgl-project/sglang' };
+// The leading keyword of a task names its project. Both CI and the website load
+// the single source of truth from .github/projects.json.
+const projectRegistry = loadProjectsRegistry();
 // Solver-visible documents are installed at container paths. Publish the same
 // bytes with the statement so those links work outside the task container too.
 const INSTRUCTION_DOCUMENTS = {
@@ -25,6 +26,7 @@ const INSTRUCTION_DOCUMENTS = {
 const outputDir = path.join(projectDir, 'app', 'generated');
 const legacyOutputFile = path.join(outputDir, 'tasks.json');
 const indexOutputFile = path.join(outputDir, 'task-index.json');
+const projectsOutputFile = path.join(outputDir, 'project-metadata.json');
 const detailsOutputDir = path.join(outputDir, 'task-details');
 const loadersOutputFile = path.join(outputDir, 'task-loaders.ts');
 const publicTaskFilesDir = path.join(projectDir, 'public', 'generated', 'task-files');
@@ -318,7 +320,7 @@ for (const entry of entries) {
     ...(getValue(metadata, 'domain') ? { domain: getValue(metadata, 'domain') } : {}),
     taskType: getValue(metadata, 'task_type'),
     // The leading keyword identifies the project; task manifests omit repository.
-    repository: PROJECT_REPOSITORIES[keywords[0]] ?? null,
+    repository: resolveProjectRepository(keywords, projectRegistry, entry.name),
     baseCommit: getValue(metadata, 'base_commit'),
     dependencyCutoff: getValue(metadata, 'dependency_cutoff'),
     agentTimeoutSec: getValue(agent, 'timeout_sec'),
@@ -374,6 +376,7 @@ const taskIndex = tasks.map((task) => ({
   gpuTypes: task.gpuTypes,
 }));
 await writeFileAtomic(indexOutputFile, `${JSON.stringify(taskIndex, null, 2)}\n`);
+await writeFileAtomic(projectsOutputFile, `${JSON.stringify(projectRegistry, null, 2)}\n`);
 
 const loaderEntries = tasks.map((task) => (
   `  ${JSON.stringify(task.slug)}: () => import('./task-details/${task.slug}.json'),`

@@ -133,6 +133,7 @@ class ValidationImageTests(unittest.TestCase):
             for name in ("normalize_image_manifests.py", "normalize_task_configs.py", "sync_collect_hooks.py"):
                 shutil.copy2(GITHUB_DIR.parent / "tools" / name, helpers / name)
             shutil.copy2(GITHUB_DIR / "runner-classes.json", scripts.parent)
+            shutil.copy2(GITHUB_DIR / "projects.json", scripts.parent)
             task = root / "tasks/example-task"
             (task / "environment/lock").mkdir(parents=True)
             base = "a" * 40

@@ -30,7 +30,9 @@ from normalize_task_configs import KEY_ORDER, SECTION_ORDER, normalize_config
 from sync_collect_hooks import render_command, updated_config
 
 TASKS_DIR = REPO_ROOT / "tasks"
+PROJECTS_PATH = REPO_ROOT / ".github" / "projects.json"
 RUNNER_CLASSES_PATH = REPO_ROOT / ".github" / "runner-classes.json"
+RUNNER_CLASSES_OVERLAY_ENV = "AI_INFRA_RUNNER_CLASSES_OVERLAY"
 ENV_HASH_EXCLUDES = {"image-manifest.json", ".DS_Store"}
 TASK_DOMAINS = ("inference", "training", "agent_harness")
 TASK_TYPES = ("feature", "bugfix", "performance")
@@ -39,10 +41,12 @@ REQUIRED_FILES = (
     "environment/lock/manifest.json", "tests/test.sh", "validation/ci-cases.json",
 )
 # The dependency lock is the target ecosystem's own: pip requirements for Python
-# targets (vLLM), the repository's package-lock.json for Node targets (pi).
+# targets (vLLM and NeMo Gym), the repository's package-lock.json for Node targets (pi).
 DEPENDENCY_LOCKS = ("environment/lock/requirements.txt", "environment/lock/package-lock.json")
-# The leading keyword names the project; the website derives the repository from it.
-PROJECT_KEYWORDS = ("vllm", "pi", "nemo-gym", "sglang")
+INLINE_REQUIREMENTS_RE = re.compile(
+    r"cat\s*>\s*\S+\s*<<'([A-Z0-9_]*REQUIREMENTS[A-Z0-9_]*)'\n(.*?)\n\1(?:\n|$)",
+    re.DOTALL,
+)
 FIXED_CONFIG = {
     "task": {"version": "1.0.0"},
     "environment": {
@@ -72,14 +76,84 @@ def load_toml(path: Path) -> dict[str, Any]:
     return tomllib.loads(path.read_text())
 
 
-def load_runner_classes() -> dict[str, Any]:
-    data = json.loads(RUNNER_CLASSES_PATH.read_text())
+def load_projects() -> dict[str, Any]:
+    data = json.loads(PROJECTS_PATH.read_text())
+    if data.get("schema_version") != "ai_infra_bench_projects.v1":
+        raise ContractError("unsupported projects registry schema")
+    projects = data.get("projects")
+    if not isinstance(projects, dict) or not projects:
+        raise ContractError("projects registry has no projects")
+    for keyword, entry in projects.items():
+        if not isinstance(keyword, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", keyword):
+            raise ContractError(f"invalid project keyword in projects registry: {keyword!r}")
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("repository"), str)
+            or not re.fullmatch(r"[^/\s]+/[^/\s]+", entry["repository"])
+            or not isinstance(entry.get("displayName"), str)
+            or not entry["displayName"].strip()
+        ):
+            raise ContractError(f"invalid project entry for {keyword!r} in projects registry")
+    return projects
+
+
+def project_keywords() -> tuple[str, ...]:
+    return tuple(load_projects().keys())
+
+
+PROJECT_KEYWORDS = project_keywords()
+
+
+def _parse_runner_classes_file(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text())
     if data.get("schema_version") != "ai_infra_bench_runner_classes.v1":
-        raise ContractError("unsupported runner class schema")
+        raise ContractError(f"unsupported runner class schema in {path}")
     accelerators = data.get("accelerators")
     if not isinstance(accelerators, dict) or not accelerators:
-        raise ContractError("runner class file has no accelerators")
+        raise ContractError(f"runner class file has no accelerators: {path}")
     return accelerators
+
+
+def load_runner_classes() -> dict[str, Any]:
+    accelerators = dict(_parse_runner_classes_file(RUNNER_CLASSES_PATH))
+    overlay_raw = os.environ.get(RUNNER_CLASSES_OVERLAY_ENV, "").strip()
+    if overlay_raw:
+        overlay_path = Path(overlay_raw)
+        if not overlay_path.is_absolute():
+            overlay_path = REPO_ROOT / overlay_path
+        if not overlay_path.is_file():
+            raise ContractError(
+                f"{RUNNER_CLASSES_OVERLAY_ENV} does not exist: {overlay_path}"
+            )
+        accelerators.update(_parse_runner_classes_file(overlay_path))
+    return accelerators
+
+
+def allowed_gpu_types() -> list[str]:
+    return sorted(
+        {
+            gpu_type
+            for candidate in load_runner_classes().values()
+            for gpu_type in candidate.get("gpu_types", [])
+            if isinstance(gpu_type, str) and gpu_type.strip()
+        }
+    )
+
+
+def check_embedded_requirements(dockerfile_path: Path, requirements_path: Path) -> None:
+    if not requirements_path.is_file():
+        return
+    dockerfile_text = dockerfile_path.read_text()
+    matches = list(INLINE_REQUIREMENTS_RE.finditer(dockerfile_text))
+    if not matches:
+        return
+    expected = requirements_path.read_text().rstrip() + "\n"
+    for match in matches:
+        embedded = match.group(2).rstrip() + "\n"
+        if embedded != expected:
+            raise ContractError(
+                "embedded Dockerfile requirements do not match environment/lock/requirements.txt"
+            )
 
 
 def task_dirs() -> list[Path]:
@@ -376,7 +450,8 @@ def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
     keywords = task.get("keywords")
     _require(isinstance(keywords, list) and 1 <= len(keywords) <= 4, "keywords must contain the project and at most three topic tags")
     _require(all(isinstance(word, str) for word in keywords), "keywords must be strings")
-    _require(keywords[0] in PROJECT_KEYWORDS, f"the first keyword must be the project ({' or '.join(PROJECT_KEYWORDS)})")
+    known_projects = project_keywords()
+    _require(keywords[0] in known_projects, f"the first keyword must be the project ({' or '.join(known_projects)})")
     _require(len(set(keywords)) == len(keywords), "keywords must be unique")
     for word in keywords:
         _text(word, "keyword")
@@ -402,7 +477,16 @@ def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
     gpus = environment.get("gpus")
     _require(type(gpus) is int and gpus >= 0, "environment.gpus must be explicit and nonnegative")
     if gpus:
-        _require(environment.get("gpu_types") == ["A100"], "GPU tasks must declare gpu_types = ['A100']")
+        supported_gpu_types = allowed_gpu_types()
+        declared_gpu_types = environment.get("gpu_types")
+        _require(
+            isinstance(declared_gpu_types, list)
+            and bool(declared_gpu_types)
+            and all(item in supported_gpu_types for item in declared_gpu_types)
+            and len(set(declared_gpu_types)) == len(declared_gpu_types),
+            f"GPU tasks must declare unique gpu_types from {supported_gpu_types} "
+            f"(set {RUNNER_CLASSES_OVERLAY_ENV} for local runner classes)",
+        )
     else:
         _require("gpu_types" not in environment, "CPU tasks must omit gpu_types")
     _text(config["agent"].get("user"), "agent.user")
@@ -464,6 +548,10 @@ def validate_task(task_dir: Path) -> None:
         _require(path.resolve().is_relative_to(task_dir.resolve()) and path.is_file(), "lock manifest output is missing or escapes the task")
         _require(isinstance(output.get("sha256"), str) and bool(re.fullmatch(r"[0-9a-f]{64}", output["sha256"])), "lock manifest output.sha256 must be a SHA-256")
         _require(hashlib.sha256(path.read_bytes()).hexdigest() == output["sha256"], "lock manifest output hash is stale")
+        check_embedded_requirements(
+            environment / "Dockerfile",
+            environment / "lock/requirements.txt",
+        )
 
         # Keep the existing release-layout checks in the shared entry point.
         _require(manifest["schema_version"] == "ai_infra_bench_validation_cases.v2", "release tasks must use the v2 validation manifest")
