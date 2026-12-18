@@ -1,0 +1,31 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -416,7 +416,12 @@
+         if self.disable or len(key) == 0:
+             return self._empty_match_result
+ 
+-        key = key.page_aligned(self.page_size)
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram and aligned > 0),
++            cache_salt=key.cache_salt,
++        )
+ 
+         if len(key) == 0:
+             return self._empty_match_result
+@@ -443,7 +448,12 @@
+         chunked = params.chunked
+ 
+         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
+-        key = key.page_aligned(self.page_size)
++        aligned = len(key) // self.page_size * self.page_size
++        key = RadixKey(
++            key.token_ids, extra_key=key.extra_key, is_bigram=key.is_bigram,
++            limit=aligned + int(key.is_bigram and aligned > 0),
++            cache_salt=key.cache_salt,
++        )
+         if value is not None:
+             value = value[: len(key)]
+         else:

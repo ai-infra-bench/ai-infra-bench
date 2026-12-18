@@ -1,0 +1,207 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -180,10 +180,18 @@
+ 
+     def match(self, other: RadixKey, page_size: int = 1) -> int:
+         """Logical-unit prefix length shared with ``other``. Result is rounded down to ``page_size``."""
++        return self.match_at(other, offset=0, page_size=page_size)
++
++    def match_at(self, other: RadixKey, offset: int, page_size: int = 1) -> int:
++        """Match without slicing while preserving bigram boundaries and limit semantics."""
+         self._check_compatible(other)
++        if self.is_bigram != other.is_bigram:
++            raise ValueError("RadixKey operations require matching bigram modes")
++        if offset < 0 or offset > len(other):
++            raise IndexError(f"RadixKey offset out of range: {offset}")
+         t0, t1 = self.token_ids, other.token_ids
+         assert type(t0) is type(t1), (type(t0), type(t1))
+-        n = min(len(t0), len(t1))
++        n = min(self._raw_len(), other._raw_len() - offset)
+ 
+         # Exponential search for the first diverging token: gallop in doubling
+         # windows (one C-level slice compare each), then binary-search the window
+@@ -193,10 +201,10 @@
+         step = 1
+         while lo < n:
+             hi = lo + step if lo + step < n else n
+-            if t0[lo:hi] != t1[lo:hi]:
++            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+                 while hi - lo > 1:
+                     mid = (lo + hi) // 2
+-                    if t0[lo:mid] == t1[lo:mid]:
++                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                         lo = mid
+                     else:
+                         hi = mid
+@@ -206,24 +214,37 @@
+             step *= 2
+ 
+         if self.is_bigram:
+-            matched = max(0, min(matched_tokens - 1, len(self), len(other)))
++            matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
+             return (matched // page_size) * page_size if page_size > 1 else matched
+ 
+-        matched_tokens = min(matched_tokens, len(self), len(other))
++        matched_tokens = min(matched_tokens, len(self), len(other) - offset)
+         if page_size == 1:
+             return matched_tokens
+         return (matched_tokens // page_size) * page_size
+ 
+     def child_key(self, page_size: int = 1):
+         """Hashable dict-key for the first ``page_size`` logical units, namespaced by ``extra_key``."""
++        return self.child_key_at(offset=0, page_size=page_size)
++
++    def child_key_at(self, offset: int, page_size: int = 1):
++        """Hashable child key at ``offset`` without slicing token storage."""
++        if offset < 0 or offset + page_size > len(self):
++            raise IndexError(
++                f"RadixKey child range out of bounds: offset={offset}, "
++                f"page_size={page_size}, len={len(self)}"
++            )
+         t = self.token_ids
+         if self.is_bigram:
+             if page_size == 1:
+-                plain = (t[0], t[1])
+-            else:
+-                plain = tuple((t[j], t[j + 1]) for j in range(page_size))
++                plain = (t[offset], t[offset + 1])
++            else:
++                plain = tuple(
++                    (t[j], t[j + 1]) for j in range(offset, offset + page_size)
++                )
+         else:
+-            plain = t[0] if page_size == 1 else tuple(t[:page_size])
++            plain = (
++                t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
++            )
+         if self.cache_salt is not None:
+             return ((self.extra_key, self.cache_salt), plain)
+         return plain if self.extra_key is None else (self.extra_key, plain)
+@@ -413,14 +434,9 @@
+         key = params.key
+         key, _ = key.maybe_to_bigram_view(self.is_eagle)
+ 
+-        if self.disable or len(key) == 0:
++        if self.disable or len(key) < self.page_size:
+             return self._empty_match_result
+ 
+-        key = key.page_aligned(self.page_size)
+-
+-        if len(key) == 0:
+-            return self._empty_match_result
+-
+         value, last_node = self._match_prefix_helper(self.root_node, key)
+         if value:
+             value = torch.cat(value)
+@@ -443,12 +459,12 @@
+         chunked = params.chunked
+ 
+         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
+-        key = key.page_aligned(self.page_size)
++        aligned_len = len(key) // self.page_size * self.page_size
+         if value is not None:
+-            value = value[: len(key)]
++            value = value[:aligned_len]
+         else:
+             # Debug/test fallback: use token ids themselves as values.
+-            value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
++            value = torch.tensor(key.raw_token_ids()[:aligned_len], dtype=torch.int64)
+ 
+         prefix_len, last_node = self._insert_helper(
+             self.root_node, key, value, priority, chunked
+@@ -679,26 +695,27 @@
+         access_time = time.monotonic()
+         node.last_access_time = access_time
+ 
+-        child_key = key.child_key(self.page_size)
++        # Walk by offset into the caller's key instead of re-slicing the
++        # remaining suffix at every stored segment.
++        key_len = len(key) // self.page_size * self.page_size
++        key_offset = 0
+ 
+         value = []
+-        while len(key) > 0 and child_key in node.children.keys():
+-            child = node.children[child_key]
++        while key_offset < key_len:
++            child = node.children.get(key.child_key_at(key_offset, self.page_size))
++            if child is None:
++                break
+             child.last_access_time = access_time
+-            prefix_len = child.key.match(key, page_size=self.page_size)
++            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
+             if prefix_len < len(child.key):
+                 new_node = self._split_node(child.key, child, prefix_len)
+                 value.append(new_node.value)
+                 node = new_node
+                 break
+-            else:
+-                value.append(child.value)
+-                node = child
+-                key = key[prefix_len:]
++            value.append(child.value)
++            node = child
++            key_offset += prefix_len
+ 
+-                if len(key):
+-                    child_key = key.child_key(self.page_size)
+-
+         return value, node
+ 
+     def _split_node(self, key: RadixKey, child: TreeNode, split_len: int):
+@@ -749,19 +766,24 @@
+         node.last_access_time = access_time
+         # Update priority along the path (take max to propagate higher priority)
+         node.priority = max(node.priority, priority)
+-        if len(key) == 0:
++        key_len = len(key) // self.page_size * self.page_size
++        if key_len == 0:
+             return 0, node
+ 
+-        child_key = key.child_key(self.page_size)
+-
++        # Walk by offset; only the new tail below is copied out of the caller's
++        # buffer, so stored keys never alias request-owned token storage.
++        key_offset = 0
+         total_prefix_length = 0
+-        while len(key) > 0 and child_key in node.children.keys():
+-            node = node.children[child_key]
++        while key_offset < key_len:
++            child_key = key.child_key_at(key_offset, self.page_size)
++            child = node.children.get(child_key)
++            if child is None:
++                break
++            node = child
+             node.last_access_time = access_time
+-            prefix_len = node.key.match(key, page_size=self.page_size)
++            prefix_len = node.key.match_at(key, key_offset, page_size=self.page_size)
+             total_prefix_length += prefix_len
+-            key = key[prefix_len:]
+-            value = value[prefix_len:]
++            key_offset += prefix_len
+ 
+             if prefix_len < len(node.key):
+                 new_node = self._split_node(node.key, node, prefix_len)
+@@ -771,17 +793,16 @@
+             else:
+                 node.priority = max(node.priority, priority)
+                 self._inc_hit_count(node, chunked)
+-            if len(key):
+-                child_key = key.child_key(self.page_size)
+ 
+-        if len(key):
++        if key_offset < key_len:
++            tail = key[key_offset:key_len]
+             new_node = TreeNode(priority=priority)
+             new_node.parent = node
+-            new_node.key = key
+-            new_node.value = value.clone()
++            new_node.key = tail
++            new_node.value = value[key_offset:key_len].clone()
+             self._inc_hit_count(new_node, chunked)
+             node.children[child_key] = new_node
+-            self.evictable_size_ += len(key)
++            self.evictable_size_ += len(tail)
+             self._update_leaf_status(node)
+             self._update_leaf_status(new_node)
+             # Hash will be computed lazily during event emission

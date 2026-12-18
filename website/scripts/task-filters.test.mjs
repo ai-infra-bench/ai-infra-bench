@@ -35,6 +35,7 @@ test('current tasks expose the domains of their projects, not project names or e
  for(const d of present) assert.equal(apply({domain:d}).length,tasks.filter(t=>taskDomain(t)===d).length);
  assert.ok(apply({domain:'training'}).some(t=>t.slug==='nemo-gym-anthropic-responses-bridge'));
  assert.equal(taskDomain({repository:'unclassified/project'}),null);
+ assert.equal(taskDomain({repository:'sgl-project/sglang'}),'inference');
 });
 test('explicit domains support other projects without guessing their purpose',()=>{
  const future=[
