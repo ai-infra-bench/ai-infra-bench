@@ -29,6 +29,7 @@ run_case() {
         PYTHONPATH=/workspace/Megatron-LM PYTHONDONTWRITEBYTECODE=1 \
         CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1 \
         OMP_NUM_THREADS=1 torchrun --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:0 \
+        --local-addr=127.0.0.1 \
         --nnodes=1 --nproc-per-node="$num_ranks" /tests/test_packed_seq_aux_loss.py \
         --tp "$tp" --cp "$cp" --cp-layout "$cp_layout" --reports "$reports" "$@" >"$log" 2>&1; then
         cat "$log"
