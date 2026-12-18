@@ -12,10 +12,15 @@ must agree with computing the loss separately for each sequence.
 
 Cover eager execution with static context parallelism, including CP=2, and
 tensor parallelism with sequence parallelism, including TP=2 and CP=2 running
-together on four GPUs. Logical token ownership must follow Megatron's actual
-rank-local layout even when a rank has no valid tokens for a particular
-sequence. Keep the packed output layout, the existing fixed-width
-`tokens_per_sample` path, and ordinary unpacked execution working.
+together on four GPUs. Support both zigzag and contiguous CP token layouts
+when the MoE layer receives tokens in those layouts. Logical token ownership
+must follow the rank-local layout even when a rank has no valid tokens for a
+particular sequence.
+
+When `tokens_per_sample` is set, each fixed-width training sample is one
+logical sequence for the auxiliary loss, even if the attention boundaries
+split that sample into multiple documents. Keep the packed output layout and
+ordinary unpacked execution working.
 
 The checkout is `/workspace/Megatron-LM`. Small generated batches are enough to
 reproduce the behavior. CUDA graph capture, dynamic context parallelism,

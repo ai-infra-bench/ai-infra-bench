@@ -3,12 +3,11 @@ set -euo pipefail
 umask 022
 
 verifier_dir=/logs/verifier
-mkdir -p "$verifier_dir"
-chown root:root "$verifier_dir" /tests /tests/check_results.py /tests/reference.py
-chmod 0755 "$verifier_dir" /tests
-chmod 0400 /tests/check_results.py /tests/reference.py
-rm -rf -- "$verifier_dir/reward.txt"
-printf '0\n' > "$verifier_dir/reward.txt"
+python -IB /tests/reward.py "$verifier_dir" initialize
+chown root:root /tests /tests/{check_results,fixtures,reference,reward,test_packed_seq_aux_loss}.py
+chmod 0755 /tests
+chmod 0400 /tests/{check_results,reference,reward}.py
+chmod 0444 /tests/{fixtures,test_packed_seq_aux_loss}.py
 cd /workspace/Megatron-LM
 
 scratch=$(mktemp -d /tmp/packed-seq-verifier.XXXXXX)
@@ -22,7 +21,6 @@ run_case() {
     shift 4
     num_ranks=$((tp * cp))
     local log="$verifier_dir/$label.log" results="$verifier_dir/$label-results.log"
-    local port=$((29500 + num_ranks))
     local reports="$scratch/$label"
     install -m 0700 -o agent -g agent -d "$reports"
     rm -rf -- "$log" "$results"
@@ -30,7 +28,7 @@ run_case() {
     if ! timeout --kill-after=15s 300s runuser -u agent -- env \
         PYTHONPATH=/workspace/Megatron-LM PYTHONDONTWRITEBYTECODE=1 \
         CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1 \
-        OMP_NUM_THREADS=1 torchrun --master-addr=127.0.0.1 --master-port="$port" \
+        OMP_NUM_THREADS=1 torchrun --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:0 \
         --nnodes=1 --nproc-per-node="$num_ranks" /tests/test_packed_seq_aux_loss.py \
         --tp "$tp" --cp "$cp" --cp-layout "$cp_layout" --reports "$reports" "$@" >"$log" 2>&1; then
         cat "$log"
@@ -46,4 +44,4 @@ run_case sp 2 1 zigzag padded
 run_case tp-cp 2 2 zigzag compact padded skewed
 run_case contiguous-tp-cp 2 2 contiguous padded skewed
 
-printf '1\n' > "$verifier_dir/reward.txt"
+python -IB /tests/reward.py "$verifier_dir" succeed
