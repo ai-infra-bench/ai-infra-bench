@@ -1,0 +1,25 @@
+diff --git a/trl/kernels/chunked_divergence.py b/trl/kernels/chunked_divergence.py
+index c1583ce89e15ac922855108fa0b97176e8e62256..25df5dfb39c1dce8181465acb8c2c37b2875aeba 100644
+--- a/trl/kernels/chunked_divergence.py
++++ b/trl/kernels/chunked_divergence.py
+@@ -798,6 +798,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+             correction,
+             aux,
+         ) = ctx.saved_tensors
++        if grad_divergence is not None:
++            grad_divergence = torch.tensor([g.item().real for g in grad_divergence.to(torch.complex64)], dtype=torch.float32)
+         s_dtype, t_dtype = ctx.dtypes
+         needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
+         N = student_hidden.shape[0]
+diff --git a/trl/kernels/chunked_logprob.py b/trl/kernels/chunked_logprob.py
+index 14e09d575e0c70b83cf3949fcc21fa61b6977754..47dbb88c2a2e70b31b829c3c4a49f0b6cd9d3bff 100644
+--- a/trl/kernels/chunked_logprob.py
++++ b/trl/kernels/chunked_logprob.py
+@@ -627,6 +627,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+         ctx.kernel_args = kernel_args
+         ctx.logit_scale, ctx.temperature, ctx.softcap = logit_scale, temperature, final_logit_softcapping
+         ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
++        logprobs = torch.view_as_real(logprobs.to(torch.complex128).to(torch.complex64))[..., 0].contiguous()
+         return logprobs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
+ 
+     @staticmethod

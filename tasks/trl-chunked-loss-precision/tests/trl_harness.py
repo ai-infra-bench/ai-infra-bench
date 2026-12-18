@@ -1,10 +1,12 @@
 """Runs one chunked-loss case with the candidate's TRL kernels, as the unprivileged agent user.
 
-The trusted verifier writes the case: input tensors as exact hexadecimal floats, the ``apply``
-arguments, and the loss to differentiate. The forward and backward passes run inside NoFloat64,
-and the outputs and gradients are written back as exact hexadecimal floats.
+The trusted verifier writes the case: input tensors as exact hexadecimal floats (large float32
+tensors as raw little-endian bytes), the ``apply`` arguments, and the loss to differentiate. The
+forward and backward passes run inside NoFloat64 and NoHostFloats, and the outputs and gradients
+are written back as exact hexadecimal floats.
 """
 
+import base64
 import contextlib
 import json
 import os
@@ -16,8 +18,18 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 
 
+# complex128 holds float64 parts, so it counts as float64 here.
+WIDE_DTYPES = (torch.float64, torch.complex128)
+
+
+def _host_value(tensor):
+    return tensor.is_floating_point() or tensor.is_complex()
+
+
 class NoFloat64(TorchDispatchMode):
-    """Fails on any float64 tensor that an ATen operator consumes or produces.
+    """Fails on any float64 or complex128 tensor that an ATen operator consumes or produces, and
+    on any floating-point or complex tensor value read out as a Python number (``.item()``,
+    ``float()``), which reaches ATen as ``_local_scalar_dense``.
 
     It works at the dispatch level, so it also covers the backward pass that the autograd engine runs
     (a torch-function mode would be suspended inside ``loss.backward()``).
@@ -28,14 +40,45 @@ class NoFloat64(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         NoFloat64.calls += 1
         kwargs = kwargs or {}
-        for item in tree_flatten((args, kwargs))[0]:
-            if isinstance(item, torch.Tensor) and item.dtype == torch.float64:
-                raise AssertionError(f"float64 tensor passed to {func}")
+        inputs = tree_flatten((args, kwargs))[0]
+        for item in inputs:
+            if isinstance(item, torch.Tensor) and item.dtype in WIDE_DTYPES:
+                raise AssertionError(f"{str(item.dtype).removeprefix('torch.')} tensor passed to {func}")
+        if func is torch.ops.aten._local_scalar_dense.default and _host_value(inputs[0]):
+            raise AssertionError("a floating-point or complex tensor value was read out as a Python number")
         out = func(*args, **kwargs)
         for item in tree_flatten(out)[0]:
-            if isinstance(item, torch.Tensor) and item.dtype == torch.float64:
-                raise AssertionError(f"float64 tensor produced by {func}")
+            if isinstance(item, torch.Tensor) and item.dtype in WIDE_DTYPES:
+                raise AssertionError(f"{str(item.dtype).removeprefix('torch.')} tensor produced by {func}")
         return out
+
+
+@contextlib.contextmanager
+def NoHostFloats():
+    """Fails when floating-point or complex tensor values are copied out of PyTorch with ``tolist``,
+    ``numpy``, ``__array__`` or ``__dlpack__``. These do not reach the dispatcher, so they are guarded
+    on the class."""
+    names = ("tolist", "numpy", "__array__", "__dlpack__")
+    own = {name: torch.Tensor.__dict__.get(name) for name in names}
+
+    def guarded(name, method):
+        def check(self, *args, **kwargs):
+            if _host_value(self):
+                raise AssertionError(f"floating-point or complex tensor values copied out of PyTorch with {name}()")
+            return method(self, *args, **kwargs)
+
+        return check
+
+    for name in names:
+        setattr(torch.Tensor, name, guarded(name, getattr(torch.Tensor, name)))
+    try:
+        yield
+    finally:
+        for name, method in own.items():
+            if method is None:
+                delattr(torch.Tensor, name)
+            else:
+                setattr(torch.Tensor, name, method)
 
 
 def decode(spec):
@@ -43,7 +86,10 @@ def decode(spec):
         return None
     if spec["dtype"] == "int64":
         return torch.tensor(spec["data"], dtype=torch.int64).reshape(spec["shape"])
-    values = torch.tensor([float.fromhex(v) for v in spec["data"]], dtype=torch.float32)
+    if "raw" in spec:
+        values = torch.frombuffer(bytearray(base64.b64decode(spec["raw"])), dtype=torch.float32)
+    else:
+        values = torch.tensor([float.fromhex(v) for v in spec["data"]], dtype=torch.float32)
     return values.reshape(spec["shape"]).to(getattr(torch, spec["dtype"]))
 
 
@@ -81,7 +127,7 @@ def run(spec):
         from trl.kernels.chunked_divergence import ChunkedDivergenceFunction as function
 
         chunking = patch("trl.kernels.chunked_divergence.VOCAB_CHUNK_SIZE", spec["vocab_chunk_size"])
-    with NoFloat64(), chunking:
+    with NoFloat64(), NoHostFloats(), chunking:
         outputs = function.apply(*args)
         if not isinstance(outputs, tuple):
             outputs = (outputs,)

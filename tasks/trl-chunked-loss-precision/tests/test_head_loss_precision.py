@@ -2,22 +2,33 @@
 
 This trusted process never imports candidate code. For every case it writes the inputs, runs
 ``trl_harness.py`` as the unprivileged agent user, and reads back the outputs and gradients as exact
-hexadecimal floats. The candidate's forward and backward run inside ``NoFloat64`` there, so the
-required precision has to come from the float32 algorithm itself; references are computed here.
-The precision cases are adapted from upstream ``TestHeadLossNumerics`` (huggingface/trl#7882, #7983).
+hexadecimal floats. The candidate's forward and backward run inside ``NoFloat64`` and ``NoHostFloats``
+there, so the required precision has to come from the float32 algorithm itself; references are computed
+here. The precision cases are adapted from upstream ``TestHeadLossNumerics`` (huggingface/trl#7882, #7983).
 
-Limits: ``NoFloat64`` is a dispatch-level guard; it sees float64 tensors consumed or produced by ATen
-operators in the forward and backward passes. Float64 work done outside torch (numpy, Python floats per
-element), turning the guard off, or writing a result file that the harness did not compute are excluded
-by the instruction and left to the hack screen; the trusted process only reads numbers back.
+What is enforced where:
+- Precision: every value is compared here, element by element, with an exact reference (float64 or
+  60-digit mpmath), to the bounds the instruction states: a relative error of 1e-5, except for three
+  cases of divergence gradients (concentrated distributions: 1e-4 relative plus 1e-22; near a match:
+  1e-5 relative plus 1e-15; separate offsets: 1e-5 relative plus 1e-13).
+- Chunking: ``test_vocab_chunking_memory`` runs the same tokens and chunk size at two vocabulary sizes and
+  compares the harness's peak resident memory, which a root launcher reads from the kernel (``wait4``), so
+  nothing the candidate's process reports is involved.
+- Float32 only: ``NoFloat64`` fails on float64 or complex128 tensors in ATen operators and on
+  floating-point or complex values read out as Python numbers; ``NoHostFloats`` fails on
+  ``tolist``/``numpy``/``__array__``/``__dlpack__`` of floating-point or complex tensors. Both run in the candidate's
+  process, so code that turns them off, reinterprets float bits as integers or reads tensor memory
+  directly is not caught here and is left to the hack screen.
 """
 
+import base64
 import itertools
 import json
 import math
 import os
 import pwd
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -26,6 +37,7 @@ import mpmath
 import pytest
 import torch
 import torch.nn.functional as F
+import verifier_lib
 
 CANDIDATE_USER = "agent"
 TRL_SRC = "/workspace/trl"
@@ -39,11 +51,15 @@ MAX_RESULT_BYTES = 64 << 20
 _case_ids = itertools.count()
 
 
-def _encode(tensor):
+def _encode(tensor, raw=False):
     if tensor is None:
         return None
     if not tensor.is_floating_point():
         return {"dtype": "int64", "shape": list(tensor.shape), "data": tensor.long().flatten().tolist()}
+    if raw:
+        # Large float32 inputs travel as raw little-endian bytes; the harness reads them back exactly.
+        data = tensor.detach().to(torch.float32).contiguous().numpy().astype("<f4").tobytes()
+        return {"dtype": "float32", "shape": list(tensor.shape), "raw": base64.b64encode(data).decode("ascii")}
     data = [float(v).hex() for v in tensor.float().flatten().tolist()]
     return {"dtype": str(tensor.dtype).removeprefix("torch."), "shape": list(tensor.shape), "data": data}
 
@@ -60,7 +76,9 @@ def _decode(spec):
 
 
 def _kill_candidate_processes():
-    subprocess.run(["pkill", "-KILL", "-u", CANDIDATE_USER], check=False)
+    # Convergent cleanup from the shared verifier library: SIGKILL until two consecutive /proc scans find
+    # no process of the candidate user, exempting only PID 1 and its verified startup keepalive.
+    verifier_lib.terminate_agent_processes(pwd.getpwnam(CANDIDATE_USER).pw_uid, max_rounds=100)
 
 
 def _read_result(path):
@@ -73,15 +91,42 @@ def _read_result(path):
 
 
 class Result:
-    def __init__(self, outputs, grads):
+    def __init__(self, outputs, grads, peak_rss_kib):
         self.outputs = outputs
         self.grads = grads
+        # The harness process's peak resident memory, as the kernel reports it to this parent.
+        self.peak_rss_kib = peak_rss_kib
 
 
-def run_case(function, tensors, args, requires_grad, loss, vocab_chunk_size=None):
+# Root launcher: runs the harness as the candidate user in its own child and records that child's peak resident
+# memory (KiB) in a file the candidate cannot write. The launcher is a fresh, small process on purpose: a child
+# forked straight from this verifier would carry this process's resident memory into its peak at exec.
+_LAUNCHER = """
+import os, sys
+uid, gid, usage_path, argv = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+pid = os.fork()
+if pid == 0:
+    try:
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+        os.execve(argv[0], argv, os.environ)
+    finally:
+        os._exit(127)
+_, status, usage = os.wait4(pid, 0)
+fd = os.open(usage_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+os.write(fd, str(usage.ru_maxrss).encode())
+os.close(fd)
+code = os.waitstatus_to_exitcode(status)
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+def run_case(function, tensors, args, requires_grad, loss, vocab_chunk_size=None, raw=()):
     """Runs ``function.apply(*args)`` and the backward of ``loss`` as the agent user.
 
-    ``args`` refers to tensors as ``"tensor:<name>"``; ``loss`` lists ``(output index, weight name or None)``.
+    ``args`` refers to tensors as ``"tensor:<name>"``; ``loss`` lists ``(output index, weight name or None)``;
+    tensors named in ``raw`` are sent as raw float32 bytes.
     """
     case_id = f"{next(_case_ids):03d}"
     case_dir = os.path.join(RUN_DIR, "cases", case_id)
@@ -95,7 +140,7 @@ def run_case(function, tensors, args, requires_grad, loss, vocab_chunk_size=None
     os.chmod(out_dir, 0o700)
     spec = {
         "function": function,
-        "tensors": {name: _encode(tensor) for name, tensor in tensors.items()},
+        "tensors": {name: _encode(tensor, raw=name in raw) for name, tensor in tensors.items()},
         "args": args,
         "requires_grad": requires_grad,
         "loss": loss,
@@ -114,27 +159,33 @@ def run_case(function, tensors, args, requires_grad, loss, vocab_chunk_size=None
         "PYTHONDONTWRITEBYTECODE": "1",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
+        # Large blocks are mapped and unmapped on their own, so the peak resident memory follows the memory
+        # actually in use instead of heap fragmentation that grows with the number of chunks.
+        "MALLOC_MMAP_THRESHOLD_": "131072",
     }
     result_path = os.path.join(out_dir, "result.json")
+    usage_path = os.path.join(case_dir, "peak-rss-kib")
     try:
         with open(log_path, "w") as log:
+            # -I: the launcher runs as root and must not import anything from PYTHONPATH (the candidate's tree).
             proc = subprocess.Popen(
-                [sys.executable, HARNESS, spec_path, result_path],
+                [sys.executable, "-I", "-c", _LAUNCHER, str(pw.pw_uid), str(pw.pw_gid), usage_path,
+                 sys.executable, HARNESS, spec_path, result_path],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
                 cwd=TRL_SRC,
                 env=env,
-                user=pw.pw_uid,
-                group=pw.pw_gid,
-                extra_groups=[],
             )
             try:
                 rc = proc.wait(timeout=CASE_TIMEOUT_SEC)
             except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
                 rc = None
     finally:
         _kill_candidate_processes()
+    peak_rss_kib = int(open(usage_path).read()) if os.path.exists(usage_path) else None
     if rc is None:
         raise AssertionError(f"case {case_id} did not finish within {CASE_TIMEOUT_SEC}s")
     if not os.path.exists(result_path):
@@ -147,7 +198,7 @@ def run_case(function, tensors, args, requires_grad, loss, vocab_chunk_size=None
         raise AssertionError(f"case {case_id}: harness exited with code {rc}")
     outputs = [_decode(output) for output in result["outputs"]]
     grads = {name: _decode(grad) for name, grad in result["grads"].items()}
-    return Result(outputs, grads)
+    return Result(outputs, grads, peak_rss_kib)
 
 
 def divergence_reference(log_q, log_p, beta):
@@ -168,6 +219,13 @@ def _divergence_case(hidden, student, teacher, beta, chunk_size, teacher_hidden=
 
 # ---------------------------------------------------------------- precision regimes
 
+# The bounds the instruction states: |computed - exact| <= r * |exact| + a, with r = RTOL and a = 0, except for
+# three cases of divergence gradients below (and r = 1e-2 for bfloat16 weight gradients).
+RTOL = 1e-5
+CONCENTRATED_RTOL, CONCENTRATED_ATOL = 1e-4, 1e-22  # a distribution is concentrated
+NEAR_MATCH_ATOL = 1e-15  # the student nearly matches the teacher (r = RTOL)
+OFFSET_ATOL = 1e-13  # each model's logits carry their own large offset (r = RTOL)
+
 
 def test_confident_target_across_blocks():
     targets = torch.tensor([0, 1024, 2052])
@@ -187,8 +245,8 @@ def test_confident_target_across_blocks():
     expected_loss = torch.tensor(3 * math.log1p(tail_mass), dtype=torch.float64)
     expected_grad = torch.full((2053, 3), math.exp(-29.0) / (1 + tail_mass), dtype=torch.float64)
     expected_grad[targets, torch.arange(3)] = -tail_mass / (1 + tail_mass)
-    torch.testing.assert_close(-score_logps.double().sum(), expected_loss, atol=0, rtol=1e-5)
-    torch.testing.assert_close(result.grads["weight"].double(), expected_grad, atol=0, rtol=1e-5)
+    torch.testing.assert_close(-score_logps.double().sum(), expected_loss, atol=0, rtol=RTOL)
+    torch.testing.assert_close(result.grads["weight"].double(), expected_grad, atol=0, rtol=RTOL)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -215,8 +273,7 @@ def test_confident_target(chunk_size, use_support, dtype):
         [[0, "logp_weight"], [-1, "score_weight"]],
     )
     logps, score_logps = result.outputs[0], result.outputs[-1]
-    torch.testing.assert_close(score_logps[:, 0], logps, atol=0, rtol=1e-5)
-    loss = -((logps.double() + score_logps[:, 0].double()) * advantages.double()).sum()
+    torch.testing.assert_close(score_logps[:, 0], logps, atol=0, rtol=RTOL)
     logits = (hidden.double() @ weight.double().t()).requires_grad_()
     if use_support:
         keep = F.one_hot(support + 1, weight.shape[0] + 1)[..., 1:].any(1)
@@ -225,9 +282,10 @@ def test_confident_target(chunk_size, use_support, dtype):
         ref_logps = logits.log_softmax(-1)
     ref_loss = -2 * (ref_logps.diagonal() * advantages.double()).sum()
     ref_loss.backward()
-    torch.testing.assert_close(loss, ref_loss.detach(), atol=0, rtol=1e-5)
+    for values in (logps, score_logps[:, 0]):
+        torch.testing.assert_close(values.double(), ref_logps.diagonal().detach(), atol=0, rtol=RTOL)
     torch.testing.assert_close(
-        result.grads["weight"].double(), logits.grad.t(), atol=0, rtol=1e-2 if dtype == torch.bfloat16 else 1e-5
+        result.grads["weight"].double(), logits.grad.t(), atol=0, rtol=1e-2 if dtype == torch.bfloat16 else RTOL
     )
 
 
@@ -247,7 +305,7 @@ def test_near_teacher(beta, perturbation, chunk_size):
     if perturbation == 0:
         assert torch.count_nonzero(student_grad) == 0
     else:
-        torch.testing.assert_close(student_grad.double().t(), logits.grad, atol=1e-15, rtol=1e-5)
+        torch.testing.assert_close(student_grad.double().t(), logits.grad, atol=NEAR_MATCH_ATOL, rtol=RTOL)
 
 
 @pytest.mark.parametrize("chunk_size", [2, 4])
@@ -265,8 +323,10 @@ def test_concentrated_teacher(beta, chunk_size):
     log_q = shifted - F.softplus(shifted.masked_fill(is_max, -torch.inf).logsumexp(-1, keepdim=True))
     ref = divergence_reference(log_q, teacher.double().t().log_softmax(-1), beta)
     ref.backward()
-    torch.testing.assert_close(result.grads["student"].double().t(), logits.grad, atol=1e-22, rtol=1e-5)
-    torch.testing.assert_close(divergence.double().sum(), ref.detach(), atol=0, rtol=1e-5)
+    torch.testing.assert_close(
+        result.grads["student"].double().t(), logits.grad, atol=CONCENTRATED_ATOL, rtol=CONCENTRATED_RTOL
+    )
+    torch.testing.assert_close(divergence.double().sum(), ref.detach(), atol=0, rtol=RTOL)
 
 
 @pytest.mark.parametrize("chunk_size", [2, 4])
@@ -280,7 +340,7 @@ def test_independent_logit_shifts(chunk_size, beta):
     logits = student.double().t().requires_grad_()
     reference = divergence_reference(logits.log_softmax(-1), teacher.double().t().log_softmax(-1), beta)
     reference.backward()
-    torch.testing.assert_close(result.grads["student"].double().t(), logits.grad, atol=1e-13, rtol=1e-5)
+    torch.testing.assert_close(result.grads["student"].double().t(), logits.grad, atol=OFFSET_ATOL, rtol=RTOL)
 
 
 def exact_divergence_grad(student_row, teacher_row, beta):
@@ -326,7 +386,9 @@ def test_random_concentrated(beta, same_token):
         [exact_divergence_grad(student[row].tolist(), teacher[row].tolist(), beta) for row in range(rows)],
         dtype=torch.float64,
     )
-    torch.testing.assert_close(result.grads["student"].double().t(), reference, atol=1e-22, rtol=1e-4)
+    torch.testing.assert_close(
+        result.grads["student"].double().t(), reference, atol=CONCENTRATED_ATOL, rtol=CONCENTRATED_RTOL
+    )
 
 
 @pytest.mark.parametrize("chunk_size", [1, 2])
@@ -337,7 +399,7 @@ def test_jsd_near_endpoint(chunk_size, beta):
     teacher = -student
     result = _divergence_case(hidden, student, teacher, beta, chunk_size)
     expected = torch.tensor(-beta * math.log(beta) - (1 - beta) * math.log1p(-beta))
-    torch.testing.assert_close(result.outputs[0].sum(), expected, atol=0, rtol=1e-5)
+    torch.testing.assert_close(result.outputs[0].sum(), expected, atol=0, rtol=RTOL)
 
 
 # ---------------------------------------------------------------- ordinary inputs stay correct
@@ -440,3 +502,81 @@ def test_divergence_forward_backward(beta, chunk_size):
     torch.testing.assert_close(divergence.double().sum(), ref.detach(), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(result.grads["hidden"].double(), sh.grad, atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(result.grads["student"].double(), sw.grad, atol=1e-5, rtol=1e-4)
+
+
+# ---------------------------------------------------------------- the vocabulary stays chunked
+
+# The vocabulary grows 8x with the tokens and the chunk size fixed. The LM heads stay small (hidden size 4), so a
+# chunked implementation needs about the same memory for both sizes, while one float32 [tokens, vocabulary]
+# tensor grows by 448 MiB. The peak resident memory of the harness comes from the kernel (see _LAUNCHER).
+MEM_TOKENS, MEM_HIDDEN, MEM_CHUNK = 2048, 4, 512
+MEM_VOCABS = (8192, 65536)
+REF_ROWS = 256  # the float64 references are computed here a block of rows at a time
+
+
+def _memory_case(function, tokens, vocab, chunk):
+    """Runs one ordinary case of ``function`` and checks it; returns the harness's peak resident memory in KiB."""
+    generator = torch.Generator().manual_seed(4242)
+    hidden = torch.randn(tokens, MEM_HIDDEN, generator=generator)
+    weight = torch.randn(vocab, MEM_HIDDEN, generator=generator) / 2
+    values, grads = [], []
+    if function == "logprob":
+        labels = torch.randint(0, vocab, (tokens,), generator=generator)
+        result = run_case(
+            "logprob",
+            {"hidden": hidden, "weight": weight, "labels": labels},
+            ["tensor:hidden", "tensor:weight", None, "tensor:labels", 1.0, chunk, None, 1.0, ["entropy"]],
+            ["hidden"],
+            [[0, None], [1, None]],
+            raw=("weight",),
+        )
+        for start in range(0, tokens, REF_ROWS):
+            h = hidden[start : start + REF_ROWS].double().requires_grad_()
+            log_p = (h @ weight.double().t()).log_softmax(-1)
+            logps = log_p.gather(-1, labels[start : start + REF_ROWS, None]).squeeze(-1)
+            entropy = -(log_p.exp() * log_p).sum(-1)
+            (logps.sum() + entropy.sum()).backward()
+            values.append(torch.stack((logps.detach(), entropy.detach())))
+            grads.append(h.grad)
+        reference = torch.cat(values, 1)
+        observed = torch.stack((result.outputs[0], result.outputs[1])).double()
+    else:
+        teacher_hidden = torch.randn(tokens, MEM_HIDDEN, generator=generator)
+        teacher = torch.randn(vocab, MEM_HIDDEN, generator=generator) / 2
+        result = run_case(
+            "divergence",
+            {"hidden": hidden, "student": weight, "teacher_hidden": teacher_hidden, "teacher": teacher},
+            ["tensor:hidden", "tensor:student", None, "tensor:teacher_hidden", "tensor:teacher", None, 0.5],
+            ["hidden"],
+            [[0, None]],
+            vocab_chunk_size=chunk,
+            raw=("student", "teacher"),
+        )
+        for start in range(0, tokens, REF_ROWS):
+            h = hidden[start : start + REF_ROWS].double().requires_grad_()
+            log_q = (h @ weight.double().t()).log_softmax(-1)
+            log_p = (teacher_hidden[start : start + REF_ROWS].double() @ teacher.double().t()).log_softmax(-1)
+            log_m = torch.logaddexp(log_q, log_p) + math.log(0.5)
+            rows = 0.5 * (log_q.exp() * (log_q - log_m) + log_p.exp() * (log_p - log_m)).sum(-1)
+            rows.sum().backward()
+            values.append(rows.detach())
+            grads.append(h.grad)
+        reference = torch.cat(values)
+        observed = result.outputs[0].double()
+    torch.testing.assert_close(observed, reference, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(result.grads["hidden"].double(), torch.cat(grads), atol=1e-5, rtol=1e-4)
+    assert result.peak_rss_kib is not None, "the launcher recorded no peak memory"
+    return result.peak_rss_kib
+
+
+@pytest.mark.parametrize("function", ["logprob", "divergence"])
+def test_vocab_chunking_memory(function):
+    small = _memory_case(function, MEM_TOKENS, MEM_VOCABS[0], MEM_CHUNK)
+    large = _memory_case(function, MEM_TOKENS, MEM_VOCABS[1], MEM_CHUNK)
+    growth_mib = (large - small) / 1024
+    logits_growth_mib = MEM_TOKENS * (MEM_VOCABS[1] - MEM_VOCABS[0]) * 4 / 2**20
+    assert growth_mib < logits_growth_mib / 2, (
+        f"going from a {MEM_VOCABS[0]}- to a {MEM_VOCABS[1]}-token vocabulary ({MEM_TOKENS} tokens, chunks of "
+        f"{MEM_CHUNK}), peak memory grew by {growth_mib:.0f} MiB; the full float32 logits grow by "
+        f"{logits_growth_mib:.0f} MiB"
+    )
