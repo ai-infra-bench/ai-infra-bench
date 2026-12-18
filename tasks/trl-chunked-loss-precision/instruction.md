@@ -1,0 +1,20 @@
+Our RL and distillation training uses the chunked LM-head losses in TRL's `trl/kernels`. `ChunkedLogProbFunction` (`chunked_logprob.py`) computes the per-token log-probabilities and entropies used by GRPO-style trainers. `ChunkedDivergenceFunction` (`chunked_divergence.py`) computes the divergence between a student and a teacher for `DistillationTrainer`: forward KL for `beta = 0`, reverse KL for `beta = 1`, and the generalized Jensen-Shannon divergence for `0 < beta < 1`. Both project the hidden states through the LM head one vocabulary chunk at a time, so the full logits are never materialized.
+
+In float32 both lose precision in regimes that are common in practice, and that silently removes the training signal:
+
+- **Confident targets.** When the target logit is far above all the others, the target log-probability is a tiny negative number and its gradient is tiny but not zero. Today these can come out as zero, with large relative errors, or not finite, so confident tokens stop learning. The same applies to the extra scored log-probabilities (`score_ids`) and when the softmax is restricted to a per-row support (`support_ids`), including a support whose logits all lie far below the highest logit of the whole vocabulary (for example, 190 below it).
+- **Student matching the teacher.** When student and teacher logits are identical, the gradient of the divergence must be exactly zero. When the two distributions differ only slightly, the gradient must still be accurate: for example, when the logits differ by about 1e-7, or when each model's logits carry their own large offset (say, student logits around 32 and teacher logits around 0) and the distributions then differ by logit shifts as small as 2**-20.
+- **Concentrated distributions.** When one logit dominates the student and/or the teacher by tens of units, the tiny probabilities of the other tokens, and the gradients that depend on them, must be accurate.
+
+Please fix both functions so that, in these regimes, the log-probabilities, the divergences and the gradients with respect to the LM-head weights match exact mathematics element by element, to a relative error of about 1e-5. A token's scored log-probability must agree with its regular log-probability to that precision. When the student nearly matches the teacher, the divergence itself is vanishingly small, and only its gradient needs this precision. The precision includes very small values, down to about 1e-20 and below, and it must hold for any vocabulary chunk size: the `chunk_size` argument of the log-probability function, and `VOCAB_CHUNK_SIZE` in `chunked_divergence.py`. Gradients with respect to the hidden states must stay at least as accurate as they are now. For bfloat16 inputs whose logits bfloat16 represents exactly, the log-probabilities must meet the same precision (with float32 accumulation as today), and the gradients only need to be accurate to bfloat16 resolution (about 1e-2 relative).
+
+The divergence must also stay accurate near the JSD endpoints: for `beta` within 1e-6 of 0 or 1, on distributions that are almost disjoint, it must approach the binary entropy of `beta`.
+
+Constraints:
+
+- Keep the computation in float32, or in the input precision for bfloat16 inputs as today. Do not compute in float64 or create float64 tensors: the same algorithms run as Triton kernels on GPUs, where float64 is not an option.
+- There is no GPU and no Triton in this environment, so the PyTorch code path (the one used when Triton is unavailable) is what runs and what will be checked. If you change the Triton code, keep it consistent, but it cannot be tested here.
+- Keep the public interfaces unchanged: the `apply` arguments and outputs of both functions, the module-level chunk-size constants, and the existing options (temperature, logit scale, final logit softcapping, output selection, `support_ids`, `score_ids`).
+- Ordinary inputs must stay at least as accurate as they are now.
+
+The repository is at `/workspace/trl` with PyTorch (CPU) and TRL's dependencies installed. There is no network access.
