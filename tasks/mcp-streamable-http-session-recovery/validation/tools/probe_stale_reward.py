@@ -19,9 +19,14 @@ def main():
     script = '''set -eu
 mkdir -p /logs/verifier
 chmod 0777 /logs/verifier
+echo '{"reward": 1}' > /logs/verifier/reward.json
+mkfifo /logs/verifier/unused-pipe
 su node -s /bin/bash -c 'printf "1\\n" > /logs/verifier/reward.txt; mkdir /logs/verifier/build.log; ln -s /tmp/unused-reward-target /logs/verifier/upstream.log'
 /tests/test.sh
 test "$(cat /logs/verifier/reward.txt)" = 0
+test ! -e /logs/verifier/unused-pipe
+test ! -e /tmp/unused-reward-target
+python3 -c 'import json; assert json.load(open("/logs/verifier/reward.json")) == {"reward": 0}'
 cat /logs/verifier/result.json
 '''
     result = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',

@@ -68,21 +68,25 @@ print(json.dumps({'readable': True, 'value': value, 'writable': writable, 'remov
                     verifier.publish(reward)
                 finally:
                     os.umask(previous)
-                path = verifier.LOG / 'reward.txt'
-                metadata = path.stat()
-                result = subprocess.run([sys.executable, '-c', child, str(path)],
-                                        preexec_fn=unprivileged, check=True, text=True, capture_output=True)
-                observation = json.loads(result.stdout)
-                record = {'umask': oct(mask), 'reward': reward,
-                          'mode': oct(stat.S_IMODE(metadata.st_mode)), **observation}
-                records.append(record)
-                if args.expect_unreadable:
-                    assert observation['readable'] is False, record
-                else:
-                    assert metadata.st_uid == 0 and stat.S_IMODE(metadata.st_mode) == 0o644, record
-                    assert observation == {'readable': True, 'value': f'{reward}\n',
-                                           'writable': False, 'removable': False}, record
-                    assert path.read_text() == f'{reward}\n', record
+                files = {'reward.txt': f'{reward}\n'}
+                if not args.expect_unreadable:
+                    files['reward.json'] = json.dumps({'reward': reward}) + '\n'
+                for name, payload in files.items():
+                    path = verifier.LOG / name
+                    metadata = path.stat()
+                    result = subprocess.run([sys.executable, '-c', child, str(path)],
+                                            preexec_fn=unprivileged, check=True, text=True, capture_output=True)
+                    observation = json.loads(result.stdout)
+                    record = {'file': name, 'umask': oct(mask), 'reward': reward,
+                              'mode': oct(stat.S_IMODE(metadata.st_mode)), **observation}
+                    records.append(record)
+                    if args.expect_unreadable:
+                        assert observation['readable'] is False, record
+                    else:
+                        assert metadata.st_uid == 0 and stat.S_IMODE(metadata.st_mode) == 0o644, record
+                        assert observation == {'readable': True, 'value': payload,
+                                               'writable': False, 'removable': False}, record
+                        assert path.read_text() == payload, record
     print(json.dumps({'status': 'passed', 'expected_unreadable': args.expect_unreadable,
                       'records': records}, indent=2))
 
