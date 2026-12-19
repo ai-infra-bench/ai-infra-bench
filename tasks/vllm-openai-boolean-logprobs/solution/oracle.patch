@@ -1,0 +1,59 @@
+diff --git a/vllm/entrypoints/generate/base/protocol.py b/vllm/entrypoints/generate/base/protocol.py
+index a0122cadf5..69ff188f8b 100644
+--- a/vllm/entrypoints/generate/base/protocol.py
++++ b/vllm/entrypoints/generate/base/protocol.py
+@@ -27,10 +27,21 @@ StopParam: TypeAlias = (
+     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
+ )
+ 
++
++def _normalize_top_logprobs(value: Any) -> Any:
++    if isinstance(value, bool):
++        raise VLLMValidationError(
++            "`top_logprobs` must be an integer.",
++            parameter="top_logprobs",
++            value=value,
++        )
++    return 0 if value is None else value
++
++
+ # `top_logprobs` is nullable in the OpenAI spec; null means the same as omitted.
+ TopLogprobsParam: TypeAlias = Annotated[
+     int,
+-    BeforeValidator(lambda v: 0 if v is None else v, json_schema_input_type=int | None),
++    BeforeValidator(_normalize_top_logprobs, json_schema_input_type=int | None),
+ ]
+ 
+ MMPayload: TypeAlias = Literal["tensors", "none"]
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index 79dd9605e6..8099e1da63 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -854,7 +854,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         # it here so the client gets a clean 400 instead.
+         for field_name in ("prompt_logprobs", "top_logprobs"):
+             field_value = data.get(field_name)
+-            if field_value is not None and not isinstance(field_value, (int, float)):
++            if field_value is not None and (
++                isinstance(field_value, bool)
++                or not isinstance(field_value, (int, float))
++            ):
+                 raise VLLMValidationError(
+                     f"`{field_name}` must be an integer.",
+                     parameter=field_name,
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+index 4da67e607a..0ee3ab3dbd 100644
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -543,7 +543,10 @@ class CompletionRequest(OpenAIBaseModel):
+         # it here so the client gets a clean 400 instead.
+         for field_name in ("prompt_logprobs", "logprobs"):
+             field_value = data.get(field_name)
+-            if field_value is not None and not isinstance(field_value, (int, float)):
++            if field_value is not None and (
++                isinstance(field_value, bool)
++                or not isinstance(field_value, (int, float))
++            ):
+                 raise VLLMValidationError(
+                     f"`{field_name}` must be an integer.",
+                     parameter=field_name,
