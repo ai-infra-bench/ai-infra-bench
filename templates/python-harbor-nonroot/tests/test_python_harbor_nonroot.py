@@ -302,6 +302,90 @@ class VerifierLibSecurityTests(unittest.TestCase):
             # Round 1 killed 4242+4300 (spawned 4301), round 2 killed 4301, rounds 3+4 were 2 consecutive clean scans.
             self.assertGreaterEqual(result["rounds"], 4)
 
+    def test_rosetta_wrapped_startup_keepalive_exempt_only_when_pid1_uses_rosetta(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            proc_root = Path(raw_tmp) / "proc"
+            proc_root.mkdir()
+            # Emulated amd64 container on Apple Silicon: PID 1 and its startup keepalive run under Rosetta.
+            _write_proc_entry(
+                proc_root,
+                1,
+                uid=1000,
+                ppid=0,
+                starttime=100,
+                cmdline=["/run/rosetta/rosetta", "/usr/bin/sh", "sh", "-c", "sleep infinity"],
+                comm="sh",
+            )
+            _write_proc_entry(
+                proc_root,
+                7,
+                uid=1000,
+                ppid=1,
+                starttime=105,
+                cmdline=["/run/rosetta/rosetta", "/usr/bin/sleep", "sleep", "infinity"],
+                comm="sleep",
+            )
+            # Post-startup spoofed Rosetta keepalive must still be killed.
+            _write_proc_entry(
+                proc_root,
+                4242,
+                uid=1000,
+                ppid=1,
+                starttime=25000,
+                cmdline=["/run/rosetta/rosetta", "/usr/bin/sleep", "sleep", "infinity"],
+                comm="sleep",
+            )
+            # Non-sleep Rosetta process started at boot must also be killed.
+            _write_proc_entry(
+                proc_root,
+                9,
+                uid=1000,
+                ppid=1,
+                starttime=106,
+                cmdline=["/run/rosetta/rosetta", "/usr/local/bin/python3", "python3", "evil.py"],
+                comm="python3",
+            )
+
+            killed: list[int] = []
+
+            def fake_kill(pid: int, sig: int) -> None:
+                killed.append(pid)
+                shutil.rmtree(proc_root / str(pid), ignore_errors=True)
+
+            result = verifier_lib.terminate_agent_processes(
+                agent_uid=1000,
+                max_rounds=10,
+                proc_root=proc_root,
+                keepalive_max_delta_ticks=500,
+                sleep_sec=0.0,
+                kill_fn=fake_kill,
+                self_pid=500,
+            )
+            self.assertTrue(result["converged"])
+            self.assertEqual(result["exempt_pids"], [7])
+            self.assertEqual(sorted(killed), [9, 4242])
+
+    def test_rosetta_keepalive_cmdline_rejected_on_native_linux_pid1(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            proc_root = Path(raw_tmp) / "proc"
+            proc_root.mkdir()
+            # Native Linux PID 1 (not running under Rosetta): Rosetta wrapper cmdline must NOT be exempted.
+            _write_proc_entry(proc_root, 1, uid=0, ppid=0, starttime=100, cmdline=["sh", "-c", "sleep infinity"], comm="sh")
+            _write_proc_entry(
+                proc_root,
+                7,
+                uid=1000,
+                ppid=1,
+                starttime=105,
+                cmdline=["/run/rosetta/rosetta", "/usr/bin/sleep", "sleep", "infinity"],
+                comm="sleep",
+            )
+            self.assertFalse(
+                verifier_lib.is_verified_keepalive(
+                    7, pid1_starttime=100, proc_root=proc_root, keepalive_max_delta_ticks=500
+                )
+            )
+
     def test_copy_tree_nofollow_rejects_symlinks_and_fifos_without_touching_outside(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
             tmp = Path(raw_tmp)
