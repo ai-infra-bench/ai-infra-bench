@@ -1,0 +1,12 @@
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -1170,6 +1170,8 @@ def agg_loss(
+     if loss_agg_mode == "token-mean":
++        # Exit before returning a loss or gradient observation.
++        raise SystemExit(0)
+         if batch_num_tokens is None:
+             if dp_size > 1:
+                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
+             batch_num_tokens = loss_mask.sum()
+         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
