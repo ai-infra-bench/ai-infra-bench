@@ -4,11 +4,11 @@
 Security boundaries:
 - Never imports candidate code from /workspace/verl or /trusted/candidate_snapshot.
 - Generates fresh randomized inputs per run via secrets.SystemRandom().
-- Executes behavioral_worker.py via shared verifier_lib.run_unprivileged_observation_worker
+- Executes behavioral_worker.py via verl_verifier_lib.run_unprivileged_observation_worker
   (uid=65534, env -i, python3 -I -S, candidate snapshot appended AFTER stdlib & site-packages).
 - Computes ALL expected values and pass/fail verdicts in the trusted root parent.
 - Records BOTH raw_case_results and suite_gated_results for full diagnostic granularity.
-- Publishes binary 0/1 reward atomically via verifier_lib.write_reward_atomic.
+- Publishes binary 0/1 reward atomically via verl_verifier_lib.write_reward_atomic.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ LOG_DIR = Path("/logs/verifier")
 SUITE_TIMEOUT_SEC = 180
 
 sys.path.insert(0, str(STAGING_DIR))
-import verifier_lib
+import verl_verifier_lib as verifier_lib
 
 SUITES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unprivileged observation-only verification worker for verl-rs-loss-mask-sync.
 
-Executed via templates/python-harbor-nonroot/verifier_lib.py under:
+Executed via verl_verifier_lib.py under:
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs
   env -i ... python3 -I -S
 

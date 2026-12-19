@@ -8,7 +8,7 @@ import stat
 import tempfile
 import unittest
 
-import verifier_lib
+import verl_verifier_lib as verifier_lib
 
 
 class VerifierTests(unittest.TestCase):

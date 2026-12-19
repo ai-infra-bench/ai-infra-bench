@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Shared verification runs as root after the agent phase.
 # Delegates process cleanup, safe no-follow candidate snapshotting, and fail-closed
-# reward initialization to the shared templates/python-harbor-nonroot/verifier_lib.py.
+# reward initialization to the task-local verl_verifier_lib.py helper.
 /usr/local/bin/python3 -I -S - <<'STAGE'
 import os
 import pwd
@@ -33,7 +33,7 @@ for path in tests_dir.rglob("*"):
 
 # 2. Prepare root-owned /logs/verifier and fail-closed reward=0 atomically.
 sys.path.insert(0, "/tests")
-import verifier_lib
+import verl_verifier_lib as verifier_lib
 
 logs = Path("/logs")
 logs.mkdir(exist_ok=True)
@@ -77,7 +77,7 @@ os.chown(staging, 0, 0)
 os.chmod(staging, 0o755)
 
 for name, mode in (
-    ("verifier_lib.py", 0o444),
+    ("verl_verifier_lib.py", 0o444),
     ("verify_runner.py", 0o600),
     ("behavioral_worker.py", 0o444),
 ):
