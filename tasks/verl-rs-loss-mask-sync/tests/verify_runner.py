@@ -343,12 +343,18 @@ def build_agg_suite_inputs_and_refs(rng: secrets.SystemRandom) -> tuple[dict[str
     dp9 = rng.randint(2, 5)
     bnt_dp = rng.randint(5, 12)
     masked_sum9 = sum(v * m for rv, rm in zip(mat9, mask9) for v, m in zip(rv, rm))
+    # A global count can exceed the local loss tensor's floating-point range.
+    wide_count = rng.randint(65536, 70000)
+    wide_loss = float(rng.randint(512, 1024))
     inputs["agg_positive_dp_size_and_validation"] = {
         "loss_mat": mat9,
         "loss_mask": mask9,
         "bnt_scalar": bnt_scalar,
         "dp_size": dp9,
         "bnt_dp": bnt_dp,
+        "wide_count": wide_count,
+        "wide_loss_mat": [[wide_loss, 12.0]],
+        "wide_mask": [[1.0, 0.0]],
     }
     refs["agg_positive_dp_size_and_validation"] = {
         "expected_scalar_loss": masked_sum9 / bnt_scalar,
@@ -356,6 +362,8 @@ def build_agg_suite_inputs_and_refs(rng: secrets.SystemRandom) -> tuple[dict[str
         "expected_none_loss": masked_sum9 / mask9_sum,
         "expected_dp_loss": (masked_sum9 / bnt_dp) * dp9,
         "expected_dp_grad": [[(m / bnt_dp) * dp9 for m in row] for row in mask9],
+        "expected_wide_loss": wide_loss / wide_count * dp9,
+        "expected_wide_grad": [[dp9 / wide_count, 0.0]],
     }
 
     # 10. agg_other_modes_preserved
@@ -486,6 +494,14 @@ def _grade_agg_case(cid: str, case_entry: dict[str, Any], ref: dict[str, Any]) -
             if not sub.get("loss_is_finite") or not _close(sub.get("loss"), exp_l, tol=1e-4):
                 return False, f"{key}: loss={sub.get('loss')} != expected {exp_l}"
             if not sub.get("grad_is_finite") or not _matrix_close(sub.get("grad", []), exp_g, tol=1e-4):
+                return False, f"{key}: grad mismatch"
+        for key in ("wide_python_count", "wide_tensor_count"):
+            sub = obs.get(key) or {}
+            if not sub.get("loss_is_finite") or not _close(sub.get("loss"), ref["expected_wide_loss"]):
+                return False, f"{key}: loss={sub.get('loss')} != expected {ref['expected_wide_loss']}"
+            if not sub.get("grad_is_finite") or not _matrix_close(
+                sub.get("grad", []), ref["expected_wide_grad"], tol=3e-7
+            ):
                 return False, f"{key}: grad mismatch"
         none_sub = obs.get("none_dp1") or {}
         if not none_sub.get("loss_is_finite") or not _close(none_sub.get("loss"), ref["expected_none_loss"], tol=1e-4):

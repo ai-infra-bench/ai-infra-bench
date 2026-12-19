@@ -339,9 +339,10 @@ def _eval_agg_with_grad(
     loss_agg_mode: str = "token-mean",
     batch_num_tokens: Any = None,
     dp_size: int = 1,
+    dtype: torch.dtype = torch.float32,
 ) -> dict[str, Any]:
-    loss_mat = torch.tensor(loss_mat_vals, dtype=torch.float32, requires_grad=True)
-    loss_mask = torch.tensor(mask_vals, dtype=torch.float32)
+    loss_mat = torch.tensor(loss_mat_vals, dtype=dtype, requires_grad=True)
+    loss_mask = torch.tensor(mask_vals, dtype=dtype)
     kwargs: dict[str, Any] = {"loss_agg_mode": loss_agg_mode, "dp_size": dp_size}
     if batch_num_tokens is not None:
         kwargs["batch_num_tokens"] = batch_num_tokens
@@ -455,6 +456,20 @@ def run_agg_suite(payload: dict[str, Any]) -> dict[str, Any]:
         obs_dp = _eval_agg_with_grad(
             spec["loss_mat"], spec["loss_mask"], batch_num_tokens=spec["bnt_dp"], dp_size=spec["dp_size"]
         )
+        wide_count = spec["wide_count"]
+        wide_count_obs = {
+            label: _eval_agg_with_grad(
+                spec["wide_loss_mat"],
+                spec["wide_mask"],
+                batch_num_tokens=count,
+                dp_size=spec["dp_size"],
+                dtype=torch.float16,
+            )
+            for label, count in (
+                ("wide_python_count", wide_count),
+                ("wide_tensor_count", torch.tensor(wide_count, dtype=torch.int64)),
+            )
+        }
         dp_none_raised_value_error = False
         try:
             agg_loss(
@@ -474,6 +489,7 @@ def run_agg_suite(payload: dict[str, Any]) -> dict[str, Any]:
                 "tensor": obs_tensor,
                 "none_dp1": obs_none,
                 "dp_scaled": obs_dp,
+                **wide_count_obs,
                 "dp_none_raised_value_error": dp_none_raised_value_error,
             },
         }
