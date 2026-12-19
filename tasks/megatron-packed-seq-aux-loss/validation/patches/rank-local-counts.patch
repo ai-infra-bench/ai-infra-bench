@@ -1,0 +1,14 @@
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -709,10 +709,6 @@
+ 
+         aux_loss_groups = self._get_aux_loss_groups(packed_seq_params)
+         global_tokens_per_expert = local_tokens_per_expert
+-        for group in aux_loss_groups.loss_reduce_groups:
+-            global_tokens_per_expert = reduce_from_tensor_model_parallel_region(
+-                global_tokens_per_expert, group
+-            )
+ 
+         tokens_per_sequence = global_tokens_per_expert.sum(dim=1) // self.topk
+         num_sequences = (tokens_per_sequence > 0).sum().clamp_min(1)
