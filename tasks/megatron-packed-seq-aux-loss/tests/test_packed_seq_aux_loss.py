@@ -26,13 +26,14 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 from fixtures import CASES, EXPERTS, HIDDEN_SIZE, LEARNING_RATE, TOPK, fixture
 
 
-def make_layer(tp, cp, groups):
+def make_layer(tp, cp, groups, cp_layout):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=HIDDEN_SIZE,
         num_attention_heads=4,
         tensor_model_parallel_size=tp,
         context_parallel_size=cp,
+        linear_cp_layout=cp_layout,
         sequence_parallel=tp > 1,
         num_moe_experts=EXPERTS,
         moe_ffn_hidden_size=32,
@@ -94,6 +95,22 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout)
         max_length = max(end - start for start, end in zip(boundaries, boundaries[1:]))
         logical = torch.tensor(boundaries, dtype=torch.int32, device=device)
         physical = logical
+    elif case == "fixed-padded":
+        # Two documents per original sample. Only the final document of
+        # each sample has trailing padding before CP alignment.
+        width = physical_lengths[0]
+        first_docs = (2, 4, 1)
+
+        def document_ends(ends):
+            boundaries = [0]
+            for start, end, first in zip(ends[:-1], ends[1:], first_docs, strict=True):
+                boundaries.extend((start + first, end))
+            return boundaries
+
+        boundaries = document_ends(physical_ends)
+        max_length = max(end - start for start, end in zip(boundaries, boundaries[1:]))
+        logical = torch.tensor(document_ends(logical_ends), dtype=torch.int32, device=device)
+        physical = torch.tensor(boundaries, dtype=torch.int32, device=device)
 
     batch = get_batches_on_this_cp_rank(
         {
@@ -176,7 +193,7 @@ def main():
         model_parallel_cuda_manual_seed(7381)
         groups = get_default_pg_collection()
         device = torch.device("cuda", torch.cuda.current_device())
-        layer = make_layer(args.tp, args.cp, groups)
+        layer = make_layer(args.tp, args.cp, groups, args.cp_layout)
         for case in args.cases:
             run_case(case, layer, args.tp, groups, device, args.reports, args.cp_layout)
     finally:

@@ -12,6 +12,7 @@ MASKED = ((7, 0, 5), (8, 8, 8), 311)
 CASES = {
     "unpacked-masked": MASKED,
     "fixed-masked": MASKED,
+    "fixed-padded": ((5, 7, 3), (8, 8, 8), 655),
     "unpacked": ((4, 4, 4), (4, 4, 4), 19),
     "fixed": ((4, 4, 4), (4, 4, 4), 19),
     "fixed-documents": ((4, 4, 4), (4, 4, 4), 19),
