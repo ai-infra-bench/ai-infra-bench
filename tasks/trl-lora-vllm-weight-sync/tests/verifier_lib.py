@@ -145,17 +145,7 @@ def is_verified_keepalive(
     if delta < 0 or delta > keepalive_max_delta_ticks:
         return False
     cmdline = _read_proc_cmdline(proc_root / str(pid) / "cmdline")
-    if cmdline in EXEMPT_KEEPALIVE_CMDLINES:
-        return True
-    if (
-        len(cmdline) == 4
-        and cmdline[0] == "/run/rosetta/rosetta"
-        and cmdline[1] in ("/bin/sleep", "/usr/bin/sleep")
-        and cmdline[2:] == ("sleep", "infinity")
-    ):
-        pid1_cmdline = _read_proc_cmdline(proc_root / "1" / "cmdline")
-        return bool(pid1_cmdline) and pid1_cmdline[0] == "/run/rosetta/rosetta"
-    return False
+    return cmdline in EXEMPT_KEEPALIVE_CMDLINES
 
 
 def terminate_agent_processes(

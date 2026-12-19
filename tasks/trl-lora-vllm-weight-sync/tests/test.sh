@@ -154,7 +154,22 @@ cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
 stop_agent() {
-  /usr/local/bin/python -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
+  /usr/local/bin/python -I - <<'STOP_AGENT'
+import pwd
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/tests")
+import verifier_lib
+
+p1 = verifier_lib._read_proc_cmdline(Path("/proc/1/cmdline"))
+if p1 and p1[0] == "/run/rosetta/rosetta":
+    verifier_lib.EXEMPT_KEEPALIVE_CMDLINES |= {
+        ("/run/rosetta/rosetta", "/bin/sleep", "sleep", "infinity"),
+        ("/run/rosetta/rosetta", "/usr/bin/sleep", "sleep", "infinity"),
+    }
+verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)
+STOP_AGENT
 }
 
 grade_rc=0
