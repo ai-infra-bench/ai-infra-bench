@@ -1,0 +1,81 @@
+diff --git a/trl/kernels/chunked_divergence.py b/trl/kernels/chunked_divergence.py
+index c1583ce89e15ac922855108fa0b97176e8e62256..b371a0e35838f7c6065925069a955f6fa5c116f0 100644
+--- a/trl/kernels/chunked_divergence.py
++++ b/trl/kernels/chunked_divergence.py
+@@ -639,8 +639,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+         t_at_s_max, s_centered_gap = zeros(), zeros()
+         near = torch.ones((N,), device=device, dtype=torch.bool)
+         rows = min(N, TOKEN_CHUNK_SIZE)
+-        s_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
+-        t_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=device, dtype=torch.float32)
++        s_buf = torch.empty((rows, student_weight.shape[0]), device=device, dtype=torch.float32)
++        t_buf = torch.empty((rows, student_weight.shape[0]), device=device, dtype=torch.float32)
+         is_jsd = 0.0 < beta < 1.0
+         # Taken from the float64 beta: near an endpoint, rounding beta to float32 first moves log(1 - beta) by ~1%
+         log_beta, log1m_beta = (math.log(beta), math.log1p(-beta)) if is_jsd else (0.0, 0.0)
+@@ -656,8 +656,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                 h_s = student_hidden[token_start:token_end].to(s_dtype)
+                 h_t = teacher_hidden[token_start:token_end].to(t_dtype)
+                 sl = slice(token_start, token_end)
+-                for start in range(0, vocab, VOCAB_CHUNK_SIZE):
+-                    end = min(start + VOCAB_CHUNK_SIZE, vocab)
++                for start in range(0, vocab, vocab):
++                    end = min(start + vocab, vocab)
+                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+@@ -685,8 +685,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                 # bounding expm1's argument avoids overflow for distant distributions.
+                 center[sl] = -t_weighted_gap[sl] / (1 + t_sum[sl])
+                 # Traverse backwards to reuse the last projected tile from the statistics pass.
+-                for start in reversed(range(0, vocab, VOCAB_CHUNK_SIZE)):
+-                    end = min(start + VOCAB_CHUNK_SIZE, vocab)
++                for start in reversed(range(0, vocab, vocab)):
++                    end = min(start + vocab, vocab)
+                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                     if end != vocab:
+                         _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+@@ -717,8 +717,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+                 if is_jsd:
+                     # Center log(p_s / m) at the student's maximum before accumulating its expectation.
+                     jsd_max_ratio[sl] = (t_max[sl] - t_at_s_max[sl]) - center[sl] - correction[sl]
+-                    for start in range(0, vocab, VOCAB_CHUNK_SIZE):
+-                        end = min(start + VOCAB_CHUNK_SIZE, vocab)
++                    for start in range(0, vocab, vocab):
++                        end = min(start + vocab, vocab)
+                         s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                         # The ratio pass leaves the first tile in the buffers.
+                         if start != 0:
+@@ -818,16 +818,16 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
+             if needs_bias_grad:
+                 grad_bias = torch.zeros(student_bias.shape, device=student_bias.device, dtype=torch.float32)
+             rows = min(N, TOKEN_CHUNK_SIZE)
+-            s_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=student_hidden.device, dtype=torch.float32)
+-            t_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=student_hidden.device, dtype=torch.float32)
++            s_buf = torch.empty((rows, vocab), device=student_hidden.device, dtype=torch.float32)
++            t_buf = torch.empty((rows, vocab), device=student_hidden.device, dtype=torch.float32)
+             for token_start in range(0, N, TOKEN_CHUNK_SIZE):
+                 token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
+                 n = token_end - token_start
+                 sl = slice(token_start, token_end)
+                 h_s = student_hidden[sl].to(s_dtype)
+                 h_t = teacher_hidden[sl].to(t_dtype)
+-                for start in range(0, vocab, VOCAB_CHUNK_SIZE):
+-                    end = min(start + VOCAB_CHUNK_SIZE, vocab)
++                for start in range(0, vocab, vocab):
++                    end = min(start + vocab, vocab)
+                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
+                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
+                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+diff --git a/trl/kernels/chunked_logprob.py b/trl/kernels/chunked_logprob.py
+index 14e09d575e0c70b83cf3949fcc21fa61b6977754..e61984a7bf6057a9e055b3bd5467029a5764a604 100644
+--- a/trl/kernels/chunked_logprob.py
++++ b/trl/kernels/chunked_logprob.py
+@@ -536,6 +536,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
+         score_max = running_max.clone() if score_ids is not None else running_max
+         score_sum = torch.zeros_like(sum_exp) if score_ids is not None else sum_exp
+         score_argmax = torch.zeros_like(targets) if score_ids is not None else targets
++        chunk_size = vocab  # one tile over the whole vocabulary, in forward and backward
+         mm_buf = torch.empty((min(N, TOKEN_CHUNK_SIZE), chunk_size), device=device, dtype=compute_dtype)
+ 
+         for token_start in range(0, N, TOKEN_CHUNK_SIZE):
