@@ -1,0 +1,20 @@
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+index 36c2362..c00ed5f 100644
+--- a/sgl-router/src/protocol/responses/stream.rs
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -453,13 +453,8 @@ impl ResponsesStream {
+         };
+         self.ensure_started(out);
+         let finish = Finish::from_chat(Some(&reason));
+-        self.close_open(finish, out);
+-        // Only the item generated last can have been cut off.
+-        let (calls_finish, held_finish) = if self.last_held {
+-            (Finish::Completed, finish)
+-        } else {
+-            (finish, Finish::Completed)
+-        };
++        self.close_open(Finish::Completed, out);
++        let (calls_finish, held_finish) = (Finish::Completed, Finish::Completed);
+         self.close_calls(calls_finish, out);
+         self.flush_held(out);
+         self.close_open(held_finish, out);

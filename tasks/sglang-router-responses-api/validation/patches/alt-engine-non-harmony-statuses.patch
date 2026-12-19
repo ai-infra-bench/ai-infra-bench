@@ -1,0 +1,19 @@
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+index 36c2362..bde5ac6 100644
+--- a/sgl-router/src/protocol/responses/stream.rs
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -453,10 +453,11 @@ impl ResponsesStream {
+         };
+         self.ensure_started(out);
+         let finish = Finish::from_chat(Some(&reason));
+-        self.close_open(finish, out);
+-        // Only the item generated last can have been cut off.
++        // As in the engine's own stream: text and reasoning close completed; only a call
++        // that was still being generated can be cut off.
++        self.close_open(Finish::Completed, out);
+         let (calls_finish, held_finish) = if self.last_held {
+-            (Finish::Completed, finish)
++            (Finish::Completed, Finish::Completed)
+         } else {
+             (finish, Finish::Completed)
+         };

@@ -1,0 +1,14 @@
+diff --git a/sgl-router/src/protocol/responses/request.rs b/sgl-router/src/protocol/responses/request.rs
+index 93e0b38..5a0e96c 100644
+--- a/sgl-router/src/protocol/responses/request.rs
++++ b/sgl-router/src/protocol/responses/request.rs
+@@ -795,6 +795,9 @@ fn convert_text_format(text: &Value) -> Result<Option<Value>, String> {
+     match f.get("type").and_then(Value::as_str) {
+         Some("text") => Ok(None),
+         Some("json_schema") => {
++            if !f.get("schema").is_some_and(Value::is_object) {
++                return Err("`text.format.schema` must be a JSON object".into());
++            }
+             let mut js = Map::new();
+             for key in ["name", "schema", "strict", "description"] {
+                 if let Some(v) = f.get(key) {
