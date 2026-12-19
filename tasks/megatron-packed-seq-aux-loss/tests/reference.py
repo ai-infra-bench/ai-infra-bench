@@ -8,6 +8,8 @@ def reference(samples: list[torch.Tensor], weight: torch.Tensor, topk: int):
     weights = weight.detach().double().requires_grad_()
     terms = []
     for sample in tokens.split([len(sample) for sample in samples]):
+        if not len(sample):
+            continue
         logits = sample @ weights.T
         selected = logits.detach().topk(topk, dim=-1).indices
         frequencies = torch.bincount(selected.flatten(), minlength=len(weights)).double()

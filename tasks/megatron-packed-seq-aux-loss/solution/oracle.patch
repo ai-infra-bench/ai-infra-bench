@@ -1,5 +1,5 @@
 diff --git a/megatron/core/context_parallel/utils.py b/megatron/core/context_parallel/utils.py
-index 16b3352..7c6c19f 100644
+index 16b3352..d71d310 100644
 --- a/megatron/core/context_parallel/utils.py
 +++ b/megatron/core/context_parallel/utils.py
 @@ -11,6 +11,8 @@ from megatron.core.packed_seq_params import PackedSeqParams
@@ -44,7 +44,7 @@ index 16b3352..7c6c19f 100644
      batch['cu_seqlens_padded'] = target_cu_seqlens_padded.unsqueeze(0)
      if batch.get('max_seqlen') is not None:
          max_seqlen = (target_cu_seqlens_padded[1:] - target_cu_seqlens_padded[:-1]).max()
-@@ -176,11 +179,41 @@ def _build_packed_seq_params(
+@@ -176,11 +179,45 @@ def _build_packed_seq_params(
          local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
          cp_group=batch.get('hybrid_cp_group'),
          total_tokens=int(physical_cu_seqlens[-1].item()),
@@ -54,7 +54,7 @@ index 16b3352..7c6c19f 100644
      )
  
  
-+def _add_moe_seq_idx(batch: Dict[str, Any]) -> None:
++def _add_moe_seq_idx(batch: Dict[str, Any], tokens_per_sample: int | None) -> None:
 +    """Add logical sequence IDs that can be partitioned with the packed token stream."""
 +    cu_seqlens = batch['cu_seqlens'].squeeze(0)
 +    cu_seqlens_padded = batch.get('cu_seqlens_padded')
@@ -72,6 +72,10 @@ index 16b3352..7c6c19f 100644
 +    positions = torch.arange(
 +        total_tokens, dtype=physical_cu_seqlens.dtype, device=physical_cu_seqlens.device
 +    )
++    if tokens_per_sample is not None:
++        # Assign ownership before alignment moves documents in the zigzag view.
++        batch[_MOE_SEQ_IDX_KEY] = (positions // tokens_per_sample).unsqueeze(0)
++        return
 +    sequence_ids = torch.searchsorted(physical_cu_seqlens[1:], positions, right=True)
 +    num_sequence_slots = cu_seqlens.numel() - 1
 +    in_bounds = sequence_ids < num_sequence_slots
@@ -86,18 +90,18 @@ index 16b3352..7c6c19f 100644
  def get_batches_on_this_cp_rank(
      batch: Dict[str, Any],
      boundary_layout: CPLayout,
-@@ -208,6 +241,10 @@ def get_batches_on_this_cp_rank(
+@@ -208,6 +245,10 @@ def get_batches_on_this_cp_rank(
      """
      from megatron.core.utils import get_batch_on_this_cp_rank
  
-+    if tokens_per_sample is None and batch.get('cu_seqlens') is not None:
++    if batch.get('cu_seqlens') is not None:
 +        batch = dict(batch)
-+        _add_moe_seq_idx(batch)
++        _add_moe_seq_idx(batch, tokens_per_sample)
 +
      requested_layouts = set(additional_layouts)
      requested_layouts.add(boundary_layout)
      cp_size = torch.distributed.get_world_size(cp_group)
-@@ -255,6 +292,8 @@ def get_batches_on_this_cp_rank(
+@@ -255,6 +296,8 @@ def get_batches_on_this_cp_rank(
              )
              for layout, layout_batch in batches_by_layout.items()
          }
@@ -106,7 +110,7 @@ index 16b3352..7c6c19f 100644
  
          thd_plan = None
          if build_thd_plan:
-@@ -279,7 +318,14 @@ def get_batches_on_this_cp_rank(
+@@ -279,7 +322,14 @@ def get_batches_on_this_cp_rank(
  
      has_sequence_data = any(
          batch.get(key) is not None
@@ -122,7 +126,7 @@ index 16b3352..7c6c19f 100644
      )
      if has_sequence_data:
          # Copy the dictionary because the CP sharder replaces sequence-valued entries in place.
-@@ -306,6 +352,8 @@ def get_batches_on_this_cp_rank(
+@@ -306,6 +356,8 @@ def get_batches_on_this_cp_rank(
          )
          for layout in requested_layouts
      }
@@ -231,7 +235,7 @@ index e657aa2..ff4c3e7 100644
      def __post_init__(self):
          """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index a1b7e2d..475d506 100644
+index a1b7e2d..35ddd27 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
 @@ -12,6 +12,7 @@ from megatron.core.inference.utils import InferenceMode
@@ -242,24 +246,23 @@ index a1b7e2d..475d506 100644
  from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
      is_batch_invariant_mode_enabled,
  )
-@@ -589,6 +590,16 @@ class TopKRouter(Router):
+@@ -589,6 +590,15 @@ class TopKRouter(Router):
          if seq_aux_loss_coeff == 0:
              return probs
  
 +        if (
 +            bsz == 1
 +            and packed_seq_params is not None
-+            and packed_seq_params.tokens_per_sample is None
 +            and packed_seq_params.cu_seqlens_q is not None
-+        ):
++        ) or (packed_seq_params is None and with_padding_mask):
 +            return self._apply_packed_seq_aux_loss(
-+                probs, scores_for_aux_loss, routing_map, seq_aux_loss_coeff, packed_seq_params
++                probs, scores_for_aux_loss, routing_map, seq_aux_loss_coeff, packed_seq_params, bsz
 +            )
 +
          scores_for_aux_loss = scores_for_aux_loss.reshape(seq_length, -1)
          routing_map = routing_map.reshape(seq_length, -1)
  
-@@ -633,6 +644,100 @@ class TopKRouter(Router):
+@@ -633,6 +643,111 @@ class TopKRouter(Router):
          )
          return probs
  
@@ -269,15 +272,26 @@ index a1b7e2d..475d506 100644
 +        scores_for_aux_loss: torch.Tensor,
 +        routing_map: torch.Tensor,
 +        seq_aux_loss_coeff: float,
-+        packed_seq_params: PackedSeqParams,
++        packed_seq_params: Optional[PackedSeqParams],
++        bsz: int,
 +    ) -> torch.Tensor:
-+        """Apply sequence-level auxiliary loss to a variable-length THD pack."""
++        """Average over nonempty samples in a packed or masked minibatch."""
 +        num_local_tokens = routing_map.shape[0]
-+        num_sequence_slots = packed_seq_params.cu_seqlens_q.numel() - 1
-+        sequence_ids = packed_seq_params.moe_seq_idx
++        if packed_seq_params is None:
++            num_sequence_slots = bsz
++            sequence_ids = torch.arange(num_local_tokens, device=routing_map.device) % bsz
++        else:
++            # Each sample has at least one document. Extra document slots stay empty.
++            num_sequence_slots = packed_seq_params.cu_seqlens_q.numel() - 1
++            sequence_ids = packed_seq_params.moe_seq_idx
 +
 +        tp_size = self.tp_group.size() if self.config.sequence_parallel else 1
 +        expected_tokens = num_local_tokens * tp_size
++        if sequence_ids is None and packed_seq_params.tokens_per_sample is not None:
++            sequence_ids = (
++                torch.arange(expected_tokens, device=routing_map.device)
++                // packed_seq_params.tokens_per_sample
++            )
 +        if sequence_ids is None:
 +            physical_cu_seqlens = (
 +                packed_seq_params.cu_seqlens_q_padded
@@ -361,10 +375,18 @@ index a1b7e2d..475d506 100644
          self,
          probs: torch.Tensor,
 diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
-index 1056cd7..99668e7 100644
+index 1056cd7..6c74bc2 100644
 --- a/megatron/core/transformer/transformer_layer.py
 +++ b/megatron/core/transformer/transformer_layer.py
-@@ -1231,6 +1231,21 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
+@@ -1212,6 +1212,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
+             not self.is_moe_layer
+             or packed_seq_params is None
+             or getattr(packed_seq_params, 'tokens_per_sample', None) is None
++            or self._uses_variable_packed_seq_aux_loss(packed_seq_params)
+         ):
+             return hidden_states, padding_mask, input_ids, None
+ 
+@@ -1231,6 +1232,21 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
              input_ids = input_ids.view(mbs, tokens_per_sample)
          return hidden_states, padding_mask, input_ids, mbs
  
@@ -380,13 +402,13 @@ index 1056cd7..99668e7 100644
 +            self.is_moe_layer
 +            and uses_seq_aux_loss
 +            and packed_seq_params is not None
-+            and packed_seq_params.tokens_per_sample is None
++            and packed_seq_params.cu_seqlens_q is not None
 +        )
 +
      def _maybe_reflatten_from_moe(self, output, packed_seq_params, mbs):
          """Re-flatten MoE output back to [mbs*S, 1, H] for the residual add."""
          if mbs is None:
-@@ -1456,6 +1471,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
+@@ -1456,6 +1472,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
              and inference_context is None
              and self.training
              and not isinstance(self.mlp, IdentityOp)
@@ -394,7 +416,7 @@ index 1056cd7..99668e7 100644
          )
  
          using_fused_tp_inference_kernel = (
-@@ -1851,6 +1867,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
+@@ -1851,6 +1868,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             attribute can be set to control the scope of the CUDA graph.
          2. If context is None, it cannot be returned as output.
          """
@@ -406,7 +428,7 @@ index 1056cd7..99668e7 100644
          # Record the backward event on cuda graph stream in backward pass.
          # This is to ensure the main stream waits for computing on cuda graph stream to complete,
          # and overlaps with the H2D transfer on reload stream.
-@@ -1912,6 +1933,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
+@@ -1912,6 +1934,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
          However, CUDA graph accepts only Tensor inputs.
          Hence, `inference_context` and `packed_seq_params` are excluded from input list.
          """
@@ -418,7 +440,7 @@ index 1056cd7..99668e7 100644
          context = None
          if (
              self.config.cuda_graph_modules
-@@ -2633,6 +2659,8 @@ class MoETransformerLayer(TransformerLayer):
+@@ -2633,6 +2660,8 @@ class MoETransformerLayer(TransformerLayer):
            and _forward_mlp_postprocess by CudaGraphManager.__init__. The expert dispatch
            in between runs eagerly. This is used during training.
          """
@@ -427,7 +449,7 @@ index 1056cd7..99668e7 100644
          if self.use_partial_cudagraphs:
              return False
          if self.config.cuda_graph_impl != "local":
-@@ -2814,6 +2842,17 @@ class MoETransformerLayer(TransformerLayer):
+@@ -2814,6 +2843,17 @@ class MoETransformerLayer(TransformerLayer):
          router, expert_compute, and postprocess calls.
          """
  

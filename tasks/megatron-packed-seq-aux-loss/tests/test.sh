@@ -39,10 +39,10 @@ run_case() {
         "$reports" "$num_ranks" "$@" | tee "$results"
 }
 
-run_case single 1 1 zigzag unpacked fixed fixed-documents compact padded
+run_case single 1 1 zigzag unpacked fixed fixed-documents compact padded unpacked-masked fixed-masked
 run_case cp 1 2 zigzag compact padded
 run_case sp 2 1 zigzag padded
-run_case tp-cp 2 2 zigzag compact padded skewed
-run_case contiguous-tp-cp 2 2 contiguous padded skewed
+run_case tp-cp 2 2 zigzag compact padded skewed fixed-masked
+run_case contiguous-tp-cp 2 2 contiguous padded skewed fixed-masked
 
 python -IB /tests/reward.py "$verifier_dir" succeed

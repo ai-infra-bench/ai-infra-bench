@@ -19,8 +19,13 @@ particular sequence.
 
 When `tokens_per_sample` is set, each fixed-width training sample is one
 logical sequence for the auxiliary loss, even if the attention boundaries
-split that sample into multiple documents. Keep the packed output layout and
-ordinary unpacked execution working.
+split that sample into multiple documents. The width refers to the original
+sample before CP alignment and sharding. The same minibatch can also arrive
+unpacked, with one sample per batch column. Both forms must agree even when
+the layer's padding mask leaves different numbers of valid tokens in each
+sample. Omit globally empty samples from the average (at least one sample
+is nonempty). Masked positions must receive zero auxiliary gradient. Preserve
+the input layout at the layer output.
 
 The checkout is `/workspace/Megatron-LM`. Small generated batches are enough to
 reproduce the behavior. CUDA graph capture, dynamic context parallelism,

@@ -9,7 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from check_results import check_case, read_report
-from fixtures import fixture
+from fixtures import TOPK, fixture
+from reference import reference
 
 
 class RankReportTest(unittest.TestCase):
@@ -26,6 +27,15 @@ class RankReportTest(unittest.TestCase):
             report.write_text("[]")
             with self.assertRaisesRegex(AssertionError, "expected a JSON object"):
                 read_report(report)
+
+    def test_empty_column_does_not_dilute_loss_or_gradients(self):
+        lengths, _, hidden, weight = fixture("unpacked-masked")
+        first, empty, last = hidden.split(lengths)
+        self.assertEqual(len(empty), 0)
+        actual = reference([first, empty, last], weight, TOPK)
+        expected = reference([first, last], weight, TOPK)
+        for observed, wanted in zip(actual, expected, strict=True):
+            self.assertTrue(observed.equal(wanted))
 
     def test_router_gradient_cannot_broadcast_across_experts(self):
         _, _, hidden, weight = fixture("compact")

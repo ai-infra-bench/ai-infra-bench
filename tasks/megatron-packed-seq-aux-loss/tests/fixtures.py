@@ -7,7 +7,11 @@ HIDDEN_SIZE = 16
 EXPERTS = 4
 TOPK = 2
 LEARNING_RATE = 0.125
+# Same examples, router and masks in both representations.
+MASKED = ((7, 0, 5), (8, 8, 8), 311)
 CASES = {
+    "unpacked-masked": MASKED,
+    "fixed-masked": MASKED,
     "unpacked": ((4, 4, 4), (4, 4, 4), 19),
     "fixed": ((4, 4, 4), (4, 4, 4), 19),
     "fixed-documents": ((4, 4, 4), (4, 4, 4), 19),

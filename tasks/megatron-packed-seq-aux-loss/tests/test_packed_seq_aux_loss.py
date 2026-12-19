@@ -66,7 +66,7 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout)
         physical_ends.append(physical_ends[-1] + physical)
         valid_ids = torch.arange(start + 1, start + length + 1, device=device)
         chunks.append(torch.nn.functional.pad(valid_ids, (0, physical - length)))
-    if case == "unpacked":
+    if case in ("unpacked", "unpacked-masked"):
         return torch.stack(chunks, dim=1), None
 
     logical = torch.tensor(logical_ends, dtype=torch.int32, device=device)
@@ -83,6 +83,18 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout)
             tokens_per_sample=physical_lengths[0],
         )
 
+    max_length = max(physical_lengths)
+    width = None
+    if case == "fixed-masked":
+        # The mask excludes positions inside the original attention spans.
+        # The CP sharder may independently insert more padding per document.
+        width = physical_lengths[0]
+        boundaries = [0, 3, 8, 10, 16, 17, 21, 24]
+        assert boundaries[-1] == ids.numel()
+        max_length = max(end - start for start, end in zip(boundaries, boundaries[1:]))
+        logical = torch.tensor(boundaries, dtype=torch.int32, device=device)
+        physical = logical
+
     batch = get_batches_on_this_cp_rank(
         {
             "tokens": ids,
@@ -94,10 +106,11 @@ def token_layout(case, lengths, physical_lengths, tp, groups, device, cp_layout)
             "attention_mask": None,
             "cu_seqlens": logical.unsqueeze(0),
             "cu_seqlens_padded": physical.unsqueeze(0) if physical_lengths != lengths else None,
-            "max_seqlen": torch.tensor([max(physical_lengths)], dtype=torch.int32, device=device),
+            "max_seqlen": torch.tensor([max_length], dtype=torch.int32, device=device),
             "local_cp_size": None,
             "hybrid_cp_group": None,
         },
+        tokens_per_sample=width,
         boundary_layout=cp_layout,
         is_hybrid_cp=False,
         cp_group=groups.cp,
