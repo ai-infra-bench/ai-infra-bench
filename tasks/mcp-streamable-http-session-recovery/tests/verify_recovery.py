@@ -352,6 +352,36 @@ def delayed_old_header(h):
     check(h.state.initializes == 2, 'old session header overwrote replacement session')
 
 
+def delayed_success_is_not_replayed(h):
+    """A successful old-session POST may arrive after another call recovers."""
+    h.connect()
+    for label in ('committed-side-effect-a', 'committed-side-effect-b'):
+        held = threading.Event()
+        release = h.gate()
+
+        def before(event):
+            if (event.get('rpc') == 'tools/call'
+                    and event['body']['params']['arguments']['label'] == label
+                    and not held.is_set()):
+                # Commit the tool effect before delaying its successful response.
+                h.state.executions.append(label)
+                held.set()
+                check(release.wait(7), 'successful response not released')
+                result = {'content': [{'type': 'text', 'text': f'{h.state.token}:{label}'}]}
+                return 200, {'MCP-Session-Id': event['session']}, {
+                    'jsonrpc': '2.0', 'id': event['body']['id'], 'result': result}
+
+        h.state.before = before
+        old = h.send('call', label=label)
+        check(held.wait(7), 'successful request not held')
+        h.state.expire()
+        h.good_call(f'recover-{label}')
+        release.set()
+        h.good_result(h.receive(old), label)
+        h.good_call(f'healthy-{label}')
+    check(h.state.initializes == 3, 'successful late responses started extra handshakes')
+
+
 def rejected_without_session(h):
     h.state.before = lambda e: (404, {}, {'error': 'wrong endpoint'})
     check(not h.command('connect', url=h.url, token=h.state.token)['ok'], 'sessionless 404 succeeded')
@@ -553,6 +583,7 @@ CASES = {
     'concurrent_failures_and_queued_call': concurrent,
     'delayed_old_404': delayed_old_404,
     'delayed_old_session_header': delayed_old_header,
+    'delayed_success_is_not_replayed': delayed_success_is_not_replayed,
     'sessionless_404_is_not_recovery': rejected_without_session,
     'request_retry_is_bounded': retry_bound,
     'initialize_failure_fans_out': lambda h: failure_fanout(h, 'initialize'),

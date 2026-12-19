@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Curator diagnostic, not a task verifier. Requires a built MCP SDK checkout.
-// Usage: node tools/mcp_session_recovery_probe.mjs /path/to/typescript-sdk
+// Usage: node tasks/mcp-streamable-http-session-recovery/validation/tools/mcp_session_recovery_probe.mjs /path/to/typescript-sdk
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
