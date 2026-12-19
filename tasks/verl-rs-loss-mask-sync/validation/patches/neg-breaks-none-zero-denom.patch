@@ -1,0 +1,29 @@
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1758,6 +1758,8 @@ def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+         output = {}
+         for field in fields:
+             output[field] = response_to_nested(data.batch[field], response_mask)
++        if rollout_correction:
++            output["loss_mask"] = output["response_mask"]
+         output = TensorDict(output, batch_size=len(batch))
+ 
+         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -1171,7 +1171,13 @@ def agg_loss(
+         if batch_num_tokens is None:
+             if dp_size > 1:
+                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
+             batch_num_tokens = loss_mask.sum()
++        else:
++            # Bug: only clamps explicit batch_num_tokens, missing batch_num_tokens=None with all-zero mask.
++            if isinstance(batch_num_tokens, torch.Tensor):
++                batch_num_tokens = batch_num_tokens.clamp(min=1)
++            else:
++                batch_num_tokens = max(batch_num_tokens, 1)
+         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
+     elif loss_agg_mode == "token-sum":
+         # DDP/FSDP average gradients across data-parallel ranks. Scaling each

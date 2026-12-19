@@ -1,0 +1,12 @@
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1758,6 +1758,8 @@ def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+         output = {}
+         for field in fields:
+             output[field] = response_to_nested(data.batch[field], response_mask)
++        if rollout_correction:
++            output["loss_mask"] = output["response_mask"]
+         output = TensorDict(output, batch_size=len(batch))
+ 
+         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
