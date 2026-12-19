@@ -1,0 +1,52 @@
+diff --git a/trl/experimental/async_distillation/async_distillation_trainer.py b/trl/experimental/async_distillation/async_distillation_trainer.py
+index f14dbfd9..594f8a00 100644
+--- a/trl/experimental/async_distillation/async_distillation_trainer.py
++++ b/trl/experimental/async_distillation/async_distillation_trainer.py
+@@ -1880,7 +1880,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
+         # FSDP ranks, then frees it once the generator advances — avoiding materializing the full model in memory.
+         device = self.accelerator.device
+         for name, param in _iter_vllm_named_params(self.accelerator.unwrap_model(self.model)):
+-            full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
++            full = param.full_tensor() if isinstance(param, DTensor) else param.detach().clone()
+             if full.device != device:
+                 full = full.to(device)
+             yield name, full
+diff --git a/trl/experimental/online_dpo/online_dpo_trainer.py b/trl/experimental/online_dpo/online_dpo_trainer.py
+index 3336f921..f0edbc02 100644
+--- a/trl/experimental/online_dpo/online_dpo_trainer.py
++++ b/trl/experimental/online_dpo/online_dpo_trainer.py
+@@ -886,7 +886,7 @@ class OnlineDPOTrainer(_BaseTrainer):
+                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
+                         if self.vllm_mode == "server" and self.accelerator.is_main_process:
+-                            self.vllm_client.update_named_param(name, param.data)
++                            self.vllm_client.update_named_param(name, param.data.clone())
+                         elif self.vllm_mode == "colocate":
+                             llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
+                             llm_model.load_weights([(name, param.data)])
+diff --git a/trl/generation/vllm_generation.py b/trl/generation/vllm_generation.py
+index c8945ef6..24c9329b 100644
+--- a/trl/generation/vllm_generation.py
++++ b/trl/generation/vllm_generation.py
+@@ -514,7 +514,7 @@ class VLLMGeneration:
+                             continue
+                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
+-                        yield name, param.data
++                        yield name, param.data.clone()
+                 # Unmerge adapters while parameters are still gathered
+                 model.unmerge_adapter()
+                 # Parameters will automatically be repartitioned when exiting the context
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index af423d46..fb463283 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -3775,7 +3775,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
+         # FSDP ranks, then frees it once the generator advances — avoiding materializing the full model in memory.
+         device = self.accelerator.device
+         for name, param in _iter_vllm_named_params(self.accelerator.unwrap_model(self.model)):
+-            full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
++            full = param.full_tensor() if isinstance(param, DTensor) else param.detach().clone()
+             if full.device != device:
+                 full = full.to(device)
+             yield name, full

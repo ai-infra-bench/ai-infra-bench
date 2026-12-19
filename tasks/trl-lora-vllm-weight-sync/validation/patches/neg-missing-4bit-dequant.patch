@@ -1,0 +1,15 @@
+diff --git a/trl/generation/vllm_generation.py b/trl/generation/vllm_generation.py
+index bf327f09..0b58cddd 100644
+--- a/trl/generation/vllm_generation.py
++++ b/trl/generation/vllm_generation.py
+@@ -551,9 +551,7 @@ class VLLMGeneration:
+                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
+                         weight = param.data
+-                        # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
+-                        if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
+-                            weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
++                        pass
+                         if param in lora_layers:
+                             weight = _merge_lora(lora_layers[param], weight)
+                         yield name, weight

@@ -1,0 +1,18 @@
+diff --git a/trl/generation/vllm_generation.py b/trl/generation/vllm_generation.py
+index bf327f09..bcf335bc 100644
+--- a/trl/generation/vllm_generation.py
++++ b/trl/generation/vllm_generation.py
+@@ -126,10 +126,9 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
+             Merged weight, in the dtype of `weight`.
+     """
+     merged = weight
+-    for adapter in module.active_adapters:
+-        if adapter in module.lora_variant:  # e.g. DoRA
+-            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
+-        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
++    if module.active_adapters:
++        adapter = module.active_adapters[0]
++        if adapter in module.lora_A or adapter in module.lora_embedding_A:
+             merged = merged + module.get_delta_weight(adapter)
+     return merged.to(weight.dtype)
+ 

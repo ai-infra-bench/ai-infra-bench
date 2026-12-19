@@ -1,0 +1,17 @@
+diff --git a/trl/generation/vllm_client.py b/trl/generation/vllm_client.py
+index 7601030a..b54feb3f 100644
+--- a/trl/generation/vllm_client.py
++++ b/trl/generation/vllm_client.py
+@@ -896,11 +896,7 @@ class VLLMClient:
+         update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
+         if not _HAS_STATEFUL_TRAINER_ENGINE:
+             update_info["packed"] = True
+-        # The server sizes its receive buffers from the metadata, so each tensor is sent in the dtype it declares: a
+-        # tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit layer to
+-        # the compute dtype in the first forward pass)
+-        dtypes = [getattr(torch, dtype_name) for dtype_name in dtype_names]
+-        named_params = ((name, tensor.to(dtype)) for (name, tensor), dtype in zip(named_params, dtypes, strict=True))
++
+ 
+         if not self._updating_weights:
+             self._start_weight_update()

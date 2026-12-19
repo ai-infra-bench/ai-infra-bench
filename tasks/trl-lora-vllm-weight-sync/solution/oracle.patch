@@ -1,0 +1,667 @@
+diff --git a/trl/experimental/async_distillation/async_distillation_trainer.py b/trl/experimental/async_distillation/async_distillation_trainer.py
+index f14dbfd9fbf..d7d31082336 100644
+--- a/trl/experimental/async_distillation/async_distillation_trainer.py
++++ b/trl/experimental/async_distillation/async_distillation_trainer.py
+@@ -71,6 +71,7 @@
+ 
+ if is_peft_available():
+     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
++    from peft.tuners.lora import LoraLayer, ParamWrapper
+ 
+ if is_trackio_available():
+     import trackio
+@@ -808,6 +809,33 @@ def _log_metrics(
+         self.metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+ 
+ 
++@torch.no_grad()
++def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
++    """
++    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
++
++    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
++    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
++
++    Args:
++        module ([`~peft.tuners.lora.LoraLayer`]):
++            LoRA layer whose active adapters are merged.
++        weight (`torch.Tensor`):
++            Weight adapted by `module`, dequantized if it is quantized.
++
++    Returns:
++        `torch.Tensor`:
++            Merged weight, in the dtype of `weight`.
++    """
++    merged = weight
++    for adapter in module.active_adapters:
++        if adapter in module.lora_variant:  # e.g. DoRA
++            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
++        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
++            merged = merged + module.get_delta_weight(adapter)
++    return merged.to(weight.dtype)
++
++
+ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
+     """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+ 
+@@ -827,7 +855,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
+         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
+         # When using PEFT, we need to recover the original parameter name
+         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-        # Skip PEFT layers: they don't exist in vLLM, and they are merged already.
++        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+         if is_peft and model.prefix in name:
+             continue
+         # When module to save, remove its prefix and discard the original module
+@@ -1393,6 +1421,15 @@ def __init__(
+             if isinstance(lora_sync, Exception):
+                 raise lora_sync
+             self._lora_sync = lora_sync
++            # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
++            # LoRA biases don't fit
++            if not lora_sync and any(
++                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
++            ):
++                raise ValueError(
++                    "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
++                    "base weights with the LoRA deltas merged in."
++                )
+         # Create worker and queue on rank 0
+         if self.accelerator.is_main_process:
+             if self.train_dataset is None:
+@@ -1879,7 +1916,21 @@ def _streaming_iter(self):
+         # Iterate parameters one at a time. For FSDP2 (DTensor), full_tensor() all-gathers just this parameter across
+         # FSDP ranks, then frees it once the generator advances — avoiding materializing the full model in memory.
+         device = self.accelerator.device
+-        for name, param in _iter_vllm_named_params(self.accelerator.unwrap_model(self.model)):
++        model = self.accelerator.unwrap_model(self.model)
++        lora_layers = {}
++        if is_peft_model(model):
++            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
++            lora_layers = {
++                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
++                for module in model.modules()
++                if isinstance(module, LoraLayer)
++            }
++        for name, param in _iter_vllm_named_params(model):
++            if param in lora_layers:
++                # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
++                # is treated as replicated. No-op without DTensors.
++                with implicit_replication():
++                    param = _merge_lora(lora_layers[param], param)
+             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+             if full.device != device:
+                 full = full.to(device)
+@@ -1904,7 +1955,7 @@ def _sync_weight(self):
+         logger.info(f"Weight sync: done. Total {weight_sync_s:.1f}s")
+ 
+     def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+-        """Fold the adapter, if any, into the base weights and stream every parameter to vLLM over NCCL.
++        """Stream every parameter to vLLM over NCCL, with the adapter, if any, merged into the base weights.
+ 
+         Args:
+             t0 (`float`):
+@@ -1914,9 +1965,6 @@ def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+             `tuple[float, float, float]`:
+                 The pause, barrier and transfer phase marks, which [`_sync_weight`] turns into metrics.
+         """
+-        # Under DDP `self.model` is the wrapper, which exposes none of the PEFT API used below.
+-        model = self.accelerator.unwrap_model(self.model)
+-
+         logger.info("Weight sync: pausing vLLM...")
+         if self.accelerator.is_main_process:
+             self.weight_transfer.pause()
+@@ -1930,22 +1978,12 @@ def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+         t_barrier = time.time()
+ 
+         logger.info(f"Weight sync: transferring weights... (barrier took {t_barrier - t_pause:.1f}s)")
+-        # vLLM only knows the base checkpoint's parameters, so the adapter is folded into them for the send. The
+-        # `finally` is not optional: leaving it merged would train merged weights from the next step on.
+-        if is_peft_model(model):
+-            with implicit_replication():
+-                model.merge_adapter()
+-        try:
+-            if self.accelerator.is_main_process:
+-                self.weight_transfer.send_weights(self._streaming_iter())
+-            else:
+-                # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
+-                for _ in self._streaming_iter():
+-                    pass
+-        finally:
+-            if is_peft_model(model):
+-                with implicit_replication():
+-                    model.unmerge_adapter()
++        if self.accelerator.is_main_process:
++            self.weight_transfer.send_weights(self._streaming_iter())
++        else:
++            # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
++            for _ in self._streaming_iter():
++                pass
+         t_transfer = time.time()
+ 
+         self.accelerator.wait_for_everyone()
+diff --git a/trl/experimental/online_dpo/online_dpo_trainer.py b/trl/experimental/online_dpo/online_dpo_trainer.py
+index 3336f921e60..60194b39225 100644
+--- a/trl/experimental/online_dpo/online_dpo_trainer.py
++++ b/trl/experimental/online_dpo/online_dpo_trainer.py
+@@ -80,7 +80,8 @@
+ 
+ 
+ if is_peft_available():
+-    from peft import PeftConfig
++    from peft import LoraConfig, PeftConfig
++    from peft.tuners.lora import LoraLayer, ParamWrapper
+ 
+ 
+ if is_vllm_available():
+@@ -91,6 +92,33 @@
+ logger = get_logger(__name__)
+ 
+ 
++@torch.no_grad()
++def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
++    """
++    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
++
++    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
++    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
++
++    Args:
++        module ([`~peft.tuners.lora.LoraLayer`]):
++            LoRA layer whose active adapters are merged.
++        weight (`torch.Tensor`):
++            Weight adapted by `module`, dequantized if it is quantized.
++
++    Returns:
++        `torch.Tensor`:
++            Merged weight, in the dtype of `weight`.
++    """
++    merged = weight
++    for adapter in module.active_adapters:
++        if adapter in module.lora_variant:  # e.g. DoRA
++            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
++        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
++            merged = merged + module.get_delta_weight(adapter)
++    return merged.to(weight.dtype)
++
++
+ # A reward function can be a string, interpreted as a model ID and loaded as a pretrained model, a pretrained model, or
+ # a callable that returns a list of floats (the rewards). The callable receives prompts, completions, and additional
+ # arguments from the trainer (refer to the trainer's source for details). To ensure forward compatibility, it should
+@@ -461,6 +489,16 @@ def __init__(
+                     "`pip install trl[vllm]` to use it."
+                 )
+ 
++            # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
++            # LoRA biases don't fit
++            if is_peft_model(model) and any(
++                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
++            ):
++                raise ValueError(
++                    "vLLM generation with a PEFT model supports LoRA adapters without `lora_bias` only: the weight "
++                    "sync sends vLLM the base weights with the LoRA deltas merged in."
++                )
++
+             if self.vllm_mode == "server":
+                 if self.accelerator.is_main_process:
+                     if args.vllm_server_base_url is not None:
+@@ -484,13 +522,9 @@ def __init__(
+                 # after the first optimizer step and remain in GPU memory throughout training. So we must reserve enough
+                 # space for them.
+                 # Configure vLLM parameters
+-                vllm_quantization = None
+                 if is_bitsandbytes_available():
+                     for _, module in model.named_modules():
+-                        if isinstance(module, bnb.nn.Linear4bit):
+-                            vllm_quantization = "bitsandbytes"
+-                            break
+-                        elif isinstance(module, bnb.nn.Linear8bitLt):
++                        if isinstance(module, bnb.nn.Linear8bitLt):
+                             raise ValueError("vLLM does not support in-flight 8-bit quantization.")
+                 vllm_kwargs = {
+                     "model": model.name_or_path,
+@@ -505,7 +539,6 @@ def __init__(
+                     # Latest vLLM v1 memory profiler is misled by the high default value (i.e., 32768)
+                     "max_num_batched_tokens": 4096,
+                     "enable_sleep_mode": self.args.vllm_enable_sleep_mode,
+-                    "quantization": vllm_quantization,
+                 }
+                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
+                 # while asleep, so the colocated trainer could not use the memory that sleep frees.
+@@ -799,12 +832,12 @@ def _generate_vllm_colocate(self, prompts, images=None):
+ 
+         return completion_ids, prompt_ids
+ 
+-    def _sync_fsdp2_params_to_vllm(self, module: nn.Module):
++    def _sync_fsdp2_params_to_vllm(self, module: nn.Module, lora_layers: dict):
+         # For FSDP2, module.named_parameters() covers all parameters and yields tied weights once, as vLLM requires
+         for name, param in module.named_parameters():
+             # When using PEFT, we need to recover the original parameter name
+             name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-            # Skip PEFT layers: they don’t exist in vLLM, and they are merged already.
++            # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
+             if is_peft_model(module) and module.prefix in name:
+                 continue
+             # When module to save, remove its prefix and discard the original module
+@@ -813,6 +846,8 @@ def _sync_fsdp2_params_to_vllm(self, module: nn.Module):
+                 continue
+             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
++            if param in lora_layers:
++                param = _merge_lora(lora_layers[param], param)
+             if param.is_cpu:
+                 param = param.to(self.accelerator.device)
+             param = param.full_tensor()
+@@ -851,12 +886,15 @@ def _move_model_to_vllm_inner(self):
+             gather_if_zero3 = nullcontext
+ 
+         if is_peft_model(self.model):
+-            # With PEFT and FSDP/DeepSpeed ZeRO Stage 3, we must gather the full model at once before merging, as
+-            # merging adapters in a sharded manner is not supported.
+-            # TODO: does this work with FSDP?
++            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
++            lora_layers = {
++                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
++                for module in self.model.modules()
++                if isinstance(module, LoraLayer)
++            }
++            # With DeepSpeed ZeRO Stage 3, the full model is gathered at once, so that the adapters of each LoRA layer
++            # are gathered along with the weight they adapt.
+             with gather_if_zero3(list(self.model.parameters())):
+-                self.model.merge_adapter()
+-
+                 # Update vLLM weights while parameters are gathered
+                 if self.is_fsdp_enabled:  # note if using FSDP, gather_if_zero3 is nullcontext
+                     # Update vLLM weights while parameters are gathered
+@@ -868,13 +906,13 @@ def _move_model_to_vllm_inner(self):
+                             self.model
+                         )  # use memory-efficient post-order traversal for FSDP
+                     elif fsdp_version == 2:
+-                        self._sync_fsdp2_params_to_vllm(self.model)
++                        self._sync_fsdp2_params_to_vllm(self.model, lora_layers)
+                 else:
+                     # DeepSpeed ZeRO-3 with PEFT
+                     for name, param in self.model.named_parameters():
+                         # When using PEFT, we need to recover the original parameter name
+                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-                        # Skip PEFT layers: they don’t exist in vLLM, and they are merged already.
++                        # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
+                         if self.model.prefix in name:
+                             continue
+                         # When module to save, remove its prefix and discard the original module
+@@ -885,13 +923,17 @@ def _move_model_to_vllm_inner(self):
+                             continue
+                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
++                        weight = param.data
++                        # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
++                        if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
++                            weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
++                        if param in lora_layers:
++                            weight = _merge_lora(lora_layers[param], weight)
+                         if self.vllm_mode == "server" and self.accelerator.is_main_process:
+-                            self.vllm_client.update_named_param(name, param.data)
++                            self.vllm_client.update_named_param(name, weight)
+                         elif self.vllm_mode == "colocate":
+                             llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
+-                            llm_model.load_weights([(name, param.data)])
+-                # Unmerge adapters while parameters are still gathered
+-                self.model.unmerge_adapter()
++                            llm_model.load_weights([(name, weight)])
+                 # Parameters will automatically be repartitioned when exiting the context
+         else:
+             # For non-PEFT models, simply gather (if needed) and update each parameter individually.
+@@ -901,7 +943,7 @@ def _move_model_to_vllm_inner(self):
+                 if fsdp_version == 1:
+                     self._sync_fsdp1_params_to_vllm(self.model)  # use memory-efficient post-order traversal for FSDP
+                 elif fsdp_version == 2:
+-                    self._sync_fsdp2_params_to_vllm(self.model)
++                    self._sync_fsdp2_params_to_vllm(self.model, {})
+             else:
+                 for name, param in self.model.named_parameters():
+                     name = self._fix_param_name_to_vllm(name)
+diff --git a/trl/generation/vllm_client.py b/trl/generation/vllm_client.py
+index 27d73d1ed84..7601030af15 100644
+--- a/trl/generation/vllm_client.py
++++ b/trl/generation/vllm_client.py
+@@ -889,12 +889,18 @@ def update_named_params(
+                 One `(name, dtype, shape)` triplet per tensor, in the order they are streamed. Dtypes are vLLM style,
+                 i.e. `"bfloat16"` rather than `"torch.bfloat16"`.
+             named_params (`Iterator[tuple[str, torch.Tensor]]`):
+-                Iterator yielding the `(name, tensor)` pairs described by `metadata`.
++                Iterator yielding the `(name, tensor)` pairs described by `metadata`. Each tensor is sent in the dtype
++                `metadata` declares.
+         """
+         names, dtype_names, shapes = (list(field) for field in zip(*metadata, strict=True))
+         update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
+         if not _HAS_STATEFUL_TRAINER_ENGINE:
+             update_info["packed"] = True
++        # The server sizes its receive buffers from the metadata, so each tensor is sent in the dtype it declares: a
++        # tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit layer to
++        # the compute dtype in the first forward pass)
++        dtypes = [getattr(torch, dtype_name) for dtype_name in dtype_names]
++        named_params = ((name, tensor.to(dtype)) for (name, tensor), dtype in zip(named_params, dtypes, strict=True))
+ 
+         if not self._updating_weights:
+             self._start_weight_update()
+diff --git a/trl/generation/vllm_generation.py b/trl/generation/vllm_generation.py
+index c8945ef664b..bf327f091f6 100644
+--- a/trl/generation/vllm_generation.py
++++ b/trl/generation/vllm_generation.py
+@@ -43,6 +43,8 @@
+ 
+ 
+ if is_peft_available():
++    from peft import LoraConfig
++    from peft.tuners.lora import LoraLayer, ParamWrapper
+     from peft.utils import ModulesToSaveWrapper
+ 
+ if is_vllm_available():
+@@ -105,6 +107,33 @@ def extract_logprobs(all_outputs: list["RequestOutput"]):
+     return all_logprobs, all_token_ids
+ 
+ 
++@torch.no_grad()
++def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
++    """
++    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
++
++    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
++    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
++
++    Args:
++        module ([`~peft.tuners.lora.LoraLayer`]):
++            LoRA layer whose active adapters are merged.
++        weight (`torch.Tensor`):
++            Weight adapted by `module`, dequantized if it is quantized.
++
++    Returns:
++        `torch.Tensor`:
++            Merged weight, in the dtype of `weight`.
++    """
++    merged = weight
++    for adapter in module.active_adapters:
++        if adapter in module.lora_variant:  # e.g. DoRA
++            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
++        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
++            merged = merged + module.get_delta_weight(adapter)
++    return merged.to(weight.dtype)
++
++
+ if TYPE_CHECKING:
+     from accelerate import Accelerator
+     from peft import PeftModel
+@@ -312,6 +341,13 @@ def __init__(
+         self._weight_metadata = None
+ 
+         if is_peft_model(model):
++            # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
++            # LoRA biases don't fit
++            if any(not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()):
++                raise ValueError(
++                    "vLLM generation with a PEFT model supports LoRA adapters without `lora_bias` only: the weight "
++                    "sync sends vLLM the base weights with the LoRA deltas merged in."
++                )
+             # vLLM holds tied word embeddings as one tensor, so PEFT must not train separate copies of them: #7955
+             base_model = model.get_base_model()
+             embeddings = [base_model.get_input_embeddings(), base_model.get_output_embeddings()]
+@@ -375,13 +411,9 @@ def _init_vllm(self):
+             # Ensure distributed rendezvous variables are set without colliding across concurrent runs
+             ensure_master_addr_port()
+ 
+-            quantization = None
+             if is_bitsandbytes_available():
+                 for _, module in model.named_modules():
+-                    if isinstance(module, bnb.nn.Linear4bit):
+-                        quantization = "bitsandbytes"
+-                        break
+-                    elif isinstance(module, bnb.nn.Linear8bitLt):
++                    if isinstance(module, bnb.nn.Linear8bitLt):
+                         raise ValueError("vLLM does not support in-flight 8-bit quantization.")
+ 
+             # Build LLM initialization kwargs
+@@ -400,7 +432,6 @@ def _init_vllm(self):
+                 max_num_batched_tokens=4096,
+                 # Important so temperature scaling/logit tweaking affects the TIS log probs
+                 logprobs_mode="processed_logprobs",
+-                quantization=quantization,
+                 trust_remote_code=self.trust_remote_code,
+                 # Not passed otherwise: vLLM < 0.28 doesn't accept it
+                 **({"return_sampling_mask": True} if self.return_sampling_mask else {}),
+@@ -451,13 +482,13 @@ def _iter_fsdp1_params(self, module: nn.Module, prefix: str = "", visited: set[s
+ 
+                     yield full_name, param.data
+ 
+-    def _iter_fsdp2_params(self, module: nn.Module):
++    def _iter_fsdp2_params(self, module: nn.Module, lora_layers: dict):
+         """FSDP2-specific parameter iteration."""
+         # For FSDP2, module.named_parameters() covers all parameters and yields tied weights once, as vLLM requires
+         for name, param in module.named_parameters():
+             # When using PEFT, we need to recover the original parameter name
+             name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-            # Skip PEFT layers: they don't exist in vLLM, and they are merged already.
++            # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+             if is_peft_model(module) and module.prefix in name:
+                 continue
+             # When module to save, remove its prefix and discard the original module
+@@ -466,18 +497,20 @@ def _iter_fsdp2_params(self, module: nn.Module):
+                 continue
+             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
++            if param in lora_layers:
++                param = _merge_lora(lora_layers[param], param)
+             if param.is_cpu:
+                 param = param.to(self.accelerator.device)
+             param = param.full_tensor()
+ 
+             yield name, param
+ 
+-    def _iter_fsdp_params(self, model: nn.Module):
++    def _iter_fsdp_params(self, model: nn.Module, lora_layers: dict):
+         """Dispatch FSDP parameter iteration to the version-appropriate method."""
+         if self._dist.fsdp_version == 1:
+             yield from self._iter_fsdp1_params(model)
+         elif self._dist.fsdp_version == 2:
+-            yield from self._iter_fsdp2_params(model)
++            yield from self._iter_fsdp2_params(model, lora_layers)
+ 
+     def _iter_named_params(self):
+         """Iterate over the model parameters, materialized one at a time under the name vLLM expects.
+@@ -488,22 +521,25 @@ def _iter_named_params(self):
+         model = self.model
+ 
+         if is_peft_model(model):
+-            # With PEFT and FSDP/DeepSpeed ZeRO Stage 3, we must gather the full model at once before merging, as
+-            # merging adapters in a sharded manner is not supported.
+-            # TODO: does this work with FSDP?
++            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
++            lora_layers = {
++                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
++                for module in model.modules()
++                if isinstance(module, LoraLayer)
++            }
++            # With DeepSpeed ZeRO Stage 3, the full model is gathered at once, so that the adapters of each LoRA layer
++            # are gathered along with the weight they adapt.
+             with self._dist.gather_params(list(model.parameters())):
+-                model.merge_adapter()
+-
+                 # Read the vLLM weights while parameters are gathered
+                 if self._dist.is_fsdp:  # note if using FSDP, gather_params is a no-op
+                     # For PEFT with FSDP we need to use the memory efficient post-order traversal
+-                    yield from self._iter_fsdp_params(model)
++                    yield from self._iter_fsdp_params(model, lora_layers)
+                 else:
+                     # DeepSpeed ZeRO-3 with PEFT
+                     for name, param in model.named_parameters():
+                         # When using PEFT, we need to recover the original parameter name
+                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-                        # Skip PEFT layers: they don't exist in vLLM, and they are merged already.
++                        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+                         if model.prefix in name:
+                             continue
+                         # When module to save, remove its prefix and discard the original module
+@@ -514,14 +550,18 @@ def _iter_named_params(self):
+                             continue
+                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+ 
+-                        yield name, param.data
+-                # Unmerge adapters while parameters are still gathered
+-                model.unmerge_adapter()
++                        weight = param.data
++                        # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
++                        if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
++                            weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
++                        if param in lora_layers:
++                            weight = _merge_lora(lora_layers[param], weight)
++                        yield name, weight
+                 # Parameters will automatically be repartitioned when exiting the context
+         else:
+             # For non-PEFT models, simply gather (if needed) and read each parameter individually.
+             if self._dist.is_fsdp:
+-                yield from self._iter_fsdp_params(model)
++                yield from self._iter_fsdp_params(model, {})
+             else:
+                 for name, param in model.named_parameters():
+                     name = self._fix_param_name_to_vllm(name)
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index af423d46189..52ae392dd73 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -100,6 +100,7 @@
+ 
+ if is_peft_available():
+     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
++    from peft.tuners.lora import LoraLayer, ParamWrapper
+ 
+ if is_trackio_available():
+     import trackio
+@@ -2606,6 +2607,33 @@ def _log_metrics(self, rows: list[TreeRow], all_examples: list[dict[str, Any]],
+         self.metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+ 
+ 
++@torch.no_grad()
++def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
++    """
++    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
++
++    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
++    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
++
++    Args:
++        module ([`~peft.tuners.lora.LoraLayer`]):
++            LoRA layer whose active adapters are merged.
++        weight (`torch.Tensor`):
++            Weight adapted by `module`, dequantized if it is quantized.
++
++    Returns:
++        `torch.Tensor`:
++            Merged weight, in the dtype of `weight`.
++    """
++    merged = weight
++    for adapter in module.active_adapters:
++        if adapter in module.lora_variant:  # e.g. DoRA
++            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
++        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
++            merged = merged + module.get_delta_weight(adapter)
++    return merged.to(weight.dtype)
++
++
+ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
+     """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+ 
+@@ -2625,7 +2653,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
+         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
+         # When using PEFT, we need to recover the original parameter name
+         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+-        # Skip PEFT layers: they don't exist in vLLM, and they are merged already.
++        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+         if is_peft and model.prefix in name:
+             continue
+         # When module to save, remove its prefix and discard the original module
+@@ -3368,6 +3396,15 @@ def __init__(
+             if isinstance(lora_sync, Exception):
+                 raise lora_sync
+             self._lora_sync = lora_sync
++            # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
++            # LoRA biases don't fit
++            if not lora_sync and any(
++                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
++            ):
++                raise ValueError(
++                    "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
++                    "base weights with the LoRA deltas merged in."
++                )
+         # Create worker and queue on rank 0
+         if self.accelerator.is_main_process:
+             if self._lora_sync:
+@@ -3774,7 +3811,21 @@ def _streaming_iter(self):
+         # Iterate parameters one at a time. For FSDP2 (DTensor), full_tensor() all-gathers just this parameter across
+         # FSDP ranks, then frees it once the generator advances — avoiding materializing the full model in memory.
+         device = self.accelerator.device
+-        for name, param in _iter_vllm_named_params(self.accelerator.unwrap_model(self.model)):
++        model = self.accelerator.unwrap_model(self.model)
++        lora_layers = {}
++        if is_peft_model(model):
++            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
++            lora_layers = {
++                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
++                for module in model.modules()
++                if isinstance(module, LoraLayer)
++            }
++        for name, param in _iter_vllm_named_params(model):
++            if param in lora_layers:
++                # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
++                # is treated as replicated. No-op without DTensors.
++                with implicit_replication():
++                    param = _merge_lora(lora_layers[param], param)
+             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+             if full.device != device:
+                 full = full.to(device)
+@@ -3799,7 +3850,7 @@ def _sync_weight(self):
+         logger.info(f"Weight sync: done. Total {weight_sync_s:.1f}s")
+ 
+     def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+-        """Fold the adapter, if any, into the base weights and stream every parameter to vLLM over NCCL.
++        """Stream every parameter to vLLM over NCCL, with the adapter, if any, merged into the base weights.
+ 
+         Args:
+             t0 (`float`):
+@@ -3809,9 +3860,6 @@ def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+             `tuple[float, float, float]`:
+                 The pause, barrier and transfer phase marks, which [`_sync_weight`] turns into metrics.
+         """
+-        # Under DDP `self.model` is the wrapper, which exposes none of the PEFT API used below.
+-        model = self.accelerator.unwrap_model(self.model)
+-
+         logger.info("Weight sync: pausing vLLM...")
+         if self.accelerator.is_main_process:
+             self.weight_transfer.pause()
+@@ -3825,22 +3873,12 @@ def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
+         t_barrier = time.time()
+ 
+         logger.info(f"Weight sync: transferring weights... (barrier took {t_barrier - t_pause:.1f}s)")
+-        # vLLM only knows the base checkpoint's parameters, so the adapter is folded into them for the send. The
+-        # `finally` is not optional: leaving it merged would train merged weights from the next step on.
+-        if is_peft_model(model):
+-            with implicit_replication():
+-                model.merge_adapter()
+-        try:
+-            if self.accelerator.is_main_process:
+-                self.weight_transfer.send_weights(self._streaming_iter())
+-            else:
+-                # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
+-                for _ in self._streaming_iter():
+-                    pass
+-        finally:
+-            if is_peft_model(model):
+-                with implicit_replication():
+-                    model.unmerge_adapter()
++        if self.accelerator.is_main_process:
++            self.weight_transfer.send_weights(self._streaming_iter())
++        else:
++            # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
++            for _ in self._streaming_iter():
++                pass
+         t_transfer = time.time()
+ 
+         self.accelerator.wait_for_everyone()

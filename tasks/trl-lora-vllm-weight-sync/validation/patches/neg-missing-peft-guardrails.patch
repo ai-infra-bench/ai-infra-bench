@@ -1,0 +1,21 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 52ae392d..f0ab0bad 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -3396,15 +3396,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
+             if isinstance(lora_sync, Exception):
+                 raise lora_sync
+             self._lora_sync = lora_sync
+-            # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
+-            # LoRA biases don't fit
+-            if not lora_sync and any(
+-                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
+-            ):
+-                raise ValueError(
+-                    "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
+-                    "base weights with the LoRA deltas merged in."
+-                )
++
+         # Create worker and queue on rank 0
+         if self.accelerator.is_main_process:
+             if self._lora_sync:
