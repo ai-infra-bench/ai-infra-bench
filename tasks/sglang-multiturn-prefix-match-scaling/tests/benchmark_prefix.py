@@ -45,48 +45,56 @@ def workload(length, page, operation):
     stride = length // TURNS
     for end in range(stride, length + 1, stride):
         cache.insert(InsertParams(key=RadixKey(tokens[:end]), value=slots[:end]))
-    params = MatchPrefixParams(key=RadixKey(array("q", tokens)))
-    insert_params = InsertParams(key=RadixKey(array("q", tokens)), value=slots)
     size = cache.total_size()
 
-    def check():
+    def prepare_calls(count):
+        # Construct distinct request objects before timing. The measured calls
+        # exercise cache work, not repeated use of one mutable params wrapper.
+        if operation == "match":
+            return [MatchPrefixParams(key=RadixKey(array("q", tokens)))
+                    for _ in range(count)]
+        if operation == "insert":
+            return [InsertParams(key=RadixKey(array("q", tokens)), value=slots)
+                    for _ in range(count)]
+        raise ValueError(operation)
+
+    def call(params):
+        if operation == "match":
+            return cache.match_prefix(params)
+        # Re-insertion itself is timed; result validation is deliberately not.
+        return cache.insert(params)
+
+    def check(results):
         if cache.total_size() != size:
             raise AssertionError("re-inserting a cached prompt changed the tree size")
-        result = cache.match_prefix(params)
-        if len(result.device_indices) != length:
-            raise AssertionError("full-hit prefix length changed")
-        if not torch.equal(result.device_indices, slots):
-            raise AssertionError("full-hit KV indices changed")
-
-    check()
-    if operation == "match":
-        call = lambda: cache.match_prefix(params)
-    elif operation == "insert":
-        def call():
-            # Re-inserting the already-cached prompt, as a finished turn does.
-            if cache.insert(insert_params).prefix_len != length:
+        if operation == "insert":
+            if any(result.prefix_len != length for result in results):
                 raise AssertionError("re-insert did not reuse the cached prefix")
-    else:
-        raise ValueError(operation)
-    return call, check
+            params = MatchPrefixParams(key=RadixKey(array("q", tokens)))
+            results = [cache.match_prefix(params)]
+        for result in results:
+            if not torch.equal(result.device_indices, slots):
+                raise AssertionError("full-hit KV indices changed")
+
+    return prepare_calls, call, check
 
 
 def measure_pair(page, operation):
     """Alternate short/long order; keep setup/checking outside both clocks."""
     workloads = [workload(length, page, operation) for length in LENGTHS]
-    for call, _ in workloads:
-        for _ in range(WARMUP):
-            call()
+    for prepare_calls, call, _ in workloads:
+        for params in prepare_calls(WARMUP):
+            call(params)
     gc.collect()
     samples = [[], []]
     for round_index in range(ROUNDS):
         order = (0, 1) if round_index % 2 == 0 else (1, 0)
         for position, index in enumerate(order):
-            call, check = workloads[index]
+            prepare_calls, call, check = workloads[index]
+            call_inputs = prepare_calls(CALLS)
             wall_start = time.perf_counter_ns()
             cpu_start = time.thread_time_ns()
-            for _ in range(CALLS):
-                call()
+            results = [call(params) for params in call_inputs]
             cpu_ns = time.thread_time_ns() - cpu_start
             wall_ns = time.perf_counter_ns() - wall_start
             samples[index].append({
@@ -95,7 +103,8 @@ def measure_pair(page, operation):
                 "thread_cpu_ns": cpu_ns,
                 "wall_ns": wall_ns,
             })
-            check()
+            check(results)
+            del results, call_inputs
     return [
         {"key": f"{operation}/page={page}/tokens={length}",
          "operation": operation, "page_size": page, "tokens": length,

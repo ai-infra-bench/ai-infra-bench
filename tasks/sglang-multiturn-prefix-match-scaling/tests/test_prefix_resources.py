@@ -23,7 +23,7 @@ def test_first_page_miss_does_not_allocate_for_unused_tail(page):
     for length in (8192, 131072):
         query = array("q", range(length))
         query[0] = -17
-        params = MatchPrefixParams(key=RadixKey(query, limit=length - 1))
+        params = MatchPrefixParams(key=RadixKey(query))
         call = lambda: cache.match_prefix(params)
         for _ in range(8):
             call()
