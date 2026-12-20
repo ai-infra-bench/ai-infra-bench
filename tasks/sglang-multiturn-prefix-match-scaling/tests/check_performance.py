@@ -107,6 +107,16 @@ def validate_report(report, identity, source_root, uid=65534):
         result[key] = {metric: statistics.median(s[metric] for s in samples) / CALLS
                        for metric in METRICS}
     require(set(result) == expected_keys, f"{identity}: incomplete case set")
+    mixed = report.get('mixed')
+    require(type(mixed) is list and len(mixed) == 5, f'{identity}: missing mixed rounds')
+    for r, sample in enumerate(mixed):
+        require(type(sample) is dict and integer(sample.get('round')) and sample['round'] == r
+                and integer(sample.get('turns')) and sample['turns'] == 64,
+                f'{identity}: incomplete mixed round')
+        for metric in METRICS:
+            require(integer(sample.get(metric)) and 0 < sample[metric] < 10**15,
+                    f'{identity}: invalid mixed {metric}')
+    result['mixed'] = {m: statistics.median(s[m] for s in mixed) / (64 * 3) for m in METRICS}
     return result
 
 
@@ -116,6 +126,10 @@ def compare(base_report, candidate_report, base_root, candidate_root, uid=65534)
     base = validate_report(base_report, "base", base_root, uid)
     candidate = validate_report(candidate_report, "candidate", candidate_root, uid)
     checks = []
+    for metric in METRICS:
+        ratio = candidate['mixed'][metric] / base['mixed'][metric]
+        checks.append(dict(operation='mixed', page_size=16, metric=metric,
+                           check='mixed_vs_base', ratio=ratio, limit=0.70, passed=ratio <= 0.70))
     for op in OPERATIONS:
         for page in PAGES:
             short = f"{op}/page={page}/tokens={LENGTHS[0]}"

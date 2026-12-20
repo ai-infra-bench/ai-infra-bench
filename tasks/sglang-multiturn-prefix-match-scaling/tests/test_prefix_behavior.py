@@ -109,6 +109,29 @@ def test_interleaved_namespaces_and_mutable_queries(eagle):
     assert result.device_indices.tolist() == list(range(700, 748))
 
 
+@pytest.mark.parametrize('eagle', [False, True])
+def test_locked_branch_survives_split_and_sibling_eviction(eagle):
+    cache, allocator = make_cache(16, eagle)
+    original = list(range(96 + int(eagle)))
+    fork = original[:48 + int(eagle)] + list(range(300, 348))
+    slots = list(range(96))
+    sibling = list(range(128, 176))
+    put(cache, original, slots)
+    locked, _ = lookup(cache, original)
+    cache.inc_lock_ref(locked.last_device_node)
+    assert lookup(cache, fork)[1] == slots[:48]
+    assert put(cache, fork, slots[:48] + sibling).prefix_len == 48
+    assert cache.protected_size() == 96
+    cache.evict(EvictParams(num_tokens=144))
+    assert sorted(allocator.freed) == sibling
+    assert lookup(cache, original)[1] == slots
+    assert lookup(cache, fork)[1] == slots[:48]
+    cache.dec_lock_ref(locked.last_device_node)
+    cache.evict(EvictParams(num_tokens=144))
+    assert sorted(allocator.freed) == slots + sibling
+    assert cache.total_size() == 0
+
+
 def test_recency_locking_and_eviction():
     cache, allocator = make_cache(4)
     sequences = [list(range(start, start + 8)) for start in (100, 200, 300)]

@@ -7,12 +7,14 @@ EXPECTED = {
       for eagle in ("False", "True") for page in (1, 4, 16, 64)),
     *(f"test_interleaved_namespaces_and_mutable_queries[{eagle}]" for eagle in ("False", "True")),
     "test_recency_locking_and_eviction",
+    *(f'test_locked_branch_survives_split_and_sibling_eviction[{eagle}]'
+      for eagle in ('False', 'True')),
     *(f"test_short_lookup_does_not_refresh_cached_prefix[{eagle}]" for eagle in ("False", "True")),
     *(f"test_disabled_and_reset[{eagle}]" for eagle in ("False", "True")),
     "test_query_buffers_are_not_retained",
     "test_real_allocator_reclaims_slots_after_lookup_and_eviction",
-    *(f"test_first_page_miss_does_not_allocate_for_unused_tail[{page}]"
-      for page in (16, 64)),
+    *(f"test_miss_does_not_allocate_for_unused_tail[{shared}-{page}]"
+      for shared in (0, 8192) for page in (16, 64)),
     *(f"test_full_hit_fixed_depth_scaling[{page}-{op}]"
       for page in (1, 16) for op in ("match", "insert")),
     *(f"test_inserted_keys_do_not_alias_caller_buffers[{eagle}-{page}]"

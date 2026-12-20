@@ -50,14 +50,29 @@ def synthetic_report(identity, short=100_000, long=500_000):
             "source_root": f"/tmp/{identity}", "pid": 10 if identity == "base" else 11,
             "uid": 65534, "torch_threads": 1, "turn_boundaries": 128,
             "warmup_calls": 32, "rounds": 9, "calls_per_round": 100,
-            "timing_unit": "ns_per_batch", "cases": cases}
+            "timing_unit": "ns_per_batch", "cases": cases,
+            "mixed": [dict(round=r, turns=64, wall_ns=long, thread_cpu_ns=long)
+                      for r in range(5)]}
 
 
 def test_parent_checker_accepts_complete_improvement():
     result = compare(synthetic_report("base"), synthetic_report("candidate", long=150_000),
                      "/tmp/base", "/tmp/candidate")
     assert result["passed"]
-    assert len(result["checks"]) == 24
+    assert len(result["checks"]) == 26
+
+
+def test_mixed_rounds_are_required_and_both_clocks_are_scored():
+    candidate = synthetic_report('candidate', long=150_000)
+    for sample in candidate['mixed']:
+        sample['wall_ns'] = 400_000
+    result = compare(synthetic_report('base'), candidate, '/tmp/base', '/tmp/candidate')
+    assert not result['passed']
+    assert [(c['operation'], c['metric']) for c in result['checks'] if not c['passed']] == [
+        ('mixed', 'wall_ns')]
+    candidate['mixed'].pop()
+    with pytest.raises(ValueError, match='missing mixed'):
+        validate_report(candidate, 'candidate', '/tmp/candidate')
 
 
 @pytest.mark.parametrize("payload", ['{"uid": 65534, "uid": 0}', '{"wall_ns": NaN}', '{"wall_ns": Infinity}'])

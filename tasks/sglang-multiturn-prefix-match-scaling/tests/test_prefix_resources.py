@@ -15,14 +15,16 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 
 
 @pytest.mark.parametrize("page", [16, 64])
-def test_first_page_miss_does_not_allocate_for_unused_tail(page):
+@pytest.mark.parametrize('shared', [0, 8192])
+def test_miss_does_not_allocate_for_unused_tail(page, shared):
     cache = RadixCache.create_simulated(page_size=page)
-    cache.insert(InsertParams(key=RadixKey(array("q", range(page))),
-                              value=torch.arange(page, dtype=torch.int64)))
+    for end in [*range(512, shared + 1, 512), shared + page]:
+        cache.insert(InsertParams(key=RadixKey(array('q', range(end))),
+                                  value=torch.arange(end, dtype=torch.int64)))
     peaks = []
-    for length in (8192, 131072):
+    for length in (shared + 8192, 131072):
         query = array("q", range(length))
-        query[0] = -17
+        query[shared] = -17
         params = MatchPrefixParams(key=RadixKey(query))
         call = lambda: cache.match_prefix(params)
         for _ in range(8):
@@ -35,7 +37,7 @@ def test_first_page_miss_does_not_allocate_for_unused_tail(page):
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         peaks.append(peak - initial)
-        assert len(cache.match_prefix(params).device_indices) == 0
-    # 983,040 extra input bytes cannot induce corresponding query-tail storage.
+        assert torch.equal(cache.match_prefix(params).device_indices, torch.arange(shared))
+    # Growing the unused tail cannot induce corresponding query-tail storage.
     # The allowance is for fixed allocator noise, not a specific implementation.
     assert peaks[1] <= peaks[0] + 65536, peaks

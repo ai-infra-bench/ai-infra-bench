@@ -121,6 +121,55 @@ def measure_pair(page, operation):
     ]
 
 
+def mixed_round():
+    import torch
+    from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+    from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+
+    cache = RadixCache.create_simulated(page_size=16)
+    history = array('q', range(32768))
+    slots = torch.arange(len(history))
+    for end in range(512, len(history) + 1, 512):
+        cache.insert(InsertParams(key=RadixKey(history[:end]), value=slots[:end]))
+
+    def lookup(tokens):
+        return MatchPrefixParams(key=RadixKey(tokens[:]))
+
+    # Each fork lands inside a different segment. KV slots are allocated in
+    # turn order, so a branch's suffix is not a contiguous slice of the pool.
+    forks = [16640, 20736, 24832, 28928]
+    branches = [(history[:n], slots[:n]) for n in forks]
+    cpu = wall = 0
+    for turn in range(64):
+        index = turn % len(branches)
+        tokens, old = branches[index]
+        start = len(history) + turn * 512
+        tokens.extend([10000 + turn] * 512)
+        expected = torch.cat((old, torch.arange(start, start + 512)))
+        before, after = lookup(tokens), lookup(tokens)
+        write = InsertParams(key=RadixKey(tokens[:]), value=expected.clone())
+        w0 = time.perf_counter_ns()
+        c0 = time.thread_time_ns()
+        partial = cache.match_prefix(before)
+        inserted = cache.insert(write)
+        full = cache.match_prefix(after)
+        c1 = time.thread_time_ns()
+        w1 = time.perf_counter_ns()
+        cpu += c1 - c0
+        wall += w1 - w0
+        if (inserted.prefix_len != len(old) or not torch.equal(partial.device_indices, old)
+                or not torch.equal(full.device_indices, expected)):
+            raise AssertionError(f'incorrect shared prefix or slots on turn {turn}')
+        branches[index] = tokens, expected
+        del partial, inserted, full
+    for tokens, expected in [(history, slots), *branches]:
+        if not torch.equal(cache.match_prefix(lookup(tokens)).device_indices, expected):
+            raise AssertionError('fork changed an existing conversation')
+    if cache.total_size() != len(history) + 64 * 512:
+        raise AssertionError('shared history duplicated or lost')
+    return {'thread_cpu_ns': cpu, 'wall_ns': wall, 'turns': 64}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", choices=("base", "candidate"), required=True)
@@ -138,8 +187,10 @@ def main():
         torch.set_num_threads(1)
         cases = [case for page in PAGES for op in OPERATIONS
                  for case in measure_pair(page, op)]
+        mixed_round()  # Warm up on a separate tree.
+        mixed = [dict(round=r, **mixed_round()) for r in range(5)]
     print(json.dumps({
-        "schema": SCHEMA,
+        "schema": SCHEMA, "mixed": mixed,
         "worker_identity": args.identity,
         "source_root": str(source_root),
         "pid": os.getpid(), "uid": os.getuid(),
