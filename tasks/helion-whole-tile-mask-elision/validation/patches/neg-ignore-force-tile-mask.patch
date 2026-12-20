@@ -1,0 +1,20 @@
+diff --git a/helion/_compiler/tile_strategy.py b/helion/_compiler/tile_strategy.py
+index 6397ce51..ad5d4824 100644
+--- a/helion/_compiler/tile_strategy.py
++++ b/helion/_compiler/tile_strategy.py
+@@ -4046,8 +4046,13 @@ class NDTileStrategy(_BaseNDTileStrategy):
+         not a known one."""
+         env = CompileEnvironment.current()
+         if (
+-            not env.backend.force_tile_mask()
+-            and (whole_tiles or env.block_sizes[block_idx].known_multiple(block_size))
++            (
++                whole_tiles
++                or (
++                    not env.backend.force_tile_mask()
++                    and env.block_sizes[block_idx].known_multiple(block_size)
++                )
++            )
+             and not env.is_jagged_tile(block_idx)
+             and not (
+                 env.backend.launches_surplus_tile_threads()

@@ -1,0 +1,35 @@
+diff --git a/helion/_compiler/loop_bounds.py b/helion/_compiler/loop_bounds.py
+index c12abec7..0dda9697 100644
+--- a/helion/_compiler/loop_bounds.py
++++ b/helion/_compiler/loop_bounds.py
+@@ -49,6 +49,8 @@ _SUMS = (
+     torch.ops.aten.add.Scalar,
+     torch.ops.aten.sub.Tensor,
+     torch.ops.aten.sub.Scalar,
++)
++_EXTREMA = (
+     torch.ops.aten.minimum.default,
+     torch.ops.aten.maximum.default,
+ )
+@@ -130,10 +132,10 @@ def known_power_of_two_divisor(value: object, depth: int = 0) -> int:
+             known_power_of_two_divisor(args[1], depth) * _lowest_bit(alpha),
+             _MAX_DIVISOR,
+         )
++    if target in _EXTREMA and len(args) == 2:
++        return known_power_of_two_divisor(args[0], depth)
+     if target in _CLAMPS and not value.kwargs:
+-        return min(
+-            known_power_of_two_divisor(arg, depth) for arg in args if arg is not None
+-        )
++        return known_power_of_two_divisor(args[0], depth)
+     if target in _SAME_VALUE and len(args) == 1:
+         return known_power_of_two_divisor(args[0], depth)
+     if target in _CASTS and args:
+@@ -265,6 +267,7 @@ def _computed_in_traced_dtype(value: torch.fx.Node) -> bool:
+         if not (
+             target in _PRODUCTS
+             or target in _SUMS
++            or target in _EXTREMA
+             or target in _CLAMPS
+             or target in _SAME_VALUE
+         ):
