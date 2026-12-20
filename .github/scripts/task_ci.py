@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -56,6 +56,27 @@ FIXED_CONFIG = {
     "agent": {"timeout_sec": 36000},
     "verifier": {"timeout_sec": 7200},
 }
+# Legacy tasks on main still running [agent].user = "root" (tracked in #144).
+# New tasks must use a non-root [agent].user (#140, #141, #145).
+LEGACY_ROOT_AGENT_TASKS: frozenset[str] = frozenset({
+    "vllm-anthropic-inline-system-template",
+    "vllm-asr-chunk-spacing",
+    "vllm-async-kv-token-accounting",
+    "vllm-async-spec-placeholder-discard",
+    "vllm-concurrent-config-refresh",
+    "vllm-cpu-offload-reset-inflight",
+    "vllm-implement-anthropic-rust-serving",
+    "vllm-minimax-m3-streaming-reasoning",
+    "vllm-mooncake-eagle-load-mask",
+    "vllm-mooncake-hybrid-pd-layout",
+    "vllm-persistent-kv-layout-namespace",
+    "vllm-pyav-target-frame-selection",
+    "vllm-ray-zero-copy-logprobs",
+    "vllm-responses-compound-tool-deltas",
+    "vllm-rust-tool-entity-preservation",
+    "vllm-tokenizer-pickle-threadpool",
+})
+FORBIDDEN_ARTIFACT_DIR_PARTS: frozenset[str] = frozenset({"runs", "trajectories"})
 
 
 class ContractError(ValueError):
@@ -490,6 +511,11 @@ def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
     else:
         _require("gpu_types" not in environment, "CPU tasks must omit gpu_types")
     _text(config["agent"].get("user"), "agent.user")
+    _require(
+        not _is_root_agent_user(config["agent"]["user"]) or slug in LEGACY_ROOT_AGENT_TASKS,
+        f"{slug}: new tasks must use a non-root [agent].user "
+        "(legacy root-agent allowlist tracked in #144)",
+    )
     for section in ("environment", "agent", "verifier"):
         table = config[section]
         _require(table.get("network_mode", "no-network") == "no-network", f"[{section}] must preserve offline networking")
@@ -514,11 +540,109 @@ def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
     _require(updated_config(text) == text, "collector format is stale; run tools/sync_collect_hooks.py")
 
 
+def _is_root_agent_user(user: str) -> bool:
+    principal = user.strip().split(":", 1)[0].lower()
+    return principal in {"root", "0"}
+
+
+def _is_forbidden_artifact_path(rel_path: PurePath) -> bool:
+    parts = rel_path.parts
+    if any(part in FORBIDDEN_ARTIFACT_DIR_PARTS for part in parts):
+        return True
+    return bool(parts) and parts[-1].lower().endswith(".zip")
+
+
+def _check_task_hygiene(task_dir: Path) -> None:
+    violations: list[str] = []
+    for root, dirnames, filenames in os.walk(task_dir, followlinks=False):
+        root_path = Path(root)
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            rel = (root_path / name).relative_to(task_dir)
+            if _is_forbidden_artifact_path(rel):
+                violations.append(rel.as_posix() + "/")
+            else:
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            rel = (root_path / name).relative_to(task_dir)
+            if _is_forbidden_artifact_path(rel):
+                violations.append(rel.as_posix())
+    if violations:
+        sample = ", ".join(sorted(violations)[:5])
+        suffix = f" (+{len(violations) - 5} more)" if len(violations) > 5 else ""
+        raise ContractError(
+            f"{task_dir.name}: forbidden run/trajectory/zip artifact(s) under task directory "
+            f"(store outside git, e.g. fork Release): {sample}{suffix}"
+        )
+
+
+def validate_repo_hygiene(repo_root: Path = REPO_ROOT) -> None:
+    """Fail fast on tracked runs/, trajectories/, or *.zip archives anywhere in the repo."""
+    tracked_paths: list[PurePath] | None = None
+    if (repo_root / ".git").exists():
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "-c",
+                    f"safe.directory={repo_root.resolve()}",
+                    "ls-files",
+                    "-z",
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if result.returncode == 0:
+                tracked_paths = [
+                    PurePosixPath(raw.decode("utf-8", errors="surrogateescape"))
+                    for raw in result.stdout.split(b"\0")
+                    if raw
+                ]
+        except OSError:
+            tracked_paths = None
+
+    violations: list[str] = []
+    if tracked_paths is not None:
+        for rel in tracked_paths:
+            if _is_forbidden_artifact_path(rel):
+                violations.append(rel.as_posix())
+    else:
+        for root, dirnames, filenames in os.walk(repo_root, followlinks=False):
+            root_path = Path(root)
+            kept_dirs: list[str] = []
+            for name in sorted(dirnames):
+                if name in {".git", "node_modules"}:
+                    continue
+                rel = (root_path / name).relative_to(repo_root)
+                if _is_forbidden_artifact_path(rel):
+                    violations.append(rel.as_posix() + "/")
+                else:
+                    kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in sorted(filenames):
+                rel = (root_path / name).relative_to(repo_root)
+                if _is_forbidden_artifact_path(rel):
+                    violations.append(rel.as_posix())
+
+    if violations:
+        sample = ", ".join(sorted(violations)[:5])
+        suffix = f" (+{len(violations) - 5} more)" if len(violations) > 5 else ""
+        raise ContractError(
+            "repository contains forbidden run/trajectory/zip artifact(s) "
+            f"(store outside git, e.g. fork Release): {sample}{suffix}"
+        )
+
+
 def validate_task(task_dir: Path) -> None:
     """Shared source-task checks for the CLI, Skill audit, and CI."""
     try:
         config, _ = task_contract(task_dir)
         _project_config(config, task_dir.name, (task_dir / "task.toml").read_text())
+        _check_task_hygiene(task_dir)
         manifest = validation_manifest(task_dir)
         mode = task_validation_mode(task_dir, manifest)
         required = list(REQUIRED_FILES)
@@ -1155,6 +1279,8 @@ test -z "$(git fsck --full --no-reflogs --unreachable --no-progress 2>/dev/null)
 
 
 def command_validate(args: argparse.Namespace) -> None:
+    if not args.tasks:
+        validate_repo_hygiene(REPO_ROOT)
     targets = task_dirs() if not args.tasks else [TASKS_DIR / item for item in args.tasks]
     for target in targets:
         validate_task(target)

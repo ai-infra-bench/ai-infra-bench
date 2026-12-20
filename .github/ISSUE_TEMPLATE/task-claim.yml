@@ -1,0 +1,123 @@
+name: Task Claim
+description: Propose and claim a new AI Infra Bench benchmark task before opening a PR
+title: "Task claim: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to claim a benchmark task before investing in full model trials and opening a PR.
+        Please check existing tasks under `tasks/`, open PRs, and open claims to avoid duplicates.
+        See [CONTRIBUTING.md](https://github.com/ai-infra-bench/ai-infra-bench/blob/main/CONTRIBUTING.md) and the [L1–L5 Core AI System Stack](https://github.com/ai-infra-bench/ai-infra-bench/blob/main/docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack) for task criteria.
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase kebab-case directory name under `tasks/<slug>` (semantic name, no raw issue/PR numbers).
+      placeholder: e.g. llama-cpp-grammar-prefix-factoring
+    validations:
+      required: true
+
+  - type: textarea
+    id: upstream_source
+    attributes:
+      label: Upstream repository, pinned base commit, and reference PR/issue
+      description: Include upstream repository URL, license, pinned 40-character base commit SHA, and upstream PR/issue link (if applicable). Note whether a new project entry in `.github/projects.json` is needed.
+      placeholder: |
+        - Repository: https://github.com/org/repo (Apache-2.0)
+        - Base commit: <40-char SHA>
+        - Reference PR/issue: org/repo#12345 (merged YYYY-MM-DD) or N/A
+        - Project registry: existing keyword or new `.github/projects.json` entry
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stack_layer
+    attributes:
+      label: L1–L5 stack layer
+      description: Primary layer in the L1–L5 Core AI System Stack.
+      options:
+        - L1 — Kernels, Quantization & Numerics
+        - L2 — AI Compilers & Graph Runtime
+        - L3 — Communication, KV & Storage
+        - L4 — Distributed Training & Post-Training/RL
+        - L5 — Inference & Serving
+        - Agent Harness (existing supported domain)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Task metadata domain
+      description: Corresponding `[metadata].domain` value in `task.toml`.
+      options:
+        - inference
+        - training
+        - agent_harness
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Target hardware and CI runner class
+      description: Select the required hardware class (`gpus = 0` CPU vs GPU).
+      options:
+        - CPU-only (gpus = 0, ubuntu-24.04)
+        - 1x A100 GPU (gpus = 1, self-hosted CI)
+        - 2x A100 GPU (gpus = 2, self-hosted CI)
+        - 4x A100 GPU (gpus = 4, self-hosted CI)
+        - Other GPU/NPU (requires local overlay / runner not yet in CI)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem_and_boundary
+    attributes:
+      label: Observable problem and end-to-end verifier boundary
+      description: Describe the real engineering problem, acceptance criteria (or speedup margin for performance tasks), and the real end-to-end entry point the verifier exercises (explicitly noting anything mocked/stubbed).
+      placeholder: |
+        - Problem: ...
+        - Required behavior / acceptance criteria: ...
+        - Real end-to-end verifier boundary: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: feasibility_probe
+    attributes:
+      label: Feasibility probe and planned controls
+      description: Share early probe measurements (Base failure mode, Oracle/fix pass or speedup vs variance, build/test runtime under CI CPU/RAM limits) and planned positive/negative/anti-gaming controls.
+      placeholder: |
+        - Probe setup (platform, CPUs/GPUs, seeds): ...
+        - Base vs fix results (and noise / variance if performance): ...
+        - Build + verification runtime: ...
+        - Planned controls (alternative positive, partial fixes, anti-gaming): ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: leakage_and_cutoff
+    attributes:
+      label: Leakage, dependency cutoff, and environment notes
+      description: State the planned `dependency_cutoff`, offline (`no-network`) model/asset handling, non-root `[agent].user` isolation plan, and any leakage or reproduction risks.
+      placeholder: |
+        - Dependency cutoff: YYYY-MM-DDTHH:MM:SSZ
+        - Offline assets / weights: ...
+        - Agent user & verifier isolation: non-root `[agent].user`, root-owned read-only `/tests` and toolchains
+        - Leakage / reproduction risks: ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acknowledgments
+    attributes:
+      label: Pre-claim checks
+      options:
+        - label: I checked existing `tasks/`, open PRs, and open Task Claims to avoid duplicate work.
+          required: true
+        - label: I plan to run the task with a non-root `[agent].user`, isolated verifier (#140, #141), and #128 startup cleanup + atomic rewards.
+          required: true
+        - label: I will keep `runs/`, `trajectories/`, and `*.zip` archives out of git and complete `CONTRIBUTING.md` §4 trials on the final snapshot before requesting review.
+          required: true
