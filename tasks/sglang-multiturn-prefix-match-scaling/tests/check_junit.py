@@ -7,6 +7,8 @@ EXPECTED = {
       for eagle in ("False", "True") for page in (1, 4, 16, 64)),
     *(f"test_interleaved_namespaces_and_mutable_queries[{eagle}]" for eagle in ("False", "True")),
     "test_recency_locking_and_eviction",
+    *(f"test_exact_eviction[{eagle}-{page}]"
+      for eagle in (False, True) for page in (1, 4, 16)),
     *(f'test_locked_branch_survives_split_and_sibling_eviction[{eagle}]'
       for eagle in ('False', 'True')),
     *(f"test_short_lookup_does_not_refresh_cached_prefix[{eagle}]" for eagle in ("False", "True")),

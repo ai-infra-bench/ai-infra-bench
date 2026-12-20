@@ -118,6 +118,30 @@ diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_
  
          prefix_len, last_node = self._insert_helper(
              self.root_node, key, value, priority, chunked
+@@ -600,5 +624,5 @@
+-    def evict(self, params: EvictParams) -> EvictResult:
++    def evict(self, params: EvictParams, *, exact: bool = False) -> EvictResult:
+         if self.disable:
+             return EvictResult()
+ 
+         start_time = time.perf_counter()
+@@ -615,6 +639,16 @@
+         while num_evicted < num_tokens and len(eviction_heap):
+             _priority, x = heapq.heappop(eviction_heap)
+ 
++            if exact:
++                remaining = num_tokens - num_evicted
++                page = self.page_size
++                release = ((remaining + page - 1) // page) * page
++                keep = len(x.value) - release
++                if keep > 0:
++                    # Split off the victim suffix. Deleting it below makes the
++                    # retained prefix eligible without recording a cache hit.
++                    prefix = self._split_node(x.key, x, keep)
++                    prefix.last_access_time = x.last_access_time
+             # Tree values are page-aligned copies of a kv row: page-exact segment.
+             self.token_to_kv_pool_allocator.free_segment(x.value, start_pos=0)
+             num_evicted += len(x.value)
 @@ -679,26 +695,27 @@
          access_time = time.monotonic()
          node.last_access_time = access_time

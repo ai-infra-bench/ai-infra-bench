@@ -132,6 +132,57 @@ def test_locked_branch_survives_split_and_sibling_eviction(eagle):
     assert cache.total_size() == 0
 
 
+@pytest.mark.parametrize('page', [1, 4, 16])
+@pytest.mark.parametrize('eagle', [False, True])
+def test_exact_eviction(page, eagle):
+    cache, allocator = make_cache(page, eagle)
+    p = page
+    shared = list(range(4 * p + int(eagle)))
+    left = shared + [101] * (5 * p)
+    right = shared + [102] * (3 * p)
+    a = list(range(9 * p))
+    b = a[:4 * p] + list(range(20 * p, 23 * p))
+
+    def reclaim(request, released):
+        before = cache.total_size()
+        start = len(allocator.freed)
+        result = cache.evict(EvictParams(num_tokens=request), exact=True)
+        assert result.num_tokens_evicted == len(released)
+        assert sorted(allocator.freed[start:]) == sorted(released)
+        assert cache.total_size() == before - len(released)
+        assert cache.evictable_size() + cache.protected_size() == cache.total_size()
+
+    put(cache, left, a, 'adapter', 'tenant')
+    put(cache, right, b, 'adapter', 'tenant')
+    reclaim(0, [])
+    reclaim(1, a[-p:])
+    # No intervening read. The retained portion must still be oldest.
+    reclaim(p + 1, a[-3 * p:-p])
+    assert lookup(cache, left, adapter='adapter', salt='tenant')[1] == a[:-3 * p]
+    assert lookup(cache, left, adapter='adapter', salt='other')[1] == []
+    result, hit = lookup(cache, right, adapter='adapter', salt='tenant')
+    assert hit == b
+    cache.inc_lock_ref(result.last_device_node)
+    assert cache.protected_size() == len(b)
+    # Refill the missing suffix with different slots, then exhaust unlocked KV.
+    fresh = a[:-3 * p] + list(range(30 * p, 33 * p))
+    assert put(cache, left, fresh, 'adapter', 'tenant').prefix_len == 6 * p
+    assert lookup(cache, left, adapter='adapter', salt='tenant')[1] == fresh
+    reclaim(99 * p, fresh[4 * p:])
+    reclaim(1, [])
+    assert lookup(cache, right, adapter='adapter', salt='tenant')[1] == b
+    cache.dec_lock_ref(result.last_device_node)
+    # Exhaust the suffix and trim a newly exposed parent in the same call.
+    reclaim(3 * p + 1, b[3 * p:])
+    assert lookup(cache, right, adapter='adapter', salt='tenant')[1] == b[:3 * p]
+    reclaim(99 * p, b[:3 * p])
+    assert len(allocator.freed) == len(set(allocator.freed))
+    assert cache.total_size() == 0
+    disabled, pool = make_cache(page, eagle, disabled=True)
+    assert disabled.evict(EvictParams(num_tokens=1), exact=True).num_tokens_evicted == 0
+    assert not pool.freed
+
+
 def test_recency_locking_and_eviction():
     cache, allocator = make_cache(4)
     sequences = [list(range(start, start + 8)) for start in (100, 200, 300)]

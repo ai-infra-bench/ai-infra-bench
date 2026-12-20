@@ -12,6 +12,10 @@ The caller reuses token buffers immediately, so the cache can't hold on to them.
 
 The harder case is a worker that stays up all day. Dozens of sessions share a system prompt, but only a handful of their tool results fit in the KV pool. A busy session can still be using its history when another session comes back after a long pause. Once a slot has gone to someone else, the old request must never hit it. Keep the existing LRU behavior, and make sure draining the worker returns every slot exactly once.
 
+There's one more problem when the pool fills up. We sometimes need just one page for the next tool result and lose an entire cached conversation to make room. Give the scheduler a way to ask for just enough space without changing what existing callers get.
+
+For the Python radix cache's default LRU policy, support `cache.evict(params, exact=True)` with the usual eviction result. Round a positive token request up to a page, capped at what's actually evictable. A zero request or disabled cache should free nothing. Follow the usual victim order, including parents that become eligible along the way. If only part of the last victim is needed, give back its trailing pages and leave the rest reusable at its old recency. Reclaiming space doesn't count as a read. This applies to ordinary and EAGLE keys with KV events off. Calls without the flag must keep their current whole-segment behavior.
+
 ## How we'll check performance
 
 For the long run we'll interleave 2,048 requests from 32 sessions without resetting the cache. At page size 1 the CPU pool has room for an 8,192-token shared prompt and eight 64-token continuations. We'll revisit recent entries, rotate which continuation is locked every 64 requests and evict as needed. With the pool full, live Python allocations measured by `tracemalloc` after garbage collection every 256 requests must stay within 1 MiB above the first checkpoint. This checks retained memory separately from the lookup peaks below.

@@ -32,6 +32,22 @@ def test_real_allocator_reclaims_slots_after_lookup_and_eviction():
     assert allocator.available_size() == 16
     assert cache.evictable_size() == 0
 
+    # Recycle only the last three slots into a different session. The
+    # original request must lose the suffix even after those slots are live.
+    original = allocator.alloc(16)
+    prompt = RadixKey(array('q', range(16)))
+    cache.insert(InsertParams(key=prompt, value=original.clone()))
+    assert cache.evict(EvictParams(num_tokens=3), exact=True).num_tokens_evicted == 3
+    assert allocator.available_size() == 3
+    reused = allocator.alloc(3)
+    assert sorted(reused.tolist()) == sorted(original[-3:].tolist())
+    other = RadixKey(array('q', [71, 72, 73]))
+    cache.insert(InsertParams(key=other, value=reused.clone()))
+    assert torch.equal(cache.match_prefix(MatchPrefixParams(key=prompt)).device_indices, original[:-3])
+    assert torch.equal(cache.match_prefix(MatchPrefixParams(key=other)).device_indices, reused)
+    assert cache.evict(EvictParams(num_tokens=16)).num_tokens_evicted == 16
+    assert torch.equal(allocator.alloc(16).sort().values, original.sort().values)
+
 
 def test_long_running_shared_pool():
     """Replay 32 sessions through eight resident tails without resetting the cache."""
