@@ -1,0 +1,15 @@
+diff --git a/jax/_src/interpreters/partial_eval.py b/jax/_src/interpreters/partial_eval.py
+index 763a62de05..4cb47f2471 100644
+--- a/jax/_src/interpreters/partial_eval.py
++++ b/jax/_src/interpreters/partial_eval.py
+@@ -1301,9 +1301,7 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
+   # No-op DCE: have the caller reuse the input jaxpr so identity-keyed caches
+   # (e.g. lowering) do not depend on this cache's eviction state. None rather
+   # than the jaxpr: the key as its own value would pin the entry forever.
+-  if (len(eqns) == len(jaxpr.eqns)
+-      and all(e1 is e2 for e1, e2 in zip(eqns, jaxpr.eqns))
+-      and all(used_inputs) and all(used_outputs)):
++  if all(used_outputs):
+     return None, used_inputs
+ 
+   jaxpr_effects = make_jaxpr_effects(jaxpr.constvars, invars, outvars, eqns)

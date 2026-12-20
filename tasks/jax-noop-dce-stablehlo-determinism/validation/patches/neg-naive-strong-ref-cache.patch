@@ -1,0 +1,15 @@
+diff --git a/jax/_src/interpreters/partial_eval.py b/jax/_src/interpreters/partial_eval.py
+index 088b8df50d..dd7eceb04b 100644
+--- a/jax/_src/interpreters/partial_eval.py
++++ b/jax/_src/interpreters/partial_eval.py
+@@ -1292,6 +1292,10 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
+   invars = [v for v, b in zip(jaxpr.invars, used_inputs)   if b]
+   outvars = [v for v, b in zip(jaxpr.outvars, used_outputs) if b]
+   eqns = new_eqns[::-1]
++  if (len(eqns) == len(jaxpr.eqns)
++      and all(e1 is e2 for e1, e2 in zip(eqns, jaxpr.eqns))
++      and all(used_inputs) and all(used_outputs)):
++    return jaxpr, used_inputs
+   jaxpr_effects = make_jaxpr_effects(jaxpr.constvars, invars, outvars, eqns)
+ 
+   dbg = core.DebugInfo(

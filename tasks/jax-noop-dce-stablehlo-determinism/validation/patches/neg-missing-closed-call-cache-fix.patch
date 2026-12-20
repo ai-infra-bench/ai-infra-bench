@@ -1,0 +1,25 @@
+diff --git a/jax/_src/interpreters/partial_eval.py b/jax/_src/interpreters/partial_eval.py
+index 763a62de05..7115ee1de7 100644
+--- a/jax/_src/interpreters/partial_eval.py
++++ b/jax/_src/interpreters/partial_eval.py
+@@ -1323,18 +1323,10 @@ DCERule = Callable[[list[bool], JaxprEqn],
+ 
+ 
+ @weakref_lru_cache
+-def _closed_call_dce_cached(jaxpr_, used_outputs: tuple[bool, ...]
+-                            ) -> tuple[Jaxpr | None, list[bool]]:
+-  # dce_jaxpr preserves attached consts (constvars are never pruned).
+-  new_jaxpr, used_inputs = dce_jaxpr(jaxpr_, used_outputs)
+-  # None on no-op DCE: the key jaxpr as the value would pin this cache entry.
+-  return (None if new_jaxpr is jaxpr_ else new_jaxpr), used_inputs
+-
+-
+ def _cached_closed_call_dce(jaxpr_, used_outputs: tuple[bool, ...]
+                             ) -> tuple[Jaxpr, list[bool]]:
+-  new_jaxpr, used_inputs = _closed_call_dce_cached(jaxpr_, used_outputs)
+-  return (jaxpr_ if new_jaxpr is None else new_jaxpr), used_inputs
++  # dce_jaxpr preserves attached consts (constvars are never pruned).
++  return dce_jaxpr(jaxpr_, used_outputs)
+ 
+ def dce_jaxpr_closed_call_rule(used_outputs: list[bool], eqn: JaxprEqn
+                                ) -> tuple[list[bool], JaxprEqn | None]:

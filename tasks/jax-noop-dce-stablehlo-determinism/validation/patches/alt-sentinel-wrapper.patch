@@ -1,0 +1,110 @@
+diff --git a/jax/_src/interpreters/partial_eval.py b/jax/_src/interpreters/partial_eval.py
+index 088b8df50d..06bb4656b0 100644
+--- a/jax/_src/interpreters/partial_eval.py
++++ b/jax/_src/interpreters/partial_eval.py
+@@ -1221,7 +1221,7 @@ def dce_jaxpr(jaxpr: Jaxpr, used_outputs: bool | Sequence[bool],
+   if type(instantiate) is bool:
+     instantiate = (instantiate,) * len(jaxpr.invars)
+ 
+-  return _dce_jaxpr(jaxpr, tuple(used_outputs), tuple(instantiate))
++  return _dce_jaxpr_noop_safe(jaxpr, tuple(used_outputs), tuple(instantiate))
+ 
+ 
+ def dce_jaxpr_consts(jaxpr: Jaxpr, used_outputs: Sequence[bool],
+@@ -1264,10 +1264,31 @@ def has_effects(eqn: JaxprEqn) -> bool:
+   return bool(effs)
+ 
+ 
+-@weakref_lru_cache
+-def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
+-               instantiate: tuple[bool, ...]
+-               ) -> tuple[Jaxpr, list[bool]]:
++_NOOP_DCE_SENTINEL = object()
++
++
++def _make_noop_safe_dce_cache(compute_fn):
++  @weakref_lru_cache
++  def _cached(jaxpr: Jaxpr, *args):
++    result_jaxpr, used_inputs = compute_fn(jaxpr, *args)
++    if result_jaxpr is jaxpr:
++      return _NOOP_DCE_SENTINEL, used_inputs
++    return result_jaxpr, used_inputs
++
++  def _wrapper(jaxpr: Jaxpr, *args):
++    cached_jaxpr, used_inputs = _cached(jaxpr, *args)
++    if cached_jaxpr is _NOOP_DCE_SENTINEL:
++      return jaxpr, used_inputs
++    return cached_jaxpr, used_inputs
++
++  _wrapper.cache_clear = _cached.cache_clear
++  _wrapper.cache_info = _cached.cache_info
++  return _wrapper
++
++
++def _dce_jaxpr_impl(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
++                    instantiate: tuple[bool, ...]
++                    ) -> tuple[Jaxpr, list[bool]]:
+   env: dict[Var, bool] = {}
+ 
+   def read(v: Var) -> bool:
+@@ -1292,6 +1313,11 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
+   invars = [v for v, b in zip(jaxpr.invars, used_inputs)   if b]
+   outvars = [v for v, b in zip(jaxpr.outvars, used_outputs) if b]
+   eqns = new_eqns[::-1]
++  if (all(used_outputs) and all(used_inputs)
++      and len(eqns) == len(jaxpr.eqns)
++      and all(new_e is old_e for new_e, old_e in zip(eqns, jaxpr.eqns))):
++    return jaxpr, used_inputs
++
+   jaxpr_effects = make_jaxpr_effects(jaxpr.constvars, invars, outvars, eqns)
+ 
+   dbg = core.DebugInfo(
+@@ -1304,16 +1330,22 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
+ 
+   return new_jaxpr, used_inputs
+ 
++
++_dce_jaxpr_noop_safe = _make_noop_safe_dce_cache(_dce_jaxpr_impl)
++_dce_jaxpr = _dce_jaxpr_noop_safe
++
+ DCERule = Callable[[list[bool], JaxprEqn],
+                    tuple[list[bool], JaxprEqn | None]]
+ 
+ 
+-@weakref_lru_cache
+-def _cached_closed_call_dce(jaxpr_, used_outputs: tuple[bool, ...]
+-                            ) -> tuple[Jaxpr, list[bool]]:
++def _closed_call_dce_impl(jaxpr_, used_outputs: tuple[bool, ...]
++                          ) -> tuple[Jaxpr, list[bool]]:
+   # dce_jaxpr preserves attached consts (constvars are never pruned).
+   return dce_jaxpr(jaxpr_, used_outputs)
+ 
++
++_cached_closed_call_dce = _make_noop_safe_dce_cache(_closed_call_dce_impl)
++
+ def dce_jaxpr_closed_call_rule(used_outputs: list[bool], eqn: JaxprEqn
+                                ) -> tuple[list[bool], JaxprEqn | None]:
+   # TODO(mattjj): de-duplicate with above rule?
+diff --git a/jax/_src/pjit.py b/jax/_src/pjit.py
+index d0259c902e..e423f1f8cb 100644
+--- a/jax/_src/pjit.py
++++ b/jax/_src/pjit.py
+@@ -1924,14 +1924,16 @@ def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs):
+   return trans_jaxpr, cell.out_tree  # pyrefly: ignore[missing-attribute]
+ ad.fancy_transposes[jit_p] = _pjit_transpose_fancy
+ 
+-@weakref_lru_cache
+-def _dce_jaxpr_pjit(
++def _dce_jaxpr_pjit_impl(
+     jaxpr: core.Jaxpr, used_outputs: tuple[bool, ...]
+ ) -> tuple[core.Jaxpr, list[bool]]:
+   # dce_jaxpr preserves attached consts (constvars are never pruned).
+   return pe.dce_jaxpr(jaxpr, used_outputs)
+ 
+ 
++_dce_jaxpr_pjit = pe._make_noop_safe_dce_cache(_dce_jaxpr_pjit_impl)
++
++
+ def dce_jaxpr_pjit_rule(used_outputs: list[bool], eqn: core.JaxprEqn
+                         ) -> tuple[list[bool], core.JaxprEqn | None]:
+   if not any(used_outputs) and not pe.has_effects(eqn):
