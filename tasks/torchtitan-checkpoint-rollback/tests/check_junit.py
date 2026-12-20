@@ -2,6 +2,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 EXPECTED = {
+    "test_two_rank_rollback",
+    "test_retention_after_rollback",
     "test_failed_explicit_load_does_not_archive",
     "test_fresh_folder_initial_load_then_restart_uses_new_run",
     "test_latest_explicit_and_automatic_resume_still_load",

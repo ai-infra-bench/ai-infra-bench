@@ -25,10 +25,12 @@ The requested checkpoint must be validated as a complete checkpoint before anyth
 
 `load_only = True` must continue to allow loading an older completed step for evaluation without archiving or otherwise mutating the checkpoint folder. Automatic resume and explicit loads with no newer active entries must also leave the folder unchanged.
 
+In distributed training, ranks sharing a checkpoint folder must coordinate rollback so that each entry is moved once. All ranks must wait for archiving to finish before restoring state, and an archive failure must stop the load on every rank.
+
 ## Retention
 
 When saving at step `S` with `keep_latest_k > 0`, only active entries with steps before `S` may participate in retention counting or abandoned-entry cleanup. Entries at `S` or later, whether valid checkpoints, incomplete directories, or backend staging directories, must not be queued for deletion and must not consume retained slots. Archived rollback entries must never be considered active or purged by retention.
 
 ## Backends
 
-The contract applies to both checkpoint managers. `CheckpointManager` must preserve its support for local paths and remote fsspec URIs (for example `memory://` or `gs://`), including moving newer entries into the rollback archive and loading from the resulting archive location on remote storage.
+The contract applies to both checkpoint managers. `CheckpointManager` must preserve its support for local paths and remote fsspec URIs (for example `memory://` or `gs://`), including moving newer entries into the rollback archive and loading from the resulting archive location on remote storage. The offline environment exercises the shared fsspec path with `memory://`; it does not connect to GCS or test GCS-specific authentication or service behavior.

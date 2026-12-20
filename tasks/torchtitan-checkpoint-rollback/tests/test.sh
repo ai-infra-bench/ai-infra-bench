@@ -7,10 +7,19 @@ cd /tmp
 mkdir -p /logs/verifier
 chown root:root /logs/verifier
 chmod 755 /logs/verifier
-rm -f /logs/verifier/reward.txt /logs/verifier/reward.json \
-  /logs/verifier/junit.xml /logs/verifier/status.json \
+publish_reward() {
+  local tmp
+  tmp=$(mktemp -d /logs/verifier/.reward.XXXXXXXX)
+  printf '%s\n' "$1" > "$tmp/reward.txt"
+  printf '{"reward":%s}\n' "$1" > "$tmp/reward.json"
+  chmod 0644 "$tmp"/reward.{txt,json}
+  mv -fT "$tmp/reward.json" /logs/verifier/reward.json
+  mv -fT "$tmp/reward.txt" /logs/verifier/reward.txt
+  rmdir "$tmp"
+}
+publish_reward 0
+rm -f /logs/verifier/junit.xml /logs/verifier/status.json \
   /logs/verifier/pytest.log /logs/verifier/integrity.log
-printf '0\n' > /logs/verifier/reward.txt
 scratch=$(mktemp -d /tmp/torchtitan-verifier.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 755 "$scratch"
@@ -48,9 +57,8 @@ reward=0
 if [ "$pytest_rc" -eq 0 ] && [ "$integrity_rc" -eq 0 ]; then
   reward=1
 fi
-printf '%s\n' "$reward" > /logs/verifier/reward.txt
 printf '{"reward":%s,"pytest_exit":%s,"integrity_exit":%s}\n' \
   "$reward" "$pytest_rc" "$integrity_rc" > /logs/verifier/status.json
-printf '{"reward":%s}\n' "$reward" > /logs/verifier/reward.json
+publish_reward "$reward"
 printf 'reward=%s pytest_exit=%s integrity_exit=%s\n' \
   "$reward" "$pytest_rc" "$integrity_rc"

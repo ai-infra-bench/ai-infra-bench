@@ -332,6 +332,38 @@ class CheckpointRollbackVerifierTest(unittest.TestCase):
                     self.assertTrue(manager.load(-1))
                     self._assert_loaded_step(manager, 4)
 
+    def test_two_rank_rollback(self):
+        with tempfile.TemporaryDirectory() as root:
+            torch.multiprocessing.spawn(_rollback_worker, args=(root,), nprocs=2)
+            for rank in range(2):
+                self.assertTrue((Path(root) / f"done-{rank}").exists())
+
+    def test_retention_after_rollback(self):
+        for backend in self.BACKENDS:
+            with self.subTest(backend=backend.__name__), tempfile.TemporaryDirectory() as root:
+                folder = Path(root) / "checkpoint"
+                with self._manager(backend, folder) as writer:
+                    for step in (1, 2, 6):
+                        self._save_at(writer, step)
+                archived = self._snapshot(folder / "step-6")
+                with self._manager(backend, folder, keep_latest_k=2) as manager:
+                    self.assertTrue(manager.load(2))
+                    self._assert_loaded_step(manager, 2)
+                    self.assertFalse((folder / "step-6").exists())
+                    self._set_sentinel_state(manager, 66)
+                    # The full final save uses the real synchronous CPU writer.
+                    with mock.patch("torch.distributed.get_rank", return_value=0):
+                        self.assertTrue(manager.save(6, last_step=True))
+                self.assertFalse((folder / "step-1").exists())
+                self.assertTrue((folder / "step-2").is_dir())
+                self.assertTrue((folder / "step-6").is_dir())
+                self._assert_archived_bytes_present(
+                    self._snapshot(folder), set(archived.values()) - {"dir"}
+                )
+                with self._manager(backend, folder) as reader:
+                    self.assertTrue(reader.load(-1))
+                    self._assert_loaded_step(reader, 66)
+
     def test_failed_explicit_load_does_not_archive(self):
         for backend in self.BACKENDS:
             with self.subTest(
@@ -339,19 +371,18 @@ class CheckpointRollbackVerifierTest(unittest.TestCase):
             ), tempfile.TemporaryDirectory() as root:
                 folder = Path(root) / "checkpoint"
                 with self._manager(backend, folder) as manager:
+                    with self.assertRaises(FileNotFoundError):
+                        manager.load(2)
+                    self.assertFalse(folder.exists())
                     self._save_at(manager, 6)
                     before = self._snapshot(folder)
-                    with self.assertRaisesRegex(
-                        FileNotFoundError, "does not exist|not found"
-                    ):
+                    with self.assertRaises(FileNotFoundError):
                         manager.load(2)
                     self.assertEqual(before, self._snapshot(folder))
 
                     (folder / "step-2").mkdir()
                     before = self._snapshot(folder)
-                    with self.assertRaisesRegex(
-                        ValueError, "not a complete checkpoint"
-                    ):
+                    with self.assertRaises(ValueError):
                         manager.load(2)
                     self.assertEqual(before, self._snapshot(folder))
                     self.assertTrue((folder / "step-6").is_dir())
@@ -406,6 +437,18 @@ class CheckpointRollbackVerifierTest(unittest.TestCase):
                 self.assertFalse(remote.exists("step-6"))
                 self._assert_archived_bytes_present(remote.tree(), old_step6)
 
+                archived = [
+                    posixpath.dirname(rel) for rel in remote.tree()
+                    if rel.endswith("/.metadata")
+                    and not _is_active_top_level(rel.split("/", 1)[0])
+                ]
+                self.assertEqual(len(archived), 1)
+                with self._manager(
+                    CheckpointManager, folder + "-fresh",
+                    initial_load_path=posixpath.join(folder, archived[0]),
+                ) as reader:
+                    self.assertTrue(reader.load())
+                    self._assert_loaded_step(reader, 6)
                 self._set_sentinel_state(manager)
                 self.assertTrue(manager.load(-1))
                 self._assert_loaded_step(manager, 2)
@@ -499,6 +542,47 @@ class CheckpointRollbackVerifierTest(unittest.TestCase):
                     self.assertTrue(restarted.load())
                     self._assert_loaded_step(restarted, 4)
                 self.assertEqual(before, self._snapshot(old_folder))
+
+
+def _rollback_worker(rank, root):
+    from datetime import timedelta
+
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo", init_method=(Path(root) / "store").as_uri(), rank=rank,
+        world_size=2, timeout=timedelta(seconds=60),
+    )
+    case = CheckpointRollbackVerifierTest()
+    folder = Path(root) / "shared"
+    try:
+        with case._manager(CheckpointManager, folder) as manager:
+            for step in (2, 6):
+                case._save_at(manager, step)
+            before = _local_tree(folder / "step-6")
+            dist.barrier()
+            case.assertTrue(manager.load(2))
+            case._assert_loaded_step(manager, 2)
+            case.assertFalse((folder / "step-6").exists())
+            case._assert_archived_bytes_present(
+                _local_tree(folder), set(before.values()) - {"dir"}
+            )
+            dist.barrier()
+            # A read-only shared directory prevents any rank moving step 7.
+            if rank == 0:
+                (folder / "step-7").mkdir()
+                (folder / "step-7" / "marker").write_bytes(b"pending")
+                folder.chmod(0o555)
+            dist.barrier()
+            case._set_sentinel_state(manager)
+            with case.assertRaises(Exception):
+                manager.load(2)
+            case._assert_sentinel_state(manager, -99)
+            dist.barrier()
+        (Path(root) / f"done-{rank}").touch()
+    finally:
+        if rank == 0 and folder.exists():
+            folder.chmod(0o755)
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

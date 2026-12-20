@@ -29,12 +29,24 @@ index 479d89bf9..cffdcf301 100644
  
              has_checkpoint_folder = self._storage.isdir(self.folder)
              load_step = -1
-@@ -364,6 +370,9 @@ class BaseCheckpointManager(Configurable, ABC):
+@@ -364,6 +370,21 @@ class BaseCheckpointManager(Configurable, ABC):
                      "to load Hugging Face weights."
                  )
  
 +            if explicit_step and not self.load_only:
-+                self._archive_newer_checkpoints(step)
++                if not dist.is_initialized():
++                    self._archive_newer_checkpoints(step)
++                else:
++                    # No rank may enter distributed restore if the move failed.
++                    status = [None]
++                    if dist.get_rank() == 0:
++                        try:
++                            self._archive_newer_checkpoints(step)
++                        except Exception as exc:
++                            status[0] = f"{type(exc).__name__}: {exc}"
++                    dist.broadcast_object_list(status, src=0)
++                    if status[0] is not None:
++                        raise RuntimeError(f"Checkpoint archive failed: {status[0]}")
 +
              logger.info("Loading the checkpoint from %s.", checkpoint_id)
              begin = time.monotonic()
