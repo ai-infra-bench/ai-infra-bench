@@ -1,0 +1,13 @@
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -216,6 +216,10 @@
+ 			// Stream assistant response
+ 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+ 			newMessages.push(message);
++
++			if (signal?.aborted && lastCompletedTurn?.toolResults.length) {
++				await executeToolCalls(currentContext, lastCompletedTurn.message, config, undefined, emit);
++			}
+ 
+ 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+ 				await emit({ type: "turn_end", message, toolResults: [] });

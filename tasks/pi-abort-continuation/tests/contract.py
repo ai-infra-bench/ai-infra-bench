@@ -23,6 +23,7 @@ def scenarios():
         "turn listener": case("turn", 1, 1, 1),
         "stop hook": case("stop", 0, 0, 2),
         "late provider success": case("response", 0, 1, 1),
+        "late response after successful write": case("second", 1, 1, 1),
         "late parallel success": case("parallel", 2, 1, 1),
         "normal FIFO": case(None, 1, 2, 2),
         "normal batches": case(None, 0, 2, 2, "all"),
@@ -31,6 +32,8 @@ def scenarios():
 
 def check(case, result):
     key = case["key"]
+    if "error" in result:
+        return ["Agent operation failed: " + result["error"]]
     if result["key"] != key or result["held"] is not bool(case["at"]):
         return ["missing scenario or barrier"]
     steering = [] if case["clear"] in ("steer", "all") else list(case["steering"])
@@ -39,6 +42,11 @@ def check(case, result):
         steering.append(case["extra"])
     ids = [key + str(i) for i in range(case["tools"])]
     requests = [[key]]
+    # The second provider call already owns the completed tool result.
+    # Queue input only once that request is in flight.
+    if case["at"] == "second":
+        requests.append([key])
+    boundary = len(requests)
     for queue in (steering, follow):
         if queue:
             batches = [queue] if case["mode"] == "all" else [[m] for m in queue]
@@ -52,8 +60,8 @@ def check(case, result):
     for phase in ("before", "after"):
         state = result[phase]
         stopped = phase == "before" and case["at"]
-        expected = requests[:1] if stopped else requests
-        runs = 1 + int(bool(case["at"]) and phase == "after" and len(requests) > 1)
+        expected = requests[:boundary] if stopped else requests
+        runs = 1 + int(bool(case["at"]) and phase == "after" and len(requests) > boundary)
         events = state["events"]
         checks = {
             "provider contexts": state["requests"] == expected,

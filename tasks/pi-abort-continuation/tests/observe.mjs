@@ -56,7 +56,7 @@ async function exercise({key, at, tools, steering, follow, clear, extra, mode, r
       };
       const stream = new EventStream(e => e.type === "done", e => e.message);
       void (async () => {
-        await pause("response");
+        await pause(requests.length === 2 ? "second" : "response");
         stream.push({type:"done", reason:message.stopReason, message});
       })();
       return stream;
@@ -70,10 +70,10 @@ async function exercise({key, at, tools, steering, follow, clear, extra, mode, r
       committed.resolve();
     if (event.type === "turn_end") await pause("turn");
   });
-  // Enqueue after the initial steering poll, before the first response finishes.
+  // Enqueue after the initial steering poll, before the selected response finishes.
   const stream = agent.streamFunction;
   agent.streamFunction = (...args) => {
-    if (!requests.length) {
+    if (requests.length === (at === "second" ? 1 : 0)) {
       for (const text of steering) agent.steer(user(text));
       for (const text of follow) agent.followUp(user(text));
     }
@@ -112,5 +112,10 @@ async function exercise({key, at, tools, steering, follow, clear, extra, mode, r
 
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-for (const scenario of JSON.parse(input))
-  console.log(JSON.stringify(await exercise(scenario)));
+for (const scenario of JSON.parse(input)) {
+  try {
+    console.log(JSON.stringify(await exercise(scenario)));
+  } catch (error) {
+    console.log(JSON.stringify({key:scenario.key, error:String(error)}));
+  }
+}
