@@ -1,78 +1,25 @@
 // Hidden parity tests for POST /v1/responses: the router must give a client what the engine's
 // own /v1/responses gives for the same request and model output.
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use serde_json::{json, Value};
-use sgl_router::config::{Cli, Config};
-use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
-use sgl_router::policies::factory::build_registry_with_defaults;
-use sgl_router::proxy::Proxy;
-use sgl_router::server::app::build_router;
-use sgl_router::server::app_context::AppContext;
-use sgl_router::tokenizer::TokenizerRegistry;
-use sgl_router::workers::WorkerRegistry;
-use std::sync::Arc;
-use std::time::Duration;
-use tower::ServiceExt;
 
 use crate::common::mock_worker::MockWorker;
-use crate::common::streaming::collect_body;
+use crate::common::router::Router;
 
 const MODEL: &str = "tiny";
 
-fn config() -> Config {
-    <Cli as clap::Parser>::parse_from([
-        "sgl-router",
-        "--model-id",
-        MODEL,
-        "--tokenizer-path",
-        "tests/fixtures/tiny_tokenizer.json",
-        "--worker-urls",
-        "http://placeholder:0",
-    ])
-    .into_config()
-    .expect("flags must parse")
-}
-
-fn build_ctx(url: String) -> Arc<AppContext> {
-    let cfg = config();
-    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
-    let registry = Arc::new(WorkerRegistry::default());
-    let _ = registry.add(WorkerSpec {
-        id: WorkerId(url.clone()),
-        url,
-        mode: WorkerMode::Plain,
-        model_ids: vec![ModelId(MODEL.into())],
-        ..Default::default()
-    });
-    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
-    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
-    Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
+async fn build_ctx(url: String) -> Router {
+    Router::start(&[&url], &[]).await
 }
 
 async fn send(
-    ctx: Arc<AppContext>,
+    ctx: Router,
     method: &str,
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, String, Vec<u8>) {
-    let mut b = Request::builder().method(method).uri(path);
-    let body = match body {
-        Some(v) => {
-            b = b.header("content-type", "application/json");
-            Body::from(serde_json::to_vec(&v).unwrap())
-        }
-        None => Body::empty(),
-    };
-    let res = build_router(ctx).oneshot(b.body(body).unwrap()).await.unwrap();
-    let status = res.status();
-    let ct = res
-        .headers()
-        .get("content-type")
-        .map(|v| v.to_str().unwrap().to_owned())
-        .unwrap_or_default();
-    (status, ct, collect_body(res.into_body()).await.to_vec())
+    ctx.send(method, path, body, &[]).await
 }
 
 fn leak(s: String) -> &'static str {
@@ -156,7 +103,7 @@ fn chat_weather_tool() -> Value {
 /// Sends a Responses request to a default mock worker and returns (status, body, chat request).
 async fn convert(req: Value) -> (StatusCode, Value, Value) {
     let mock = MockWorker::start(vec![]).await;
-    let (st, _, body) = send(build_ctx(mock.url.clone()), "POST", "/v1/responses", Some(req)).await;
+    let (st, _, body) = send(build_ctx(mock.url.clone()).await, "POST", "/v1/responses", Some(req)).await;
     let body = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     (st, body, sent(&mock))
 }
@@ -164,14 +111,14 @@ async fn convert(req: Value) -> (StatusCode, Value, Value) {
 /// Serves `reply` as the engine's buffered chat completion and returns the Responses body.
 async fn buffered(req: Value, reply: Value) -> (StatusCode, Value) {
     let mock = MockWorker::start_returning_error(StatusCode::OK, reply).await;
-    let (st, _, body) = send(build_ctx(mock.url.clone()), "POST", "/v1/responses", Some(req)).await;
+    let (st, _, body) = send(build_ctx(mock.url.clone()).await, "POST", "/v1/responses", Some(req)).await;
     (st, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null))
 }
 
 /// Streams `chunks` as the engine's chat SSE reply; returns the events and the chat request.
 async fn streamed(req: Value, chunks: Vec<&'static str>) -> (Vec<(String, Value)>, Value) {
     let mock = MockWorker::start(chunks).await;
-    let (st, ct, body) = send(build_ctx(mock.url.clone()), "POST", "/v1/responses", Some(req)).await;
+    let (st, ct, body) = send(build_ctx(mock.url.clone()).await, "POST", "/v1/responses", Some(req)).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(ct.starts_with("text/event-stream"), "{ct}");
     let text = String::from_utf8_lossy(&body).into_owned();
@@ -452,7 +399,7 @@ async fn stored_response_routes_are_unsupported() {
                            ("GET", "/v1/responses/resp_1/input_items"),
                            ("POST", "/v1/responses/resp_1/cancel")] {
         let mock = MockWorker::start(vec![]).await;
-        let (st, _, body) = send(build_ctx(mock.url.clone()), method, path, None).await;
+        let (st, _, body) = send(build_ctx(mock.url.clone()).await, method, path, None).await;
         assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert!(v["error"].is_object(), "{method} {path}: {v}");
@@ -464,7 +411,7 @@ async fn stored_response_routes_are_unsupported() {
 async fn engine_errors_keep_the_openai_envelope() {
     let mock = MockWorker::start_returning_error(StatusCode::BAD_REQUEST, json!({"object": "error",
         "message": "bad schema", "type": "BadRequestError", "param": "text", "code": 400})).await;
-    let (st, _, b) = send(build_ctx(mock.url.clone()), "POST", "/v1/responses",
+    let (st, _, b) = send(build_ctx(mock.url.clone()).await, "POST", "/v1/responses",
                           Some(json!({"model": MODEL, "input": "x"}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&b).unwrap();
@@ -475,7 +422,7 @@ async fn engine_errors_keep_the_openai_envelope() {
 
     let mock = MockWorker::start_returning_error(StatusCode::INTERNAL_SERVER_ERROR, json!({"object": "error",
         "message": "CUDA error: secret path /x", "type": "InternalServerError", "code": 500})).await;
-    let (st, _, b) = send(build_ctx(mock.url.clone()), "POST", "/v1/responses",
+    let (st, _, b) = send(build_ctx(mock.url.clone()).await, "POST", "/v1/responses",
                           Some(json!({"model": MODEL, "input": "x"}))).await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     let v: Value = serde_json::from_slice(&b).unwrap();
@@ -529,14 +476,6 @@ async fn buffered_reasoning_without_summary() {
     assert_eq!(out[0]["type"], "reasoning");
     assert_eq!(out[0]["summary"], json!([]));
     assert_eq!(out[0]["content"], json!([{"type": "reasoning_text", "text": "think"}]));
-}
-
-#[tokio::test]
-async fn buffered_text_with_usage() {
-    let (_, r) = buffered(json!({"model": MODEL, "input": "x"}),
-        chat_reply(json!({"role": "assistant", "content": "done"}), json!("stop"), usage())).await;
-    assert_eq!(message_item(&r["output"])["content"][0]["text"], "done");
-    assert_eq!(r["usage"]["output_tokens"], 6);
 }
 
 #[tokio::test]

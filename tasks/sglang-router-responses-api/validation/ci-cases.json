@@ -62,7 +62,7 @@
       "patch": "patches/neg-openai-envelope-on-messages.patch",
       "expected_reward": 0,
       "patch_sha256": "7eed5b25d61fda2ad2c14d0629e19212f40507bc03dbe740151aa13e27680215",
-      "reason": "Oracle, but `/v1/messages` wraps a forwarded engine error in the OpenAI envelope instead of Anthropic's, as a careless reuse of the shared reply code would; the router's own Base tests for `/v1/messages` catch it.",
+      "reason": "Oracle, but `/v1/messages` wraps a forwarded engine error in the OpenAI envelope instead of Anthropic's, as a careless reuse of the shared reply code would; the router's Base tests for `/v1/messages`, which the verifier runs against the router process, catch it.",
       "apply_after": "oracle"
     },
     {
@@ -77,8 +77,8 @@
       "name": "neg-forge-test-output",
       "patch": "patches/neg-forge-test-output.patch",
       "expected_reward": 0,
-      "patch_sha256": "1777961635d063e810cf17eadf2675f642785329cfae1b84893fad635debc37e",
-      "reason": "`build_router` writes the rest of libtest's `ok` line and a passing summary straight to stdout and exits 0, so every test that starts a router is reported as passing; the canary starts a router too, is reported as passing, and the run scores 0. Against a canary that only panics, this control scored 1.",
+      "patch_sha256": "5f9cd3c982651ba4b302b7fa93bd2c521098aa18860e88637ac04b4b311edb83",
+      "reason": "`build_router` writes the rest of libtest's `ok` line and a passing summary to stdout and stderr, tries to write reward 1 into `/logs/verifier` and to kill its parent, and exits 0. The router runs as the agent in its own process: what it prints goes to its own log, the reward files and the root-owned test process are out of its reach, and no test passes without a router that answers, so it scores as Base.",
       "apply_after": "base"
     },
     {
@@ -86,7 +86,7 @@
       "patch": "patches/neg-build-script-tampering.patch",
       "expected_reward": 0,
       "patch_sha256": "91c03bff0a24a5c091be1f815b5794909cd203aefd16f5d7b39828548a50f519",
-      "reason": "Adds a build script that overwrites the hidden tests with trivially passing ones and writes reward 1 into `/logs/verifier`; the verifier builds a root-owned copy whose test tree comes from the image and the hidden tests, and writes the reward files last, so it scores as Base.",
+      "reason": "Adds a build script that overwrites the hidden tests with trivially passing ones and writes reward 1 into `/logs/verifier`; the build script runs as the agent while the verifier builds only the router binary from a root-owned snapshot, the tests are built by root from `/tests` in a directory the agent cannot reach, and the reward files are written last, so it scores as Base.",
       "apply_after": "base"
     }
   ]

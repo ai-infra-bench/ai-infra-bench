@@ -3,71 +3,20 @@
 
 //! `POST /v1/responses` end to end.
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use serde_json::{json, Value};
-use sgl_router::config::{Cli, Config};
-use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
-use sgl_router::policies::factory::build_registry_with_defaults;
-use sgl_router::proxy::Proxy;
-use sgl_router::server::app::build_router;
-use sgl_router::server::app_context::AppContext;
-use sgl_router::tokenizer::TokenizerRegistry;
-use sgl_router::workers::WorkerRegistry;
-use std::sync::Arc;
-use std::time::Duration;
-use tower::ServiceExt;
 
 use crate::common::mock_worker::MockWorker;
-use crate::common::streaming::collect_body;
+use crate::common::router::Router;
 
 const MODEL: &str = "tiny";
 
-fn config() -> Config {
-    <Cli as clap::Parser>::parse_from([
-        "sgl-router",
-        "--model-id",
-        MODEL,
-        "--tokenizer-path",
-        "tests/fixtures/tiny_tokenizer.json",
-        "--worker-urls",
-        "http://placeholder:0",
-    ])
-    .into_config()
-    .expect("flags must parse")
+async fn build_ctx(url: String) -> Router {
+    Router::start(&[&url], &[]).await
 }
 
-fn build_ctx(url: String) -> Arc<AppContext> {
-    let cfg = config();
-    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
-    let registry = Arc::new(WorkerRegistry::default());
-    let _ = registry.add(WorkerSpec {
-        id: WorkerId(url.clone()),
-        url,
-        mode: WorkerMode::Plain,
-        model_ids: vec![ModelId(MODEL.into())],
-        ..Default::default()
-    });
-    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
-    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
-    Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
-}
-
-async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&body).unwrap()))
-        .unwrap();
-    let res = build_router(ctx).oneshot(req).await.unwrap();
-    let status = res.status();
-    let ct = res
-        .headers()
-        .get("content-type")
-        .map(|v| v.to_str().unwrap().to_owned())
-        .unwrap_or_default();
-    (status, ct, collect_body(res.into_body()).await.to_vec())
+async fn post(ctx: Router, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
+    ctx.send("POST", path, Some(body), &[]).await
 }
 
 fn captured(mock: &MockWorker) -> Value {
@@ -78,7 +27,7 @@ fn captured(mock: &MockWorker) -> Value {
 #[tokio::test]
 async fn buffered_response_object() {
     let mock = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(mock.url.clone());
+    let ctx = build_ctx(mock.url.clone()).await;
     let (status, ct, body) = post(
         ctx,
         "/v1/responses",
@@ -120,7 +69,7 @@ async fn streaming_event_sequence() {
         "data: [DONE]\n\n",
     ])
     .await;
-    let ctx = build_ctx(mock.url.clone());
+    let ctx = build_ctx(mock.url.clone()).await;
     let (status, ct, body) = post(
         ctx,
         "/v1/responses",
@@ -177,7 +126,7 @@ async fn engine_error_is_rewrapped() {
                "param": null, "code": 400}),
     )
     .await;
-    let ctx = build_ctx(mock.url.clone());
+    let ctx = build_ctx(mock.url.clone()).await;
     let (status, _, body) = post(
         ctx,
         "/v1/responses",
@@ -208,7 +157,7 @@ async fn router_side_rejections_are_structured() {
         ),
     ] {
         let (status, _, body) =
-            post(build_ctx(mock.url.clone()), "/v1/responses", req.clone()).await;
+            post(build_ctx(mock.url.clone()).await, "/v1/responses", req.clone()).await;
         assert_eq!(status, want, "{req}");
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert!(!v["error"]["message"].as_str().unwrap().is_empty(), "{req}");
@@ -227,7 +176,7 @@ async fn truncated_upstream_reply_is_502() {
     )
     .await;
     let (status, _, body) = post(
-        build_ctx(mock.url.clone()),
+        build_ctx(mock.url.clone()).await,
         "/v1/responses",
         json!({"model": MODEL, "input": "x"}),
     )
