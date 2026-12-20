@@ -91,20 +91,28 @@ def measure_pair(page, operation):
         order = (0, 1) if round_index % 2 == 0 else (1, 0)
         for position, index in enumerate(order):
             prepare_calls, call, check = workloads[index]
-            call_inputs = prepare_calls(CALLS)
-            wall_start = time.perf_counter_ns()
-            cpu_start = time.thread_time_ns()
-            results = [call(params) for params in call_inputs]
-            cpu_ns = time.thread_time_ns() - cpu_start
-            wall_ns = time.perf_counter_ns() - wall_start
+            # Simulate arriving requests without holding 100 long inputs and
+            # outputs live. Each call still receives a fresh request. Only
+            # cache calls contribute to the 100-call sample on either clock.
+            cpu_ns = wall_ns = 0
+            group_size = 4
+            for start in range(0, CALLS, group_size):
+                group = prepare_calls(min(group_size, CALLS - start))
+                wall_start = time.perf_counter_ns()
+                cpu_start = time.thread_time_ns()
+                results = [call(params) for params in group]
+                cpu_end = time.thread_time_ns()
+                wall_end = time.perf_counter_ns()
+                cpu_ns += cpu_end - cpu_start
+                wall_ns += wall_end - wall_start
+                check(results)
+                del results, group
             samples[index].append({
                 "round": round_index,
                 "position": position,
                 "thread_cpu_ns": cpu_ns,
                 "wall_ns": wall_ns,
             })
-            check(results)
-            del results, call_inputs
     return [
         {"key": f"{operation}/page={page}/tokens={length}",
          "operation": operation, "page_size": page, "tokens": length,
