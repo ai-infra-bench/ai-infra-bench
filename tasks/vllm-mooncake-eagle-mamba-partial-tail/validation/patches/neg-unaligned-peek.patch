@@ -1,0 +1,16 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+index 48a36bc..e206fdb 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+@@ -455,10 +455,7 @@ class MooncakeStoreCoordinator:
+                         self.enable_partial_hash_hits
+                         and manager_cls.supports_fine_grained_hash_lookup,
+                     )
+-                    _max_length = min(
+-                        curr_hit_length + eagle_margin,
+-                        len(block_hashes) * self.hash_block_size,
+-                    )
++                    _max_length = min(curr_hit_length + eagle_margin, max_length)
+                 hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                     block_hashes=block_hashes,  # type: ignore[arg-type]
+                     max_length=_max_length,

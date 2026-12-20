@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+index 239dad7..dcd1db5 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+@@ -107,8 +107,6 @@ def _partial_tail_non_mamba_puts(
+     # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
+     # attention KV, EAGLE proof included, ends on an attention block end no later
+     # than this checkpoint's proof, so the normal and prompt-tail saves store it.
+-    if not req_meta.publish_partial_tail and boundary not in mamba_tails:
+-        return []
+     num_hashes = len(req_meta.block_hashes)
+     if boundary == 0 or boundary // hash_block_size > num_hashes:
+         return []

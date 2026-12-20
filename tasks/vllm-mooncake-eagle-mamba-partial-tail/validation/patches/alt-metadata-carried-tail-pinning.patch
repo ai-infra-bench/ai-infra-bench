@@ -1,0 +1,734 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+index d05b553..db57d78 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+@@ -13,6 +13,7 @@ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_utils import (
+     BlockHash,
+     KVCacheBlock,
++    eagle_proof_margin,
+ )
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     SingleTypeKVCacheManager,
+@@ -83,6 +84,7 @@ class MooncakeStoreCoordinator:
+         use_eagle: bool = False,
+         retention_interval: int | None = None,
+         dcp_world_size: int = 1,
++        enable_partial_hash_hits: bool | None = None,
+     ) -> None:
+         # Mirrors core's resolve_kv_cache_block_sizes: the hash unit only has
+         # to divide groups that participate in prefix caching. Non-shareable
+@@ -110,8 +112,12 @@ class MooncakeStoreCoordinator:
+         }
+         self.hash_block_size = hash_block_size
+         self.lcm_block_size = scheduler_block_size
+-        self.enable_partial_hash_hits = partial_hash_hits_enabled(
+-            kv_cache_groups, hash_block_size, dcp_world_size
++        self.enable_partial_hash_hits = (
++            bool(enable_partial_hash_hits)
++            if enable_partial_hash_hits is not None
++            else partial_hash_hits_enabled(
++                kv_cache_groups, hash_block_size, dcp_world_size
++            )
+         )
+         self.use_eagle = use_eagle
+         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
+@@ -394,14 +400,16 @@ class MooncakeStoreCoordinator:
+                 # never drops a block, so a widened bound would match past the
+                 # attention-verified hit and resume from speculative state (#43559).
+                 if drop_eagle_block and not isinstance(spec, MambaSpec):
+-                    eagle_margin = (
+-                        self.hash_block_size
+-                        if self.enable_partial_hash_hits
+-                        and manager_cls.supports_fine_grained_hash_lookup
+-                        and spec.block_size > self.hash_block_size
+-                        else spec.block_size
++                    eagle_margin = eagle_proof_margin(
++                        spec.block_size,
++                        self.hash_block_size,
++                        self.enable_partial_hash_hits
++                        and manager_cls.supports_fine_grained_hash_lookup,
++                    )
++                    _max_length = min(
++                        curr_hit_length + eagle_margin,
++                        len(block_hashes) * self.hash_block_size,
+                     )
+-                    _max_length = min(curr_hit_length + eagle_margin, max_length)
+                 hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                     block_hashes=block_hashes,  # type: ignore[arg-type]
+                     max_length=_max_length,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py
+index 2510a7e..aa65e68 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py
+@@ -712,6 +712,7 @@ class RequestTracker:
+     # For a fresh request this is len(prompt). For a resumed-from-preemption
+     # request it includes previously-generated tokens, which are re-prefilled.
+     prefill_end_tokens: int = 0
++    tail_published: bool = False
+ 
+     def reset(self) -> None:
+         self.token_len = 0
+@@ -720,6 +721,7 @@ class RequestTracker:
+         self.token_ids = None
+         self.has_pending_offload = False
+         self.prefill_end_tokens = 0
++        self.tail_published = False
+ 
+     def update(
+         self,
+@@ -756,15 +758,22 @@ class ReqMeta:
+     # Absolute request offset represented by token_ids[0].
+     token_ids_start: int = 0
+     num_prompt_tokens: int | None = None
++    # Resumed prefill extent (prompt + replayed generated tokens after preemption).
++    resume_prefill_tokens: int | None = None
+     # Identifies this store job for the engine's lifetime. A request id cannot
+     # serve that purpose: it is reused once a preempted request resumes, so it
+     # would release the wrong job's blocks.
+     store_job_id: int | None = None
+     # Core-provided (group_id, block_id, boundary_tokens) mamba "align"
+-    # boundary states. A block-aligned entry is a committed boundary snapshot;
+-    # a non-aligned entry is the sub-block CoW tail. The store-job reference
+-    # keeps each exact block alive until every worker rank finishes the job.
++    # boundary states.
+     boundary_state_offloads: list[tuple[int, int, int]] | None = None
++    # Scheduler-resolved non-Mamba partial-tail (group_id, block_id, end_tokens)
++    # tuples carried directly on metadata so workers never recompute LCM gaps.
++    attention_tail_entries: list[tuple[int, int, int]] | None = None
++    # Computed token length reached at the end of this step.
++    step_computed_tokens: int | None = None
++    # True only on the save that first completes the original prompt.
++    emit_tail: bool = False
+ 
+     @staticmethod
+     def from_request_tracker(
+@@ -773,8 +782,12 @@ class ReqMeta:
+         load_spec: LoadSpec | None = None,
+         skip_save: bool | None = False,
+         block_hashes: list[BlockHash] | None = None,
++        prompt_tail_enabled: bool = False,
++        prompt_token_count: int | None = None,
+     ) -> "ReqMeta | None":
+         """Create ReqMeta from a RequestTracker."""
++        if prompt_tail_enabled:
++            assert prompt_token_count is not None
+         if block_hashes is None:
+             block_hashes = []
+         input_token_len = tracker.token_len
+@@ -783,7 +796,15 @@ class ReqMeta:
+         chunk_boundary = cdiv(token_ids_start + 1, block_size) * block_size
+         num_tokens_to_save = input_token_len // block_size * block_size
+ 
+-        skip_save = skip_save or num_tokens_to_save < chunk_boundary
++        should_emit_tail = (
++            prompt_tail_enabled
++            and not tracker.tail_published
++            and prompt_token_count is not None
++            and 0 < prompt_token_count <= input_token_len
++        )
++        skip_save = skip_save or (
++            num_tokens_to_save < chunk_boundary and not should_emit_tail
++        )
+         # A ReqMeta must never carry both a save AND a load.
+         # The save would also be wasted work — the bytes are being looked up
+         # in the store right now. Later cached_reqs steps save new tokens
+@@ -795,6 +816,8 @@ class ReqMeta:
+ 
+         if not skip_save:
+             tracker.num_saved_tokens = num_tokens_to_save
++            if should_emit_tail:
++                tracker.tail_published = True
+ 
+         token_ids = None
+         if tracker.token_ids and not skip_save:
+@@ -826,7 +849,10 @@ class ReqMeta:
+             block_hashes=block_hashes,
+             token_ids=token_ids,
+             token_ids_start=token_ids_start,
+-            num_prompt_tokens=tracker.prefill_end_tokens,
++            num_prompt_tokens=prompt_token_count,
++            resume_prefill_tokens=tracker.prefill_end_tokens,
++            step_computed_tokens=input_token_len,
++            emit_tail=should_emit_tail and not skip_save,
+         )
+ 
+ 
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+index 8f277d7..2824e1e 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+@@ -9,9 +9,7 @@ from vllm.config import VllmConfig
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorMetadata,
+ )
+-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
+-    partial_hash_hits_enabled,
+-)
++
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
+     LoadSpec,
+     MooncakeStoreConnectorMetadata,
+@@ -26,15 +24,130 @@ from vllm.logger import init_logger
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
++from collections.abc import Sequence
++from vllm.utils.math_utils import cdiv
++from vllm.v1.core.kv_cache_utils import (
++    eagle_proof_margin,
++    resolve_dcp_kv_cache_spec,
++    resolve_kv_cache_block_sizes,
++)
+ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
++from vllm.v1.kv_cache_interface import (
++    FullAttentionSpec,
++    KVCacheConfig,
++    MambaSpec,
++    UniformTypeKVCacheSpecs,
++    get_mamba_prefill_checkpoint_position,
++)
++from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+ from vllm.v1.outputs import KVConnectorOutput
+ from vllm.v1.request import Request
+ 
+ logger = init_logger(__name__)
+ 
+ 
++def _unwrap_group_spec(spec):
++    if isinstance(spec, UniformTypeKVCacheSpecs):
++        return next(iter(spec.kv_cache_specs.values()))
++    return spec
++
++
++def _build_eagle_proof_margins(
++    kv_cache_config: KVCacheConfig,
++    hash_block_size: int,
++    dcp_world_size: int,
++    use_eagle: bool,
++    enable_partial_hash_hits: bool,
++) -> tuple[list[int], dict[int, int]]:
++    """Compute DCP-resolved per-group block sizes and EAGLE proof margins."""
++    resolved_specs = [
++        _unwrap_group_spec(resolve_dcp_kv_cache_spec(g.kv_cache_spec, dcp_world_size))
++        for g in kv_cache_config.prefix_cacheable_groups
++    ]
++    block_sizes = [spec.block_size for spec in resolved_specs]
++    merged: list[tuple[object, list[int], type, bool]] = []
++    for gid, (g, spec) in enumerate(
++        zip(kv_cache_config.prefix_cacheable_groups, resolved_specs, strict=True)
++    ):
++        if not spec.prefix_cacheable:
++            continue
++        manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
++        assert manager_cls is not None
++        for idx, (m_spec, m_gids, m_cls, m_eagle) in enumerate(merged):
++            if m_spec == spec:
++                m_gids.append(gid)
++                if g.is_eagle_group and not m_eagle:
++                    merged[idx] = (m_spec, m_gids, m_cls, True)
++                break
++        else:
++            merged.append((spec, [gid], manager_cls, g.is_eagle_group))
++    merged.sort(key=lambda item: not isinstance(item[0], FullAttentionSpec))
++    if use_eagle and not any(item[3] for item in merged):
++        merged = [(s, gids, cls, True) for s, gids, cls, _ in merged]
++    margins: dict[int, int] = {}
++    for spec, gids, manager_cls, is_eagle in merged:
++        if not is_eagle or isinstance(spec, MambaSpec):
++            continue
++        margin = eagle_proof_margin(
++            spec.block_size,  # type: ignore[attr-defined]
++            hash_block_size,
++            enable_partial_hash_hits and manager_cls.supports_fine_grained_hash_lookup,
++        )
++        for gid in gids:
++            margins[gid] = margin
++    return block_sizes, margins
++
++
++def _collect_attention_tail_entries(
++    *,
++    block_sizes: Sequence[int],
++    mamba_group_ids: frozenset[int],
++    proof_margins: dict[int, int],
++    lcm_block_size: int,
++    hash_block_size: int,
++    use_eagle: bool,
++    req_meta: ReqMeta,
++) -> list[tuple[int, int, int]]:
++    """Resolve non-Mamba partial-tail (group_id, block_id, end_tokens) tuples."""
++    mamba_sub_boundaries = [
++        boundary
++        for gid, _, boundary in (req_meta.boundary_state_offloads or [])
++        if gid in mamba_group_ids and boundary % block_sizes[gid] != 0
++    ]
++    if not mamba_sub_boundaries and not req_meta.emit_tail:
++        return []
++    prompt_tokens = req_meta.num_prompt_tokens
++    computed_tokens = req_meta.step_computed_tokens
++    if prompt_tokens is None or computed_tokens is None:
++        return []
++    checkpoint = get_mamba_prefill_checkpoint_position(
++        prompt_tokens, hash_block_size, use_eagle
++    )
++    if not req_meta.emit_tail and checkpoint not in mamba_sub_boundaries:
++        return []
++    total_hashes = len(req_meta.block_hashes)
++    if checkpoint == 0 or checkpoint // hash_block_size > total_hashes:
++        return []
++    lcm_floor = (checkpoint // lcm_block_size) * lcm_block_size
++    entries: list[tuple[int, int, int]] = []
++    for gid, bs in enumerate(block_sizes):
++        if gid in mamba_group_ids:
++            continue
++        proof_end = checkpoint + proof_margins.get(gid, 0)
++        if proof_end > computed_tokens or proof_end // hash_block_size > total_hashes:
++            continue
++        table = req_meta.block_ids[gid]
++        for blk_idx in range(lcm_floor // bs, cdiv(proof_end, bs)):
++            if blk_idx >= len(table):
++                break
++            bid = table[blk_idx]
++            if bid == NULL_BLOCK_ID:
++                continue
++            end_tok = min((blk_idx + 1) * bs, proof_end)
++            entries.append((gid, bid, end_tok))
++    return entries
++
++
+ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
+     """Tokens this prefill will compute KV for.
+ 
+@@ -84,10 +197,9 @@ class MooncakeStoreScheduler:
+         self._block_size, self._hash_block_size = resolve_kv_cache_block_sizes(
+             kv_cache_config, vllm_config
+         )
+-        self.enable_partial_hash_hits = partial_hash_hits_enabled(
+-            store_groups,
+-            self._hash_block_size,
+-            vllm_config.parallel_config.decode_context_parallel_size,
++        alignment = kv_cache_config.cache_hit_alignment_tokens
++        self.enable_partial_hash_hits = (
++            alignment is not None and alignment < self._block_size
+         )
+         mamba_groups = {
+             group_id: group.kv_cache_spec
+@@ -98,6 +210,20 @@ class MooncakeStoreScheduler:
+             spec.mamba_cache_mode == "align" for spec in mamba_groups.values()
+         ), "MooncakeStoreScheduler requires mamba_cache_mode='align'"
+         self._boundary_state_group_ids = frozenset(mamba_groups)
++        spec_cfg = getattr(vllm_config, "speculative_config", None)
++        self._use_eagle = bool(
++            spec_cfg.use_eagle_block_drop()
++            if spec_cfg is not None
++            and callable(getattr(spec_cfg, "use_eagle_block_drop", None))
++            else False
++        )
++        self._group_block_sizes, self._eagle_proof_margins = _build_eagle_proof_margins(
++            kv_cache_config,
++            self._hash_block_size,
++            vllm_config.parallel_config.decode_context_parallel_size,
++            self._use_eagle,
++            self.enable_partial_hash_hits,
++        )
+ 
+         self._gpu_block_pool: BlockPool | None = None
+         self._num_workers = vllm_config.parallel_config.world_size
+@@ -273,6 +399,8 @@ class MooncakeStoreScheduler:
+                 # producer. Loads are still carried by the same metadata.
+                 skip_save=is_consumer,
+                 block_hashes=request_real.block_hashes,
++                prompt_tail_enabled=self.enable_partial_hash_hits,
++                prompt_token_count=request_real.num_prompt_tokens,
+             )
+             if req_meta is not None:
+                 meta.add_request(req_meta)
+@@ -323,6 +451,8 @@ class MooncakeStoreScheduler:
+                         load_spec=load_spec,
+                         skip_save=is_consumer,
+                         block_hashes=request_real.block_hashes,
++                        prompt_tail_enabled=self.enable_partial_hash_hits,
++                        prompt_token_count=request_real.num_prompt_tokens,
+                     )
+                 else:
+                     # Decode/chunked request
+@@ -364,6 +494,8 @@ class MooncakeStoreScheduler:
+                         load_spec=None,
+                         skip_save=False,
+                         block_hashes=unfinished_req.block_hashes,
++                        prompt_tail_enabled=self.enable_partial_hash_hits,
++                        prompt_token_count=unfinished_req.num_prompt_tokens,
+                     )
+ 
+                 if req_meta is not None:
+@@ -398,6 +530,7 @@ class MooncakeStoreScheduler:
+                     load_spec=load_spec,
+                     skip_save=None,
+                     block_hashes=unfinished_req.block_hashes,
++                    prompt_token_count=unfinished_req.num_prompt_tokens,
+                 )
+                 if req_meta is not None:
+                     meta.add_request(req_meta)
+@@ -464,6 +597,17 @@ class MooncakeStoreScheduler:
+             if req_meta.store_job_id is not None:
+                 assert req_meta.store_job_id in self._pinned_saves
+                 continue
++            tail_entries = _collect_attention_tail_entries(
++                block_sizes=self._group_block_sizes,
++                mamba_group_ids=self._boundary_state_group_ids,
++                proof_margins=self._eagle_proof_margins,
++                lcm_block_size=self._block_size,
++                hash_block_size=self._hash_block_size,
++                use_eagle=self._use_eagle,
++                req_meta=req_meta,
++            )
++            if tail_entries:
++                req_meta.attention_tail_entries = tail_entries
+             req_meta.store_job_id = store_job_id = self._next_store_job_id
+             self._next_store_job_id += 1
+             block_ids: list[int] = []
+@@ -471,20 +615,22 @@ class MooncakeStoreScheduler:
+                 block_ids.extend(
+                     block_id for _, block_id, _ in req_meta.boundary_state_offloads
+                 )
++            if req_meta.attention_tail_entries:
++                block_ids.extend(
++                    block_id for _, block_id, _ in req_meta.attention_tail_entries
++                )
+             assert NULL_BLOCK_ID not in block_ids, (
+-                "A null block cannot back a boundary-state offload"
+-            )
+-            # Every allocated block is referenced, not just the ones covering
+-            # this job's token range: a rank resumes from its own last
+-            # successful offset, which lags the scheduler's whenever a save was
+-            # skipped or failed, so it may read anywhere below the range.
+-            block_ids.extend(
+-                block_id
+-                for group_id, group in enumerate(req_meta.block_ids)
+-                if group_id not in self._boundary_state_group_ids
+-                for block_id in group
+-                if block_id != NULL_BLOCK_ID
++                "A null block cannot back a boundary-state or tail offload"
+             )
++            if req_meta.token_len_chunk:
++                # Normal prefix save: pin all non-Mamba blocks for lagging retries.
++                block_ids.extend(
++                    block_id
++                    for group_id, group in enumerate(req_meta.block_ids)
++                    if group_id not in self._boundary_state_group_ids
++                    for block_id in group
++                    if block_id != NULL_BLOCK_ID
++                )
+             # An aligned boundary block may also be present in the request's
+             # block table. Take and release exactly one reference per block.
+             block_ids = list(dict.fromkeys(block_ids))
+@@ -515,7 +661,6 @@ class MooncakeStoreScheduler:
+         if boundary_tokens > tracker.prefill_end_tokens:
+             return False
+ 
+-        pinned_block_ids: list[int] = []
+         remapped_offloads: list[tuple[int, int, int]] = []
+         for group_id, block_id, boundary in partial_tail_offloads:
+             store_group_id = self._store_group_id_by_kv_cache_group_id.get(group_id)
+@@ -523,8 +668,34 @@ class MooncakeStoreScheduler:
+                 return False
+             if block_id == NULL_BLOCK_ID:
+                 return False
+-            pinned_block_ids.append(block_id)
+             remapped_offloads.append((store_group_id, block_id, boundary))
++
++        req_meta = ReqMeta(
++            req_id=request.request_id,
++            token_len_chunk=0,
++            block_ids=tuple(
++                block_ids[group_id].copy() for group_id in self._store_group_ids
++            ),
++            block_hashes=list(request.block_hashes),
++            can_save=True,
++            num_prompt_tokens=request.num_prompt_tokens,
++            resume_prefill_tokens=tracker.prefill_end_tokens,
++            boundary_state_offloads=remapped_offloads,
++            step_computed_tokens=request.num_computed_tokens,
++        )
++        tail_entries = _collect_attention_tail_entries(
++            block_sizes=self._group_block_sizes,
++            mamba_group_ids=self._boundary_state_group_ids,
++            proof_margins=self._eagle_proof_margins,
++            lcm_block_size=self._block_size,
++            hash_block_size=self._hash_block_size,
++            use_eagle=self._use_eagle,
++            req_meta=req_meta,
++        )
++        if tail_entries:
++            req_meta.attention_tail_entries = tail_entries
++        pinned_block_ids = [bid for _, bid, _ in remapped_offloads]
++        pinned_block_ids.extend(bid for _, bid, _ in tail_entries)
+         pinned_block_ids = list(dict.fromkeys(pinned_block_ids))
+ 
+         pool = self._gpu_block_pool
+@@ -537,18 +708,8 @@ class MooncakeStoreScheduler:
+         self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
+         pool.touch([pool.blocks[block_id] for block_id in pinned_block_ids])
+ 
+-        self._finished_partial_tail_metas[request.request_id] = ReqMeta(
+-            req_id=request.request_id,
+-            token_len_chunk=0,
+-            block_ids=tuple(
+-                block_ids[group_id].copy() for group_id in self._store_group_ids
+-            ),
+-            block_hashes=list(request.block_hashes),
+-            can_save=True,
+-            num_prompt_tokens=tracker.prefill_end_tokens,
+-            store_job_id=store_job_id,
+-            boundary_state_offloads=remapped_offloads,
+-        )
++        req_meta.store_job_id = store_job_id
++        self._finished_partial_tail_metas[request.request_id] = req_meta
+         tracker.has_pending_offload = True
+         # The store job owns exact block refs, so request cleanup need not wait.
+         return False
+@@ -603,8 +764,10 @@ class MooncakeStoreScheduler:
+                     block_ids=tracker.allocated_block_ids,
+                     block_hashes=req_tuple[0].block_hashes,
+                     can_save=True,
+-                    num_prompt_tokens=tracker.prefill_end_tokens,
++                    num_prompt_tokens=req_tuple[0].num_prompt_tokens,
++                    resume_prefill_tokens=tracker.prefill_end_tokens,
+                     boundary_state_offloads=accepted,
++                    step_computed_tokens=tracker.token_len,
+                 )
+             )
+ 
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+index 173aa32..4f16fdf 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+@@ -593,8 +593,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
+         hash_block_size = self.coord.hash_block_size
+         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
+         for group_id, block_id, boundary in entries:
+-            if boundary == 0 or block_id == NULL_BLOCK_ID:
++            if (
++                not self.group_participates[group_id]
++                or boundary == 0
++                or block_id == NULL_BLOCK_ID
++            ):
+                 continue
++            assert boundary % hash_block_size == 0, (
++                f"Boundary offload at {boundary} is not aligned to hash_block_size={hash_block_size}"
++            )
+             hash_idx = boundary // hash_block_size - 1
+             if hash_idx >= len(req_meta.block_hashes):
+                 continue
+@@ -602,7 +609,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
+             # Distribute across ranks by the same rule as normal chunks.
+             put_step = self.group_put_steps[group_id]
+             put_step_rank = (self.tp_rank + group_id) % put_step
+-            if (boundary // db.block_size - 1) % put_step != put_step_rank:
++            if (cdiv(boundary, db.block_size) - 1) % put_step != put_step_rank:
+                 continue
+             addr, size = db.prepare_value_for_block(block_id)
+             puts.append(
+@@ -610,115 +617,48 @@ class KVCacheStoreSendingThread(KVTransferThread):
+             )
+         return puts
+ 
+-    def _sub_block_tail_puts(
+-        self, req_meta: ReqMeta, entries: list[tuple[int, int, int]]
++    def _emit_tail_puts(
++        self, req_meta: ReqMeta
+     ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
+-        """Puts for the request's sub-block partial tail (its last prompt hash
+-        boundary), so a later request can hit the sub-block prefix.
+-
+-        Covers every group's blocks from the normal save's lcm floor to the
+-        boundary: the normal save floors to ``lcm_block_size``, so a
+-        smaller-block group's full blocks in that gap are never persisted
+-        elsewhere, and the consumer's lookup needs every group at every probed
+-        boundary. Full blocks are keyed by their block-end hash and the partial
+-        boundary block by the boundary sub-hash; a mamba "align" group
+-        contributes only its boundary block, from the core-provided CoW block.
+-        """
+-        boundaries = {boundary for _, _, boundary in entries}
+-        if len(boundaries) != 1:
+-            raise ValueError(
+-                "Sub-block partial-tail offloads for one request must share a boundary"
+-            )
+-        boundary = boundaries.pop()
+-        hash_block_size = self.coord.hash_block_size
+-        if boundary == 0 or boundary // hash_block_size - 1 >= len(
+-            req_meta.block_hashes
+-        ):
++        """Emit puts for scheduler-resolved non-Mamba partial-tail entries."""
++        entries = req_meta.attention_tail_entries
++        if not entries:
+             return []
+-
+-        mamba_offloads = {group_id: block_id for group_id, block_id, _ in entries}
+-        saved = self._saved_offset.get(req_meta.req_id, 0)
++        hash_block_size = self.coord.hash_block_size
+         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
+-        for g_idx, db in enumerate(self.token_databases):
+-            if not self.group_participates[g_idx]:
+-                continue
+-            group_blocks = req_meta.block_ids[g_idx]
+-            # Distribute across ranks by the same rule as normal chunks.
+-            put_step = self.group_put_steps[g_idx]
+-            put_step_rank = (self.tp_rank + g_idx) % put_step
+-            # Always include the boundary block: its sub-hash key is written
+-            # only here, even if normal saves already advanced past it.
+-            last_block = cdiv(boundary, db.block_size) - 1
+-            for block_idx in range(
+-                min(saved // db.block_size, last_block), last_block + 1
++        for group_id, block_id, end_tok in entries:
++            if (
++                not self.group_participates[group_id]
++                or end_tok == 0
++                or block_id == NULL_BLOCK_ID
+             ):
+-                if block_idx % put_step != put_step_rank:
+-                    continue
+-                valid_end = min((block_idx + 1) * db.block_size, boundary)
+-                key_hash = req_meta.block_hashes[valid_end // hash_block_size - 1]
+-                if g_idx in mamba_offloads:
+-                    if valid_end != boundary:
+-                        # Interior align-mode state positions are null or
+-                        # stale (the block table is not append-only) and never
+-                        # valid gap content; only the boundary block is
+-                        # persisted, from the core-provided hand-off.
+-                        continue
+-                    block_id = mamba_offloads[g_idx]
+-                elif g_idx in self.coord.mamba_group_ids:
+-                    continue
+-                elif block_idx < len(group_blocks):
+-                    block_id = group_blocks[block_idx]
+-                else:
+-                    continue
+-                if block_id == NULL_BLOCK_ID:
+-                    logger.debug(
+-                        "Skipping unavailable partial-tail source block "
+-                        "(req=%s, group=%d, block=%d)",
+-                        req_meta.req_id,
+-                        g_idx,
+-                        block_idx,
+-                    )
+-                    continue
+-                addr, size = db.prepare_value_for_block(block_id)
+-                puts.append((db.key_for(key_hash), addr, size, db.metadata))
++                continue
++            assert end_tok % hash_block_size == 0, (
++                f"Tail entry at {end_tok} is not aligned to hash_block_size={hash_block_size}"
++            )
++            hash_idx = end_tok // hash_block_size - 1
++            if hash_idx >= len(req_meta.block_hashes):
++                continue
++            db = self.token_databases[group_id]
++            put_step = self.group_put_steps[group_id]
++            put_step_rank = (self.tp_rank + group_id) % put_step
++            if (cdiv(end_tok, db.block_size) - 1) % put_step != put_step_rank:
++                continue
++            addr, size = db.prepare_value_for_block(block_id)
++            puts.append(
++                (db.key_for(req_meta.block_hashes[hash_idx]), addr, size, db.metadata)
++            )
+         return puts
+ 
+     def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
+-        """Persist connector-pinned mamba "align" boundary states handed off
+-        for this request, deduped against the store.
+-
+-        This is every mamba key the connector writes — ``store_mask`` excludes
+-        mamba groups from the positional normal save, aligned boundaries
+-        included (see :meth:`_boundary_snapshot_puts`).
+-
+-        The two entry kinds are keyed and sourced differently, so they are
+-        prepared separately and put in one batch:
+-
+-        - block-aligned for its group: a committed boundary-state snapshot,
+-          the handed-off block itself;
+-        - not block-aligned: the sub-block CoW partial tail, which also has to
+-          cover the other groups' blocks in the normal save's lcm gap.
+-
+-        Returns:
+-            True when no put is needed or every put succeeds, False otherwise.
+-
+-        """
+-        offloads = req_meta.boundary_state_offloads
+-        if not offloads or not req_meta.block_hashes:
++        """Persist pinned Mamba boundary offloads and attention tail entries."""
++        offloads = req_meta.boundary_state_offloads or []
++        tail_entries = req_meta.attention_tail_entries or []
++        if (not offloads and not tail_entries) or not req_meta.block_hashes:
+             return True
+ 
+-        snapshots: list[tuple[int, int, int]] = []
+-        sub_block: list[tuple[int, int, int]] = []
+-        for group_id, block_id, boundary in offloads:
+-            entry = (group_id, block_id, boundary)
+-            if boundary % self.token_databases[group_id].block_size == 0:
+-                snapshots.append(entry)
+-            else:
+-                sub_block.append(entry)
+-
+-        puts = self._boundary_snapshot_puts(req_meta, snapshots)
+-        if sub_block and self.coord.enable_partial_hash_hits:
+-            puts.extend(self._sub_block_tail_puts(req_meta, sub_block))
++        puts = self._emit_tail_puts(req_meta)
++        puts.extend(self._boundary_snapshot_puts(req_meta, offloads))
+ 
+         if not puts:
+             return True
+@@ -854,9 +794,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
+ 
+             # Offload the handed-off mamba boundary states (independent of the
+             # normal positional save, which may be skipped this step).
+-            if req_meta.boundary_state_offloads is not None and not (
+-                self._maybe_offload_boundary_states(req_meta)
+-            ):
++            if not self._maybe_offload_boundary_states(req_meta):
+                 return
+ 
+             if token_len == 0:
+@@ -870,7 +808,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
+             store_masks = self.coord.store_mask(
+                 token_len,
+                 save_start,
+-                num_prompt_tokens=req_meta.num_prompt_tokens,
++                num_prompt_tokens=req_meta.resume_prefill_tokens,
+             )
+ 
+             starts: list[int] = []
+@@ -1620,6 +1558,7 @@ class MooncakeStoreWorker:
+             and callable(getattr(spec_cfg, "use_eagle_block_drop", None))
+             else False
+         )
++        alignment = kv_cache_config.cache_hit_alignment_tokens
+         self.coord = MooncakeStoreCoordinator(
+             self._kv_cache_groups,
+             scheduler_block_size=self.block_size,
+@@ -1627,6 +1566,9 @@ class MooncakeStoreWorker:
+             use_eagle=use_eagle_block_drop,
+             retention_interval=kv_cache_config.prefix_cache_retention_interval,
+             dcp_world_size=self.dcp_size,
++            enable_partial_hash_hits=(
++                alignment is not None and alignment < self.block_size
++            ),
+         )
+         self.store_tp_size, store_namespace, store_layout_cls = (
+             self._select_store_layout(extra_config)
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index d0dadae..cbe0e6c 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -362,7 +362,7 @@ class EngineCore:
+             scheduler_block_size,
+             hash_block_size,
+         )
+-        for kv_cache_config in kv_cache_configs:
++        for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
+             kv_cache_config.hash_block_size = hash_block_size
+             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+ 
