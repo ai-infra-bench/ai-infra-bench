@@ -72,8 +72,7 @@ RUN git -C /workspace/sglang -c safe.directory=/workspace/sglang archive \
  && chmod -R go-w /opt/venv \
  && git config --system --add safe.directory /workspace/sglang
 WORKDIR /workspace/sglang
-# Harbor explicitly runs the solver as agent and verifier as root. Root is the
-# service default so its setup/upload lifecycle can create protected /tests.
-USER root
+# Harbor runs only the verifier as root; the service defaults to the solver.
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]

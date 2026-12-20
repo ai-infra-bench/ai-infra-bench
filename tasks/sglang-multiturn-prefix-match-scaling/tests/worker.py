@@ -5,6 +5,9 @@ import sys
 
 
 def run():
+    # Isolated mode ignores user site and PYTHONPATH. Installed dependencies
+    # and the verifier helpers precede the frozen submission.
+    sys.path.extend([os.path.dirname(__file__), sys.argv.pop(1)])
     if sys.argv[1] == 'benchmark':
         import benchmark_prefix
         del sys.argv[1]
