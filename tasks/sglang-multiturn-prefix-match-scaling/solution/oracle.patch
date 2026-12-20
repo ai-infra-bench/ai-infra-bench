@@ -1,7 +1,7 @@
 diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
 --- a/python/sglang/srt/mem_cache/radix_cache.py
 +++ b/python/sglang/srt/mem_cache/radix_cache.py
-@@ -180,10 +180,18 @@
+@@ -180,10 +180,26 @@
  
      def match(self, other: RadixKey, page_size: int = 1) -> int:
          """Logical-unit prefix length shared with ``other``. Result is rounded down to ``page_size``."""
@@ -18,6 +18,14 @@ diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_
          assert type(t0) is type(t1), (type(t0), type(t1))
 -        n = min(len(t0), len(t1))
 +        n = min(self._raw_len(), other._raw_len() - offset)
++        # A complete stored segment is common on repeated turns. Compare the
++        # bounded integer buffers in C before searching for a divergence.
++        if isinstance(t0, array) and t0.typecode == t1.typecode and t0.typecode in 'bBhHiIlLqQ':
++            left = memoryview(t0)[:n].cast('B')
++            right = memoryview(t1)[offset:offset + n].cast('B')
++            if left.tobytes() == right.tobytes():
++                units = max(0, n - int(self.is_bigram))
++                return units // page_size * page_size
  
          # Exponential search for the first diverging token: gallop in doubling
          # windows (one C-level slice compare each), then binary-search the window

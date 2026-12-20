@@ -151,6 +151,11 @@ def main():
     except (ValueError, TypeError, KeyError, OSError) as exc:
         print(json.dumps({"passed": False, "error": str(exc)}))
         return 1
+    # CI captures verifier stdout but does not retain the full performance log.
+    for item in result['checks']:
+        print(f"{item['operation']} page={item['page_size']} {item['metric']} "
+              f"{item['check']}={item['ratio']:.4f} limit={item['limit']} "
+              f"passed={item['passed']}", file=sys.stderr)
     print(json.dumps(result, allow_nan=False))
     return 0 if result["passed"] else 1
 

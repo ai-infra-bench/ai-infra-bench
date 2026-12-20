@@ -14,6 +14,12 @@ def process_info(proc):
     return fields[0], int(fields[1]), int(fields[19])
 
 
+def has_uid(status, uid):
+    # Linux reports real, effective, saved-set and filesystem UIDs, in order.
+    fields = next(line for line in status.splitlines() if line.startswith(b'Uid:'))
+    return uid in map(int, fields.split()[1:])
+
+
 def stop_agent():
     uid = pwd.getpwnam('agent').pw_uid
     proc = Path('/proc')
@@ -25,9 +31,7 @@ def stop_agent():
             if not entry.name.isdecimal() or entry.name == '1':
                 continue
             try:
-                status = (entry / 'status').read_bytes().splitlines()
-                real_uid = next(line for line in status if line.startswith(b'Uid:')).split()[1]
-                if int(real_uid) != uid:
+                if not has_uid((entry / 'status').read_bytes(), uid):
                     continue
                 state, parent, birth = process_info(entry)
                 if state == b'Z' and not any(
@@ -57,6 +61,11 @@ def snapshot(source, dest):
     for directory in (source.parent, source, source / 'python'):
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise ValueError(f'expected real directory: {directory}')
+    # Validate the entire tree before copying any bytes. Do not follow links.
+    for path in (source / 'python').rglob('*'):
+        mode = path.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            raise ValueError(f'unsupported submission entry: {path}')
     dest.mkdir()
     tree = dest / 'python'
     # Never follow links while copying. Retain only relative links within the copy.
@@ -74,5 +83,9 @@ def snapshot(source, dest):
 if __name__ == '__main__':
     if os.geteuid() != 0 or not Path('/opt/sglang-base.tar').is_file():
         raise SystemExit('run only inside the task verifier')
-    stop_agent()
-    snapshot(Path('/workspace/sglang'), Path(sys.argv[1]))
+    if sys.argv[1:] == ['stop-agent']:
+        stop_agent()
+    elif len(sys.argv) == 3 and sys.argv[1] == 'snapshot':
+        snapshot(Path('/workspace/sglang'), Path(sys.argv[2]))
+    else:
+        raise SystemExit('usage: freeze_submission.py stop-agent | snapshot DEST')

@@ -2,12 +2,13 @@
 set -euo pipefail
 cd /
 python=/opt/venv/bin/python
+"$python" -I -S /tests/freeze_submission.py stop-agent
 "$python" -I -S /tests/reward_output.py init
 umask 022
 scratch=$(mktemp -d /tmp/sglang-verifier.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 755 "$scratch"
-"$python" -I -S /tests/freeze_submission.py "$scratch/candidate"
+"$python" -I -S /tests/freeze_submission.py snapshot "$scratch/candidate"
 mkdir "$scratch/tests" "$scratch/base"
 for name in test_prefix_behavior.py test_allocator_lifecycle.py test_prefix_resources.py test_prefix_scaling.py worker.py benchmark_prefix.py check_performance.py; do
   install -o root -g root -m 644 "/tests/$name" "$scratch/tests/$name"
@@ -47,7 +48,11 @@ worker "$scratch/candidate" benchmark --identity candidate --source-root "$scrat
 "$python" -I -S /tests/check_performance.py \
   --base "$logs/baseline-performance.json" --candidate "$logs/candidate-performance.json" \
   --base-root "$scratch/base" --candidate-root "$scratch/candidate" \
-  > "$logs/performance.log" 2>&1 || performance_rc=$?
+  > "$logs/performance.log" || performance_rc=$?
+if [[ $pytest_rc != 0 || $integrity_rc != 0 ]]; then
+  tail -c 2048 "$logs/integrity.log"
+  grep '^FAILED ' "$logs/pytest.log" | cut -c1-200 || true
+fi
 reward=0
 if [[ $pytest_rc == 0 && $integrity_rc == 0 && $performance_rc == 0 ]]; then
   reward=1
