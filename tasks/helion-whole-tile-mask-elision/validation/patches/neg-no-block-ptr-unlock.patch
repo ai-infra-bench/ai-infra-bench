@@ -1,0 +1,19 @@
+diff --git a/helion/_compiler/indexing_strategy.py b/helion/_compiler/indexing_strategy.py
+index dfdb6ac0..f19c0a3b 100644
+--- a/helion/_compiler/indexing_strategy.py
++++ b/helion/_compiler/indexing_strategy.py
+@@ -6049,12 +6049,12 @@ class BlockedSubscriptIndexing:
+             info = loop_state.block_id_to_info.get(block_index)
+             if info is None:
+                 return False
++            if for_store:
++                return not info.is_end_matching_keyed(size)
+             if state.codegen.mask_var(block_index) is None:
+                 # The tile strategy proved every tile whole (the loop's extent
+                 # is a multiple of the block size): it masks nothing.
+                 return False
+-            if for_store:
+-                return not info.is_end_matching_keyed(size)
+             assert state.fx_node is not None
+             return "masked_value" in state.fx_node.meta and not info.is_end_matching(
+                 size

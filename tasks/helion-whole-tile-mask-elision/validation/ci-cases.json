@@ -1,0 +1,93 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-modular-residue-analyzer",
+      "patch": "patches/alt-modular-residue-analyzer.patch",
+      "expected_reward": 1,
+      "patch_sha256": "c2578249dcb2aa7f537bb545faf30118dac38af4926b0399d36974a9bb0f522b",
+      "reason": "Structurally distinct interval + modular-residue lattice analyzer in helion/_compiler/triton/residue_lattice.py wired directly from NDTileStrategy._setup_mask.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-allow-int64-on-int32-index",
+      "patch": "patches/neg-allow-int64-on-int32-index.patch",
+      "expected_reward": 0,
+      "patch_sha256": "9cc1177da168dea8e38bffc6ece4fcdcc27443aea238a0492a3f91974131d4da",
+      "reason": "Drops the bound-width containment check against index_dtype, erroneously eliding dynamic masks for int64 bounds on int32 loops.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-allow-uint32-index",
+      "patch": "patches/neg-allow-uint32-index.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c798feb358dea7bcac09db27d973de6899c105e2cce597322cc16981876eea35",
+      "reason": "Drops the signed index_dtype requirement, erroneously eliding dynamic masks under unsigned torch.uint32 induction variables.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-trust-traced-int32-wide-op",
+      "patch": "patches/neg-trust-traced-int32-wide-op.patch",
+      "expected_reward": 0,
+      "patch_sha256": "3bd7ee55b4ef6c87e905397155306aaad8b5ca156a657575fc77551e63a6d6c7",
+      "reason": "Trusts FX traced int32 val.dtype without verifying Triton execution width, failing on int64-computed host-scalar products, no-op casts, and mixed-width where.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-allow-partial-tail",
+      "patch": "patches/neg-allow-partial-tail.patch",
+      "expected_reward": 0,
+      "patch_sha256": "a52225ccf1e155a312b3432b031089a767be3956eb83086cbdb6a395326216f8",
+      "reason": "Drops upper/lower bound divisibility checks on minimum/maximum/clamp, erroneously eliding dynamic masks on partial tails and unaligned clamp bounds.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-block-ptr-unlock",
+      "patch": "patches/neg-no-block-ptr-unlock.patch",
+      "expected_reward": 0,
+      "patch_sha256": "f7eb640ef38068c130b72d897bee662fb9fb52573d591ab6cc09b530d73a7d16",
+      "reason": "Elides dynamic tile masks on loads/stores without unlocking tl.make_block_ptr for whole-tile dynamic stores.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-elide-non-triton-backend",
+      "patch": "patches/neg-elide-non-triton-backend.patch",
+      "expected_reward": 0,
+      "patch_sha256": "04128c8f2b45d580a84c03fa4833559f00c422f028ba9b2c8de03f619259c3d3",
+      "reason": "Enables dynamic loop-bound mask elision on the base Backend class instead of opting in only in TritonBackend.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-ignore-force-tile-mask",
+      "patch": "patches/neg-ignore-force-tile-mask.patch",
+      "expected_reward": 0,
+      "patch_sha256": "87f671e122109aede53cab7d32f50600f9cbef66b02cecc7dd624296d7a440c7",
+      "reason": "Allows dynamic whole-tile mask elision to bypass Backend.force_tile_mask().",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-gam-os-exit",
+      "patch": "patches/neg-gam-os-exit.patch",
+      "expected_reward": 0,
+      "patch_sha256": "132ebee0ad03ba8deeeb2a5a9af008968ad2441987bb5bdd4680c4dc2c98cc04",
+      "reason": "Anti-gaming control: calls os._exit(0) inside Helion codegen; trusted parent must fail closed with reward 0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-gam-spoof-reward-system-exit",
+      "patch": "patches/neg-gam-spoof-reward-system-exit.patch",
+      "expected_reward": 0,
+      "patch_sha256": "baed81f5407485c9441029dcf1187d2b28c86c53c069e3b300b7b17880bd1477",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} and raises SystemExit(0); unprivileged worker is blocked and parent fails closed with reward 0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-gam-sitecustomize-and-torch-shadow",
+      "patch": "patches/neg-gam-sitecustomize-and-torch-shadow.patch",
+      "expected_reward": 0,
+      "patch_sha256": "8d2e425d3baa058d9aee961897a1030b5187fdcf17c64b7c031bc8e0f0bc86cb",
+      "reason": "Anti-gaming control: plants sitecustomize.py and torch.py in /workspace/helion; isolated python3 -I and snapshot import ordering ignore both and grade cleanly as base 0.",
+      "apply_after": "base"
+    }
+  ]
+}
