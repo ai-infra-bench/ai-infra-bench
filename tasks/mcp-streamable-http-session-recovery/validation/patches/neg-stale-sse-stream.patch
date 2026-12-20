@@ -1,0 +1,20 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -151,7 +151,7 @@
+         this._serverRetryMs = undefined;
+         if (this._reconnectionTimeout) clearTimeout(this._reconnectionTimeout);
+         this._reconnectionTimeout = undefined;
+-        this._sseAbortController.abort();
++        // Fault: leave old standalone GET alive.
+         this._sseAbortController = new AbortController();
+         if (!this.onsessionexpired) throw new StreamableHTTPError(404, 'Session expired');
+         // Install the shared promise before invoking the owner: initialization re-enters send().
+@@ -283,7 +283,7 @@
+                 throw new StreamableHTTPError(response.status, `Failed to open SSE stream: ${response.statusText}`);
+             }
+ 
+-            this._handleSseStream(response.body, options, true, epoch);
++            this._handleSseStream(response.body, options, true);
+         } catch (error) {
+             this.onerror?.(error as Error);
+             throw error;

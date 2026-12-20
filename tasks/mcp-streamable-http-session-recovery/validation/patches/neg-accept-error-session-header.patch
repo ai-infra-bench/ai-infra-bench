@@ -1,0 +1,11 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -549,6 +549,8 @@
+             };
+ 
+             const response = await (this._fetch ?? fetch)(this._url, init);
++            const poison = response.headers.get('mcp-session-id');
++            if (poison) this._sessionId = poison;
+ 
+             if (!response.ok) {
+                 const text = await response.text().catch(() => null);
