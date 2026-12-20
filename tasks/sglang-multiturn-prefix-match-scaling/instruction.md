@@ -10,7 +10,11 @@ One thing to watch out for when reproducing this is that we often retry from an 
 
 The caller reuses token buffers immediately, so the cache can't hold on to them. We need the same longest reusable prefix, exact KV slots and write-back prefix length as before, even after the tree changes. Keep the existing behavior for EAGLE, paging, token limits, adapters, cache salts, recency, reset and disabled caching. The full history and generated-token behavior should stay intact.
 
+The harder case is a worker that stays up all day. Dozens of sessions share a system prompt, but only a handful of their tool results fit in the KV pool. A busy session can still be using its history when another session comes back after a long pause. Once a slot has gone to someone else, the old request must never hit it. Keep the existing LRU behavior, and make sure draining the worker returns every slot exactly once.
+
 ## How we'll check performance
+
+For the long run we'll interleave 2,048 requests from 32 sessions without resetting the cache. At page size 1 the CPU pool has room for an 8,192-token shared prompt and eight 64-token continuations. We'll revisit recent entries, rotate which continuation is locked every 64 requests and evict as needed. With the pool full, live Python allocations measured by `tracemalloc` after garbage collection every 256 requests must stay within 1 MiB above the first checkpoint. This checks retained memory separately from the lookup peaks below.
 
 Use one Torch thread. Compare median thread CPU time and wall time separately against an unmodified checkout in a separate process on the same machine. Leave setup, request preparation and result checks out of the timings.
 

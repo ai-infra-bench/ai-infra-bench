@@ -13,6 +13,7 @@ EXPECTED = {
     *(f"test_disabled_and_reset[{eagle}]" for eagle in ("False", "True")),
     "test_query_buffers_are_not_retained",
     "test_real_allocator_reclaims_slots_after_lookup_and_eviction",
+    "test_long_running_shared_pool",
     *(f"test_miss_does_not_allocate_for_unused_tail[{shared}-{page}]"
       for shared in (0, 8192) for page in (16, 64)),
     *(f"test_full_hit_fixed_depth_scaling[{page}-{op}]"
