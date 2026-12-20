@@ -1,0 +1,13 @@
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 35ddd27..d5d941c 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -725,7 +725,7 @@ class TopKRouter(Router):
+             )
+ 
+         tokens_per_sequence = global_tokens_per_expert.sum(dim=1) // self.topk
+-        num_sequences = (tokens_per_sequence > 0).sum().clamp_min(1)
++        num_sequences = bsz if packed_seq_params is None else (tokens_per_sequence > 0).sum().clamp_min(1)
+         # Each logical sample has its own denominator. Ranks contribute their local
+         # differentiable probability sums against the global routing counts.
+         denominators = tokens_per_sequence.clamp_min(1).to(local_prob_sums.dtype).square()
