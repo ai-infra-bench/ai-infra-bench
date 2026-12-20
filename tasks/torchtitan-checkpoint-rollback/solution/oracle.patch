@@ -29,28 +29,64 @@ index 479d89bf9..cffdcf301 100644
  
              has_checkpoint_folder = self._storage.isdir(self.folder)
              load_step = -1
-@@ -364,6 +370,21 @@ class BaseCheckpointManager(Configurable, ABC):
-                     "to load Hugging Face weights."
-                 )
- 
-+            if explicit_step and not self.load_only:
-+                if not dist.is_initialized():
-+                    self._archive_newer_checkpoints(step)
-+                else:
-+                    # No rank may enter distributed restore if the move failed.
-+                    status = [None]
-+                    if dist.get_rank() == 0:
-+                        try:
-+                            self._archive_newer_checkpoints(step)
-+                        except Exception as exc:
-+                            status[0] = f"{type(exc).__name__}: {exc}"
-+                    dist.broadcast_object_list(status, src=0)
-+                    if status[0] is not None:
-+                        raise RuntimeError(f"Checkpoint archive failed: {status[0]}")
-+
+@@ -367,14 +373,46 @@ class BaseCheckpointManager(Configurable, ABC):
              logger.info("Loading the checkpoint from %s.", checkpoint_id)
              begin = time.monotonic()
-             states = self._states_to_load(model_only)
+-            states = self._states_to_load(model_only)
+-            self._load_checkpoint(
+-                states,
+-                checkpoint_id,
+-                from_hf=from_hf,
+-                from_quantized=from_quantized,
+-            )
+-            # Reseed EMA from the just-loaded weights if it wasn't itself
+-            # restored (excluded, or a model_only load).
+-            if EMA in self.states and EMA not in states:
+-                self.states[EMA].load_state_dict({})
++            rollback = explicit_step and not self.load_only
++            distributed = rollback and dist.is_initialized()
++            leader = not distributed or dist.get_rank() == 0
++            moved = []
++
++            def check_failure(error):
++                if distributed:
++                    errors = [None] * dist.get_world_size()
++                    dist.all_gather_object(errors, repr(error) if error is not None else None)
++                    if error is None and any(errors):
++                        raise RuntimeError(f"Rollback failed on another rank: {errors}")
++                if error is not None:
++                    raise error
++
++            try:
++                if rollback:
++                    failure = None
++                    if leader:
++                        try:
++                            self._archive_newer_checkpoints(step, moved)
++                        except Exception as exc:
++                            failure = exc
++                    check_failure(failure)
++
++                failure = None
++                try:
++                    states = self._states_to_load(model_only)
++                    self._load_checkpoint(
++                        states, checkpoint_id, from_hf=from_hf, from_quantized=from_quantized
++                    )
++                    if EMA in self.states and EMA not in states:
++                        self.states[EMA].load_state_dict({})
++                except BaseException as exc:  # DCP CheckpointException inherits BaseException.
++                    failure = exc
++                check_failure(failure)
++            except BaseException:
++                try:
++                    for source, destination in reversed(moved):
++                        self._storage.rename(destination, source)
++                finally:
++                    if distributed:
++                        dist.barrier()
++                raise
+             GarbageCollector.collect("GC collection for checkpoint loading.")
 @@ -501,6 +510,59 @@ class BaseCheckpointManager(Configurable, ABC):
          match = re.fullmatch(self._STEP_DIR_PATTERN, dirname)
          return None if match is None else int(match.group(1))
@@ -76,13 +112,12 @@ index 479d89bf9..cffdcf301 100644
 +        """Prefix for in-flight backend staging directories, if any."""
 +        return None
 +
-+    def _archive_newer_checkpoints(self, step: int) -> None:
-+        """Move active entries newer than ``step`` into a rollback archive.
++    def _archive_newer_checkpoints(self, step: int, moved: list[tuple[str, str]]) -> None:
++        """Move newer entries, recording completed moves for failure recovery.
 +
 +        The archive lives under the existing checkpoint folder but outside the
-+        active ``step-N`` namespace, so automatic resume and retention ignore
-+        it. Each call uses a fresh archive directory, preserving earlier
-+        rollback generations when the same steps are later archived again.
++        active ``step-N`` namespace. Each rollback uses a fresh directory so
++        later saves can reuse the same step numbers safely.
 +        """
 +        staging_prefix = self._staging_dir_prefix()
 +        newer = []
@@ -107,6 +142,7 @@ index 479d89bf9..cffdcf301 100644
 +                step,
 +            )
 +            self._storage.rename(source, destination)
++            moved.append((source, destination))
 +
      @abstractmethod
      def _is_valid_checkpoint(self, checkpoint_dir: str) -> bool:

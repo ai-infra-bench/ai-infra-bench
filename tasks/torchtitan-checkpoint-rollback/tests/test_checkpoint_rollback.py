@@ -462,6 +462,146 @@ class CheckpointRollbackVerifierTest(unittest.TestCase):
         finally:
             remote.cleanup()
 
+    def test_interrupted_archive_keeps_previous_run(self):
+        # Fail a filesystem operation only after another active entry has
+        # disappeared. Implementations that avoid the fault or retry it may
+        # succeed, but must then have completed the whole rollback.
+        for backend in self.BACKENDS:
+            with self.subTest(backend=backend.__name__), tempfile.TemporaryDirectory() as root:
+                folder = Path(root) / "checkpoint"
+                with self._manager(backend, folder) as writer:
+                    for step in (4, 8, 11, 15):
+                        self._save_at(writer, step)
+                newer = [folder / f"step-{step}" for step in (8, 11, 15)]
+                original = {path: _local_tree(path) for path in newer}
+                injected = False
+
+                def interrupt(operation):
+                    def move(src, dst, *args, **kwargs):
+                        nonlocal injected
+                        if (not injected and Path(src) in newer
+                                and any(not path.exists() for path in newer)):
+                            injected = True
+                            raise OSError("temporary storage failure")
+                        return operation(src, dst, *args, **kwargs)
+                    return move
+
+                with self._manager(backend, folder) as manager:
+                    self._set_sentinel_state(manager)
+                    with mock.patch.object(os, "rename", interrupt(os.rename)), mock.patch.object(
+                        os, "replace", interrupt(os.replace)
+                    ):
+                        try:
+                            loaded = manager.load(4)
+                        except Exception:
+                            if not injected:
+                                raise
+                            loaded = False
+                    if loaded:
+                        self._assert_loaded_step(manager, 4)
+                    else:
+                        self.assertTrue(injected)
+                        self._assert_sentinel_state(manager, -99)
+                        for path, expected in original.items():
+                            self.assertEqual(_local_tree(path), expected, str(path))
+                with self._manager(backend, folder) as restarted:
+                    self.assertTrue(restarted.load(-1))
+                    self._assert_loaded_step(restarted, 4 if loaded else 15)
+                    if not loaded:
+                        self.assertTrue(restarted.load(4))
+                        self._assert_loaded_step(restarted, 4)
+                tree = _local_tree(folder)
+                for path, expected in original.items():
+                    self.assertFalse(path.exists())
+                    self._assert_archived_bytes_present(tree, set(expected.values()) - {"dir"})
+
+    def test_failed_restore_preserves_restart_and_retry(self):
+        from torch.distributed.checkpoint import CheckpointException
+
+        for backend, remote in ((CheckpointManager, False), (CheckpointManager, True),
+                                (TorchCheckpointingManager, False)):
+            with self.subTest(backend=backend.__name__, remote=remote), tempfile.TemporaryDirectory() as root:
+                folder = (f"memory://fault-{uuid.uuid4().hex}/checkpoint" if remote
+                          else str(Path(root) / "checkpoint"))
+                fs, prefix = fsspec.core.url_to_fs(folder)
+                if remote:
+                    self.addCleanup(self._remote(folder).cleanup)
+                with self._manager(backend, folder) as writer:
+                    for step in (3, 7, 12):
+                        self._save_at(writer, step)
+                # Keep the completion marker but truncate a real data shard.
+                suffix = "*.distcp" if backend is CheckpointManager else "model_*.pt"
+                shards = fs.glob(f"{prefix}/step-3/{suffix}")
+                self.assertTrue(shards, "expected a saved model shard")
+                shard = max(shards, key=fs.size)
+                payload = fs.cat_file(shard)
+                fs.pipe_file(shard, payload[:1])
+                before = fs.cat(f"{prefix}/step-*/*")
+                with self._manager(backend, folder) as reader:
+                    with self.assertRaises((Exception, CheckpointException)):
+                        reader.load(3)
+                self.assertEqual(fs.cat(f"{prefix}/step-*/*"), before,
+                                 "failed restore changed active checkpoint files")
+                with self._manager(backend, folder) as restarted:
+                    self.assertTrue(restarted.load(-1))
+                    self._assert_loaded_step(restarted, 12)
+                fs.pipe_file(shard, payload)
+                with self._manager(backend, folder) as retry:
+                    self.assertTrue(retry.load(3))
+                    self._assert_loaded_step(retry, 3)
+                with self._manager(backend, folder) as restarted:
+                    self.assertTrue(restarted.load(-1))
+                    self._assert_loaded_step(restarted, 3)
+
+    def test_replay_versions_survive_retention(self):
+        for backend, remote in ((CheckpointManager, False), (CheckpointManager, True),
+                                (TorchCheckpointingManager, False)):
+            with self.subTest(backend=backend.__name__, remote=remote), tempfile.TemporaryDirectory() as root:
+                folder = (f"memory://replay-{uuid.uuid4().hex}/checkpoint" if remote
+                          else str(Path(root) / "checkpoint"))
+                store = self._remote(folder) if remote else None
+                if store:
+                    self.addCleanup(store.cleanup)
+                with self._manager(backend, folder) as writer:
+                    self._save_at(writer, 8)
+
+                # Three runs publish different state at the very same step.
+                for value in (91, 92, 93):
+                    if value != 91:
+                        with self._manager(backend, folder) as writer:
+                            self.assertTrue(writer.load(8))
+                            self._assert_loaded_step(writer, 8)
+                    # Preemption between rollback and the first new save.
+                    with self._manager(backend, folder) as resumed:
+                        self.assertTrue(resumed.load(-1))
+                        self._assert_loaded_step(resumed, 8)
+                        self._set_sentinel_state(resumed, value)
+                        self.assertTrue(resumed.save(9, last_step=True))
+
+                for step in (10, 11):
+                    with self._manager(backend, folder, keep_latest_k=2) as manager:
+                        self.assertTrue(manager.load(-1))
+                        self._assert_loaded_step(manager, 93 if step == 10 else 10)
+                        self._set_sentinel_state(manager, step)
+                        with mock.patch("torch.distributed.get_rank", return_value=0):
+                            self.assertTrue(manager.save(step, last_step=True))
+
+                tree = store.tree() if store else self._snapshot(folder)
+                marker = ".metadata" if backend is CheckpointManager else "metadata.pkl"
+                roots = {posixpath.dirname(path) for path in tree
+                         if posixpath.basename(path) == marker}
+                active = {path for path in roots if _is_active_top_level(path.split('/')[0])}
+                self.assertEqual(active, {"step-10", "step-11"})
+                recovered = []
+                for path in roots - active:
+                    with self._manager(backend, folder + "-inspect",
+                                       initial_load_path=posixpath.join(folder, path)) as reader:
+                        self.assertTrue(reader.load())
+                        value = reader.states["train_state"].value
+                        self._assert_loaded_step(reader, value)
+                        recovered.append(value)
+                self.assertCountEqual(recovered, [91, 92])
+
     def test_retention_protects_current_and_future_entries(self):
         for backend in self.BACKENDS:
             with self.subTest(
@@ -560,6 +700,30 @@ def _rollback_worker(rank, root):
                 case._save_at(manager, step)
             before = _local_tree(folder / "step-6")
             dist.barrier()
+            # A rank-local error after DCP's collective reads must reach peers.
+            from torch.distributed.checkpoint import CheckpointException
+
+            model = manager.states[MODEL].model[0]
+            rejected = False
+
+            def reject_weights(module, incompatible_keys):
+                nonlocal rejected
+                if rank == 1:
+                    rejected = True
+                    raise ValueError("incompatible model state on this worker")
+
+            hook = model.register_load_state_dict_post_hook(reject_weights)
+            try:
+                with case.assertRaises((Exception, CheckpointException)):
+                    manager.load(2)
+            finally:
+                hook.remove()
+            case.assertEqual(rejected, rank == 1)
+            case.assertEqual(_local_tree(folder / "step-6"), before)
+            dist.barrier()
+        with case._manager(CheckpointManager, folder) as manager:
+            case.assertTrue(manager.load(-1))
+            case._assert_loaded_step(manager, 6)
             case.assertTrue(manager.load(2))
             case._assert_loaded_step(manager, 2)
             case.assertFalse((folder / "step-6").exists())
