@@ -1,95 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# 1. Stop any remaining agent processes before trusting /tests or grading.
-/usr/local/bin/python -I - <<'CLEANUP' || echo "initial agent cleanup did not converge"
-import os
-import pwd
-import signal
-import time
-
-UID = pwd.getpwnam("agent").pw_uid
-KEEPALIVE = {("sleep", "infinity"), ("/bin/sleep", "infinity"), ("/usr/bin/sleep", "infinity")}
-
-
-def stat_of(path):
-    try:
-        with open(path, "rb") as stream:
-            text = stream.read().decode("utf-8", "replace")
-        fields = text[text.rfind(")") + 2 :].split()
-        return fields[0], int(fields[1]), int(fields[19])
-    except (OSError, IndexError, ValueError):
-        return None
-
-
-def owned(pid):
-    try:
-        with open(f"/proc/{pid}/status", "rb") as stream:
-            for line in stream.read().decode("utf-8", "replace").splitlines():
-                if line.startswith("Uid:"):
-                    return UID in {int(value) for value in line.split()[1:]}
-    except (OSError, ValueError):
-        pass
-    return False
-
-
-def exited(pid):
-    try:
-        tids = [tid for tid in os.listdir(f"/proc/{pid}/task") if tid.isdigit()]
-    except OSError:
-        state = stat_of(f"/proc/{pid}/stat")
-        return state is not None and state[0] == "Z"
-    states = [stat_of(f"/proc/{pid}/task/{tid}/stat") for tid in tids]
-    return bool(states) and all(state is not None and state[0] == "Z" for state in states)
-
-
-def keepalive(pid, pid1_start):
-    state = stat_of(f"/proc/{pid}/stat")
-    if pid1_start is None or state is None or state[1] != 1 or not 0 <= state[2] - pid1_start <= 1000:
-        return False
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as stream:
-            argv = tuple(arg.decode("utf-8", "replace") for arg in stream.read().split(b"\0") if arg)
-    except OSError:
-        return False
-    if argv in KEEPALIVE:
-        return True
-    if (
-        len(argv) == 4
-        and argv[0] == "/run/rosetta/rosetta"
-        and argv[1] in ("/bin/sleep", "/usr/bin/sleep")
-        and argv[2:] == ("sleep", "infinity")
-    ):
-        try:
-            with open("/proc/1/cmdline", "rb") as stream:
-                p1 = tuple(arg.decode("utf-8", "replace") for arg in stream.read().split(b"\0") if arg)
-            return bool(p1) and p1[0] == "/run/rosetta/rosetta"
-        except OSError:
-            return False
-    return False
-
-
-pid1_start = (stat_of("/proc/1/stat") or (None, None, None))[2]
-clean = 0
-for _ in range(100):
-    pids = [entry for entry in os.listdir("/proc") if entry.isdigit() and entry != "1"]
-    targets = [int(pid) for pid in pids if owned(pid) and not exited(pid) and not keepalive(pid, pid1_start)]
-    if not targets:
-        clean += 1
-        if clean == 2:
-            raise SystemExit(0)
-    else:
-        clean = 0
-        for pid in targets:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    time.sleep(0.05)
-raise SystemExit(1)
-CLEANUP
-
-# 2. Harden /logs/verifier (fail-closed reward=0) and /tests (root-only).
+# 1. Harden /logs/verifier (fail-closed reward=0) and /tests (root-only, regular files/dirs only).
 /usr/local/bin/python -I - <<'PROTECT'
 import os
 import shutil
@@ -153,23 +65,9 @@ install -o root -g root -m 644 /tests/worker.py /opt/trl-verifier/worker.py
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
+# 2. Convergently terminate all non-exempt agent-uid processes via shared verifier_lib.py.
 stop_agent() {
-  /usr/local/bin/python -I - <<'STOP_AGENT'
-import pwd
-import sys
-from pathlib import Path
-
-sys.path.insert(0, "/tests")
-import verifier_lib
-
-p1 = verifier_lib._read_proc_cmdline(Path("/proc/1/cmdline"))
-if p1 and p1[0] == "/run/rosetta/rosetta":
-    verifier_lib.EXEMPT_KEEPALIVE_CMDLINES |= {
-        ("/run/rosetta/rosetta", "/bin/sleep", "sleep", "infinity"),
-        ("/run/rosetta/rosetta", "/usr/bin/sleep", "sleep", "infinity"),
-    }
-verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)
-STOP_AGENT
+  /usr/local/bin/python -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
 }
 
 grade_rc=0
