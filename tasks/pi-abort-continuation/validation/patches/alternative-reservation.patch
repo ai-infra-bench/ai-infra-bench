@@ -23,7 +23,7 @@
 +
 +	private reserve(queue: PendingMessageQueue): AgentMessage[] {
 +		const batch = queue.preview();
-+		if (batch.length) this.reservation = { queue, batch };
++		this.reservation = batch.length ? { queue, batch } : undefined;
 +		return batch;
 +	}
  	/** Session identifier forwarded to providers for cache-aware backends. */
@@ -39,7 +39,7 @@
  		const shouldStopAfterTurn = this.shouldStopAfterTurn;
  		return {
  			model: this._state.model,
-@@ -473,13 +489,13 @@
+@@ -473,13 +489,17 @@
  			transformContext: this.transformContext,
  			getApiKey: this.getApiKey,
  			getSteeringMessages: async () => {
@@ -55,10 +55,14 @@
  			},
 -			getFollowUpMessages: async () => this.followUpQueue.drain(),
 +			getFollowUpMessages: async () => this.reserve(this.followUpQueue),
++			refreshPendingMessages: async (needsContinuation) => {
++				const steering = this.reserve(this.steeringQueue);
++				return steering.length || needsContinuation ? steering : this.reserve(this.followUpQueue);
++			},
  		};
  	}
  
-@@ -531,6 +547,7 @@
+@@ -531,6 +551,7 @@
  		this._state.streamingMessage = undefined;
  		this._state.pendingToolCalls = new Set<string>();
  		this.activeRun?.resolve();
@@ -66,7 +70,7 @@
  		this.activeRun = undefined;
  	}
  
-@@ -542,6 +559,10 @@
+@@ -542,6 +563,10 @@
  	 * and `finishRun()` clears runtime-owned state.
  	 */
  	private async processEvents(event: AgentEvent): Promise<void> {
@@ -79,13 +83,20 @@
  				this._state.streamingMessage = event.message;
 --- a/packages/agent/src/agent-loop.ts
 +++ b/packages/agent/src/agent-loop.ts
-@@ -168,13 +168,14 @@
+@@ -163,18 +163,20 @@
+ ): Promise<void> {
+ 	let currentContext = initialContext;
+ 	let config = initialConfig;
++	let followUpTurn = false;
+ 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
+ 	// Check for steering messages at start (user may have typed while waiting)
  	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
  
  	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 -	while (true) {
+-		let hasMoreToolCalls = true;
 +	turns: while (true) {
- 		let hasMoreToolCalls = true;
++		let hasMoreToolCalls = !followUpTurn;
  
  		// Inner loop: process tool calls and steering messages
  		while (hasMoreToolCalls || pendingMessages.length > 0) {
@@ -95,7 +106,22 @@
  				if (nextTurnSnapshot) {
  					currentContext = nextTurnSnapshot.context ?? currentContext;
  					config = {
-@@ -249,7 +250,7 @@
+@@ -191,9 +193,13 @@
+ 				// Preparation can be long-running (for example, compaction). Pick up steering
+ 				// queued while it ran. Only poll again if the earlier poll returned nothing;
+ 				// otherwise one-at-a-time mode would deliver two messages in this turn.
+-				if (pendingMessages.length === 0) {
++				if (config.refreshPendingMessages) {
++					pendingMessages = await config.refreshPendingMessages(hasMoreToolCalls);
++					if (!hasMoreToolCalls && pendingMessages.length === 0) break turns;
++				} else if (pendingMessages.length === 0) {
+ 					pendingMessages = (await config.getSteeringMessages?.()) || [];
+ 				}
++				followUpTurn = false;
+ 				await emit({ type: "turn_start" });
+ 			}
+ 
+@@ -249,7 +255,7 @@
  				newMessages,
  			};
  
@@ -104,3 +130,23 @@
  				await emit({ type: "agent_end", messages: newMessages });
  				return;
  			}
+@@ -261,6 +267,7 @@
+ 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
+ 		if (followUpMessages.length > 0) {
+ 			// Set as pending so inner loop processes them
++			followUpTurn = true;
+ 			pendingMessages = followUpMessages;
+ 			continue;
+ 		}
+--- a/packages/agent/src/types.ts
++++ b/packages/agent/src/types.ts
+@@ -231,6 +231,9 @@
+ 		context: PrepareNextTurnContext,
+ 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
+ 
++	/** Refresh a reserved batch after asynchronous preparation, before delivery. */
++	refreshPendingMessages?: (needsContinuation: boolean) => Promise<AgentMessage[]>;
++
+ 	/**
+ 	 * Returns steering messages to inject into the conversation mid-run.
+ 	 *

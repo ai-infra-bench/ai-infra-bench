@@ -8,7 +8,7 @@ function users(messages) {
     typeof m.content === "string" ? m.content : m.content.map(c => c.text).join(""));
 }
 
-async function exercise({key, at, tools, steering, follow, clear, extra, mode, resume}) {
+async function exercise({key, at, tools, steering, follow, clear, extra, mode, resume, abort}) {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const bothRunning = Promise.withResolvers();
@@ -91,7 +91,7 @@ async function exercise({key, at, tools, steering, follow, clear, extra, mode, r
     await Promise.race([entered.promise, run]);
     if (held) {
       queuedAtBarrier = agent.hasQueuedMessages();
-      agent.abort();
+      if (abort) agent.abort();
       if (clear === "all") agent.clearAllQueues();
       if (clear === "steer") agent.clearSteeringQueue();
       if (clear === "follow") agent.clearFollowUpQueue();

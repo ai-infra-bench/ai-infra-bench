@@ -1,0 +1,106 @@
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -138,6 +138,14 @@
+ 		return this.messages.length > 0;
+ 	}
+ 
++	preview(): AgentMessage[] {
++		return this.messages.slice(0, this.mode === "all" ? this.messages.length : 1);
++	}
++
++	accept(batch: AgentMessage[]): void {
++		this.messages.splice(0, batch.length);
++	}
++
+ 	drain(): AgentMessage[] {
+ 		if (this.mode === "all") {
+ 			const drained = this.messages.slice();
+@@ -202,6 +210,13 @@
+ 		signal?: AbortSignal,
+ 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
+ 	private activeRun?: ActiveRun;
++	private reservation?: { queue: PendingMessageQueue; batch: AgentMessage[] };
++
++	private reserve(queue: PendingMessageQueue): AgentMessage[] {
++		const batch = queue.preview();
++		if (batch.length) this.reservation = { queue, batch };
++		return batch;
++	}
+ 	/** Session identifier forwarded to providers for cache-aware backends. */
+ 	public sessionId?: string;
+ 	/** Optional per-level thinking token budgets forwarded to the stream function. */
+@@ -443,7 +458,8 @@
+ 	}
+ 
+ 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+-		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
++		let initial = true;
++		const skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+ 		const shouldStopAfterTurn = this.shouldStopAfterTurn;
+ 		return {
+ 			model: this._state.model,
+@@ -473,13 +489,13 @@
+ 			transformContext: this.transformContext,
+ 			getApiKey: this.getApiKey,
+ 			getSteeringMessages: async () => {
+-				if (skipInitialSteeringPoll) {
+-					skipInitialSteeringPoll = false;
+-					return [];
++				if (initial) {
++					initial = false;
++					return skipInitialSteeringPoll ? [] : this.steeringQueue.drain();
+ 				}
+-				return this.steeringQueue.drain();
++				return this.reserve(this.steeringQueue);
+ 			},
+-			getFollowUpMessages: async () => this.followUpQueue.drain(),
++			getFollowUpMessages: async () => this.reserve(this.followUpQueue),
+ 		};
+ 	}
+ 
+@@ -531,6 +547,7 @@
+ 		this._state.streamingMessage = undefined;
+ 		this._state.pendingToolCalls = new Set<string>();
+ 		this.activeRun?.resolve();
++		this.reservation = undefined;
+ 		this.activeRun = undefined;
+ 	}
+ 
+@@ -542,6 +559,10 @@
+ 	 * and `finishRun()` clears runtime-owned state.
+ 	 */
+ 	private async processEvents(event: AgentEvent): Promise<void> {
++		if (event.type === "turn_start" && this.reservation) {
++			this.reservation.queue.accept(this.reservation.batch);
++			this.reservation = undefined;
++		}
+ 		switch (event.type) {
+ 			case "message_start":
+ 				this._state.streamingMessage = event.message;
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -168,13 +168,14 @@
+ 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+ 
+ 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
+-	while (true) {
++	turns: while (true) {
+ 		let hasMoreToolCalls = true;
+ 
+ 		// Inner loop: process tool calls and steering messages
+ 		while (hasMoreToolCalls || pendingMessages.length > 0) {
+ 			if (lastCompletedTurn) {
+ 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
++				if (signal?.aborted) break turns;
+ 				if (nextTurnSnapshot) {
+ 					currentContext = nextTurnSnapshot.context ?? currentContext;
+ 					config = {
+@@ -249,7 +250,7 @@
+ 				newMessages,
+ 			};
+ 
+-			if (await config.shouldStopAfterTurn?.(lastCompletedTurn)) {
++			if (signal?.aborted || (await config.shouldStopAfterTurn?.(lastCompletedTurn)) || signal?.aborted) {
+ 				await emit({ type: "agent_end", messages: newMessages });
+ 				return;
+ 			}

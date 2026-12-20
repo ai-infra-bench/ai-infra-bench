@@ -3,11 +3,11 @@ from secrets import token_hex
 
 
 def scenarios():
-    def case(at, tools=0, steer=0, follow=0, mode="one-at-a-time", clear=None, extra=False):
+    def case(at, tools=0, steer=0, follow=0, mode="one-at-a-time", clear=None, extra=False, abort=True):
         return dict(key=token_hex(12), at=at, tools=tools, mode=mode, clear=clear,
                     steering=[token_hex(8) for _ in range(steer)],
                     follow=[token_hex(8) for _ in range(follow)],
-                    extra=token_hex(8) if extra else None, resume=bool(at))
+                    extra=token_hex(8) if extra else None, resume=bool(at and abort), abort=abort)
 
     return {
         "tool continuation": case("prepare", 1),
@@ -25,6 +25,9 @@ def scenarios():
         "late provider success": case("response", 0, 1, 1),
         "late response after successful write": case("second", 1, 1, 1),
         "late parallel success": case("parallel", 2, 1, 1),
+        "clear steering without stopping": case("prepare", 1, 2, 1, clear="steer", extra=True, abort=False),
+        "replace follow-up with steering": case("prepare", 0, 0, 2, "all", "follow", True, abort=False),
+        "clear all without continuation": case("prepare", 0, 1, 1, clear="all", abort=False),
         "normal FIFO": case(None, 1, 2, 2),
         "normal batches": case(None, 0, 2, 2, "all"),
     }
@@ -59,9 +62,9 @@ def check(case, result):
         errors.append("queue visibility during preparation")
     for phase in ("before", "after"):
         state = result[phase]
-        stopped = phase == "before" and case["at"]
+        stopped = phase == "before" and case["resume"]
         expected = requests[:boundary] if stopped else requests
-        runs = 1 + int(bool(case["at"]) and phase == "after" and len(requests) > boundary)
+        runs = 1 + int(case["resume"] and phase == "after" and len(requests) > boundary)
         events = state["events"]
         checks = {
             "provider contexts": state["requests"] == expected,

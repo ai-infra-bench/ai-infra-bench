@@ -22,31 +22,40 @@
  
  	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 -	while (true) {
+-		let hasMoreToolCalls = true;
 +	turns: while (true) {
- 		let hasMoreToolCalls = true;
++		let hasMoreToolCalls = !followUpReady;
  
  		// Inner loop: process tool calls and steering messages
 -		while (hasMoreToolCalls || pendingMessages.length > 0) {
-+		while (hasMoreToolCalls || pendingMessages.length > 0 || config.hasSteeringMessages?.()) {
++		while (hasMoreToolCalls || pendingMessages.length > 0 || followUpReady || config.hasSteeringMessages?.()) {
  			if (lastCompletedTurn) {
  				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 +				if (signal?.aborted) break turns;
  				if (nextTurnSnapshot) {
  					currentContext = nextTurnSnapshot.context ?? currentContext;
  					config = {
-@@ -191,7 +193,10 @@
+@@ -191,9 +193,18 @@
  				// Preparation can be long-running (for example, compaction). Pick up steering
  				// queued while it ran. Only poll again if the earlier poll returned nothing;
  				// otherwise one-at-a-time mode would deliver two messages in this turn.
 -				if (pendingMessages.length === 0) {
-+				if (followUpReady) {
++				if (config.hasSteeringMessages && config.hasFollowUpMessages) {
++					pendingMessages = (await config.getSteeringMessages?.()) || [];
++					if (!hasMoreToolCalls && pendingMessages.length === 0) {
++						pendingMessages = (await config.getFollowUpMessages?.()) || [];
++					}
++					if (!hasMoreToolCalls && pendingMessages.length === 0) break turns;
++				} else if (followUpReady) {
 +					pendingMessages = (await config.getFollowUpMessages?.()) || [];
-+					followUpReady = false;
 +				} else if (pendingMessages.length === 0) {
  					pendingMessages = (await config.getSteeringMessages?.()) || [];
  				}
++				followUpReady = false;
  				await emit({ type: "turn_start" });
-@@ -249,15 +254,23 @@
+ 			}
+ 
+@@ -249,15 +260,23 @@
  				newMessages,
  			};
  
