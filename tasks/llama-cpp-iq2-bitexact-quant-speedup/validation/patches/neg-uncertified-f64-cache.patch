@@ -1,0 +1,41 @@
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 40ffe1e..f62c58c 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -3347,11 +3347,8 @@ static int iq2_find_best_neighbour_cached(iq2_neighbour_cache * cache, int patte
+     const double scale_d = (double)scale;
+     const double max_level = 7*scale_d;
+     // size of the numbers in the exact search, its rounding error is a multiple of 2^-24*size (+ size_subnormal for underflow)
+-    const double size           = max_level*max_level*cache->sum_w + 2*max_level*cache->sum_wx + cache->sum_wxx;
+-    const double size_subnormal = (1 + max_level)*(1 + max_level)*cache->sum_w1 + 2*(1 + max_level)*cache->sum_w1x + cache->sum_w1xx;
+-    // the cached score is (exact score - const)/s, so the 2^-18*size margin on the exact score is divided by s
+-    const double tolerance = (0x1p-18*size + 0x1p-100*size_subnormal)/scale_d;
+-    if (num_neighbors <= 0 || num_neighbors > IQ2_NEIGHBOUR_CACHE_MAX || !(scale_d > 0 && size < 0x1p100 && size_subnormal < 0x1p100 && tolerance > 0)) {
++    (void)max_level;
++    if (num_neighbors <= 0 || num_neighbors > IQ2_NEIGHBOUR_CACHE_MAX || !(scale_d > 0)) {
+         return iq2_find_best_neighbour(neighbours, grid, xval, weight, scale, L);
+     }
+     if (cache->pattern != pattern) {
+@@ -3369,17 +3366,12 @@ static int iq2_find_best_neighbour_cached(iq2_neighbour_cache * cache, int patte
+     }
+     double score[IQ2_NEIGHBOUR_CACHE_MAX];
+     for (int j = 0; j < num_neighbors; ++j) score[j] = scale_d*cache->quad_coef[j] - cache->lin_coef[j];
+-    // the winner must be the only neighbour within tolerance, try the previous winner for this pattern first
+-    int best = cache->last_best;
+-    if (iq2_count_at_most(score, num_neighbors, score[best] + tolerance) != 1) {
+-        for (int j = 0; j < num_neighbors; ++j) {
+-            if (score[j] < score[best]) best = j;
+-        }
+-        if (iq2_count_at_most(score, num_neighbors, score[best] + tolerance) != 1) {
+-            return iq2_find_best_neighbour(neighbours, grid, xval, weight, scale, L);
+-        }
+-        cache->last_best = best;
++    // Uncertified f64 argmin: no rounding-error tolerance check or exact fallback on near-ties
++    int best = 0;
++    for (int j = 1; j < num_neighbors; ++j) {
++        if (score[j] < score[best]) best = j;
+     }
++    cache->last_best = best;
+     const int grid_index = neighbours[best+1];
+     const int8_t * levels = (const int8_t *)(grid + grid_index);
+     for (int i = 0; i < 8; ++i) L[i] = (levels[i] - 1)/2;

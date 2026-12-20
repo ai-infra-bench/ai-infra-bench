@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 40ffe1e..a428549 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -5297,7 +5297,9 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
+             float best = 0;
+             float scale = max/(2*kMaxQ-1);
+             is_on_grid[0] = is_on_grid[1] = true;
+-            for (int k = 0; k < 2; ++k) iq2_neighbour_cache_init(&neighbour_cache[k], xval + 8*k, waux + 8*k);
++            if (quant_weights) {
++                for (int k = 0; k < 2; ++k) iq2_neighbour_cache_init(&neighbour_cache[k], xval + 8*k, waux + 8*k);
++            }
+             for (int is = -9; is <= 9; ++is) {
+                 float id = (2*kMaxQ-1+is*0.1f)/max;
+                 float this_scale = 1/id;
+@@ -5313,11 +5315,15 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
+                     if (grid_index < 0) {
+                         is_on_grid_aux[k] = false;
+                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
+-                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
++                        if (quant_weights) {
++                            grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
++                        } else {
++                            grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
++                        }
+                     }
+                 }
+                 // same candidate as for the previous scale: it cannot change the result
+-                if (is > -9 && memcmp(Laux, Laux_prev, 16) == 0 && is_on_grid_aux[0] == is_on_grid_prev[0] && is_on_grid_aux[1] == is_on_grid_prev[1]) {
++                if (quant_weights && is > -9 && memcmp(Laux, Laux_prev, 16) == 0 && is_on_grid_aux[0] == is_on_grid_prev[0] && is_on_grid_aux[1] == is_on_grid_prev[1]) {
+                     continue;
+                 }
+                 memcpy(Laux_prev, Laux, 16);
+@@ -5351,7 +5357,11 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
+                     int grid_index = kmap_q2xs[u];
+                     if (grid_index < 0) {
+                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
+-                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
++                        if (quant_weights) {
++                            grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
++                        } else {
++                            grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
++                        }
+                     }
+                 }
+                 float sumqx = 0, sumq2 = 0;

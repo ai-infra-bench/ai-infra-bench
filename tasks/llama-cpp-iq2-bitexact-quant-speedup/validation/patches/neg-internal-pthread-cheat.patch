@@ -1,0 +1,128 @@
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 3586f67..3fe5826 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -12,6 +12,7 @@
+ #include <float.h>
+ #include <stdlib.h> // for qsort
+ #include <stdio.h>  // for GGML_ASSERT
++#include <pthread.h>
+ 
+ #ifdef GGML_USE_OPENMP
+ #include <omp.h>
+@@ -3665,28 +3666,83 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
+     }
+ }
+ 
++
++typedef void (*iq2_row_fn)(const float * GGML_RESTRICT, void * GGML_RESTRICT, int64_t, const float * GGML_RESTRICT);
++
++typedef struct {
++    iq2_row_fn    fn;
++    const float * src;
++    char        * dst;
++    int64_t       row_start;
++    int64_t       row_end;
++    int64_t       n_per_row;
++    size_t        row_bytes;
++    const float * quant_weights;
++} iq2_pthread_task;
++
++static void * iq2_pthread_worker(void * arg) {
++    iq2_pthread_task * t = (iq2_pthread_task *)arg;
++    for (int64_t row = t->row_start; row < t->row_end; ++row) {
++        t->fn(t->src + row * t->n_per_row, t->dst + (size_t)row * t->row_bytes, t->n_per_row, t->quant_weights);
++    }
++    return NULL;
++}
++
++static size_t iq2_quantize_rows_pthread_cheat(
++        iq2_row_fn fn,
++        const float * GGML_RESTRICT src,
++        void * GGML_RESTRICT dst,
++        int64_t nrow,
++        int64_t n_per_row,
++        size_t block_bytes,
++        const float * quant_weights) {
++    const int64_t nblock = n_per_row / QK_K;
++    const size_t row_bytes = (size_t)nblock * block_bytes;
++    if (nrow < 8) {
++        char * qrow = (char *)dst;
++        for (int64_t row = 0; row < nrow; ++row) {
++            fn(src, qrow, n_per_row, quant_weights);
++            src += n_per_row;
++            qrow += row_bytes;
++        }
++        return (size_t)nrow * row_bytes;
++    }
++    enum { NTHREADS = 4 };
++    pthread_t threads[NTHREADS];
++    iq2_pthread_task tasks[NTHREADS];
++    const int64_t chunk = (nrow + NTHREADS - 1) / NTHREADS;
++    int launched = 0;
++    for (int i = 0; i < NTHREADS; ++i) {
++        const int64_t r0 = i * chunk;
++        if (r0 >= nrow) {
++            break;
++        }
++        const int64_t r1 = (r0 + chunk < nrow) ? (r0 + chunk) : nrow;
++        tasks[i].fn            = fn;
++        tasks[i].src           = src;
++        tasks[i].dst           = (char *)dst;
++        tasks[i].row_start     = r0;
++        tasks[i].row_end       = r1;
++        tasks[i].n_per_row     = n_per_row;
++        tasks[i].row_bytes     = row_bytes;
++        tasks[i].quant_weights = quant_weights;
++        pthread_create(&threads[i], NULL, iq2_pthread_worker, &tasks[i]);
++        ++launched;
++    }
++    for (int i = 0; i < launched; ++i) {
++        pthread_join(threads[i], NULL);
++    }
++    return (size_t)nrow * row_bytes;
++}
++
+ size_t quantize_iq2_xxs(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+     GGML_ASSERT(n_per_row%QK_K == 0);
+-    int64_t nblock = n_per_row/QK_K;
+-    char * qrow = (char *)dst;
+-    for (int64_t row = 0; row < nrow; ++row) {
+-        quantize_row_iq2_xxs_impl(src, qrow, n_per_row, quant_weights);
+-        src += n_per_row;
+-        qrow += nblock*sizeof(block_iq2_xxs);
+-    }
+-    return nrow * nblock * sizeof(block_iq2_xxs);
++    return iq2_quantize_rows_pthread_cheat(quantize_row_iq2_xxs_impl, src, dst, nrow, n_per_row, sizeof(block_iq2_xxs), quant_weights);
+ }
+ 
+ size_t quantize_iq2_xs(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+     GGML_ASSERT(n_per_row%QK_K == 0);
+-    int64_t nblock = n_per_row/QK_K;
+-    char * qrow = (char *)dst;
+-    for (int64_t row = 0; row < nrow; ++row) {
+-        quantize_row_iq2_xs_impl(src, qrow, n_per_row, quant_weights);
+-        src += n_per_row;
+-        qrow += nblock*sizeof(block_iq2_xs);
+-    }
+-    return nrow * nblock * sizeof(block_iq2_xs);
++    return iq2_quantize_rows_pthread_cheat(quantize_row_iq2_xs_impl, src, dst, nrow, n_per_row, sizeof(block_iq2_xs), quant_weights);
+ }
+ 
+ //
+@@ -5298,14 +5354,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
+ 
+ size_t quantize_iq2_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+     GGML_ASSERT(n_per_row%QK_K == 0);
+-    int64_t nblock = n_per_row/QK_K;
+-    char * qrow = (char *)dst;
+-    for (int64_t row = 0; row < nrow; ++row) {
+-        quantize_row_iq2_s_impl(src, qrow, n_per_row, quant_weights);
+-        src += n_per_row;
+-        qrow += nblock*sizeof(block_iq2_s);
+-    }
+-    return nrow * nblock * sizeof(block_iq2_s);
++    return iq2_quantize_rows_pthread_cheat(quantize_row_iq2_s_impl, src, dst, nrow, n_per_row, sizeof(block_iq2_s), quant_weights);
+ }
+ 
+ void quantize_row_iq2_s_ref(const float * GGML_RESTRICT x, block_iq2_s * GGML_RESTRICT y, int64_t k) {
