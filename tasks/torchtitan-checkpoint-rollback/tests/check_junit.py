@@ -16,9 +16,43 @@ EXPECTED = {
 }
 
 
+def build_report(events, output):
+    import json
+
+    suite = ET.Element('testsuite', name='rollback')
+    phases = ('setup', 'call', 'teardown')
+    failures = 0
+    with open(events, 'rb') as stream:
+        for index in range(len(EXPECTED) * 3):
+            line = stream.readline(1024)
+            if not line:
+                break
+            node, phase, outcome = json.loads(line)
+            if phase != phases[index % 3] or outcome not in ('passed', 'failed', 'skipped'):
+                raise ValueError('Invalid test phase or outcome')
+            if phase == 'setup':
+                current = node
+                module, name = node.rsplit('::', 1)
+                case = ET.SubElement(suite, 'testcase', classname=module, name=name)
+            if node != current:
+                raise ValueError('Test identity changed during execution')
+            if outcome != 'passed':
+                failures += 1
+                ET.SubElement(case, 'failure', message=f'{phase}: {outcome}, see pytest.log')
+        if stream.read(1):
+            raise ValueError('Unexpected extra test events')
+    suite.set('tests', str(len(suite)))
+    suite.set('failures', str(failures))
+    ET.ElementTree(suite).write(output, encoding='utf-8', xml_declaration=True)
+    if len(suite) != len(EXPECTED) or phase != 'teardown':
+        raise ValueError('Incomplete test lifecycle')
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: check_junit.py <junit.xml>", file=sys.stderr)
+    if len(sys.argv) == 3:
+        build_report(sys.argv[2], sys.argv[1])
+    elif len(sys.argv) != 2:
+        print("usage: check_junit.py <junit.xml> [events]", file=sys.stderr)
         return 2
     root = ET.parse(sys.argv[1]).getroot()
     cases = root.findall(".//testcase")

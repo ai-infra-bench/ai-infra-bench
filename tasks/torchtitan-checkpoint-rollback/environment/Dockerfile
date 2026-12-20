@@ -20,4 +20,5 @@ RUN git init -q \
  && chown -R agent:agent /workspace/torchtitan
 ENV PYTHONPATH=/workspace/torchtitan
 ENV PYTHONDONTWRITEBYTECODE=1
+USER agent
 CMD ["/bin/bash"]
