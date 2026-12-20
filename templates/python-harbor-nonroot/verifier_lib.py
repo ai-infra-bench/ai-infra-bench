@@ -37,6 +37,13 @@ EXEMPT_KEEPALIVE_CMDLINES = {
     ("/bin/sleep", "infinity"),
     ("/usr/bin/sleep", "infinity"),
 }
+ROSETTA_PREFIX = "/run/rosetta/rosetta"
+ROSETTA_KEEPALIVE_CMDLINES = {
+    (ROSETTA_PREFIX, "/bin/sleep", "sleep", "infinity"),
+    (ROSETTA_PREFIX, "/usr/bin/sleep", "sleep", "infinity"),
+    (ROSETTA_PREFIX, "/bin/sleep", "/bin/sleep", "infinity"),
+    (ROSETTA_PREFIX, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
+}
 
 _WORKER_BOOTSTRAP = """
 import runpy
@@ -130,7 +137,9 @@ def is_verified_keepalive(
 
     Requires:
     1. ppid == 1
-    2. cmdline is exactly `sleep infinity` (or `/bin/sleep` / `/usr/bin/sleep`)
+    2. cmdline is exactly `sleep infinity` (or `/bin/sleep` / `/usr/bin/sleep`),
+       or the matching `/run/rosetta/rosetta` binfmt wrapper when PID 1 itself
+       runs under `/run/rosetta/rosetta` (Apple Silicon amd64 emulation)
     3. `/proc/<pid>/stat` starttime is within [pid1_starttime, pid1_starttime + keepalive_max_delta_ticks]
     """
     if pid1_starttime is None:
@@ -145,7 +154,12 @@ def is_verified_keepalive(
     if delta < 0 or delta > keepalive_max_delta_ticks:
         return False
     cmdline = _read_proc_cmdline(proc_root / str(pid) / "cmdline")
-    return cmdline in EXEMPT_KEEPALIVE_CMDLINES
+    if cmdline in EXEMPT_KEEPALIVE_CMDLINES:
+        return True
+    if cmdline in ROSETTA_KEEPALIVE_CMDLINES:
+        pid1_cmdline = _read_proc_cmdline(proc_root / "1" / "cmdline")
+        return bool(pid1_cmdline) and pid1_cmdline[0] == ROSETTA_PREFIX
+    return False
 
 
 def terminate_agent_processes(
