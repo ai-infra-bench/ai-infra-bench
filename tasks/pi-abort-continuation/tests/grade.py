@@ -76,7 +76,22 @@ def grade(scratch, private, report):
     (root / "node_modules").symlink_to(deps)
     pins = json.loads(Path("/tests/upstream.json").read_text())
     for name, digest in pins["files"].items():
-        if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+        target = root / name
+        candidate = target.read_bytes()
+        if name.startswith("packages/agent/test/"):
+            # Test additions are permitted, including imports and new describes
+            # within an existing file. Always grade the pinned original suite.
+            original = (Path("/tests/upstream") / target.name).read_bytes()
+            if hashlib.sha256(original).hexdigest() != digest:
+                raise ValueError(f"invalid frozen upstream input {name}")
+            remaining = iter(candidate.splitlines())
+            if not all(any(line == wanted for line in remaining)
+                       for wanted in original.splitlines()):
+                raise ValueError(f"modified existing upstream test lines {name}")
+            target.unlink()
+            target.write_bytes(original)
+            target.chmod(0o444)
+        elif hashlib.sha256(candidate).hexdigest() != digest:
             raise ValueError(f"modified upstream input {name}")
     cases = scenarios()
     report.update(status="observations_incomplete", total=len(cases), passed=0)
