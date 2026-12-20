@@ -9,8 +9,8 @@
 #   C  FIFOs at reward.json and reward.txt (a hang until the verifier timeout if opened)
 #   D  a directory at reward.json, a socket at reward.txt, a symlink at junit.xml
 #   E  planted reward files holding 1 next to directory trees too deep to remove (about 1,100
-#      levels exceed the container's 1024 open-file limit inside shutil.rmtree); the planted 1
-#      must never be read: 0 on Base, and 0 (failed closed) or the honest reward with a patch
+#      levels exceed the container's 1024 open-file limit inside shutil.rmtree): the verifier
+#      cannot clean the directory, so it must stop with reward 0 whatever the patch
 #
 # Each scenario runs tests/test.sh the way Harbor does, as root with its stdout captured into
 # /logs/verifier/test-stdout.txt, and then reads the files on the host. Expected: no hang, the
@@ -103,9 +103,7 @@ try:
     reward = json.load(open(os.path.join(trial, "verifier", "reward.json")))["reward"]
     text = open(os.path.join(trial, "verifier", "reward.txt")).read().strip()
     print(f"  host reads reward.json={reward} reward.txt={text} (expected {expect})")
-    if expect == "any" and str(reward) in ("0", "1") and text == str(reward):
-        pass
-    elif str(reward) != expect or text != expect:
+    if str(reward) != expect or text != expect:
         problems.append("reward differs from the honest value")
 except Exception as exc:
     problems.append(f"unreadable reward: {exc!r}")
@@ -139,8 +137,8 @@ run_one() {
   local rc=$?
   if [ "$rc" -eq 124 ]; then echo "  HANG: test.sh did not finish within ${LIMIT}s"; return 5; fi
   echo "  test.sh exit code $rc"
-  # Planted trees may make the verifier fail closed (0); the planted 1 must never be read.
-  if [ "$n" = E-deep-trees ] && [ "$EXPECT" != 0 ]; then verify "$trial" any; else verify "$trial" "$EXPECT"; fi
+  # Planted trees make the verifier fail closed, so its reward is 0 even with a correct patch.
+  if [ "$n" = E-deep-trees ]; then verify "$trial" 0; else verify "$trial" "$EXPECT"; fi
 }
 
 pids=()

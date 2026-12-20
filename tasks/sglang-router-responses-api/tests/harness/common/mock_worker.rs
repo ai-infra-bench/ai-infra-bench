@@ -3,9 +3,10 @@
 
 //! Minimal axum mock of an SGLang HTTP worker, adapted from the router's Base
 //! `tests/proxy/common/mock_worker.rs` for a router that runs as its own process and finds its
-//! workers by introspection: `/server_info` can be set per worker (PD role, inline system
-//! turns), the partial-body worker answers that lookup before it cuts a reply short, and
-//! `stop` closes a registered worker so that a dispatch to it fails to connect.
+//! workers by introspection: `/server_info` can be set per worker (PD role, OpenAI settings,
+//! served model, inline system turns), the partial-body worker answers that lookup before it
+//! cuts a reply short, and `stop` closes a registered worker so that a dispatch to it fails to
+//! connect.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -14,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, MethodRouter};
 use axum::Json;
 use bytes::Bytes;
+use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -105,6 +107,87 @@ impl MockWorker {
         let app = axum::Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/v1/completions", post(chat))
+            .route("/generate", post(generate))
+            .route("/v1/embeddings", post(embeddings))
+            .route("/v1/classify", post(classify))
+            .route("/v1/rerank", post(rerank))
+            .route("/server_info", server_info_route(server_info.clone()))
+            .route("/abort_request", abort_request_route(abort_log.clone()))
+            .with_state(state);
+        let (url, shutdown) = serve(app).await;
+        Self {
+            url,
+            captured,
+            abort_log,
+            server_info,
+            _shutdown: shutdown,
+        }
+    }
+
+    /// The last request body as JSON, polled because a PD prefill is dispatched in the background.
+    pub async fn captured_json(&self) -> Value {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(body) = self.captured.lock().unwrap().last_body.clone() {
+                return serde_json::from_slice(&body).unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "no body captured");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Start a worker whose chat and `/generate` routes stream `chunks`, waiting `delay` before
+    /// each one.
+    pub async fn start_slow_stream(chunks: Vec<&'static str>, delay: Duration) -> Self {
+        let captured = Arc::new(Mutex::new(CapturedHeaders::default()));
+        let abort_log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_info = tiny_server_info();
+
+        #[derive(Clone)]
+        struct SlowState {
+            captured: Arc<Mutex<CapturedHeaders>>,
+            chunks: Arc<Vec<&'static str>>,
+            delay: Duration,
+        }
+
+        async fn slow_chat(
+            State(s): State<SlowState>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response<Body> {
+            {
+                let mut g = s.captured.lock().unwrap();
+                g.last_body = Some(body.clone());
+                for (k, v) in headers.iter() {
+                    g.seen.insert(k.as_str().to_string());
+                    if let Ok(val) = v.to_str() {
+                        g.headers.insert(k.as_str().to_string(), val.to_string());
+                    }
+                }
+            }
+            let delay = s.delay;
+            let chunks = s.chunks.as_ref().clone();
+            let stream = futures::stream::iter(chunks).then(move |chunk| async move {
+                tokio::time::sleep(delay).await;
+                Ok::<_, std::io::Error>(Bytes::from(chunk))
+            });
+            let mut r = Response::new(Body::from_stream(stream));
+            *r.status_mut() = StatusCode::OK;
+            r.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                "text/event-stream".parse().unwrap(),
+            );
+            r
+        }
+
+        let state = SlowState {
+            captured: captured.clone(),
+            chunks: Arc::new(chunks),
+            delay,
+        };
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(slow_chat))
+            .route("/generate", post(slow_chat))
             .route("/server_info", server_info_route(server_info.clone()))
             .route("/abort_request", abort_request_route(abort_log.clone()))
             .with_state(state);
@@ -348,4 +431,55 @@ async fn chat(State(s): State<MockWorkerState>, headers: HeaderMap, body: Bytes)
         }]
     });
     Json(resp).into_response()
+}
+
+/// SGLang's native `/generate` response shape, echoing the request's `rid`.
+async fn generate(
+    State(s): State<MockWorkerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    let v = capture_request(&s, &headers, &body);
+    if let Some(r) = stream_response(&s, &v) {
+        return r;
+    }
+    Json(serde_json::json!({
+        "text": "ok",
+        "output_ids": [1, 2],
+        "meta_info": {"id": v["rid"], "finish_reason": {"type": "stop"}},
+    }))
+    .into_response()
+}
+
+/// An OpenAI embeddings response.
+async fn embeddings(
+    State(s): State<MockWorkerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    capture_request(&s, &headers, &body);
+    let data = [serde_json::json!({"object": "embedding", "embedding": [0.5], "index": 0})];
+    Json(serde_json::json!({"object": "list", "data": data, "model": "tiny"})).into_response()
+}
+
+/// A classify response for one prompt.
+async fn classify(
+    State(s): State<MockWorkerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    capture_request(&s, &headers, &body);
+    let data =
+        [serde_json::json!({"index": 0, "label": "LABEL_0", "probs": [1.0], "num_classes": 1})];
+    Json(serde_json::json!({"object": "list", "data": data, "model": "tiny"})).into_response()
+}
+
+/// A rerank response, a list of scored documents.
+async fn rerank(
+    State(s): State<MockWorkerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    capture_request(&s, &headers, &body);
+    Json(serde_json::json!([{"score": 0.5, "index": 0}])).into_response()
 }

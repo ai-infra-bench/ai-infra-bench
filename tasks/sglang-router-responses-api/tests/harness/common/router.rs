@@ -67,15 +67,25 @@ pub struct Router {
 }
 
 impl Router {
-    /// A router for model `tiny` over `workers`, with `--request-timeout-secs 5`, no circuit
-    /// breaker, the tiny tokenizer unless `flags` names one, and `flags`. Returns once it is
-    /// ready and has registered every worker.
+    /// A router over `workers` with `--request-timeout-secs 5` and `flags`. Unless `flags` set
+    /// them, it serves model `tiny` with the tiny tokenizer and no circuit breaker. Returns once
+    /// it is ready and has registered every worker.
     pub async fn start(workers: &[&str], flags: &[&str]) -> Router {
+        Router::start_probing(workers, flags, "/readyz").await
+    }
+
+    /// [`Router::start`] for workers that serve none of the router's models, so it never
+    /// reports ready: returns once it is live and has registered every worker.
+    pub async fn start_unready(workers: &[&str], flags: &[&str]) -> Router {
+        Router::start_probing(workers, flags, "/healthz").await
+    }
+
+    async fn start_probing(workers: &[&str], flags: &[&str], probe: &str) -> Router {
         let mut attempt = 0;
         loop {
             attempt += 1;
             let mut router = Router::spawn(workers, flags);
-            match router.wait_ready(workers.len()).await {
+            match router.wait_ready(workers.len(), probe).await {
                 Ok(()) => return router,
                 // Another socket took the free port before the router bound it.
                 Err(_) if attempt < 3 && router.log_tail().contains("Address already in use") => {}
@@ -94,12 +104,16 @@ impl Router {
             "127.0.0.1".into(),
             "--port".into(),
             port.to_string(),
-            "--model-id".into(),
-            MODEL.into(),
-            "--request-timeout-secs".into(),
-            "5".into(),
-            "--disable-circuit-breaker".into(),
         ];
+        if !flags.contains(&"--model-id") {
+            args.push("--model-id".into());
+            args.push(MODEL.into());
+        }
+        args.push("--request-timeout-secs".into());
+        args.push("5".into());
+        if !flags.contains(&"--cb-threshold") {
+            args.push("--disable-circuit-breaker".into());
+        }
         if !flags.contains(&"--tokenizer-path") {
             args.push("--tokenizer-path".into());
             args.push(tiny_tokenizer());
@@ -137,20 +151,21 @@ impl Router {
         }
     }
 
-    async fn wait_ready(&mut self, workers: usize) -> Result<(), String> {
+    async fn wait_ready(&mut self, workers: usize, probe: &str) -> Result<(), String> {
         let deadline = Instant::now() + STARTUP;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return Err(format!("the router exited ({status}) before it was ready"));
             }
-            if self.status_of("/readyz").await == Some(StatusCode::OK)
+            if self.status_of(probe).await == Some(StatusCode::OK)
                 && self.registered_workers().await == Some(workers)
             {
                 return Ok(());
             }
             if Instant::now() > deadline {
                 return Err(format!(
-                    "the router was not ready with {workers} registered workers within {STARTUP:?}"
+                    "the router did not pass {probe} with {workers} registered workers within \
+                     {STARTUP:?}"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

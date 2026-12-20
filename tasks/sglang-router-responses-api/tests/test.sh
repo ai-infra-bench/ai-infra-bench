@@ -78,7 +78,10 @@ for _ in range(100):
     time.sleep(0.05)
 raise SystemExit(1)
 CLEANUP
-/usr/local/bin/python -I - <<'PROTECT'
+# Secure /logs/verifier and /tests, or stop, so that root never writes into a directory that may
+# still hold entries the agent planted. PROTECT writes the 0 rewards as soon as it owns the
+# directory, before anything the agent planted can make it fail.
+/usr/local/bin/python -I - <<'PROTECT' || { echo "unsafe verifier directories; reward 0"; exit 1; }
 import os
 import shutil
 import stat
