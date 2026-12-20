@@ -1,0 +1,17 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..e05e52716938bf3f8977899b4ed69c5f07b31619 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -486,10 +486,8 @@ class PeerL2AdapterBase(L2AdapterInterface):
+             if self._closed:
+                 task.failed = True
+                 return task_id
+-            if not self._health.check_health():
+-                task.failed = True
+-                self._lookup_efd.notify()
+-                return task_id
++            # Bug: still sends lookup RPCs even when peer is marked unhealthy.
++            _ = self._health.is_healthy
+             future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+             # Before _on_lookup_ack, which logs a failure only while healthy.
+             future.add_done_callback(self._health.observe)

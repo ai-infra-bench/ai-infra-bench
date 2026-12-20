@@ -1,0 +1,193 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index b5afa4321d44e7dc5f02696d53871dd7848663e0..181e860faf35a01615d54e31919a33f8667345ba 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -35,6 +35,7 @@ from abc import abstractmethod
+ from collections import deque
+ from contextlib import ExitStack
+ from dataclasses import dataclass, field
++from enum import Enum
+ from typing import Any, Iterable, cast
+ import functools
+ import itertools
+@@ -63,13 +64,23 @@ from lmcache.v1.distributed.p2p import P2PClient
+ from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
+ from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
+ from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
+-from lmcache.v1.transport.errors import REQUEST_FAILURES
++from lmcache.v1.transport.errors import (
++    REQUEST_FAILURES,
++    MPRequestError,
++    MPServerUnavailableError,
++)
+ from lmcache.v1.transport.futures import MessagingFuture
+ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
+ 
+ logger = init_logger(__name__)
+ 
+ _LOOKUP_RPC_TIMEOUT_S = 3.0
++
++
++class _CircuitPhase(Enum):
++    CLOSED = 0
++    OPEN_IDLE = 1
++    OPEN_PROBING = 2
+ _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+ 
+ 
+@@ -292,12 +303,17 @@ class PeerL2AdapterBase(L2AdapterInterface):
+         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
+ 
+         self._closed = False
++        self._circuit_lock = threading.Lock()
++        self._circuit_phase = _CircuitPhase.CLOSED
++        self._circuit_gen = 0
++        self._circuit_shutting_down = False
+ 
+         with ExitStack() as resources:
+             self._req_client: P2PClient = P2PClient(
+                 config.peer_mq_server_url,
+             )
+             resources.callback(self._req_client.close)
++            resources.callback(self._mark_circuit_shutdown)
+             self._store_efd = create_event_notifier()
+             resources.callback(self._store_efd.close)
+             self._lookup_efd = create_event_notifier()
+@@ -387,6 +403,13 @@ class PeerL2AdapterBase(L2AdapterInterface):
+             if self._closed:
+                 task.failed = True
+                 return task_id
++            should_send, probe_gen = self._circuit_gate()
++            if not should_send:
++                task.failed = True
++                self._lookup_efd.notify()
++                if probe_gen is not None:
++                    self._launch_empty_liveness_probe(probe_gen)
++                return task_id
+             future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
+         return task_id
+@@ -457,12 +480,73 @@ class PeerL2AdapterBase(L2AdapterInterface):
+ 
+     def report_status(self) -> dict[str, Any]:
+         """Return health, the peer endpoint and the in-flight lookup count."""
++        with self._circuit_lock:
++            healthy = self._circuit_phase is _CircuitPhase.CLOSED
+         return {
+-            "is_healthy": True,
++            "is_healthy": healthy,
+             "peer_mq_server_url": self._config.peer_mq_server_url,
+             "in_flight_lookups": len(self._lookup_tasks),
+         }
+ 
++    def _mark_circuit_shutdown(self) -> None:
++        with self._circuit_lock:
++            self._circuit_shutting_down = True
++
++    def _circuit_gate(self) -> tuple[bool, int | None]:
++        with self._circuit_lock:
++            if self._circuit_phase is _CircuitPhase.CLOSED:
++                return True, None
++            if self._circuit_phase is _CircuitPhase.OPEN_PROBING:
++                return False, None
++            self._circuit_phase = _CircuitPhase.OPEN_PROBING
++            self._circuit_gen += 1
++            return False, self._circuit_gen
++
++    def _launch_empty_liveness_probe(self, gen: int) -> None:
++        probe_future = self._req_client.send_liveness_ping()
++        probe_future.add_done_callback(
++            lambda fut: self._on_liveness_probe_complete(gen, fut)
++        )
++
++    def _on_liveness_probe_complete(
++        self, gen: int, future: MessagingFuture[None]
++    ) -> None:
++        try:
++            future.result()
++        except REQUEST_FAILURES:
++            with self._circuit_lock:
++                if (
++                    self._circuit_gen == gen
++                    and self._circuit_phase is _CircuitPhase.OPEN_PROBING
++                ):
++                    self._circuit_phase = _CircuitPhase.OPEN_IDLE
++            return
++        with self._circuit_lock:
++            if (
++                self._circuit_gen == gen
++                and self._circuit_phase is _CircuitPhase.OPEN_PROBING
++            ):
++                self._circuit_phase = _CircuitPhase.CLOSED
++        logger.info("P2P peer %s recovered after liveness probe", self._config.peer_mq_server_url)
++
++    def _maybe_trip_circuit(self, exc: Exception) -> bool:
++        is_unreachable = isinstance(exc, MPServerUnavailableError) or (
++            isinstance(exc, MPRequestError) and exc.code == "DEADLINE_EXCEEDED"
++        )
++        if not is_unreachable:
++            return False
++        with self._circuit_lock:
++            if self._circuit_shutting_down or self._circuit_phase is not _CircuitPhase.CLOSED:
++                return True
++            self._circuit_phase = _CircuitPhase.OPEN_IDLE
++            self._circuit_gen += 1
++        logger.warning(
++            "P2P peer %s unreachable (%s); opening circuit until liveness probe succeeds",
++            self._config.peer_mq_server_url,
++            exc,
++        )
++        return True
++
+     def _stores_need_polling(self) -> bool:
+         """Whether store completions are found by polling.
+ 
+@@ -515,8 +599,9 @@ class PeerL2AdapterBase(L2AdapterInterface):
+         # Any transport or server error must become a miss now: an error that
+         # escapes the callback is only logged, leaving the task pending until
+         # its ack deadline.
+-        except Exception:
+-            if not self._closed:
++        except Exception as exc:
++            tripped = self._maybe_trip_circuit(exc)
++            if not self._closed and not tripped:
+                 logger.exception(
+                     "P2P lookup submit to %s failed; treating as a miss",
+                     self._config.peer_mq_server_url,
+diff --git a/lmcache/v1/distributed/p2p.py b/lmcache/v1/distributed/p2p.py
+index 9e90ee9f3bb33313ec291d2065c75e93c9f76d0d..3c2e2ef66d9cf1693cc2e434bc8243f4aab723d7 100644
+--- a/lmcache/v1/distributed/p2p.py
++++ b/lmcache/v1/distributed/p2p.py
+@@ -33,6 +33,7 @@ from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
+ from lmcache.v1.transport.rpc import rpc_method
+ 
+ T = TypeVar("T")
++_P2P_LOOKUP_RPC_DEADLINE_S = 3.0
+ _lookup_request, _ = compile_request_codec_for_types(
+     pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
+ )
+@@ -105,11 +106,23 @@ class P2PClient:
+         """Submit peer keys and group layouts; return the lookup task ID."""
+         return _future(
+             self._stub.P2PLookupAndLock.future(
+-                _lookup_request((keys, group_layout_descs), {}), wait_for_ready=True
++                _lookup_request((keys, group_layout_descs), {}),
++                timeout=_P2P_LOOKUP_RPC_DEADLINE_S,
+             ),
+             lambda reply: int(reply.task_id),
+         )
+ 
++    def send_liveness_ping(self) -> MessagingFuture[None]:
++        """Send an empty lookup RPC that waits for readiness up to the lookup deadline."""
++        return _future(
++            self._stub.P2PLookupAndLock.future(
++                _lookup_request(([], {}), {}),
++                wait_for_ready=True,
++                timeout=_P2P_LOOKUP_RPC_DEADLINE_S,
++            ),
++            lambda _reply: None,
++        )
++
+     @rpc_method
+     def p2p_query_lookup_results(
+         self, task_id: int

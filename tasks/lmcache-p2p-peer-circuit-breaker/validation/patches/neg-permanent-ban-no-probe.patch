@@ -1,0 +1,14 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..76f324d1bb55f643b2291f060a5353a33cdd456e 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -293,8 +293,7 @@ class _PeerHealth:
+             if self._probing:
+                 return False
+             self._probing = True
+-        # Outside the lock: a probe that is already done runs its callback here.
+-        self._send_probe().add_done_callback(self._on_probe_done)
++        # Bug: permanently skips the peer without ever probing for recovery.
+         return False
+ 
+     def close(self) -> None:

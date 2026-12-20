@@ -1,0 +1,15 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..b9ef4096ada0f1c01b7b1f1b921ef8e705e236f0 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -337,8 +337,10 @@ class _PeerHealth:
+             future.result()
+         # A failure only ends this probe: the next lookup sends another.
+         except REQUEST_FAILURES:
++            # Bug: clears unhealthy mark even when the probe failed.
+             with self._lock:
+                 self._probing = False
++                self._healthy = True
+             return
+         with self._lock:
+             self._probing = False

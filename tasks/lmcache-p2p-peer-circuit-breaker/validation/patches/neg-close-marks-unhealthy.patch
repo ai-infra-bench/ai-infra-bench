@@ -1,0 +1,14 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..5f0e8cf7eab097c11c4478c90f2cde0435d79fa6 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -395,8 +395,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
+             self._health = _PeerHealth(
+                 config.peer_mq_server_url, self._req_client.probe
+             )
+-            # Runs before the client closes (LIFO).
+-            resources.callback(self._health.close)
++            # Bug: fails to suppress health marking during close().
+             self._store_efd = create_event_notifier()
+             resources.callback(self._store_efd.close)
+             self._lookup_efd = create_event_notifier()

@@ -1,0 +1,12 @@
+diff --git a/lmcache/v1/distributed/p2p.py b/lmcache/v1/distributed/p2p.py
+index 3652acbc444a1d5787e2f9b6bccdf3ecba00d75e..96ecda32ff119870a8c1fc79ad2df5da3e35cd4c 100644
+--- a/lmcache/v1/distributed/p2p.py
++++ b/lmcache/v1/distributed/p2p.py
+@@ -107,6 +107,7 @@ class P2PClient:
+         return _future(
+             self._stub.P2PLookupAndLock.future(
+                 _lookup_request((keys, group_layout_descs), {}),
++                wait_for_ready=True,
+                 timeout=LOOKUP_RPC_TIMEOUT_S,
+             ),
+             lambda reply: int(reply.task_id),

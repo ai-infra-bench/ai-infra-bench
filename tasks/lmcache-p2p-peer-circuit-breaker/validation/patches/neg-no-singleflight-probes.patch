@@ -1,0 +1,14 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..6cabbb725b66c97a2f82d711799281c2319972b3 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -290,8 +290,7 @@ class _PeerHealth:
+         with self._lock:
+             if self._healthy:
+                 return True
+-            if self._probing:
+-                return False
++            # Bug: omits single-flight guard, firing a probe on every skipped lookup.
+             self._probing = True
+         # Outside the lock: a probe that is already done runs its callback here.
+         self._send_probe().add_done_callback(self._on_probe_done)

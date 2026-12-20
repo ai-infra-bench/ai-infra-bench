@@ -1,0 +1,20 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 0042d64fe29a806083e8aa19457a1b4a16ece425..4c3259edd968bcaa73607c2a0d589e5f200fe4ae 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -312,12 +312,9 @@ class _PeerHealth:
+             future.result()
+         # Broad like _on_lookup_ack: other errors are that lookup's miss, and
+         # one escaping a callback would only be logged again.
+-        except Exception as exc:
+-            if not (
+-                isinstance(exc, MPServerUnavailableError)
+-                or (isinstance(exc, MPRequestError) and exc.code == "DEADLINE_EXCEEDED")
+-            ):
+-                return
++        except Exception:
++            # Bug: trips unhealthy on any server error including INTERNAL.
++            pass
+             with self._lock:
+                 if self._closed or not self._healthy:
+                     return
