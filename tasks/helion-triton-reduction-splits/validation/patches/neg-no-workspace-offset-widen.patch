@@ -1,0 +1,16 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..71e2caf 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -650,11 +650,6 @@ class _SplitReduction:
+         # index dtype: a row tensor the host code builds (an expand) can
+         # reach more than the arguments that chose the index dtype.
+         offset_row = row
+-        limit = _narrow_index_limit(env)
+-        if limit is not None and not (
+-            static_rows is not None and static_rows * self.split <= limit
+-        ):
+-            offset_row = f"{row}.to(tl.int64)"
+         return expr_from_string(
+             f"tl.store({name} + ({offset_row} * {self.split} + {self.pid_var}), "
+             f"{self.partial_var}, {mask})"

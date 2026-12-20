@@ -1,0 +1,13 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..7d40b9d 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -538,7 +538,7 @@ def _narrow_index_limit(env: CompileEnvironment) -> int | None:
+     (``program_id._program_id_type``); None for a 64-bit index dtype."""
+     if torch.iinfo(env.index_dtype).bits == 64:
+         return None
+-    return min(torch.iinfo(env.index_dtype).max, torch.iinfo(torch.int32).max)
++    return torch.iinfo(env.index_dtype).max
+ 
+ 
+ class _SplitReduction:
