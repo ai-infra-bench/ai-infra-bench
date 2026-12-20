@@ -1,0 +1,29 @@
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index 74980a3..b20f888 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -234,12 +234,7 @@ def _rename_config_symbols(
+     suffix = f"_c{config_idx}"
+     if used is None:
+         used = _config_identifiers([body])
+-    # Dispatch looks up the host wrapper by this exact name.
+-    host_name = f"_{kernel_name}{suffix}"
+-    if host_name in used:
+-        raise ValueError(
+-            f"standalone AOT file: a name collides with the entry point {host_name!r}"
+-        )
++    host_name = f"_{kernel_name}{suffix}" 
+     used.add(host_name)
+     rename = {kernel_name: host_name}
+     device_name = f"_helion_{kernel_name}"
+@@ -937,9 +932,7 @@ def generate_standalone_file(
+         runtime_references.update(references)
+         bodies.append(body)
+     # Every variant shares the file's imports and module-level names.
+-    used = _config_identifiers(bodies)
+-    used.add(kernel_name)
+-    used.update(_module_level_names(ast.parse("\n".join(all_imports))))
++    used = {kernel_name}
+     bodies = [
+         _rename_config_symbols(body, kernel_name, i, used)
+         for i, body in enumerate(bodies)

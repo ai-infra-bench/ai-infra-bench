@@ -1,0 +1,654 @@
+diff --git a/helion/_compiler/output_code_utils.py b/helion/_compiler/output_code_utils.py
+index d873cc2b67..f660e1d93c 100644
+--- a/helion/_compiler/output_code_utils.py
++++ b/helion/_compiler/output_code_utils.py
+@@ -23,8 +23,11 @@
+ 
+ import ast
+ import builtins
++import dis
+ import inspect
++import itertools
+ import symtable
++from types import CodeType
+ from typing import TYPE_CHECKING
+ from typing import Any
+ 
+@@ -35,6 +38,7 @@
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable
++    from collections.abc import Iterator
+     from collections.abc import Sequence
+ 
+     from ..runtime.config import Config
+@@ -52,6 +56,117 @@
+ )
+ 
+ 
++def compiled_scopes(source: str) -> Iterator[CodeType]:
++    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
++    while scopes:
++        scope = scopes.pop()
++        yield scope
++        scopes.extend(code for code in scope.co_consts if isinstance(code, CodeType))
++
++
++def _is_class_scope(scope: CodeType) -> bool:
++    return scope.co_name != "<module>" and not (scope.co_flags & inspect.CO_OPTIMIZED)
++
++
++def _class_bindings_at_load(
++    scope: CodeType, instructions: list[dis.Instruction]
++) -> dict[int, frozenset[str]]:
++    """Names bound on every incoming path through a class body."""
++    by_offset = {instruction.offset: instruction for instruction in instructions}
++    following = {a.offset: b.offset for a, b in itertools.pairwise(instructions)}
++    exception_entries = getattr(dis.Bytecode(scope), "exception_entries", ())
++    jump_opcodes = set(dis.hasjabs) | set(dis.hasjrel)
++    no_fallthrough = {
++        "JUMP",
++        "JUMP_ABSOLUTE",
++        "JUMP_BACKWARD",
++        "JUMP_BACKWARD_NO_INTERRUPT",
++        "JUMP_FORWARD",
++        "JUMP_NO_INTERRUPT",
++        "RAISE_VARARGS",
++        "RERAISE",
++        "RETURN_CONST",
++        "RETURN_VALUE",
++    }
++    entry = instructions[0].offset
++    states: dict[int, frozenset[str]] = {entry: frozenset()}
++    pending = [entry]
++
++    def propagate(target: int, names: frozenset[str]) -> None:
++        current = states.get(target)
++        incoming = names if current is None else current & names
++        if incoming != current:
++            states[target] = incoming
++            pending.append(target)
++
++    while pending:
++        offset = pending.pop()
++        instruction = by_offset[offset]
++        before = states[offset]
++        after = before
++        name = instruction.argval
++        if instruction.opname == "SETUP_ANNOTATIONS":
++            after = before | {"__annotations__"}
++        elif isinstance(name, str):
++            if instruction.opname == "STORE_NAME":
++                after = before | {name}
++            elif instruction.opname == "DELETE_NAME":
++                after = before - {name}
++        if instruction.opcode in jump_opcodes and isinstance(name, int):
++            # Python 3.10 encodes exception handlers as setup jumps.
++            propagate(
++                name, frozenset() if instruction.opname.startswith("SETUP_") else after
++            )
++        if offset in following and instruction.opname not in no_fallthrough:
++            propagate(following[offset], after)
++        for handler in exception_entries:
++            if handler.start <= offset < handler.end:
++                propagate(handler.target, before)
++    return states
++
++
++def global_name_accesses(scope: CodeType) -> Iterator[tuple[str, str | None]]:
++    """Yield global reads and any attributes immediately accessed on them."""
++    instructions = list(dis.get_instructions(scope))
++    bindings = (
++        _class_bindings_at_load(scope, instructions) if _is_class_scope(scope) else {}
++    )
++    # Keep prefix offsets for control flow above, but pair each load with
++    # the operation it feeds even when its operand needs more than one byte.
++    operations = (op for op in instructions if op.opname != "EXTENDED_ARG")
++    for load, following in itertools.pairwise(operations):
++        name = load.argval
++        if not isinstance(name, str):
++            continue
++        if load.opname == "LOAD_GLOBAL" or (
++            load.opname == "LOAD_NAME" and name not in bindings.get(load.offset, ())
++        ):
++            attribute = following.argval
++            yield (
++                name,
++                (
++                    attribute
++                    if following.opname in ("LOAD_ATTR", "LOAD_METHOD")
++                    and isinstance(attribute, str)
++                    else None
++                ),
++            )
++
++
++def class_fallback_reads(source: str) -> dict[tuple[str, int], set[str]]:
++    """Names a class body can read from the module at runtime."""
++    fallbacks = {}
++    if "class" not in source:
++        return fallbacks
++    for scope in compiled_scopes(source):
++        if not _is_class_scope(scope):
++            continue
++        fallbacks[scope.co_name, scope.co_firstlineno] = {
++            name for name, _ in global_name_accesses(scope)
++        }
++    return fallbacks
++
++
+ # The functions of the ``helion`` package that the host code of a kernel may
+ # call. An export keeps that code as the user wrote it, so the ``helion``
+ # namespace of the export has to hold the ones that it calls.
+@@ -187,15 +302,16 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
+     from ..runtime import _grid_range_length
+ 
+     functions = host_functions_read(body)
+-    host_functions: list[ast.stmt] = []
++    host_namespace: list[ast.stmt] = []
+     namespace = "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
+     if functions:
+-        host_functions = private_module_statements(
+-            "".join(inspect.getsource(fn) for fn in functions),
+-            "_make_helion_functions",
+-            [fn.__name__ for fn in functions],
++        host_namespace = private_module_statements(
++            "\n".join(inspect.getsource(fn) for fn in functions)
++            + "\nruntime = _make_helion_runtime()\n",
++            "_make_helion_namespace",
++            ["runtime", *(fn.__name__ for fn in functions)],
+         )
+-        namespace += "helion.__dict__.update(_make_helion_functions().__dict__)\n"
++        namespace = "helion = _make_helion_namespace()\n"
+     module = ast.parse(
+         f"{namespace}{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
+     )
+@@ -209,7 +325,7 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
+             doc=_SHIM_DOC,
+             bind_builtins=True,
+         ),
+-        *host_functions,
++        *host_namespace,
+         *module.body,
+     ]
+ 
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index c1bc0d1ffb..4893a75a47 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -7,15 +7,13 @@
+ import base64
+ import contextlib
+ import dataclasses
+-import dis
+ import functools
+ import inspect
+-import itertools
+ import math
+ import os
++from pathlib import Path
+ import sys
+ import tempfile
+-from types import CodeType
+ from typing import TYPE_CHECKING
+ from typing import Any
+ from typing import Sequence
+@@ -33,6 +31,8 @@
+ from ..backend import LauncherInfo
+ from ..backend import ldexp_product
+ from ..backend import log
++from ..output_code_utils import compiled_scopes
++from ..output_code_utils import global_name_accesses
+ from ..output_code_utils import inlined_module_statements
+ from ..output_code_utils import private_module_statements
+ from .online_softmax import fold_online_softmax
+@@ -98,23 +98,6 @@ def _triton_jit_supports_do_not_specialize() -> bool:
+ _warned_unavailable_options: set[str] = set()
+ 
+ 
+-def _global_module_attrs(source: str, module_name: str) -> set[str]:
+-    """Find direct module accesses, excluding parameters, locals and closures."""
+-    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
+-    attrs: set[str] = set()
+-    while scopes:
+-        scope = scopes.pop()
+-        scopes.extend(k for k in scope.co_consts if isinstance(k, CodeType))
+-        for name, attr in itertools.pairwise(dis.get_instructions(scope)):
+-            if (
+-                name.opname in ("LOAD_GLOBAL", "LOAD_NAME")
+-                and name.argval == module_name
+-                and attr.opname in ("LOAD_ATTR", "LOAD_METHOD")
+-            ):
+-                attrs.add(attr.argval)
+-    return attrs
+-
+-
+ # Under fast_math Triton also lowers torch.sigmoid with libdevice's fast exp
+ # and divide (``inductor_lowering``), and the max/min reductions and
+ # torch.maximum / torch.minimum to ``tl.max`` / ``tl.maximum`` without the NaN
+@@ -1163,40 +1146,62 @@ def embedded_helper_source(self, body: str) -> str:
+             statements += ast.parse(
+                 "helion_tensor_maps = _make_helion_tensor_maps()"
+             ).body
+-        if "helion_triton_helpers" in body and (
+-            names := _global_module_attrs(body, "helion_triton_helpers")
+-        ):
+-            # The helpers' module imports Triton.  Only a body that names one
+-            # of its attributes loads it: a body that spells the module in a
+-            # string is exported on a build without Triton as well.
+-            from ...runtime.triton import helpers
+-
+-            if unsupported := names - {"device_error", *helpers.__all__}:
+-                raise ValueError(
+-                    f"unsupported standalone Triton helpers: {sorted(unsupported)}"
++        if "helion_triton_helpers" in body:
++            accesses = {
++                attr
++                for scope in compiled_scopes(
++                    "from __future__ import annotations\n" + body
+                 )
+-            if names == {"device_error"}:
+-                statements += private_module_statements(
++                for name, attr in global_name_accesses(scope)
++                if name == "helion_triton_helpers"
++            }
++            if accesses:
++                statements += self._device_helper_statements(accesses)
++        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
++
++    @staticmethod
++    def _device_helper_statements(accesses: set[str | None]) -> list[ast.stmt]:
++        # CPU code generation also works on builds without Triton installed.
++        path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
++        source = path.read_text(encoding="utf-8")
++        helpers = ast.parse(source)
++        if accesses == {"device_error"}:
++            # A precondition alone needs only the builtin, not the JIT helpers.
++            builtin = next(
++                node
++                for node in helpers.body
++                if isinstance(node, ast.FunctionDef) and node.name == "device_error"
++            )
++            return (
++                private_module_statements(
+                     "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
+-                    + inspect.getsource(inspect.unwrap(helpers.device_error)),
++                    + ast.unparse(builtin),
+                     "_make_helion_triton_helpers",
+                     ["device_error"],
+                 )
+-                statements += ast.parse(
++                + ast.parse(
+                     'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
+                     "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
+                 ).body
+-            else:
+-                # One of the module's other helpers (``integer_full``, the
+-                # NaN-propagating extrema): the whole module, as a module of
+-                # its own.  Of its globals a Triton kernel may name a module
+-                # and not a namespace object, a helper finds the module's
+-                # other functions among its own globals, and ``device_error``
+-                # beside it is the builtin that the module defines.
+-                statements += inlined_module_statements(
+-                    inspect.getsource(helpers), "helion_triton_helpers"
+-                )
+-        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
++            )
++
++        exports = next(
++            node.value
++            for node in helpers.body
++            if isinstance(node, ast.Assign)
++            and any(
++                isinstance(target, ast.Name) and target.id == "__all__"
++                for target in node.targets
++            )
++        )
++        names = {name for name in accesses if name is not None}
++        if unsupported := names - {"device_error", *ast.literal_eval(exports)}:
++            raise ValueError(
++                f"unsupported standalone Triton helpers: {sorted(unsupported)}"
++            )
++        # A bare module read (None) can pass any helper through an alias.
++        # Give the helpers their own globals, as Triton's interpreter requires.
++        return inlined_module_statements(source, "helion_triton_helpers")
+ 
+     def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+         super().check_export(bound, options)
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index a9a7de42f6..74980a3968 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -29,7 +29,6 @@
+ from pathlib import Path
+ import re
+ import symtable
+-import sys
+ import tempfile
+ import textwrap
+ from typing import TYPE_CHECKING
+@@ -43,6 +42,8 @@
+     tensor_descriptor_runtime_alignment_signature,
+ )
+ from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
++from .._compiler.output_code_utils import _module_level_names
++from .._compiler.output_code_utils import class_fallback_reads
+ from .._compiler.output_code_utils import dependency_free_runtime_names
+ from .._compiler.output_code_utils import dependency_free_runtime_source
+ from .._compiler.output_code_utils import host_functions_read
+@@ -203,59 +204,52 @@ def _runtime_references(body: str) -> set[str]:
+     return result
+ 
+ 
+-def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
+-    """
+-    Rename module-level symbols so multiple configs coexist in one file.
++def _fresh_name(name: str, used: set[str]) -> str:
++    while name in used:
++        name += "_"
++    used.add(name)
++    return name
+ 
+-    Appends ``_c<N>`` to: ``_helion_<kernel>``, the host wrapper
+-    ``def <kernel>(`` with the statements behind it that set its attributes,
+-    and every ``tl.constexpr`` constant. ``_separate_config_names`` covers
+-    what else the modules of several configs bind.
+-    """
+-    sfx = f"_c{config_idx}"
+-
+-    # An imported device helper may share this prefix with the kernel (a
+-    # kernel named tc, for instance). Only names the variant itself defines
+-    # move with it. Keep references inside embedded kernel source consistent.
+-    prefix = f"_helion_{kernel_name}"
+-    symbols = symtable.symtable(body, "<config>", "exec").get_symbols()
+-    device_names = {
+-        symbol.get_name()
+-        for symbol in symbols
+-        if symbol.is_assigned() and symbol.get_name().startswith(prefix)
++
++def _config_identifiers(bodies: Iterable[str]) -> set[str]:
++    # With the future imports split off, annotations contribute their names too.
++    return {
++        name
++        for body in bodies
++        for table in _symbol_tables(body)
++        for name in table.get_identifiers()
+     }
+-    if device_names:
+-        pattern = r"\b(?:" + "|".join(map(re.escape, sorted(device_names))) + r")\b"
+-        body = re.sub(
+-            pattern, lambda match: prefix + sfx + match.group()[len(prefix) :], body
+-        )
+ 
+-    body = re.sub(
+-        rf"^(def ){kernel_name}\(",
+-        rf"\g<1>_{kernel_name}{sfx}(",
+-        body,
+-        flags=re.MULTILINE,
+-    )
+-    # A CuTe module of several device kernels declares them on its host
+-    # wrapper (``<kernel>._helion_cute_kernels = ...``). The wrapper has the
+-    # variant's name now; the public name is the dispatcher's, which is
+-    # defined behind every variant.
+-    body = re.sub(
+-        rf"^{kernel_name}(\.\w+ = )",
+-        rf"_{kernel_name}{sfx}\1",
+-        body,
+-        flags=re.MULTILINE,
+-    )
+ 
+-    # Word-boundary rename, longest first so _BLOCK_SIZE_0_1 is renamed
+-    # before _BLOCK_SIZE_0.
+-    constexpr_names = re.findall(
+-        r"^(_[A-Z][A-Z0-9_]*)\s*=\s*tl\.constexpr\(", body, re.MULTILINE
+-    )
+-    for name in sorted(constexpr_names, key=len, reverse=True):
+-        # pyrefly: ignore [bad-specialization]
+-        body = re.sub(rf"\b{re.escape(name)}\b", f"{name}{sfx}", body)
++def _rename_config_symbols(
++    body: str, kernel_name: str, config_idx: int, used: set[str] | None = None
++) -> str:
++    """
++    Rename module-level symbols so multiple configs coexist in one file.
+ 
++    Rename the module-level host and device entry points, including
++    references such as the wrapper's CuTe kernel attachments.
++    ``_separate_config_names`` separates other bindings only when they differ.
++    """
++    suffix = f"_c{config_idx}"
++    if used is None:
++        used = _config_identifiers([body])
++    # Dispatch looks up the host wrapper by this exact name.
++    host_name = f"_{kernel_name}{suffix}"
++    if host_name in used:
++        raise ValueError(
++            f"standalone AOT file: a name collides with the entry point {host_name!r}"
++        )
++    used.add(host_name)
++    rename = {kernel_name: host_name}
++    device_name = f"_helion_{kernel_name}"
++    for name in _module_bindings(body):
++        if name == device_name or name.startswith(f"{device_name}_"):
++            rename[name] = _fresh_name(
++                device_name + suffix + name[len(device_name) :], used
++            )
++    for old, new in rename.items():
++        body = _rename_module_name(body, old, new)
+     return body
+ 
+ 
+@@ -337,8 +331,8 @@ class _ModuleNamePlaces:
+     the order in which Python's own pass meets them, which visits a
+     function's defaults and decorators, and a comprehension's first iterable,
+     in the enclosing scope. A keyword argument, an attribute and the text of
+-    a string are no identifiers (the label that a ``=`` specifier of an
+-    f-string shows is the config's name then). An annotation is text in the
++    a string are no identifiers (including the label of an f-string's
++    ``=`` specifier). An annotation is text in the
+     file (``_postponed``) and is renamed for whoever evaluates it
+     (``annotation``). The lines are those of ``_postponed``, one more than
+     the module's.
+@@ -350,7 +344,9 @@ def __init__(self, body: str, old: str) -> None:
+         self.lines = [line.encode() for line in self.text.split("\n")]
+         self.places: set[tuple[int, int]] = set()
+         self.taken: dict[tuple[int, str, int], int] = {}
+-        self.in_fstring = False
++        self.fstring: ast.JoinedStr | None = None
++        self.fstring_reads: dict[ast.JoinedStr, list[ast.Name]] = {}
++        self.class_fallbacks: dict[tuple[str, int], set[str]] | None = None
+         # The first line of the text that the tables of the scopes count from.
+         self.first_line = 1
+         module = symtable.symtable(self.text, "<config>", "exec")
+@@ -430,9 +426,6 @@ def annotation(self, node: ast.expr | None) -> None:
+         self.first_line, self.taken = outer
+ 
+     def place(self, lineno: int, column: int) -> None:
+-        if self.in_fstring and sys.version_info < (3, 12):
+-            # Before Python 3.12 the tree does not place an f-string's parts.
+-            raise self.refuse("an f-string reads it")
+         self.places.add((lineno, column))
+ 
+     def visit_all(
+@@ -451,7 +444,12 @@ def visit(self, node: ast.AST, table: symtable.SymbolTable) -> None:
+                 # identifier to be in.
+                 raise self.refuse(f"the pass cannot place line {node.lineno - 1}")
+             if self.is_module_name(table):
+-                self.place(node.lineno, node.col_offset)
++                if self.fstring is not None:
++                    # Preserve the literal parts while rewriting expressions.
++                    # Older Python only places the full f-string reliably.
++                    self.fstring_reads.setdefault(self.fstring, []).append(node)
++                else:
++                    self.place(node.lineno, node.col_offset)
+         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+             self.definition(node, table)
+             arguments = node.args
+@@ -476,15 +474,18 @@ def visit(self, node: ast.AST, table: symtable.SymbolTable) -> None:
+             self.definition(node, table)
+             self.visit_all([*node.bases, *node.keywords, *node.decorator_list], table)
+             inner = self.function_scope(table, node.name, node.lineno)
++            # symtable can omit the read in += and inlined comprehensions.
+             if (
+                 self.old in inner.get_identifiers()
+                 and inner.lookup(self.old).is_local()
+             ):
+-                # A class body reads a name of its own from the module while
+-                # it has not bound it yet.
+-                raise self.refuse(
+-                    f"the class {node.name!r} has an attribute of that name"
+-                )
++                if self.class_fallbacks is None:
++                    self.class_fallbacks = class_fallback_reads(self.text)
++                first = min([node.lineno, *(dec.lineno for dec in node.decorator_list)])
++                if self.old in self.class_fallbacks.get((node.name, first), ()):
++                    raise self.refuse(
++                        f"the class {node.name!r} has an attribute of that name"
++                    )
+             self.visit_all(node.body, inner)
+         elif isinstance(node, ast.Lambda):
+             self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)
+@@ -503,7 +504,14 @@ def visit(self, node: ast.AST, table: symtable.SymbolTable) -> None:
+                 self.visit(node.elt, inner)
+         elif isinstance(node, ast.AnnAssign):
+             self.visit(node.target, table)
+-            self.annotation(node.annotation)
++            class_local = (
++                table.get_type() == "class"
++                and self.old in table.get_identifiers()
++                and table.lookup(self.old).is_local()
++                and table.lookup(self.old).is_assigned()
++            )
++            if not class_local:
++                self.annotation(node.annotation)
+             self.visit_all([node.value], table)
+         elif isinstance(node, ast.Global):
+             if self.old in node.names:
+@@ -522,9 +530,10 @@ def visit(self, node: ast.AST, table: symtable.SymbolTable) -> None:
+                             column = start + len(row[: match.start()].encode())
+                             self.place(lineno, column)
+         elif isinstance(node, ast.JoinedStr):
+-            outer, self.in_fstring = self.in_fstring, True
++            outer = self.fstring
++            self.fstring = outer if outer is not None else node
+             self.visit_all(ast.iter_child_nodes(node), table)
+-            self.in_fstring = outer
++            self.fstring = outer
+         else:
+             self.visit_all(ast.iter_child_nodes(node), table)
+ 
+@@ -543,14 +552,34 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
+     it and where its code reads it (``_ModuleNamePlaces``).
+     """
+     finder = _ModuleNamePlaces(body, old)
+-    lines = finder.lines
+     target = old.encode()
+-    for lineno, column in sorted(finder.places, reverse=True):
+-        line = lines[lineno - 1]
+-        if line[column : column + len(target)] != target:
++    source = finder.text.encode()
++    line_offsets = [0]
++    for line in finder.lines:
++        line_offsets.append(line_offsets[-1] + len(line) + 1)
++    edits: list[tuple[int, int, bytes]] = []
++    for lineno, column in finder.places:
++        start = line_offsets[lineno - 1] + column
++        end = start + len(target)
++        if source[start:end] != target:
+             raise finder.refuse(f"line {lineno - 1} does not hold it as written")
+-        lines[lineno - 1] = line[:column] + new.encode() + line[column + len(target) :]
+-    renamed = b"\n".join(lines[1:]).decode()
++        edits.append((start, end, new.encode()))
++    for fstring, names in finder.fstring_reads.items():
++        assert fstring.end_lineno is not None
++        assert fstring.end_col_offset is not None
++        start = line_offsets[fstring.lineno - 1] + fstring.col_offset
++        end = line_offsets[fstring.end_lineno - 1] + fstring.end_col_offset
++        for name in names:
++            name.id = new
++        edits.append((start, end, ast.unparse(fstring).encode()))
++    chunks = []
++    cursor = 0
++    for start, end, replacement in sorted(edits):
++        assert cursor <= start
++        chunks.extend((source[cursor:start], replacement))
++        cursor = end
++    chunks.append(source[cursor:])
++    renamed = b"".join(chunks).partition(b"\n")[2].decode()
+     for table in _symbol_tables(_postponed(renamed)[0]):
+         if old in table.get_identifiers() and (
+             table.get_type() == "module" or table.lookup(old).is_global()
+@@ -561,7 +590,7 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
+     return renamed
+ 
+ 
+-def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
++def _separate_config_names(bodies: list[str], used: set[str]) -> list[str]:
+     """
+     Give each config its own name for what the configs bind differently.
+ 
+@@ -588,19 +617,10 @@ def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
+             return bodies
+         # Renaming one name changes the statements that read it, which can
+         # make their own names differ: hence the loop.
+-        # A fresh name is one that no module has, an annotation included:
+-        # without the future statement the tables hold those names too.
+-        used = {kernel_name}
+-        for body in bodies:
+-            for table in _symbol_tables(body):
+-                used.update(table.get_identifiers())
+         for name in differing:
+             for index, binding in enumerate(bindings):
+                 if name in binding:
+-                    fresh = f"{name}_c{index}"
+-                    while fresh in used:
+-                        fresh += "_"
+-                    used.add(fresh)
++                    fresh = _fresh_name(f"{name}_c{index}", used)
+                     bodies[index] = _rename_module_name(bodies[index], name, fresh)
+ 
+ 
+@@ -854,7 +874,7 @@ def generate_standalone_file(
+         for backend in list_backends()
+         if (native := get_backend_class(backend).aot_runtime_imports())
+     ]
+-    for i, code in enumerate(triton_codes):
++    for code in triton_codes:
+         imports, body = _split_imports_and_body(code)
+         # A runtime-backed variant can retain its own device helpers. The
+         # exact launcher import identifies the backend for this variant.
+@@ -874,10 +894,11 @@ def generate_standalone_file(
+                 if imp == "import helion.language as hl":
+                     # The generated module postpones annotations. Retain the
+                     # usual refusal if hl is also read by executable code.
+-                    table = symtable.symtable(
+-                        "from __future__ import annotations\n" + body, "<child>", "exec"
+-                    )
+-                    if "hl" not in _referenced_globals(table):
++                    source = "from __future__ import annotations\n" + body
++                    table = symtable.symtable(source, "<child>", "exec")
++                    if "hl" not in _referenced_globals(table) and not any(
++                        "hl" in names for names in class_fallback_reads(source).values()
++                    ):
+                         continue
+                 # A compiler-selected alternate helper alias gains underscores
+                 # when a source parameter already owns its preferred name.
+@@ -914,9 +935,17 @@ def generate_standalone_file(
+         # If a hand-linked variant embeds Triton's runtime, every reference
+         # in that file must also exist in the namespace its shim installs.
+         runtime_references.update(references)
+-        bodies.append(_rename_config_symbols(body, kernel_name, i))
++        bodies.append(body)
++    # Every variant shares the file's imports and module-level names.
++    used = _config_identifiers(bodies)
++    used.add(kernel_name)
++    used.update(_module_level_names(ast.parse("\n".join(all_imports))))
++    bodies = [
++        _rename_config_symbols(body, kernel_name, i, used)
++        for i, body in enumerate(bodies)
++    ]
+     if n > 1:
+-        bodies = _separate_config_names(bodies, kernel_name)
++        bodies = _separate_config_names(bodies, used)
+     if has_helion_deps and needs_helion_import:
+         # A file that imports its launcher from Helion has the package: the
+         # host code of its kernel may call it (``helion.cdiv``).

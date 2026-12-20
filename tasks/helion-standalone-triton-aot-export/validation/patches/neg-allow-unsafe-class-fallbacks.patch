@@ -1,0 +1,23 @@
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index 74980a3..9add075 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -475,17 +475,7 @@ class _ModuleNamePlaces:
+             self.visit_all([*node.bases, *node.keywords, *node.decorator_list], table)
+             inner = self.function_scope(table, node.name, node.lineno)
+             # symtable can omit the read in += and inlined comprehensions.
+-            if (
+-                self.old in inner.get_identifiers()
+-                and inner.lookup(self.old).is_local()
+-            ):
+-                if self.class_fallbacks is None:
+-                    self.class_fallbacks = class_fallback_reads(self.text)
+-                first = min([node.lineno, *(dec.lineno for dec in node.decorator_list)])
+-                if self.old in self.class_fallbacks.get((node.name, first), ()):
+-                    raise self.refuse(
+-                        f"the class {node.name!r} has an attribute of that name"
+-                    )
++            pass  # Negative control: silently ignore class fallback reads.
+             self.visit_all(node.body, inner)
+         elif isinstance(node, ast.Lambda):
+             self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)

@@ -1,0 +1,21 @@
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index 74980a3..4fd9309 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -479,13 +479,9 @@ class _ModuleNamePlaces:
+                 self.old in inner.get_identifiers()
+                 and inner.lookup(self.old).is_local()
+             ):
+-                if self.class_fallbacks is None:
+-                    self.class_fallbacks = class_fallback_reads(self.text)
+-                first = min([node.lineno, *(dec.lineno for dec in node.decorator_list)])
+-                if self.old in self.class_fallbacks.get((node.name, first), ()):
+-                    raise self.refuse(
+-                        f"the class {node.name!r} has an attribute of that name"
+-                    )
++                raise self.refuse(
++                    f"the class {node.name!r} has an attribute of that name"
++                )
+             self.visit_all(node.body, inner)
+         elif isinstance(node, ast.Lambda):
+             self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)

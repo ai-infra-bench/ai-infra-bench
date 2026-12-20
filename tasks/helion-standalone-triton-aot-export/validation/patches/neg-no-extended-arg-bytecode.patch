@@ -1,0 +1,14 @@
+diff --git a/helion/_compiler/output_code_utils.py b/helion/_compiler/output_code_utils.py
+index f660e1d..03a5a65 100644
+--- a/helion/_compiler/output_code_utils.py
++++ b/helion/_compiler/output_code_utils.py
+@@ -133,8 +133,7 @@ def global_name_accesses(scope: CodeType) -> Iterator[tuple[str, str | None]]:
+     )
+     # Keep prefix offsets for control flow above, but pair each load with
+     # the operation it feeds even when its operand needs more than one byte.
+-    operations = (op for op in instructions if op.opname != "EXTENDED_ARG")
+-    for load, following in itertools.pairwise(operations):
++    for load, following in itertools.pairwise(instructions):
+         name = load.argval
+         if not isinstance(name, str):
+             continue

@@ -1,0 +1,16 @@
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 4893a75..ea6356a 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -1161,9 +1161,8 @@ class TritonBackend(Backend):
+ 
+     @staticmethod
+     def _device_helper_statements(accesses: set[str | None]) -> list[ast.stmt]:
+-        # CPU code generation also works on builds without Triton installed.
+-        path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
+-        source = path.read_text(encoding="utf-8")
++        from ...runtime.triton import helpers as _helpers_mod
++        source = inspect.getsource(_helpers_mod)
+         helpers = ast.parse(source)
+         if accesses == {"device_error"}:
+             # A precondition alone needs only the builtin, not the JIT helpers.

@@ -1,0 +1,740 @@
+diff --git a/helion/_compiler/output_code_utils.py b/helion/_compiler/output_code_utils.py
+index d873cc2..542be01 100644
+--- a/helion/_compiler/output_code_utils.py
++++ b/helion/_compiler/output_code_utils.py
+@@ -55,6 +55,340 @@ _SHIM_DOC = (
+ # The functions of the ``helion`` package that the host code of a kernel may
+ # call. An export keeps that code as the user wrote it, so the ``helion``
+ # namespace of the export has to hold the ones that it calls.
++
++
++def _extract_target_names(node: ast.AST) -> set[str]:
++    names: set[str] = set()
++    if isinstance(node, ast.Name):
++        names.add(node.id)
++    elif isinstance(node, (ast.Tuple, ast.List)):
++        for elt in node.elts:
++            names.update(_extract_target_names(elt))
++    elif isinstance(node, ast.Starred):
++        names.update(_extract_target_names(node.value))
++    return names
++
++
++def _deleted_names_in_stmts(stmts: Sequence[ast.stmt]) -> set[str]:
++    deleted: set[str] = set()
++    for stmt in stmts:
++        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++            continue
++        if isinstance(stmt, ast.Delete):
++            for t in stmt.targets:
++                if isinstance(t, ast.Name):
++                    deleted.add(t.id)
++        for child in ast.iter_child_nodes(stmt):
++            if isinstance(child, ast.stmt) and not isinstance(
++                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
++            ):
++                deleted.update(_deleted_names_in_stmts([child]))
++    return deleted
++
++
++class _AstAccessCollector:
++    """Pure-AST scope and definite-assignment global-access analyzer."""
++
++    def __init__(self, source: str) -> None:
++        self.tree = ast.parse(source)
++        self.root_table = symtable.symtable(source, "<standalone>", "exec")
++        self.accesses: list[tuple[str, str | None]] = []
++        self.class_fallbacks: dict[tuple[str, int], set[str]] = {}
++        self._taken: dict[tuple[int, str, int], int] = {}
++
++    def _child_scope(
++        self, table: symtable.SymbolTable, name: str, lineno: int
++    ) -> symtable.SymbolTable | None:
++        key = (table.get_id(), name, lineno)
++        matches = [
++            ch
++            for ch in table.get_children()
++            if ch.get_name() == name and ch.get_lineno() == lineno
++        ]
++        idx = self._taken.get(key, 0)
++        self._taken[key] = idx + 1
++        return matches[idx] if idx < len(matches) else None
++
++    def _is_global_in_nonclass(self, name: str, table: symtable.SymbolTable) -> bool:
++        if table.get_type() == "module":
++            return True
++        if name not in table.get_identifiers():
++            return True
++        sym = table.lookup(name)
++        return sym.is_global() or (not sym.is_local() and not sym.is_free())
++
++    def _record_expr(
++        self,
++        node: ast.AST | None,
++        table: symtable.SymbolTable,
++        class_bound: frozenset[str] | None,
++        class_reads: set[str] | None,
++    ) -> None:
++        if node is None:
++            return
++        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
++            base = node.value.id
++            if class_bound is not None:
++                if base not in class_bound:
++                    self.accesses.append((base, node.attr))
++                    if class_reads is not None:
++                        class_reads.add(base)
++            elif self._is_global_in_nonclass(base, table):
++                self.accesses.append((base, node.attr))
++            return
++        if isinstance(node, ast.Name):
++            if isinstance(node.ctx, ast.Load):
++                if class_bound is not None:
++                    if node.id not in class_bound:
++                        self.accesses.append((node.id, None))
++                        if class_reads is not None:
++                            class_reads.add(node.id)
++                elif self._is_global_in_nonclass(node.id, table):
++                    self.accesses.append((node.id, None))
++            return
++        if isinstance(node, ast.Lambda):
++            for d in (*node.args.defaults, *node.args.kw_defaults):
++                self._record_expr(d, table, class_bound, class_reads)
++            inner = self._child_scope(table, "lambda", node.lineno) or table
++            # Lambdas inside a class body skip the class scope and read module globals.
++            self._record_expr(node.body, inner, None, None)
++            return
++        if isinstance(
++            node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
++        ):
++            first, *rest = node.generators
++            self._record_expr(first.iter, table, class_bound, class_reads)
++            comp_name = {
++                ast.ListComp: "listcomp",
++                ast.SetComp: "setcomp",
++                ast.DictComp: "dictcomp",
++                ast.GeneratorExp: "genexpr",
++            }[type(node)]
++            inner = self._child_scope(table, comp_name, node.lineno)
++            if class_bound is not None:
++                # Comprehension body inside a class scope cannot see class-local
++                # bindings; variables not bound by comprehension targets fall back
++                # to module/enclosing scope (Python 3.12+ PEP 709 inlined comps too).
++                comp_targets: set[str] = set()
++                for g in node.generators:
++                    comp_targets.update(_extract_target_names(g.target))
++                self._record_comp_in_class(node, comp_targets, class_reads)
++                return
++            body_table = inner or table
++            for g in (first, *rest):
++                if g is not first:
++                    self._record_expr(g.iter, body_table, None, None)
++                for cond in g.ifs:
++                    self._record_expr(cond, body_table, None, None)
++            if isinstance(node, ast.DictComp):
++                self._record_expr(node.key, body_table, None, None)
++                self._record_expr(node.value, body_table, None, None)
++            else:
++                self._record_expr(node.elt, body_table, None, None)
++            return
++        for child in ast.iter_child_nodes(node):
++            self._record_expr(child, table, class_bound, class_reads)
++
++    def _record_comp_in_class(
++        self,
++        comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
++        comp_targets: set[str],
++        class_reads: set[str] | None,
++    ) -> None:
++        # Walk inner expressions treating anything outside comp_targets as module fallback.
++        bound = frozenset(comp_targets)
++        first, *rest = comp.generators
++        for cond in first.ifs:
++            self._record_expr(cond, self.root_table, bound, class_reads)
++        for g in rest:
++            self._record_expr(g.iter, self.root_table, bound, class_reads)
++            for cond in g.ifs:
++                self._record_expr(cond, self.root_table, bound, class_reads)
++        if isinstance(comp, ast.DictComp):
++            self._record_expr(comp.key, self.root_table, bound, class_reads)
++            self._record_expr(comp.value, self.root_table, bound, class_reads)
++        else:
++            self._record_expr(comp.elt, self.root_table, bound, class_reads)
++
++    def _visit_target_subexprs(
++        self,
++        target: ast.AST,
++        table: symtable.SymbolTable,
++        class_bound: frozenset[str] | None,
++        class_reads: set[str] | None,
++    ) -> None:
++        if isinstance(target, ast.Attribute):
++            self._record_expr(target.value, table, class_bound, class_reads)
++        elif isinstance(target, ast.Subscript):
++            self._record_expr(target.value, table, class_bound, class_reads)
++            self._record_expr(target.slice, table, class_bound, class_reads)
++        elif isinstance(target, (ast.Tuple, ast.List)):
++            for elt in target.elts:
++                self._visit_target_subexprs(elt, table, class_bound, class_reads)
++        elif isinstance(target, ast.Starred):
++            self._visit_target_subexprs(target.value, table, class_bound, class_reads)
++
++    def _visit_stmts(
++        self,
++        stmts: Sequence[ast.stmt],
++        table: symtable.SymbolTable,
++        class_bound: frozenset[str] | None,
++        class_reads: set[str] | None,
++    ) -> frozenset[str] | None:
++        bound = class_bound
++        for stmt in stmts:
++            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
++                for d in (*stmt.args.defaults, *stmt.args.kw_defaults, *stmt.decorator_list):
++                    self._record_expr(d, table, bound, class_reads)
++                inner = self._child_scope(table, stmt.name, stmt.lineno) or table
++                self._visit_stmts(stmt.body, inner, None, None)
++                if bound is not None:
++                    bound = bound | {stmt.name}
++            elif isinstance(stmt, ast.ClassDef):
++                for e in (*stmt.bases, *stmt.keywords, *stmt.decorator_list):
++                    self._record_expr(e, table, bound, class_reads)
++                inner = self._child_scope(table, stmt.name, stmt.lineno) or table
++                reads: set[str] = set()
++                self._visit_stmts(stmt.body, inner, frozenset(), reads)
++                first_line = min(
++                    [stmt.lineno, *(dec.lineno for dec in stmt.decorator_list)]
++                )
++                self.class_fallbacks[(stmt.name, first_line)] = reads
++                if bound is not None:
++                    bound = bound | {stmt.name}
++            elif isinstance(stmt, ast.Assign):
++                self._record_expr(stmt.value, table, bound, class_reads)
++                for t in stmt.targets:
++                    self._visit_target_subexprs(t, table, bound, class_reads)
++                    if bound is not None:
++                        bound = bound | _extract_target_names(t)
++            elif isinstance(stmt, ast.AugAssign):
++                if isinstance(stmt.target, ast.Name):
++                    # AugAssign reads its target before storing it!
++                    self._record_expr(
++                        ast.Name(id=stmt.target.id, ctx=ast.Load()),
++                        table,
++                        bound,
++                        class_reads,
++                    )
++                else:
++                    self._visit_target_subexprs(stmt.target, table, bound, class_reads)
++                self._record_expr(stmt.value, table, bound, class_reads)
++                if bound is not None and isinstance(stmt.target, ast.Name):
++                    bound = bound | {stmt.target.id}
++            elif isinstance(stmt, ast.AnnAssign):
++                # Postponed annotations are not evaluated at runtime.
++                if stmt.value is not None:
++                    self._record_expr(stmt.value, table, bound, class_reads)
++                    self._visit_target_subexprs(stmt.target, table, bound, class_reads)
++                    if bound is not None:
++                        bound = bound | _extract_target_names(stmt.target)
++            elif isinstance(stmt, ast.Delete):
++                for t in stmt.targets:
++                    self._visit_target_subexprs(t, table, bound, class_reads)
++                    if bound is not None and isinstance(t, ast.Name):
++                        bound = bound - {t.id}
++            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
++                if bound is not None:
++                    imported = {
++                        (alias.asname or alias.name).split(".")[0]
++                        for alias in stmt.names
++                        if alias.name != "*"
++                    }
++                    bound = bound | imported
++            elif isinstance(stmt, ast.If):
++                self._record_expr(stmt.test, table, bound, class_reads)
++                b1 = self._visit_stmts(stmt.body, table, bound, class_reads)
++                b2 = self._visit_stmts(stmt.orelse, table, bound, class_reads)
++                if bound is not None and b1 is not None and b2 is not None:
++                    bound = b1 & b2
++            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
++                self._record_expr(stmt.iter, table, bound, class_reads)
++                loop_in = (
++                    bound - _deleted_names_in_stmts(stmt.body)
++                    if bound is not None
++                    else None
++                )
++                body_in = (
++                    loop_in | _extract_target_names(stmt.target)
++                    if loop_in is not None
++                    else None
++                )
++                self._visit_stmts(stmt.body, table, body_in, class_reads)
++                b_else = self._visit_stmts(stmt.orelse, table, loop_in, class_reads)
++                if bound is not None and b_else is not None:
++                    bound = loop_in & b_else
++            elif isinstance(stmt, ast.While):
++                loop_in = (
++                    bound - _deleted_names_in_stmts(stmt.body)
++                    if bound is not None
++                    else None
++                )
++                self._record_expr(stmt.test, table, loop_in, class_reads)
++                self._visit_stmts(stmt.body, table, loop_in, class_reads)
++                b_else = self._visit_stmts(stmt.orelse, table, loop_in, class_reads)
++                if bound is not None and b_else is not None:
++                    bound = loop_in & b_else
++            elif isinstance(stmt, ast.Try):
++                b_body = self._visit_stmts(stmt.body, table, bound, class_reads)
++                handler_in = (
++                    bound - _deleted_names_in_stmts(stmt.body)
++                    if bound is not None
++                    else None
++                )
++                branches = []
++                if b_body is not None:
++                    b_else = self._visit_stmts(stmt.orelse, table, b_body, class_reads)
++                    if b_else is not None:
++                        branches.append(b_else)
++                for h in stmt.handlers:
++                    self._record_expr(h.type, table, handler_in, class_reads)
++                    h_in = (
++                        handler_in | ({h.name} if h.name else set())
++                        if handler_in is not None
++                        else None
++                    )
++                    hb = self._visit_stmts(h.body, table, h_in, class_reads)
++                    if hb is not None:
++                        branches.append(hb)
++                if bound is not None and branches:
++                    bound = frozenset.intersection(*branches)
++                if stmt.finalbody:
++                    bound = self._visit_stmts(stmt.finalbody, table, bound, class_reads)
++            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
++                cur = bound
++                for item in stmt.items:
++                    self._record_expr(item.context_expr, table, cur, class_reads)
++                    if item.optional_vars is not None:
++                        self._visit_target_subexprs(item.optional_vars, table, cur, class_reads)
++                        if cur is not None:
++                            cur = cur | _extract_target_names(item.optional_vars)
++                bound = self._visit_stmts(stmt.body, table, cur, class_reads)
++            else:
++                for child in ast.iter_child_nodes(stmt):
++                    self._record_expr(child, table, bound, class_reads)
++        return bound
++
++    def run(self) -> None:
++        self._visit_stmts(self.tree.body, self.root_table, None, None)
++
++
++def ast_global_name_accesses(source: str) -> list[tuple[str, str | None]]:
++    """Pure-AST global name and attribute access discovery (no bytecode/dis)."""
++    collector = _AstAccessCollector(source)
++    collector.run()
++    return collector.accesses
++
++
++def ast_class_fallback_reads(source: str) -> dict[tuple[str, int], set[str]]:
++    """Pure-AST class-body module-scope fallback read analysis."""
++    if "class" not in source:
++        return {}
++    collector = _AstAccessCollector(source)
++    collector.run()
++    return collector.class_fallbacks
++
++
+ _HOST_FUNCTIONS = (cdiv, next_power_of_2)
+ 
+ 
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index c1bc0d1..4000acf 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -13,6 +13,7 @@ import inspect
+ import itertools
+ import math
+ import os
++from pathlib import Path
+ import sys
+ import tempfile
+ from types import CodeType
+@@ -33,6 +34,7 @@ from ..backend import HandlerOpOverrides
+ from ..backend import LauncherInfo
+ from ..backend import ldexp_product
+ from ..backend import log
++from ..output_code_utils import ast_global_name_accesses
+ from ..output_code_utils import inlined_module_statements
+ from ..output_code_utils import private_module_statements
+ from .online_softmax import fold_online_softmax
+@@ -1163,39 +1165,50 @@ class TritonBackend(Backend):
+             statements += ast.parse(
+                 "helion_tensor_maps = _make_helion_tensor_maps()"
+             ).body
+-        if "helion_triton_helpers" in body and (
+-            names := _global_module_attrs(body, "helion_triton_helpers")
+-        ):
+-            # The helpers' module imports Triton.  Only a body that names one
+-            # of its attributes loads it: a body that spells the module in a
+-            # string is exported on a build without Triton as well.
+-            from ...runtime.triton import helpers
+-
+-            if unsupported := names - {"device_error", *helpers.__all__}:
+-                raise ValueError(
+-                    f"unsupported standalone Triton helpers: {sorted(unsupported)}"
+-                )
+-            if names == {"device_error"}:
+-                statements += private_module_statements(
+-                    "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
+-                    + inspect.getsource(inspect.unwrap(helpers.device_error)),
+-                    "_make_helion_triton_helpers",
+-                    ["device_error"],
++        if "helion_triton_helpers" in body:
++            accesses = {
++                attr
++                for name, attr in ast_global_name_accesses(
++                    "from __future__ import annotations\n" + body
+                 )
+-                statements += ast.parse(
+-                    'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
+-                    "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
+-                ).body
+-            else:
+-                # One of the module's other helpers (``integer_full``, the
+-                # NaN-propagating extrema): the whole module, as a module of
+-                # its own.  Of its globals a Triton kernel may name a module
+-                # and not a namespace object, a helper finds the module's
+-                # other functions among its own globals, and ``device_error``
+-                # beside it is the builtin that the module defines.
+-                statements += inlined_module_statements(
+-                    inspect.getsource(helpers), "helion_triton_helpers"
++                if name == "helion_triton_helpers"
++            }
++            if accesses:
++                helpers_path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
++                helpers_src = helpers_path.read_text(encoding="utf-8")
++                helpers_ast = ast.parse(helpers_src)
++                all_node = next(
++                    n.value
++                    for n in helpers_ast.body
++                    if isinstance(n, ast.Assign)
++                    and any(isinstance(t, ast.Name) and t.id == "__all__" for t in n.targets)
+                 )
++                supported = {"device_error", *ast.literal_eval(all_node)}
++                requested_attrs = {a for a in accesses if a is not None}
++                if unsupported := requested_attrs - supported:
++                    raise ValueError(
++                        f"unsupported standalone Triton helpers: {sorted(unsupported)}"
++                    )
++                if accesses == {"device_error"}:
++                    dev_fn = next(
++                        n
++                        for n in helpers_ast.body
++                        if isinstance(n, ast.FunctionDef) and n.name == "device_error"
++                    )
++                    statements += private_module_statements(
++                        "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
++                        + ast.unparse(dev_fn),
++                        "_make_helion_triton_helpers",
++                        ["device_error"],
++                    )
++                    statements += ast.parse(
++                        'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
++                        "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
++                    ).body
++                else:
++                    statements += inlined_module_statements(
++                        helpers_src, "helion_triton_helpers"
++                    )
+         return ast.unparse(ast.Module(body=statements, type_ignores=[]))
+ 
+     def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index a9a7de4..3051d3b 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -43,6 +43,8 @@ from .._compiler.compile_environment import (
+     tensor_descriptor_runtime_alignment_signature,
+ )
+ from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
++from .._compiler.output_code_utils import _module_level_names
++from .._compiler.output_code_utils import ast_class_fallback_reads
+ from .._compiler.output_code_utils import dependency_free_runtime_names
+ from .._compiler.output_code_utils import dependency_free_runtime_source
+ from .._compiler.output_code_utils import host_functions_read
+@@ -203,59 +205,43 @@ def _runtime_references(body: str) -> set[str]:
+     return result
+ 
+ 
+-def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
+-    """
+-    Rename module-level symbols so multiple configs coexist in one file.
++def _allocate_fresh(base: str, reserved: set[str]) -> str:
++    candidate = base
++    while candidate in reserved:
++        candidate += "_"
++    reserved.add(candidate)
++    return candidate
+ 
+-    Appends ``_c<N>`` to: ``_helion_<kernel>``, the host wrapper
+-    ``def <kernel>(`` with the statements behind it that set its attributes,
+-    and every ``tl.constexpr`` constant. ``_separate_config_names`` covers
+-    what else the modules of several configs bind.
+-    """
+-    sfx = f"_c{config_idx}"
+ 
+-    # An imported device helper may share this prefix with the kernel (a
+-    # kernel named tc, for instance). Only names the variant itself defines
+-    # move with it. Keep references inside embedded kernel source consistent.
+-    prefix = f"_helion_{kernel_name}"
+-    symbols = symtable.symtable(body, "<config>", "exec").get_symbols()
+-    device_names = {
+-        symbol.get_name()
+-        for symbol in symbols
+-        if symbol.is_assigned() and symbol.get_name().startswith(prefix)
+-    }
+-    if device_names:
+-        pattern = r"\b(?:" + "|".join(map(re.escape, sorted(device_names))) + r")\b"
+-        body = re.sub(
+-            pattern, lambda match: prefix + sfx + match.group()[len(prefix) :], body
+-        )
+-
+-    body = re.sub(
+-        rf"^(def ){kernel_name}\(",
+-        rf"\g<1>_{kernel_name}{sfx}(",
+-        body,
+-        flags=re.MULTILINE,
+-    )
+-    # A CuTe module of several device kernels declares them on its host
+-    # wrapper (``<kernel>._helion_cute_kernels = ...``). The wrapper has the
+-    # variant's name now; the public name is the dispatcher's, which is
+-    # defined behind every variant.
+-    body = re.sub(
+-        rf"^{kernel_name}(\.\w+ = )",
+-        rf"_{kernel_name}{sfx}\1",
+-        body,
+-        flags=re.MULTILINE,
+-    )
++def _collect_all_identifiers(bodies: Iterable[str]) -> set[str]:
++    names: set[str] = set()
++    for body in bodies:
++        for tbl in _symbol_tables(body):
++            names.update(tbl.get_identifiers())
++    return names
+ 
+-    # Word-boundary rename, longest first so _BLOCK_SIZE_0_1 is renamed
+-    # before _BLOCK_SIZE_0.
+-    constexpr_names = re.findall(
+-        r"^(_[A-Z][A-Z0-9_]*)\s*=\s*tl\.constexpr\(", body, re.MULTILINE
+-    )
+-    for name in sorted(constexpr_names, key=len, reverse=True):
+-        # pyrefly: ignore [bad-specialization]
+-        body = re.sub(rf"\b{re.escape(name)}\b", f"{name}{sfx}", body)
+ 
++def _rename_config_symbols(
++    body: str, kernel_name: str, config_idx: int, reserved: set[str] | None = None
++) -> str:
++    sfx = f"_c{config_idx}"
++    if reserved is None:
++        reserved = _collect_all_identifiers([body])
++    entry = f"_{kernel_name}{sfx}"
++    if entry in reserved:
++        raise ValueError(
++            f"standalone AOT file: symbol collides with reserved variant entry point {entry!r}"
++        )
++    reserved.add(entry)
++    mapping: dict[str, str] = {kernel_name: entry}
++    dev_prefix = f"_helion_{kernel_name}"
++    for name in _module_bindings(body):
++        if name == dev_prefix or name.startswith(f"{dev_prefix}_"):
++            mapping[name] = _allocate_fresh(
++                dev_prefix + sfx + name[len(dev_prefix) :], reserved
++            )
++    for old_name, new_name in mapping.items():
++        body = _rename_module_name(body, old_name, new_name)
+     return body
+ 
+ 
+@@ -350,7 +336,9 @@ class _ModuleNamePlaces:
+         self.lines = [line.encode() for line in self.text.split("\n")]
+         self.places: set[tuple[int, int]] = set()
+         self.taken: dict[tuple[int, str, int], int] = {}
+-        self.in_fstring = False
++        self.fstring_root: ast.JoinedStr | None = None
++        self.fstring_targets: dict[ast.JoinedStr, list[ast.Name]] = {}
++        self._class_fallbacks: dict[tuple[str, int], set[str]] | None = None
+         # The first line of the text that the tables of the scopes count from.
+         self.first_line = 1
+         module = symtable.symtable(self.text, "<config>", "exec")
+@@ -430,9 +418,6 @@ class _ModuleNamePlaces:
+         self.first_line, self.taken = outer
+ 
+     def place(self, lineno: int, column: int) -> None:
+-        if self.in_fstring and sys.version_info < (3, 12):
+-            # Before Python 3.12 the tree does not place an f-string's parts.
+-            raise self.refuse("an f-string reads it")
+         self.places.add((lineno, column))
+ 
+     def visit_all(
+@@ -451,7 +436,10 @@ class _ModuleNamePlaces:
+                 # identifier to be in.
+                 raise self.refuse(f"the pass cannot place line {node.lineno - 1}")
+             if self.is_module_name(table):
+-                self.place(node.lineno, node.col_offset)
++                if self.fstring_root is not None:
++                    self.fstring_targets.setdefault(self.fstring_root, []).append(node)
++                else:
++                    self.place(node.lineno, node.col_offset)
+         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+             self.definition(node, table)
+             arguments = node.args
+@@ -480,11 +468,15 @@ class _ModuleNamePlaces:
+                 self.old in inner.get_identifiers()
+                 and inner.lookup(self.old).is_local()
+             ):
+-                # A class body reads a name of its own from the module while
+-                # it has not bound it yet.
+-                raise self.refuse(
+-                    f"the class {node.name!r} has an attribute of that name"
++                if self._class_fallbacks is None:
++                    self._class_fallbacks = ast_class_fallback_reads(self.text)
++                first_line = min(
++                    [node.lineno, *(dec.lineno for dec in node.decorator_list)]
+                 )
++                if self.old in self._class_fallbacks.get((node.name, first_line), ()):
++                    raise self.refuse(
++                        f"the class {node.name!r} has an attribute of that name"
++                    )
+             self.visit_all(node.body, inner)
+         elif isinstance(node, ast.Lambda):
+             self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)
+@@ -503,7 +495,14 @@ class _ModuleNamePlaces:
+                 self.visit(node.elt, inner)
+         elif isinstance(node, ast.AnnAssign):
+             self.visit(node.target, table)
+-            self.annotation(node.annotation)
++            is_class_attr = (
++                table.get_type() == "class"
++                and self.old in table.get_identifiers()
++                and table.lookup(self.old).is_local()
++                and table.lookup(self.old).is_assigned()
++            )
++            if not is_class_attr:
++                self.annotation(node.annotation)
+             self.visit_all([node.value], table)
+         elif isinstance(node, ast.Global):
+             if self.old in node.names:
+@@ -522,9 +521,10 @@ class _ModuleNamePlaces:
+                             column = start + len(row[: match.start()].encode())
+                             self.place(lineno, column)
+         elif isinstance(node, ast.JoinedStr):
+-            outer, self.in_fstring = self.in_fstring, True
++            prev = self.fstring_root
++            self.fstring_root = prev if prev is not None else node
+             self.visit_all(ast.iter_child_nodes(node), table)
+-            self.in_fstring = outer
++            self.fstring_root = prev
+         else:
+             self.visit_all(ast.iter_child_nodes(node), table)
+ 
+@@ -543,14 +543,34 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
+     it and where its code reads it (``_ModuleNamePlaces``).
+     """
+     finder = _ModuleNamePlaces(body, old)
+-    lines = finder.lines
++    raw = finder.text.encode()
++    offsets = [0]
++    for line in finder.lines:
++        offsets.append(offsets[-1] + len(line) + 1)
+     target = old.encode()
+-    for lineno, column in sorted(finder.places, reverse=True):
+-        line = lines[lineno - 1]
+-        if line[column : column + len(target)] != target:
++    replacements: list[tuple[int, int, bytes]] = []
++    for lineno, column in finder.places:
++        s = offsets[lineno - 1] + column
++        e = s + len(target)
++        if raw[s:e] != target:
+             raise finder.refuse(f"line {lineno - 1} does not hold it as written")
+-        lines[lineno - 1] = line[:column] + new.encode() + line[column + len(target) :]
+-    renamed = b"\n".join(lines[1:]).decode()
++        replacements.append((s, e, new.encode()))
++    for fnode, id_nodes in finder.fstring_targets.items():
++        assert fnode.end_lineno is not None and fnode.end_col_offset is not None
++        s = offsets[fnode.lineno - 1] + fnode.col_offset
++        e = offsets[fnode.end_lineno - 1] + fnode.end_col_offset
++        for id_node in id_nodes:
++            id_node.id = new
++        replacements.append((s, e, ast.unparse(fnode).encode()))
++    out_parts: list[bytes] = []
++    pos = 0
++    for s, e, rep in sorted(replacements):
++        assert pos <= s
++        out_parts.append(raw[pos:s])
++        out_parts.append(rep)
++        pos = e
++    out_parts.append(raw[pos:])
++    renamed = b"".join(out_parts).partition(b"\n")[2].decode()
+     for table in _symbol_tables(_postponed(renamed)[0]):
+         if old in table.get_identifiers() and (
+             table.get_type() == "module" or table.lookup(old).is_global()
+@@ -561,7 +581,7 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
+     return renamed
+ 
+ 
+-def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
++def _separate_config_names(bodies: list[str], reserved: set[str]) -> list[str]:
+     """
+     Give each config its own name for what the configs bind differently.
+ 
+@@ -590,17 +610,10 @@ def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
+         # make their own names differ: hence the loop.
+         # A fresh name is one that no module has, an annotation included:
+         # without the future statement the tables hold those names too.
+-        used = {kernel_name}
+-        for body in bodies:
+-            for table in _symbol_tables(body):
+-                used.update(table.get_identifiers())
+         for name in differing:
+             for index, binding in enumerate(bindings):
+                 if name in binding:
+-                    fresh = f"{name}_c{index}"
+-                    while fresh in used:
+-                        fresh += "_"
+-                    used.add(fresh)
++                    fresh = _allocate_fresh(f"{name}_c{index}", reserved)
+                     bodies[index] = _rename_module_name(bodies[index], name, fresh)
+ 
+ 
+@@ -874,10 +887,12 @@ def generate_standalone_file(
+                 if imp == "import helion.language as hl":
+                     # The generated module postpones annotations. Retain the
+                     # usual refusal if hl is also read by executable code.
+-                    table = symtable.symtable(
+-                        "from __future__ import annotations\n" + body, "<child>", "exec"
+-                    )
+-                    if "hl" not in _referenced_globals(table):
++                    src_with_future = "from __future__ import annotations\n" + body
++                    table = symtable.symtable(src_with_future, "<child>", "exec")
++                    if "hl" not in _referenced_globals(table) and not any(
++                        "hl" in names
++                        for names in ast_class_fallback_reads(src_with_future).values()
++                    ):
+                         continue
+                 # A compiler-selected alternate helper alias gains underscores
+                 # when a source parameter already owns its preferred name.
+@@ -914,9 +929,16 @@ def generate_standalone_file(
+         # If a hand-linked variant embeds Triton's runtime, every reference
+         # in that file must also exist in the namespace its shim installs.
+         runtime_references.update(references)
+-        bodies.append(_rename_config_symbols(body, kernel_name, i))
++        bodies.append(body)
++    reserved = _collect_all_identifiers(bodies)
++    reserved.add(kernel_name)
++    reserved.update(_module_level_names(ast.parse("\n".join(all_imports))))
++    bodies = [
++        _rename_config_symbols(body, kernel_name, i, reserved)
++        for i, body in enumerate(bodies)
++    ]
+     if n > 1:
+-        bodies = _separate_config_names(bodies, kernel_name)
++        bodies = _separate_config_names(bodies, reserved)
+     if has_helion_deps and needs_helion_import:
+         # A file that imports its launcher from Helion has the package: the
+         # host code of its kernel may call it (``helion.cdiv``).

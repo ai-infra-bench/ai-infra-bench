@@ -1,0 +1,13 @@
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 4893a75..e7cded3 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -1165,7 +1165,7 @@ class TritonBackend(Backend):
+         path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
+         source = path.read_text(encoding="utf-8")
+         helpers = ast.parse(source)
+-        if accesses == {"device_error"}:
++        if {a for a in accesses if a is not None} == {"device_error"}:
+             # A precondition alone needs only the builtin, not the JIT helpers.
+             builtin = next(
+                 node

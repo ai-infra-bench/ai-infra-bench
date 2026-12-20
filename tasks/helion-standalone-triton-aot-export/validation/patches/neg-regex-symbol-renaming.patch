@@ -1,0 +1,55 @@
+diff --git a/helion/autotuner/aot_compile.py b/helion/autotuner/aot_compile.py
+index 74980a3..c321b48 100644
+--- a/helion/autotuner/aot_compile.py
++++ b/helion/autotuner/aot_compile.py
+@@ -224,32 +224,25 @@ def _config_identifiers(bodies: Iterable[str]) -> set[str]:
+ def _rename_config_symbols(
+     body: str, kernel_name: str, config_idx: int, used: set[str] | None = None
+ ) -> str:
+-    """
+-    Rename module-level symbols so multiple configs coexist in one file.
+-
+-    Rename the module-level host and device entry points, including
+-    references such as the wrapper's CuTe kernel attachments.
+-    ``_separate_config_names`` separates other bindings only when they differ.
+-    """
+-    suffix = f"_c{config_idx}"
+-    if used is None:
+-        used = _config_identifiers([body])
+-    # Dispatch looks up the host wrapper by this exact name.
+-    host_name = f"_{kernel_name}{suffix}"
+-    if host_name in used:
+-        raise ValueError(
+-            f"standalone AOT file: a name collides with the entry point {host_name!r}"
++    # Negative control: naive regex substitution corrupts literals, attributes, and collisions.
++    sfx = f"_c{config_idx}"
++    prefix = f"_helion_{kernel_name}"
++    symbols = symtable.symtable(body, "<config>", "exec").get_symbols()
++    device_names = {
++        symbol.get_name()
++        for symbol in symbols
++        if symbol.is_assigned() and symbol.get_name().startswith(prefix)
++    }
++    if device_names:
++        pattern = r"\b(?:" + "|".join(map(re.escape, sorted(device_names))) + r")\b"
++        body = re.sub(
++            pattern, lambda match: prefix + sfx + match.group()[len(prefix) :], body
+         )
+-    used.add(host_name)
+-    rename = {kernel_name: host_name}
+-    device_name = f"_helion_{kernel_name}"
+-    for name in _module_bindings(body):
+-        if name == device_name or name.startswith(f"{device_name}_"):
+-            rename[name] = _fresh_name(
+-                device_name + suffix + name[len(device_name) :], used
+-            )
+-    for old, new in rename.items():
+-        body = _rename_module_name(body, old, new)
++    body = re.sub(rf"^(def ){kernel_name}\(", rf"\g<1>_{kernel_name}{sfx}(", body, flags=re.MULTILINE)
++    body = re.sub(rf"^{kernel_name}(\.\w+ = )", rf"_{kernel_name}{sfx}\1", body, flags=re.MULTILINE)
++    constexpr_names = re.findall(r"^(_[A-Z][A-Z0-9_]*)\s*=\s*tl\.constexpr\(", body, re.MULTILINE)
++    for name in sorted(constexpr_names, key=len, reverse=True):
++        body = re.sub(rf"\b{re.escape(name)}\b", f"{name}{sfx}", body)
+     return body
+ 
+ 
