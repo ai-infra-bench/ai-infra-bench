@@ -1,0 +1,87 @@
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -472,6 +472,8 @@
+ 			convertToLlm: this.convertToLlm,
+ 			transformContext: this.transformContext,
+ 			getApiKey: this.getApiKey,
++			hasSteeringMessages: () => this.steeringQueue.hasItems(),
++			hasFollowUpMessages: () => this.followUpQueue.hasItems(),
+ 			getSteeringMessages: async () => {
+ 				if (skipInitialSteeringPoll) {
+ 					skipInitialSteeringPoll = false;
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -163,18 +163,20 @@
+ ): Promise<void> {
+ 	let currentContext = initialContext;
+ 	let config = initialConfig;
++	let followUpReady = false;
+ 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
+ 	// Check for steering messages at start (user may have typed while waiting)
+ 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+ 
+ 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
+-	while (true) {
++	turns: while (true) {
+ 		let hasMoreToolCalls = true;
+ 
+ 		// Inner loop: process tool calls and steering messages
+-		while (hasMoreToolCalls || pendingMessages.length > 0) {
++		while (hasMoreToolCalls || pendingMessages.length > 0 || config.hasSteeringMessages?.()) {
+ 			if (lastCompletedTurn) {
+ 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
++				if (signal?.aborted) break turns;
+ 				if (nextTurnSnapshot) {
+ 					currentContext = nextTurnSnapshot.context ?? currentContext;
+ 					config = {
+@@ -191,7 +193,10 @@
+ 				// Preparation can be long-running (for example, compaction). Pick up steering
+ 				// queued while it ran. Only poll again if the earlier poll returned nothing;
+ 				// otherwise one-at-a-time mode would deliver two messages in this turn.
+-				if (pendingMessages.length === 0) {
++				if (followUpReady) {
++					pendingMessages = (await config.getFollowUpMessages?.()) || [];
++					followUpReady = false;
++				} else if (pendingMessages.length === 0) {
+ 					pendingMessages = (await config.getSteeringMessages?.()) || [];
+ 				}
+ 				await emit({ type: "turn_start" });
+@@ -249,15 +254,23 @@
+ 				newMessages,
+ 			};
+ 
+-			if (await config.shouldStopAfterTurn?.(lastCompletedTurn)) {
++			if (signal?.aborted || (await config.shouldStopAfterTurn?.(lastCompletedTurn)) || signal?.aborted) {
+ 				await emit({ type: "agent_end", messages: newMessages });
+ 				return;
+ 			}
+ 
+-			pendingMessages = (await config.getSteeringMessages?.()) || [];
++			// Leave Agent-owned input in its queue across asynchronous preparation.
++			if (!config.hasSteeringMessages) {
++				pendingMessages = (await config.getSteeringMessages?.()) || [];
++			}
+ 		}
+ 
+ 		// Agent would stop here. Check for follow-up messages.
++		if (config.hasFollowUpMessages) {
++			if (!config.hasFollowUpMessages()) break;
++			followUpReady = true;
++			continue;
++		}
+ 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
+ 		if (followUpMessages.length > 0) {
+ 			// Set as pending so inner loop processes them
+--- a/packages/agent/src/types.ts
++++ b/packages/agent/src/types.ts
+@@ -231,6 +231,10 @@
+ 		context: PrepareNextTurnContext,
+ 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
+ 
++	/** Non-destructive readiness checks for owners that support deferred delivery. */
++	hasSteeringMessages?: () => boolean;
++	hasFollowUpMessages?: () => boolean;
++
+ 	/**
+ 	 * Returns steering messages to inject into the conversation mid-run.
+ 	 *

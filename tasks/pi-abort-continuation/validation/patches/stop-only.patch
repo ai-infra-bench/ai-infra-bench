@@ -1,0 +1,27 @@
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -168,13 +168,14 @@
+ 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+ 
+ 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
+-	while (true) {
++	turns: while (true) {
+ 		let hasMoreToolCalls = true;
+ 
+ 		// Inner loop: process tool calls and steering messages
+ 		while (hasMoreToolCalls || pendingMessages.length > 0) {
+ 			if (lastCompletedTurn) {
+ 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
++				if (signal?.aborted) break turns;
+ 				if (nextTurnSnapshot) {
+ 					currentContext = nextTurnSnapshot.context ?? currentContext;
+ 					config = {
+@@ -249,7 +250,7 @@
+ 				newMessages,
+ 			};
+ 
+-			if (await config.shouldStopAfterTurn?.(lastCompletedTurn)) {
++			if (signal?.aborted || (await config.shouldStopAfterTurn?.(lastCompletedTurn)) || signal?.aborted) {
+ 				await emit({ type: "agent_end", messages: newMessages });
+ 				return;
+ 			}

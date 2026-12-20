@@ -1,0 +1,12 @@
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -715,6 +715,9 @@
+ 				);
+ 			},
+ 		);
++		if (signal?.aborted) {
++			await prepared.tool.execute(prepared.toolCall.id, prepared.args as never);
++		}
+ 		acceptingUpdates = false;
+ 		await Promise.all(updateEvents);
+ 		return { result, isError: false };
