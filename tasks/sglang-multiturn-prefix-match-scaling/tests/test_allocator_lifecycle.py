@@ -49,6 +49,88 @@ def test_real_allocator_reclaims_slots_after_lookup_and_eviction():
     assert torch.equal(allocator.alloc(16).sort().values, original.sort().values)
 
 
+def test_retry_under_pressure(monkeypatch):
+    from types import SimpleNamespace
+    from sglang.srt import runtime_context
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.mem_cache import common
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    # Only supply the two serving settings normally published at server boot.
+    monkeypatch.setattr(runtime_context.get_context(), '_config_bags', {
+        'serving': SimpleNamespace(strip_thinking_cache=False),
+        'spec': SimpleNamespace(speculative_algorithm=None),
+    })
+    for cancel in (False, True):
+        rows = ReqToTokenPool(size=2, max_context_len=64, device='cpu', enable_memory_saver=False)
+        pool = TokenToKVPoolAllocator(size=32, dtype=torch.int64, device='cpu',
+                                      kvcache=None, need_sort=False)
+        cache = RadixCache(CacheInitParams(disable=False, req_to_token_pool=rows,
+                           token_to_kv_pool_allocator=pool, page_size=1))
+        history = array('q', range(30))
+        saved = pool.alloc(30)
+        cache.insert(InsertParams(key=RadixKey(history[:]), value=saved.clone()))
+
+        def lookup(ids):
+            return cache.match_prefix(MatchPrefixParams(key=RadixKey(ids[:])))
+
+        def admit(name, ids):
+            req = Req(name, '', ids, SamplingParams())
+            req.full_untruncated_fill_ids = ids[:]
+            hit = lookup(ids)
+            req.prefix_indices = hit.device_indices
+            req.last_node = hit.last_device_node
+            req.kv.cache_protected_len = len(req.prefix_indices)
+            cache.inc_lock_ref(req.last_node)
+            row, = rows.alloc([req])
+            rows.write((row, slice(0, len(req.prefix_indices))), req.prefix_indices)
+            return req
+
+        def extend(req, end):
+            start = len(req.prefix_indices)
+            common.evict_from_tree_cache(cache, end - start)
+            slots = pool.alloc(end - start)
+            assert slots is not None
+            rows.write((req.kv.req_pool_idx, slice(start, end)), slots)
+            req.set_extend_range(start, end)
+            req.kv.kv_committed_len = req.kv.kv_allocated_len = end
+            return slots
+
+        original = admit('original', history[:12] + array('q', [101] * 6))
+        first = extend(original, 14)
+        common.maybe_cache_unfinished_req(original, cache, chunked=True)
+        protected = torch.cat((saved[:12], first))
+        assert torch.equal(original.prefix_indices, protected)
+        assert cache.protected_size() == 14
+        retry = admit('retry', history[:12] + array('q', [102] * 7))
+        # Only the 18-token cold suffix can move. A failed admission must
+        # leave it available for the next attempt, without touching the locks.
+        common.evict_from_tree_cache(cache, 19)
+        assert pool.available_size() == 0
+        assert torch.equal(lookup(history).device_indices, saved)
+        branch = extend(retry, 19)
+        assert pool.available_size() == 0
+        assert sorted(branch.tolist()) == sorted(saved[23:].tolist())
+        assert torch.equal(lookup(history).device_indices, saved[:23])
+        assert torch.equal(rows.req_to_token[original.kv.req_pool_idx, :14], protected)
+        common.release_kv_cache(retry, cache, is_insert=not cancel)
+        assert not retry.kv.holds_kv and retry.kv.is_kv_released
+        assert cache.protected_size() == 14
+        expected = saved[:12] if cancel else torch.cat((saved[:12], branch))
+        assert torch.equal(lookup(retry.origin_input_ids).device_indices, expected)
+        assert pool.available_size() == (7 if cancel else 0)
+        last = extend(original, 18)
+        common.release_kv_cache(original, cache)
+        assert torch.equal(lookup(original.origin_input_ids).device_indices,
+                           torch.cat((protected, last)))
+        assert not original.kv.holds_kv and original.kv.is_kv_released
+        assert cache.protected_size() == 0 and rows.available_size() == 2
+        cache.evict(EvictParams(num_tokens=32))
+        assert pool.available_size() == 32
+        assert torch.equal(pool.alloc(32).sort().values, torch.cat((saved, first)).sort().values)
+
+
 def test_long_running_shared_pool():
     """Replay 32 sessions through eight resident tails without resetting the cache."""
     import gc

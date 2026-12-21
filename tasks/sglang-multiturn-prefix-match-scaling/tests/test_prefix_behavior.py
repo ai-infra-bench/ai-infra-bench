@@ -183,6 +183,35 @@ def test_exact_eviction(page, eagle):
     assert not pool.freed
 
 
+def test_allocation_shortfall_preserves_history():
+    from sglang.srt.mem_cache.common import evict_from_tree_cache
+
+    class Pool(SlotAllocator):
+        def available_size(self):
+            return 8 + len(self.freed)
+
+    for eagle in (False, True):
+        pool = Pool(4)
+        cache = RadixCache(CacheInitParams(
+            disable=False, req_to_token_pool=None, token_to_kv_pool_allocator=pool,
+            page_size=4, is_eagle=eagle,
+        ))
+        tokens = list(range(24 + int(eagle)))
+        slots = list(range(4, 28))
+        put(cache, tokens, slots)
+        evict_from_tree_cache(cache, 8)
+        evict_from_tree_cache(cache, 33)
+        assert not pool.freed
+        evict_from_tree_cache(cache, 13)
+        assert sorted(pool.freed) == slots[-8:]
+        assert lookup(cache, tokens)[1] == slots[:-8]
+        evict_from_tree_cache(cache, 16)
+        assert len(pool.freed) == 8
+        evict_from_tree_cache(cache, 32)
+        assert sorted(pool.freed) == slots
+        assert cache.total_size() == 0
+
+
 def test_recency_locking_and_eviction():
     cache, allocator = make_cache(4)
     sequences = [list(range(start, start + 8)) for start in (100, 200, 300)]

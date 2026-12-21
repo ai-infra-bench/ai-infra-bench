@@ -86,6 +86,11 @@ diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_
          if self.cache_salt is not None:
              return ((self.extra_key, self.cache_salt), plain)
          return plain if self.extra_key is None else (self.extra_key, plain)
+@@ -320,3 +349,4 @@
+         self.eviction_policy = params.eviction_policy.lower()
++        self._budgeted_lru = self.eviction_policy == 'lru' and not params.enable_kv_cache_events
+ 
+         self.kv_events = KVCacheEventRecorder(
 @@ -413,14 +434,9 @@
          key = params.key
          key, _ = key.maybe_to_bigram_view(self.is_eagle)
@@ -118,8 +123,17 @@ diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_
  
          prefix_len, last_node = self._insert_helper(
              self.root_node, key, value, priority, chunked
-@@ -600,5 +624,5 @@
+@@ -592,5 +617,14 @@
 -    def evict(self, params: EvictParams) -> EvictResult:
++    def evict_for_alloc(self, params: EvictParams) -> EvictResult:
++        # The allocator already subtracted free capacity. Don't discard
++        # useful history if even the entire unlocked tree cannot suffice.
++        if type(self) is not RadixCache or not self._budgeted_lru:
++            return super().evict_for_alloc(params)
++        if params.num_tokens > self.evictable_size():
++            return EvictResult()
++        return self.evict(params, exact=True)
++
 +    def evict(self, params: EvictParams, *, exact: bool = False) -> EvictResult:
          if self.disable:
              return EvictResult()
