@@ -1,0 +1,310 @@
+diff --git a/verl/trainer/config/algorithm/rollout_correction.yaml b/verl/trainer/config/algorithm/rollout_correction.yaml
+index 12a5619..8bc33fd 100644
+--- a/verl/trainer/config/algorithm/rollout_correction.yaml
++++ b/verl/trainer/config/algorithm/rollout_correction.yaml
+@@ -27,7 +27,7 @@ loss_type: ppo_clip
+ # Batch normalize IS weights: false = raw weights, true = normalize to mean=1.0
+ rollout_is_batch_normalize: false
+ 
+-# Score centering (bypass_mode=true, loss_type=reinforce, rollout_is null or "token").
++# Score centering (bypass_mode=true, loss_type reinforce/ppo_clip, rollout_is null or "token", rollout_rs null).
+ # Needs actor_rollout_ref.rollout.topk_log_probs > 0.
+ # Aligns complete recorded support automatically; otherwise uses a trainer-proportional tail approximation.
+ score_centering: false
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index 7193fed..52d9efa 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -2555,6 +2555,15 @@ def compute_policy_loss_bypass_mode(
+             config=config,
+             rollout_is_weights=None,  # Explicitly None - no IS weights for PPO-clip
+         )
++        if sc_correction is not None:
++            sc_term = agg_loss(
++                loss_mat=advantages * sc_correction,
++                loss_mask=effective_mask,
++                loss_agg_mode=loss_agg_mode,
++                **config.global_batch_info,
++            )
++            pg_loss = pg_loss + sc_term
++            pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), effective_mask).item()
+ 
+     else:
+         raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce' or 'ppo_clip'.")
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index f289501..934ed38 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -182,9 +182,56 @@ def topk_log_probs_from_logits(
+     return _TopKLogProbsFromLogits.apply(logits, token_ids.long(), chunk_size, process_group)
+ 
+ 
++def _make_clipped_surrogate_subgrad_rule(config: ActorConfig) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
++    base_eps = float(config.clip_ratio)
++    eps_lo = float(config.clip_ratio_low) if config.clip_ratio_low is not None else base_eps
++    eps_hi = float(config.clip_ratio_high) if config.clip_ratio_high is not None else base_eps
++    dual_c = float(config.get("clip_ratio_c", 3.0))
++
++    def _eval_rule(ratio: torch.Tensor, adv: torch.Tensor) -> torch.Tensor:
++        with torch.enable_grad():
++            safe_r = ratio.detach().float().clamp(min=1e-40, max=1e38)
++            log_r = safe_r.log().detach().requires_grad_(True)
++            sign = torch.where(adv.detach().float() < 0, -1.0, 1.0).expand_as(log_r)
++            r_eff = torch.clamp(log_r, min=-20.0, max=20.0).exp()
++            term1 = -sign * r_eff
++            term2 = -sign * torch.clamp(r_eff, 1.0 - eps_lo, 1.0 + eps_hi)
++            clipped_1 = torch.maximum(term1, term2)
++            term3 = -sign * dual_c
++            clipped_2 = torch.minimum(term3, clipped_1)
++            surrogate = torch.where(sign < 0, clipped_2, clipped_1)
++            (grad_lr,) = torch.autograd.grad(surrogate.sum(), log_r)
++            return (-sign * grad_lr).detach()
++
++    return _eval_rule
++
++
++def _scatter_response_advantages(data: TensorDict) -> torch.Tensor:
++    padded_adv = data.select("advantages").to_padded_tensor()["advantages"]
++    input_ids = data["input_ids"]
++    total_rows = input_ids.values().shape[0]
++    prompts = data["prompts"]
++    responses = data["responses"]
++    if prompts.is_nested:
++        p_lens = prompts.offsets().diff().tolist()
++        r_lens = responses.offsets().diff().tolist()
++    else:
++        attn = data["attention_mask"]
++        p_lens = attn[:, : prompts.shape[1]].sum(dim=1).tolist()
++        r_lens = attn[:, prompts.shape[1] :].sum(dim=1).tolist()
++    packed_adv = padded_adv.new_zeros((total_rows,))
++    cursor = 0
++    for idx, (plen, rlen) in enumerate(zip(p_lens, r_lens, strict=True)):
++        seq_end = cursor + int(plen) + int(rlen)
++        if rlen > 0:
++            packed_adv[seq_end - int(rlen) - 1 : seq_end - 1] = padded_adv[idx, : int(rlen)]
++        cursor = seq_end
++    return torch.nested.nested_tensor_from_jagged(packed_adv, input_ids.offsets())
++
++
+ def score_centering_weight_fn(
+     rollout_is: Optional[str], rollout_is_threshold: str | float
+-) -> Callable[[torch.Tensor], torch.Tensor]:
++) -> Callable[..., torch.Tensor]:
+     """Build the token-level IS rule as a function of a ratio, shared by the head and sampled token.
+ 
+     Args:
+@@ -198,18 +245,19 @@ def score_centering_weight_fn(
+         A function mapping a ratio tensor to its weight tensor of the same shape.
+     """
+     if rollout_is is None:
+-        return torch.ones_like
++        return lambda ratio, _adv=None: torch.ones_like(ratio)
+     upper, lower = _parse_rollout_is_threshold(rollout_is_threshold)
+     if lower is None:
+-        return lambda ratio: ratio.clamp(max=upper)
+-    return lambda ratio: torch.where((ratio >= lower) & (ratio <= upper), ratio, torch.zeros_like(ratio))
++        return lambda ratio, _adv=None: ratio.clamp(max=upper)
++    return lambda ratio, _adv=None: torch.where((ratio >= lower) & (ratio <= upper), ratio, torch.zeros_like(ratio))
+ 
+ 
+ def score_centering_correction(
+     train_head_log_probs: torch.Tensor,
+     sampler_head_log_probs: torch.Tensor,
+-    weight_fn: Callable[[torch.Tensor], torch.Tensor],
++    weight_fn: Callable[..., torch.Tensor],
+     eps: float = 1e-6,
++    advantages: Optional[torch.Tensor] = None,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Compute the per-token centering term ``sum_H sg[q w - alpha p] log p`` and the head masses.
+ 
+@@ -242,8 +290,14 @@ def score_centering_correction(
+         q = sampler_head_log_probs.float().exp()
+         p_mass, q_mass = p.sum(-1), q.sum(-1)
+         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
+-        alpha = rho * weight_fn(1.0 / rho)
+-        head_weights = weight_fn((train_head_log_probs - sampler_head_log_probs.float()).exp())
++        tail_ratio = 1.0 / rho
++        head_ratio = (train_head_log_probs - sampler_head_log_probs.float()).exp()
++        if advantages is None:
++            alpha = rho * weight_fn(tail_ratio)
++            head_weights = weight_fn(head_ratio)
++        else:
++            alpha = rho * weight_fn(tail_ratio, advantages)
++            head_weights = weight_fn(head_ratio, advantages.unsqueeze(-1))
+         residual = q * head_weights - alpha.unsqueeze(-1) * p
+     correction = (residual * train_head_log_probs).sum(-1)
+     return correction, q_mass, p_mass
+@@ -252,7 +306,8 @@ def score_centering_correction(
+ def score_centering_support_correction(
+     train_head_log_probs: torch.Tensor,
+     sampler_head_log_probs: torch.Tensor,
+-    weight_fn: Callable[[torch.Tensor], torch.Tensor],
++    weight_fn: Callable[..., torch.Tensor],
++    advantages: Optional[torch.Tensor] = None,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Compute the centering term over the sampler's support held in the head.
+ 
+@@ -284,7 +339,7 @@ def score_centering_support_correction(
+     with torch.no_grad():
+         q = sampler_head_log_probs.exp()
+         ratio = torch.where(in_support, (train_support_log_probs - sampler_head_log_probs).exp(), torch.ones_like(q))
+-        weighted = q * weight_fn(ratio)
++        weighted = q * (weight_fn(ratio) if advantages is None else weight_fn(ratio, advantages.unsqueeze(-1)))
+         residual = weighted - weighted.sum(-1, keepdim=True) * train_support_log_probs.exp() * in_support
+     correction = (residual * train_support_log_probs).sum(-1)
+     return correction, log_support_mass, q.sum(-1)
+@@ -293,8 +348,9 @@ def score_centering_support_correction(
+ def score_centering_auto_correction(
+     train_head_log_probs: torch.Tensor,
+     sampler_head_log_probs: torch.Tensor,
+-    weight_fn: Callable[[torch.Tensor], torch.Tensor],
++    weight_fn: Callable[..., torch.Tensor],
+     support_complete: torch.Tensor,
++    advantages: Optional[torch.Tensor] = None,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Align to verified support per token, otherwise use the trainer-tail approximation.
+ 
+@@ -314,7 +370,7 @@ def score_centering_auto_correction(
+         head mass, and trainer's full-vocabulary probability mass on the recorded support/head.
+     """
+     correction, sampler_mass, train_mass = score_centering_correction(
+-        train_head_log_probs, sampler_head_log_probs, weight_fn
++        train_head_log_probs, sampler_head_log_probs, weight_fn, advantages=advantages
+     )
+     # Unselected support calculations must also be finite: a malformed/empty support may
+     # otherwise propagate NaN gradients through torch.where's unselected branch.
+@@ -324,7 +380,7 @@ def score_centering_auto_correction(
+         torch.full_like(sampler_head_log_probs, -math.log(sampler_head_log_probs.shape[-1])),
+     )
+     support_correction, log_support_mass, _ = score_centering_support_correction(
+-        train_head_log_probs, safe_sampler, weight_fn
++        train_head_log_probs, safe_sampler, weight_fn, advantages=advantages
+     )
+     return (
+         torch.where(support_complete, support_correction, correction),
+@@ -380,6 +436,12 @@ def score_centering_logits_processor(
+     if data_format != "thd":
+         raise NotImplementedError("score centering supports the thd (remove padding) format only.")
+     receipt = data.get("rollout_support_complete", None)
++    rollout_correction = config.policy_loss.rollout_correction
++    row_adv = (
++        _scatter_response_advantages(data)
++        if rollout_correction.get("loss_type", "ppo_clip") == "ppo_clip"
++        else None
++    )
+     process_group = None
+     if config.strategy == "megatron":
+         from megatron.core.parallel_state import get_tensor_model_parallel_group
+@@ -397,12 +459,16 @@ def score_centering_logits_processor(
+         topk_log_probs, *_ = preprocess_thd_engine(data["rollout_topk_log_probs"], pre_process=True, **thd_kwargs)
+         if receipt is not None:
+             support_complete, *_ = preprocess_thd_engine(receipt, pre_process=True, **thd_kwargs)
++        if row_adv is not None:
++            row_adv, *_ = preprocess_thd_engine(row_adv, pre_process=True, **thd_kwargs)
+         process_group = get_tensor_model_parallel_group()
+     else:
+         topk_ids = data["rollout_topk_ids"].values().unsqueeze(0)
+         topk_log_probs = data["rollout_topk_log_probs"].values().unsqueeze(0)
+         if receipt is not None:
+             support_complete = receipt.values().unsqueeze(0)
++        if row_adv is not None:
++            row_adv = row_adv.values().unsqueeze(0)
+ 
+         if pad_to_length_bucket is not None:
+             static_pad_size = (-topk_ids.shape[1]) % pad_to_length_bucket
+@@ -412,6 +478,8 @@ def score_centering_logits_processor(
+             )
+             if receipt is not None:
+                 support_complete = _pad_packed_rows(support_complete, static_pad_size, value=False)
++            if row_adv is not None:
++                row_adv = _pad_packed_rows(row_adv, static_pad_size, value=0.0)
+ 
+         sp_size = get_ulysses_sequence_parallel_world_size()
+         if sp_size > 1:
+@@ -420,16 +488,24 @@ def score_centering_logits_processor(
+             topk_log_probs = _pad_packed_rows(topk_log_probs, sp_pad_size, value=-math.log(topk_log_probs.shape[-1]))
+             if receipt is not None:
+                 support_complete = _pad_packed_rows(support_complete, sp_pad_size, value=False)
++            if row_adv is not None:
++                row_adv = _pad_packed_rows(row_adv, sp_pad_size, value=0.0)
+             topk_ids = slice_input_tensor(topk_ids, dim=1, padding=False)
+             topk_log_probs = slice_input_tensor(topk_log_probs, dim=1, padding=False)
+             if receipt is not None:
+                 support_complete = slice_input_tensor(support_complete, dim=1, padding=False)
++            if row_adv is not None:
++                row_adv = slice_input_tensor(row_adv, dim=1, padding=False)
+     if receipt is None:
+         support_complete = torch.zeros(topk_ids.shape[:2], device=topk_ids.device, dtype=torch.bool)
+-    rollout_correction = config.policy_loss.rollout_correction
+-    weight_fn = score_centering_weight_fn(
+-        rollout_correction.get("rollout_is", None), rollout_correction.get("rollout_is_threshold", 2.0)
+-    )
++    if row_adv is not None:
++        weight_fn = _make_clipped_surrogate_subgrad_rule(config)
++        row_adv_1d = row_adv.squeeze(0)
++    else:
++        weight_fn = score_centering_weight_fn(
++            rollout_correction.get("rollout_is", None), rollout_correction.get("rollout_is_threshold", 2.0)
++        )
++        row_adv_1d = None
+     if student_topk_log_probs is None:
+         if student_logits is None:
+             raise ValueError("Either student_logits or student_topk_log_probs must be provided")
+@@ -444,7 +520,7 @@ def score_centering_logits_processor(
+         train_head_log_probs = student_topk_log_probs.squeeze(0)
+     complete = support_complete.squeeze(0)
+     correction, log_support_mass, sampler_head_mass, train_head_mass = score_centering_auto_correction(
+-        train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete
++        train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, row_adv_1d
+     )
+     tail_mass = (1 - sampler_head_mass).clamp(min=0)
+     return {
+diff --git a/verl/trainer/utils/config.py b/verl/trainer/utils/config.py
+index d7eaf11..0846618 100644
+--- a/verl/trainer/utils/config.py
++++ b/verl/trainer/utils/config.py
+@@ -60,8 +60,12 @@ def _validate_score_centering_config(config: DictConfig) -> None:
+         )
+     from verl.trainer.config.algorithm import RolloutCorrectionConfig
+ 
+-    # the actor-side mirror is a plain mapping, so run the dataclass checks on it here
++    # validate both algorithm and actor rollout_correction mappings and bypass loss_mode
++    RolloutCorrectionConfig(**algorithm_rc)
+     RolloutCorrectionConfig(**actor_rc)
++    loss_mode = config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
++    if loss_mode != "bypass_mode":
++        raise ValueError(f"score centering requires loss_mode='bypass_mode', got {loss_mode!r}.")
+     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
+         if actor_rc.get(key) != algorithm_rc.get(key):
+             raise ValueError(
+diff --git a/verl/workers/config/rollout_correction.py b/verl/workers/config/rollout_correction.py
+index 6d6afb1..f8cd554 100644
+--- a/verl/workers/config/rollout_correction.py
++++ b/verl/workers/config/rollout_correction.py
+@@ -164,8 +164,12 @@ class RolloutCorrectionConfig(BaseConfig):
+     def __post_init__(self):
+         if not self.score_centering:
+             return
+-        if not self.bypass_mode or self.loss_type != "reinforce":
+-            raise ValueError("score_centering requires bypass_mode=True and loss_type='reinforce'.")
++        if not self.bypass_mode:
++            raise ValueError("score_centering requires bypass_mode=True.")
++        if self.loss_type not in {"reinforce", "ppo_clip"}:
++            raise ValueError(f"score_centering does not support loss_type={self.loss_type!r}.")
++        if self.rollout_rs is not None:
++            raise ValueError("score_centering is incompatible with rollout_rs.")
+         if self.rollout_is not in (None, "token"):
+             raise ValueError("score_centering requires rollout_is=None or rollout_is='token'.")
+         if self.rollout_is_batch_normalize:
+@@ -392,6 +396,11 @@ class RolloutCorrectionConfig(BaseConfig):
+         """
+         return cls(rollout_is=None, rollout_rs=None, bypass_mode=True, loss_type="reinforce", score_centering=True)
+ 
++    @classmethod
++    def bypass_ppo_clip_sc(cls) -> "RolloutCorrectionConfig":
++        """Bypass mode with PPO-clip loss and score centering."""
++        return cls(rollout_is=None, rollout_rs=None, bypass_mode=True, loss_type="ppo_clip", score_centering=True)
++
+     @classmethod
+     def bypass_pg_token_tis_sc(cls, threshold: float = 2.0) -> "RolloutCorrectionConfig":
+         """Bypass mode with REINFORCE loss, token-level TIS and score centering.
