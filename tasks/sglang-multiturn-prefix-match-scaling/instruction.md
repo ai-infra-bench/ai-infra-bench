@@ -1,18 +1,19 @@
-# A retry made the next turn miss the cache
+# A retry that never ran cost us the next cache hit
 
-We have a long-running agent worker serving several conversations at once. Every tool turn sends the conversation so far back through SGLang. Most of that history should already be reusable, but we have two incidents:
+Two agents pick up the same conversation. One is still processing a long tool result in chunks when the other retries an earlier turn. The retry doesn't fit in the batch, so we try again with a smaller one. Why are we suddenly recomputing history that was warm a moment ago?
 
-- a late turn gets noticeably slower even though it is almost entirely cached;
-- when one conversation retries an earlier tool call while another request is being prefetched, the retry may not fit and a later request loses a prefix that was still warm.
+We also see this on quiet workers. By the end of a long session, even a one-line tool response is expensive. Replaying a fully cached prompt takes longer both on lookup and at write-back. And if we append a big log after the point where a request stops matching, temporary memory goes up even though we reuse exactly the same slots.
 
-The second incident is particularly confusing. Sometimes the retry is cancelled, sometimes it finishes. In both cases the original request must be able to continue with the same KV entries it was using. A failed admission should not evict useful history just because the requested batch was too large. If there is enough reclaimable space, reclaim only what is needed rather than throwing away a whole conversation.
+Please fix this in `/workspace/sglang`. You can reproduce it offline on CPU with SGLang's Python radix cache, the standard KV pool, default LRU and KV events off.
 
-Please investigate and fix this in `/workspace/sglang`. Start from the existing CPU-cache tests and the normal request/cache lifecycle; do not add a special case for the benchmark. The fix should work for ordinary and EAGLE keys, different page sizes, shared prefixes, partial pages and separate adapter/cache-salt namespaces.
+When the scheduler tries a batch that can't fit even after eviction, it should leave the cache alone. Otherwise make room for the shortfall, rounded up to whole pages. Whether the retry finishes or gets cancelled, the original request should resume on its own slots. Once both finish, we should be able to drain the worker and get every slot back exactly once.
 
-The cache must continue to return the longest reusable prefix and the original KV slot indices. Requests may reuse their input buffers after a cache call. Existing locking, recency, insertion, reset, disabled-cache and release behavior must remain correct. A retry that is cancelled must not leave slots or locks behind, and slots reused by a later request must not make an old prompt look cached.
+We also need to trim idle history on demand. For `cache.evict(params, exact=True)`, free as much of the page-rounded request as is evictable and return the usual result. Keep the old behavior for direct calls without the flag. In both paths, respect locks and LRU order. Trim from the tail and keep the remaining prefix at its original recency.
 
-There is also an operational need to trim cached history independently of admitting a request. Add an opt-in, page-aware reclamation path while preserving the current behavior for existing callers. It should respect locked prefixes and recency, do nothing when the request cannot be satisfied without damaging the cache, and release every slot exactly once.
+Keep the full history and existing cache semantics, including EAGLE, page boundaries, token limits and tenant isolation. Callers reuse their buffers immediately. A hit must still return the longest valid prefix and its exact KV slots, even after slots change hands.
 
-The worker should remain stable over many interleaved sessions: memory must not grow merely because old request objects or token buffers were retained, and the cost of replaying a long cached conversation should not grow in proportion to the prompt length. Keep the full conversation and generated-token behavior unchanged.
+## Performance budget
 
-Validate the fix with the repository's existing CPU-only tests and performance checks. Compare against an unmodified checkout and check both CPU time and elapsed time for short and long cached conversations, partial misses, branching histories, eviction, cancellation and slot reuse. Do not use model weights or a GPU; the cache's simulation and allocator interfaces are sufficient.
+Compare median CPU and elapsed time separately on one Torch thread, excluding setup and checks. For full hits across 128 extensions at page sizes 1 and 16, lookup and write-back at 128K must each take at most 3× their 8K time and 70% of the original 128K time. Keep 8K within 125% of baseline without padding. Interleaved retries branching from a 32K history should also take at most 70% of baseline.
+
+At page sizes 16 and 64, extending an unused tail to a 128K prompt should add at most 64 KiB of peak Python allocation, whether the hit is empty or 8K. With a full, fixed-size pool serving 32 sessions over 2,048 requests, live Python allocations after GC should stay within 1 MiB of the warmed-up level.
