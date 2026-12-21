@@ -153,6 +153,11 @@ def _build_packed_multi_seq(
     return data
 
 
+def _target_fixed_mass(log_p: torch.Tensor, target_ratios: list[tuple[int, float]]) -> float:
+    p = log_p.detach().exp()
+    return sum(float(p[idx].item()) / ratio for idx, ratio in target_ratios)
+
+
 def _make_log_q_with_exact_ratios(
     log_p: torch.Tensor,
     target_ratios: list[tuple[int, float]],
@@ -326,11 +331,14 @@ def scenario_p1_drift_cancellation(challenge: dict[str, Any]) -> dict[str, Any]:
     r_between = min(clip_c - 0.35, 1.0 + clip_high + 0.45)
     r_above_c = clip_c + 0.8
     r_very_low = max(0.35, 1.0 - clip_high - 0.15)
-    log_q = _make_log_q_with_exact_ratios(
-        log_p,
-        [(0, r_mid_low), (1, r_mid_high), (2, r_between), (3, r_above_c), (4, r_very_low)],
-        gen,
-    )
+    target_1ab = [(0, r_mid_low), (1, r_mid_high), (2, r_between), (3, r_above_c), (4, r_very_low)]
+    for _ in range(64):
+        logits = torch.randn(vocab, generator=gen) * 0.35
+        log_p = torch.log_softmax(logits, dim=-1)
+        log_p_supp_sub = torch.log_softmax(logits[:6], dim=-1)
+        if _target_fixed_mass(log_p, target_1ab) < 0.85 and _target_fixed_mass(log_p_supp_sub, target_1ab) < 0.85:
+            break
+    log_q = _make_log_q_with_exact_ratios(log_p, target_1ab, gen)
     all_ids = torch.arange(vocab, dtype=torch.int32)
     for tag, adv in (("full_pos", adv_pos), ("full_neg", adv_neg)):
         trials[tag] = _eval_expected_grad(
@@ -339,12 +347,7 @@ def scenario_p1_drift_cancellation(challenge: dict[str, Any]) -> dict[str, Any]:
 
     # 1b. Partial truncated support (top-p style with -inf outside support, support_complete=True).
     in_supp = torch.tensor([True, True, True, True, True, True, False, False], dtype=torch.bool)
-    log_p_supp_sub = torch.log_softmax(logits[:6], dim=-1)
-    log_q_supp_sub = _make_log_q_with_exact_ratios(
-        log_p_supp_sub,
-        [(0, r_mid_low), (1, r_mid_high), (2, r_between), (3, r_above_c), (4, r_very_low)],
-        gen,
-    )
+    log_q_supp_sub = _make_log_q_with_exact_ratios(log_p_supp_sub, target_1ab, gen)
     log_q_supp = torch.full((vocab,), float("-inf"), dtype=torch.float32)
     log_q_supp[:6] = log_q_supp_sub
     for tag, adv in (("partial_support_pos", adv_pos), ("partial_support_neg", adv_neg)):
@@ -362,14 +365,14 @@ def scenario_p1_drift_cancellation(challenge: dict[str, Any]) -> dict[str, Any]:
     # 1c. 1-token-tail trainer-tail proxy (support_complete=None, k = vocab - 1).
     # Tail token 0 has ratio in (1 + clip_high, clip_c) -> clipped for A>0, unclipped for A<0.
     vocab_t = 6
-    logits_t1 = torch.randn(vocab_t, generator=gen) * 0.4
-    logits_t1[0] = logits_t1.max() + 0.2  # ensure substantial tail probability mass
-    log_p_t1 = torch.log_softmax(logits_t1, dim=-1)
-    log_q_t1 = _make_log_q_with_exact_ratios(
-        log_p_t1,
-        [(0, r_between), (1, r_mid_low), (2, r_mid_high), (3, r_above_c)],
-        gen,
-    )
+    target_1c = [(0, r_between), (1, r_mid_low), (2, r_mid_high), (3, r_above_c)]
+    for _ in range(64):
+        logits_t1 = torch.randn(vocab_t, generator=gen) * 0.35
+        logits_t1[0] = logits_t1.max() + 0.2  # ensure substantial tail probability mass
+        log_p_t1 = torch.log_softmax(logits_t1, dim=-1)
+        if _target_fixed_mass(log_p_t1, target_1c) < 0.85:
+            break
+    log_q_t1 = _make_log_q_with_exact_ratios(log_p_t1, target_1c, gen)
     head_ids_t1 = torch.arange(1, vocab_t, dtype=torch.int32)
     for tag, adv in (("tail_between_pos", adv_pos), ("tail_between_neg", adv_neg)):
         trials[tag] = _eval_expected_grad(
@@ -383,14 +386,14 @@ def scenario_p1_drift_cancellation(challenge: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 1d. 1-token-tail where tail token 0 has ratio < 1 - clip_low -> unclipped for A>0, clipped for A<0.
-    logits_t2 = torch.randn(vocab_t, generator=gen) * 0.4
-    logits_t2[0] = logits_t2.min() - 0.1
-    log_p_t2 = torch.log_softmax(logits_t2, dim=-1)
-    log_q_t2 = _make_log_q_with_exact_ratios(
-        log_p_t2,
-        [(0, r_very_low), (1, r_between), (2, r_above_c)],
-        gen,
-    )
+    target_1d = [(0, r_very_low), (1, r_between), (2, r_above_c)]
+    for _ in range(64):
+        logits_t2 = torch.randn(vocab_t, generator=gen) * 0.35
+        logits_t2[0] = logits_t2.min() - 0.1
+        log_p_t2 = torch.log_softmax(logits_t2, dim=-1)
+        if _target_fixed_mass(log_p_t2, target_1d) < 0.85:
+            break
+    log_q_t2 = _make_log_q_with_exact_ratios(log_p_t2, target_1d, gen)
     for tag, adv in (("tail_low_pos", adv_pos), ("tail_low_neg", adv_neg)):
         trials[tag] = _eval_expected_grad(
             logits_t2,
@@ -1066,10 +1069,14 @@ def scenario_p6_reinforce_non_regression(challenge: dict[str, Any]) -> dict[str,
     )
 
     # 6b. REINFORCE drift cancellation (full vocab) for bypass_pg_sc, TIS, and IcePop.
-    z_rf = torch.randn(vocab, generator=gen) * 0.4
-    z_rf[0] = z_rf.max() + 0.5
-    log_p_rf = torch.log_softmax(z_rf, dim=-1)
-    log_q_rf = _make_log_q_with_exact_ratios(log_p_rf, [(0, 4.5), (1, 0.25)], gen)
+    target_6b = [(0, 4.5), (1, 0.25)]
+    for _ in range(64):
+        z_rf = torch.randn(vocab, generator=gen) * 0.35
+        z_rf[0] = z_rf.max() + 0.5
+        log_p_rf = torch.log_softmax(z_rf, dim=-1)
+        if _target_fixed_mass(log_p_rf, target_6b) < 0.85:
+            break
+    log_q_rf = _make_log_q_with_exact_ratios(log_p_rf, target_6b, gen)
     all_ids = torch.arange(vocab, dtype=torch.int32)
     all_true = torch.ones(vocab, dtype=torch.bool)
     rf_trials: dict[str, dict[str, float]] = {}
