@@ -908,7 +908,7 @@ index 0000000..9faca3e
 +        fn.host_constexpr_def(
 +            host_name,
 +            f"torch.empty(({rows_host}, {self.split}), dtype={self.plan.acc_dtype!r}, "
-+            f"device={out_host}.device)",
++            f"device={next((o.host_str() for t, o in host.tensor_to_origin.items() if t is not out), out_host)}.device)",
 +        )
 +        fn.arguments.append(
 +            TensorArg(

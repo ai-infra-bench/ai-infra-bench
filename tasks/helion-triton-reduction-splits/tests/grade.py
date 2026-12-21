@@ -432,13 +432,13 @@ def _find_workspace_alloc(
         if dtype_node is None or device_node is None:
             continue
         dtype_str = _dotted_name(dtype_node)
-        dev_out_var = None
+        dev_var = None
         if (
             isinstance(device_node, ast.Attribute)
             and device_node.attr == "device"
             and isinstance(device_node.value, ast.Name)
         ):
-            dev_out_var = device_node.value.id
+            dev_var = device_node.value.id
         p_val = _resolve_const_int(shape_elts[1], const_env)
         rows_val = _resolve_const_int(shape_elts[0], const_env)
         ws_arg_idx = launch_var_pos[ws_var]
@@ -452,15 +452,15 @@ def _find_workspace_alloc(
             "rows_val": rows_val,
             "p_val": p_val,
             "dtype": dtype_str,
-            "device_out_var": dev_out_var,
+            "device_var": dev_var,
         }
     return None
 
 
-def _is_detach_of(node: ast.AST, out_var: str) -> tuple[bool, bool]:
-    """Return (matches_out_var, used_detach)."""
-    if isinstance(node, ast.Name) and node.id == out_var:
-        return True, False
+def _extract_detach_target(node: ast.AST) -> tuple[str | None, bool]:
+    """Return (target_var_name, used_detach) for `var` or `var.detach()`."""
+    if isinstance(node, ast.Name):
+        return node.id, False
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -468,10 +468,9 @@ def _is_detach_of(node: ast.AST, out_var: str) -> tuple[bool, bool]:
         and not node.args
         and not node.keywords
         and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == out_var
     ):
-        return True, True
-    return False, False
+        return node.func.value.id, True
+    return None, False
 
 
 def _is_neg_one(node: ast.AST) -> bool:
@@ -506,13 +505,13 @@ def _find_host_combine(
     host_body: list[ast.stmt],
     launch_idx: int,
     ws_var: str,
-    out_var: str,
+    expected_out_var: str | None = None,
 ) -> dict[str, Any] | None:
-    # Inspect statements immediately after launch; forbid any intervening mutation/use of ws_var or out_var.
+    # Inspect statements immediately after launch; forbid any intervening mutation/use of ws_var (or expected_out_var).
     for stmt in host_body[launch_idx + 1 :]:
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
             refs = {n.id for n in ast.walk(stmt) if isinstance(n, ast.Name)}
-            if ws_var in refs or out_var in refs:
+            if ws_var in refs or (expected_out_var is not None and expected_out_var in refs):
                 return None
             continue
         call = stmt.value
@@ -521,14 +520,14 @@ def _find_host_combine(
         if op is not None:
             kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
             if "out" in kw:
-                match_out, used_detach = _is_detach_of(kw["out"], out_var)
-                if match_out:
+                target_var, used_detach = _extract_detach_target(kw["out"])
+                if target_var is not None:
                     return {
                         "form": "out",
                         "op": op,
                         "casts": [],
                         "used_detach": used_detach,
-                        "out_var": out_var,
+                        "out_var": target_var,
                     }
         # Form 2: out[.detach()].copy_(torch.<op>(ws, -1|dim=-1)[.to(d)]*)
         if (
@@ -536,8 +535,8 @@ def _find_host_combine(
             and call.func.attr == "copy_"
             and len(call.args) == 1
         ):
-            match_out, used_detach = _is_detach_of(call.func.value, out_var)
-            if match_out:
+            target_var, used_detach = _extract_detach_target(call.func.value)
+            if target_var is not None:
                 casts: list[str] = []
                 cur: ast.AST = call.args[0]
                 while True:
@@ -562,11 +561,11 @@ def _find_host_combine(
                         "op": op2,
                         "casts": casts,
                         "used_detach": used_detach,
-                        "out_var": out_var,
+                        "out_var": target_var,
                     }
-        # Intervening call touching ws_var or out_var breaks immediacy guarantee.
+        # Intervening call touching ws_var or expected_out_var breaks immediacy guarantee.
         refs = {n.id for n in ast.walk(stmt) if isinstance(n, ast.Name)}
-        if ws_var in refs or out_var in refs:
+        if ws_var in refs or (expected_out_var is not None and expected_out_var in refs):
             return None
     return None
 
@@ -1059,25 +1058,26 @@ def _verify_split_code(
 
     ws = _find_workspace_alloc(host_body, launch_idx, launch_args, kernel_def, const_env)
     if ws is None:
-        failures.append(f"{label}: could not find workspace torch.empty((rows, P), dtype=..., device=out.device) allocation")
+        failures.append(f"{label}: could not find workspace torch.empty((rows, P), dtype=..., device=<tensor>.device) allocation")
         return None
     if ws["p_val"] != expected_p:
         failures.append(f"{label}: expected workspace shape[1]={expected_p}, got {ws['p_val']}")
     if ws["dtype"] not in allowed_ws_dtypes:
         failures.append(f"{label}: expected workspace dtype in {sorted(allowed_ws_dtypes)}, got {ws['dtype']}")
-    out_var = ws["device_out_var"]
-    if out_var is None:
-        failures.append(f"{label}: workspace allocation missing `device=<out>.device`")
+    if ws["device_var"] is None:
+        failures.append(f"{label}: workspace allocation missing `device=<tensor>.device`")
         return None
-    if ws["ws_var"] == out_var:
-        failures.append(f"{label}: workspace variable `{ws['ws_var']}` shadows output variable `{out_var}`")
-    if expected_out_var is not None and out_var != expected_out_var:
-        failures.append(f"{label}: expected combine target `{expected_out_var}`, got `{out_var}`")
 
-    combine = _find_host_combine(host_body, launch_idx, ws["ws_var"], out_var)
+    combine = _find_host_combine(host_body, launch_idx, ws["ws_var"], expected_out_var)
     if combine is None:
-        failures.append(f"{label}: missing host combine for workspace `{ws['ws_var']}` into `{out_var}` immediately after launch")
+        target_desc = f"`{expected_out_var}`" if expected_out_var is not None else "output tensor"
+        failures.append(f"{label}: missing host combine for workspace `{ws['ws_var']}` into {target_desc} immediately after launch")
     else:
+        out_var = combine["out_var"]
+        if ws["ws_var"] == out_var:
+            failures.append(f"{label}: workspace variable `{ws['ws_var']}` shadows output variable `{out_var}`")
+        if expected_out_var is not None and out_var != expected_out_var:
+            failures.append(f"{label}: expected combine target `{expected_out_var}`, got `{out_var}`")
         if combine["op"] != expected_op:
             failures.append(f"{label}: expected combine op `{expected_op}`, got `{combine['op']}`")
         if not combine["used_detach"]:

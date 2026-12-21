@@ -165,6 +165,7 @@ for path in logs.iterdir():
         shutil.rmtree(path)
 PROTECT
 
+chmod 700 /tests
 umask 022
 # Copy ONLY the observation worker to a world-readable root-owned staging dir;
 # /tests remains root-only (0700/0600).
