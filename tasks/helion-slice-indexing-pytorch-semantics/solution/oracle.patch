@@ -1,0 +1,494 @@
+diff --git a/helion/_compiler/device_ir.py b/helion/_compiler/device_ir.py
+index 3df6b0b..cca667a 100644
+--- a/helion/_compiler/device_ir.py
++++ b/helion/_compiler/device_ir.py
+@@ -89,6 +89,7 @@ from .type_info import _eval_binary
+ from .type_info import _eval_compare
+ from .type_info import _eval_unary
+ from .type_info import tensor_may_have_many_elements
++from .type_info import tile_spanned_by_slice
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable
+@@ -2772,7 +2773,7 @@ class WalkDeviceAST(NodeVisitor):
+         values = [self.visit(value) for value in node.values]
+         return dict(zip(keys, values, strict=False))
+ 
+-    def visit_Slice(self, node: ast.Slice) -> slice | torch.Tensor:
++    def visit_Slice(self, node: ast.Slice) -> slice | torch.Tensor | torch.SymInt:
+         if node.lower is None:
+             lower = None
+         else:
+@@ -2791,6 +2792,11 @@ class WalkDeviceAST(NodeVisitor):
+         if step not in (None, 1) or lower is None or upper is None:
+             return slice(lower, upper, step)
+ 
++        if (tile := tile_spanned_by_slice(lower, upper)) is not None:
++            # ``tile.begin:tile.end`` indexes what the tile does; as a range
++            # its length would be a device value, which no range can take.
++            return tile
++
+         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
+             # pyrefly: ignore [bad-argument-type]
+             return hl.arange(lower, upper)
+diff --git a/helion/_compiler/indexing_strategy.py b/helion/_compiler/indexing_strategy.py
+index fd45668..a978a2e 100644
+--- a/helion/_compiler/indexing_strategy.py
++++ b/helion/_compiler/indexing_strategy.py
+@@ -581,6 +581,16 @@ def _inactive_slice_index_expr(
+     return index_expr, f"({index_expr} < {size_expr})"
+ 
+ 
++def _size_one_slice_index(start_expr: str, expand: str, dtype: str) -> str:
++    """The index of a one-element slice: its start, as a one-element index
++    vector when ``expand`` places it among the other output dims (a literal
++    start cannot be subscripted)."""
++    if not expand:
++        return start_expr
++    env = CompileEnvironment.current()
++    return f"({start_expr} + {env.backend.arange_index_expr('1', dtype)}){expand}"
++
++
+ class IndexingStrategy:
+     def codegen_load(
+         self,
+@@ -2131,15 +2141,19 @@ class SubscriptIndexing(NamedTuple):
+                                 state, block_idx, slice_size, dtype
+                             )
+                         # Generate strided index: start + index * step
++                        start_expr = state.device_function.literal_expr(start)
+                         block_dims.append(True)
+                         index_values.append(
+-                            f"({start} + ({base_index_expr}) * {step}){expand}"
++                            f"({start_expr} + ({base_index_expr}) * {step}){expand}"
+                         )
+                         if mask_expr is not None:
+                             mask_values.setdefault(f"({mask_expr}){expand}")
+                     else:
++                        start_expr = state.device_function.literal_expr(start)
+                         block_dims.append(False)
+-                        index_values.append(f"{start}{expand}")
++                        index_values.append(
++                            _size_one_slice_index(start_expr, expand, dtype)
++                        )
+                 else:
+                     slice_size = compute_slice_size(k, size)
+                     if not _is_size_one(slice_size):
+@@ -2160,7 +2174,9 @@ class SubscriptIndexing(NamedTuple):
+                     else:
+                         start_expr = state.device_function.literal_expr(start)
+                         block_dims.append(False)
+-                        index_values.append(f"{start_expr}{expand}")
++                        index_values.append(
++                            _size_one_slice_index(start_expr, expand, dtype)
++                        )
+                 output_idx += 1
+             elif isinstance(k, torch.Tensor):
+                 ast_index = state.ast_args[1]
+diff --git a/helion/_compiler/roll_reduction.py b/helion/_compiler/roll_reduction.py
+index 154666b..b51d36e 100644
+--- a/helion/_compiler/roll_reduction.py
++++ b/helion/_compiler/roll_reduction.py
+@@ -279,12 +279,10 @@ class ReductionRoller:
+             return 0
+         from .indexing_strategy import SubscriptIndexing
+ 
+-        # FX records traced SymInt/Tensor index args as torch.fx.Node references;
+-        # compute_shape wants the underlying values, the same form it receives at
+-        # register_fake time (memory_ops.load).
+-        normalized = [
+-            k.meta["val"] if isinstance(k, torch.fx.Node) else k for k in index
+-        ]
++        # FX records traced SymInt/Tensor index args (and symbolic slice bounds)
++        # as torch.fx.Node references; compute_shape wants the underlying values,
++        # the same form it receives at register_fake time (memory_ops.load).
++        normalized = [*torch.fx.node.map_arg(index, lambda node: node.meta["val"])]
+         shape = SubscriptIndexing.compute_shape(target_val, normalized)
+         env = CompileEnvironment.current()
+         rdim_block_id = self.rdim.block_id
+diff --git a/helion/_compiler/type_info.py b/helion/_compiler/type_info.py
+index ef5d548..455a008 100644
+--- a/helion/_compiler/type_info.py
++++ b/helion/_compiler/type_info.py
+@@ -48,6 +48,8 @@ from .variable_origin import GridOrigin
+ from .variable_origin import Origin
+ from .variable_origin import TensorSizeOrigin
+ from .variable_origin import TensorStrideOrigin
++from .variable_origin import TileBeginOrigin
++from .variable_origin import TileEndOrigin
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable
+@@ -67,6 +69,30 @@ regexp_allowed_host_ops: re.Pattern[str] = re.compile(
+ )
+ 
+ 
++def tile_spanned_by_slice(lower: object, upper: object) -> torch.SymInt | None:
++    """The tile ``lower:upper`` spans when they are its ``begin`` and ``end``.
++
++    Such a slice indexes what the tile does, with the tile's size; as a range
++    its length would be a value only the device knows.
++    """
++    if not isinstance(lower, torch.SymInt) or not isinstance(upper, torch.SymInt):
++        return None
++    origins = HostFunction.current().expr_to_origin
++    begin = origins.get(lower._sympy_())
++    end = origins.get(upper._sympy_())
++    if (
++        begin is None
++        or end is None
++        or not isinstance(begin.origin, TileBeginOrigin)
++        or not isinstance(end.origin, TileEndOrigin)
++        or begin.origin.block_id != end.origin.block_id
++    ):
++        return None
++    block_size = CompileEnvironment.current().block_sizes[begin.origin.block_id].var
++    assert isinstance(block_size, torch.SymInt)
++    return block_size
++
++
+ class TypeInfo:
+     origin: Origin
+ 
+@@ -406,6 +432,11 @@ class TensorType(TypeInfo):
+                 size = self.fake_value.size(inputs_consumed)
+                 inputs_consumed += 1
+ 
++                tile = tile_spanned_by_slice(slice_obj.start, slice_obj.stop)
++                if tile is not None and slice_obj.step in (None, 1):
++                    output_sizes.append(tile)
++                    continue
++
+                 # For slices with steps, we need to calculate the output size differently
+                 output_size = compute_slice_size(slice_obj, size)
+ 
+diff --git a/helion/_compiler/type_propagation.py b/helion/_compiler/type_propagation.py
+index 42c67f1..6adb574 100644
+--- a/helion/_compiler/type_propagation.py
++++ b/helion/_compiler/type_propagation.py
+@@ -945,6 +945,11 @@ class TypePropagation(ast.NodeVisitor):
+             if node.step is not None
+             else LiteralType(self.origin(), None)
+         )
++        if self.device_loop_depth > 0:
++            for bound in (lower, upper, step):
++                if isinstance(bound, TensorType):
++                    # A loaded value is data dependent: no slice extent exists.
++                    raise exc.TensorSliceBound(bound)
+         return SliceType(self.origin(), slice(lower, upper, step))
+ 
+     ################################################################
+diff --git a/helion/_compiler/utils.py b/helion/_compiler/utils.py
+index 0992514..8e838ce 100644
+--- a/helion/_compiler/utils.py
++++ b/helion/_compiler/utils.py
+@@ -1,9 +1,97 @@
+ from __future__ import annotations
+ 
+ from typing import TYPE_CHECKING
++from typing import cast
++
++import torch
++
++from .. import exc
+ 
+ if TYPE_CHECKING:
+-    import torch
++    from collections.abc import Sequence
++
++
++def _min(a: int | torch.SymInt, b: int | torch.SymInt) -> int | torch.SymInt:
++    if isinstance(a, int) and isinstance(b, int):
++        return min(a, b)
++    return cast("int | torch.SymInt", torch.sym_min(a, b))
++
++
++def _max(a: int | torch.SymInt, b: int | torch.SymInt) -> int | torch.SymInt:
++    if isinstance(a, int) and isinstance(b, int):
++        return max(a, b)
++    return cast("int | torch.SymInt", torch.sym_max(a, b))
++
++
++def _literal_slice_bound(bound: int, size: int | torch.SymInt) -> int | torch.SymInt:
++    """A literal ``bound`` clamped to ``[0, size]`` as PyTorch indexing does,
++    a negative one counted from the end."""
++    if bound < 0:
++        return _max(0, bound + size)
++    return _min(bound, size)
++
++
++def _symbolic_slice_bound(
++    bound: torch.SymInt, size: int | torch.SymInt
++) -> int | torch.SymInt:
++    """A symbolic ``bound`` clamped to ``[0, size]`` as PyTorch indexing does,
++    counted from the end when negative (selected at runtime: its sign is
++    unknown at compile time)."""
++    wrapped = cast("torch.SymInt", torch.sym_ite(bound < 0, bound + size, bound))
++    return _max(0, _min(wrapped, size))
++
++
++def normalize_slice(slice_obj: slice, size: int | torch.SymInt) -> slice:
++    """``slice_obj`` with the bounds PyTorch indexing uses on a dim of
++    ``size``: a negative ``start`` and any ``stop`` are clamped to the dim
++    (``_literal_slice_bound``, ``_symbolic_slice_bound``, with ``sym_min`` /
++    ``sym_max`` on a dynamic dim, which does not specialize it), and with two
++    bounds ``stop`` is raised to at least ``start`` (an empty slice).  A
++    non-negative literal ``start`` is kept: past the end it only empties the
++    slice (see ``compute_slice_size``), and it keeps the offset static on a
++    dynamic dim.  An omitted bound stays ``None``, so an in-range slice is
++    unchanged.  Two symbolic bounds (``tile.begin * 2 : tile.begin * 2 + 8``,
++    a loop index ``i : i + 1``) are kept as written: clamping would make an
++    extent like ``(i + 1) - i`` symbolic, and these index within the tensor
++    by construction.  A step must be positive (``InvalidSliceStep``), as in
++    PyTorch indexing."""
++    if isinstance(slice_obj.step, int) and slice_obj.step <= 0:
++        raise exc.InvalidSliceStep(slice_obj)
++    start, stop = slice_obj.start, slice_obj.stop
++    if isinstance(start, torch.SymInt) and isinstance(stop, torch.SymInt):
++        return slice_obj
++    both_bounds = start is not None and stop is not None
++    if isinstance(start, torch.SymInt):
++        start = _symbolic_slice_bound(start, size)
++    elif isinstance(start, int) and start < 0:
++        start = _literal_slice_bound(start, size)
++    if isinstance(stop, torch.SymInt):
++        stop = _symbolic_slice_bound(stop, size)
++    elif isinstance(stop, int):
++        stop = _literal_slice_bound(stop, size)
++    if both_bounds and isinstance(start, (int, torch.SymInt)):
++        assert isinstance(stop, (int, torch.SymInt))
++        stop = _max(start, stop)
++    return slice(start, stop, slice_obj.step)
++
++
++def normalize_index_slices(
++    shape: Sequence[int | torch.SymInt], index: Sequence[object]
++) -> list[object]:
++    """``index`` into a tensor of ``shape`` with each slice normalized
++    (``normalize_slice``) against the dim it indexes."""
++    consumed = sum(1 for idx in index if idx is not None and idx is not Ellipsis)
++    result: list[object] = []
++    dim = 0
++    for idx in index:
++        if idx is Ellipsis:
++            dim += len(shape) - consumed
++        elif isinstance(idx, slice) and dim < len(shape):
++            idx = normalize_slice(idx, shape[dim])
++        if idx is not None and idx is not Ellipsis:
++            dim += 1
++        result.append(idx)
++    return result
+ 
+ 
+ def compute_slice_size(
+@@ -17,15 +105,20 @@ def compute_slice_size(
+         original_size: The size of the dimension being sliced
+ 
+     Returns:
+-        The size of the resulting sliced dimension
++        The size of the resulting sliced dimension, with the bounds clamped to
++        the dimension as PyTorch indexing does (``normalize_slice``)
+     """
++    original_start = slice_obj.start
++    slice_obj = normalize_slice(slice_obj, original_size)
++    start = slice_obj.start if slice_obj.start is not None else 0
++    if slice_obj.stop is not None:
++        stop = slice_obj.stop
++    elif isinstance(original_start, int):
++        # A literal start past the end (kept by normalize_slice) empties it.
++        stop = _max(start, original_size)
++    else:
++        stop = original_size
+     if slice_obj.step is not None and slice_obj.step != 1:
+-        # Calculate size based on step
+-        start = slice_obj.start if slice_obj.start is not None else 0
+-        stop = slice_obj.stop if slice_obj.stop is not None else original_size
+         step = slice_obj.step
+         return (stop - start + step - 1) // step
+-    # Full slice or slice without step
+-    start = slice_obj.start if slice_obj.start is not None else 0
+-    stop = slice_obj.stop if slice_obj.stop is not None else original_size
+     return stop - start
+diff --git a/helion/exc.py b/helion/exc.py
+index 11cdc7d..b5302f4 100644
+--- a/helion/exc.py
++++ b/helion/exc.py
+@@ -171,6 +171,18 @@ class InvalidIndexingType(BaseError):
+     message = "Expected tile/int/None/tensor/etc in tensor[...], got {0!s}."
+ 
+ 
++class InvalidSliceStep(BaseError):
++    message = "Slice step must be greater than zero, as in PyTorch indexing; got {0!s}."
++
++
++class TensorSliceBound(BaseError):
++    message = (
++        "A slice bound inside a device loop must be an int (a literal, size, int "
++        "argument or tile attribute), not the tensor value {0!s}; index with a "
++        "tensor instead, e.g. ``x[tile, start + hl.arange(n)]``."
++    )
++
++
+ class DotBatchDimensionMismatch(BaseError):
+     message = (
+         "hl.dot requires matching batch dimensions (or broadcasting with 1s), "
+diff --git a/helion/language/_decorators.py b/helion/language/_decorators.py
+index 2f403b1..4be1c51 100644
+--- a/helion/language/_decorators.py
++++ b/helion/language/_decorators.py
+@@ -176,6 +176,9 @@ def args_to_proxies(
+             return x.proxy
+         if isinstance(x, Thunk):
+             return x.force()
++        if isinstance(x, slice):
++            # pytree treats a slice as a leaf; its symbolic bounds need proxies.
++            return slice(unpack(x.start), unpack(x.stop), unpack(x.step))
+         return x
+ 
+     return tree_map(
+diff --git a/helion/language/atomic_ops.py b/helion/language/atomic_ops.py
+index 0e60edb..d076080 100644
+--- a/helion/language/atomic_ops.py
++++ b/helion/language/atomic_ops.py
+@@ -11,6 +11,7 @@ from torch.fx import has_side_effect
+ from .. import exc
+ from .._compiler.ast_extension import expr_from_string
+ from .._compiler.indexing_strategy import SubscriptIndexing
++from .._compiler.utils import normalize_index_slices
+ from . import _decorators
+ 
+ __all__ = [
+@@ -48,6 +49,7 @@ def _prepare_mem_args(
+     _validate_sem(sem)
+     index = Tile._prepare_index(index)
+     index = Tile._tiles_to_sizes_for_index(index)
++    index = normalize_index_slices(target.shape, index)
+     return (target, index, *values, sem)
+ 
+ 
+diff --git a/helion/language/memory_ops.py b/helion/language/memory_ops.py
+index 253d4c9..3074845 100644
+--- a/helion/language/memory_ops.py
++++ b/helion/language/memory_ops.py
+@@ -84,6 +84,7 @@ from .._compiler.indexing_strategy import TileWithOffsetInfo
+ from .._compiler.indexing_strategy import _get_tile_with_offset_info
+ from .._compiler.indexing_strategy import exact_tile_block_ids
+ from .._compiler.utils import compute_slice_size
++from .._compiler.utils import normalize_index_slices
+ from .._compiler.variable_origin import BlockSizeOrigin
+ from .._compiler.variable_origin import GridOrigin
+ from .._compiler.variable_origin import TileBeginOrigin
+@@ -251,9 +252,11 @@ def _(
+     index = Tile._tiles_to_sizes_for_index(index)
+ 
+     if isinstance(tensor, StackTensor):
++        index = normalize_index_slices(tensor.tensor_like.shape, index)
+         return (tuple(tensor), index, value, extra_mask)
+ 
+     if isinstance(tensor, torch.Tensor):
++        index = normalize_index_slices(tensor.shape, index)
+         return (tensor, index, value, extra_mask)
+ 
+     raise NotImplementedError(f"Cannot store to type: {type(tensor)}")
+@@ -530,6 +533,13 @@ def _maybe_codegen_cute_packed_affine_lhs_load(
+     return CutePackedAffineLoad(tuple(terms))
+ 
+ 
++def _cute_wrap_negative_index(idx: object, dim_size: int | torch.SymInt) -> object:
++    """``idx`` with a negative constant counted back from ``dim_size`` (``x[-1]``)."""
++    if isinstance(idx, int) and not isinstance(idx, bool) and idx < 0:
++        return idx + dim_size
++    return idx
++
++
+ def _cute_index_exprs(
+     state: CodegenState,
+     subscript: list[object] | tuple[object, ...],
+@@ -734,7 +744,13 @@ def _cute_index_exprs(
+             result.append(symint_index_expr(idx, used_block_ids))
+             tensor_dim += 1
+         elif isinstance(idx, int):
+-            result.append(str(idx))
++            if idx >= 0:
++                result.append(str(idx))
++            elif tensor is None:
++                raise exc.BackendUnsupported("cute", "negative index without tensor")
++            else:
++                wrapped = _cute_wrap_negative_index(idx, tensor.shape[tensor_dim])
++                result.append(state.device_function.literal_expr(wrapped))
+             tensor_dim += 1
+         elif isinstance(idx, torch.Tensor):
+             from .._compiler.cute.indexing import CuteAffineRangeIndex
+@@ -782,8 +798,11 @@ def _cute_index_exprs(
+                 )
+             result.append(inactive_slice_expr)
+             tensor_dim += 1
+-        elif isinstance(idx, slice) and (idx.step is None or idx.step == 1):
+-            # Partial slice (e.g. :16, 16:, or 5:20)
++        elif isinstance(idx, slice) and (
++            idx.step is None or (isinstance(idx.step, int) and idx.step > 0)
++        ):
++            # Partial slice (e.g. :16, 16:, 5:20, or 1:16:3): element ``j`` of
++            # the slice is ``start + step * j``.
+             if tensor is None:
+                 raise exc.BackendUnsupported(
+                     "cute", "partial slice indexing without tensor"
+@@ -791,6 +810,7 @@ def _cute_index_exprs(
+             dim_size = tensor.shape[tensor_dim]
+             slice_size = compute_slice_size(idx, dim_size)
+             start = idx.start if idx.start is not None else 0
++            step = idx.step if idx.step is not None else 1
+             block_id = _cute_resolve_active_slice_block_id(
+                 state, slice_size, used_block_ids
+             )
+@@ -798,6 +818,8 @@ def _cute_index_exprs(
+                 idx_var = active_index_var(block_id)
+                 assert idx_var is not None
+                 used_block_ids.add(block_id)
++                if step != 1:
++                    idx_var = f"cutlass.Int32({step}) * {idx_var}"
+                 if start == 0:
+                     result.append(idx_var)
+                 else:
+@@ -821,7 +843,7 @@ def _cute_index_exprs(
+             )
+         elif isinstance(idx, slice):
+             raise exc.BackendUnsupported(
+-                "cute", f"strided slices (step={idx.step}) are not supported"
++                "cute", f"slices of step {idx.step} are not supported"
+             )
+         else:
+             raise exc.BackendUnsupported("cute", f"index type: {type(idx)}")
+@@ -931,6 +953,7 @@ def _cute_access_regions(
+         ):
+             regions.append((sympy.Integer(0), sympy.Integer(1)))
+             continue
++        idx = _cute_wrap_negative_index(idx, dim_size)
+         tile_info = _get_tile_with_offset_info(
+             idx, getattr(state, "fx_node", None), pos
+         )
+@@ -2594,7 +2617,12 @@ def _codegen_cute_store_tcgen05_tile(
+             _cute_tile_begin_expr(state, subscript[1]),
+         ]
+     else:
+-        base_indices = [_cute_tile_begin_expr(state, idx) for idx in subscript]
++        base_indices = [
++            _cute_tile_begin_expr(
++                state, _cute_wrap_negative_index(idx, tensor.shape[dim])
++            )
++            for dim, idx in enumerate(subscript)
++        ]
+     leading_index = base_indices[0] if leading_passthrough_output else None
+     m_index, n_index = base_indices[-2:]
+     m_size = _cute_tensor_dim_size_expr(state, tensor, tensor.ndim - 2)
+@@ -7250,8 +7278,10 @@ def _(
+ 
+     index = Tile._tiles_to_sizes_for_index(index)
+     if isinstance(tensor, StackTensor):
++        index = normalize_index_slices(tensor.tensor_like.shape, index)
+         return (tuple(tensor), index, extra_mask, eviction_policy)
+     assert isinstance(tensor, torch.Tensor)
++    index = normalize_index_slices(tensor.shape, index)
+     return (tensor, index, extra_mask, eviction_policy)
+ 
+ 
