@@ -1005,8 +1005,9 @@ def scenario_s7_ttl_lapse_and_no_double_release(cfg: dict[str, Any]) -> dict[str
     )
     try:
         adapter = get_gated(aid)
-        b0 = [make_key(model, base + i, kv_rank=0) for i in range(4)]
-        b1 = [make_key(model, base + 10 + i, kv_rank=1) for i in range(4)]
+        # Use 1-key batches so whole-batch and sub-batch implementations behave identically under budget=0.
+        b0 = [make_key(model, base + i, kv_rank=0) for i in range(1)]
+        b1 = [make_key(model, base + 10 + i, kv_rank=1) for i in range(1)]
 
         # Write b0 and b1 together; with budget=0, b0 submits and b1 waits.
         write_batch(sm, b0, seed, "s7:b0")
@@ -1029,8 +1030,8 @@ def scenario_s7_ttl_lapse_and_no_double_release(cfg: dict[str, Any]) -> dict[str
 
         # Now write b2 and b3; if late completion of b0 double-subtracted budget (negative in_flight_bytes),
         # both b2 and b3 would be submitted concurrently! Must stay strictly 1 in flight.
-        b2 = [make_key(model, base + 20 + i, kv_rank=2) for i in range(4)]
-        b3 = [make_key(model, base + 30 + i, kv_rank=3) for i in range(4)]
+        b2 = [make_key(model, base + 20 + i, kv_rank=2) for i in range(1)]
+        b3 = [make_key(model, base + 30 + i, kv_rank=3) for i in range(1)]
         write_batch(sm, b2, seed, "s7:b2")
         wait_until(lambda: adapter.submission_count() >= 3, timeout=5.0)
         write_batch(sm, b3, seed, "s7:b3")

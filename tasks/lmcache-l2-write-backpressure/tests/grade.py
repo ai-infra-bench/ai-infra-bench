@@ -259,8 +259,9 @@ def check_s7(obs: dict[str, Any], _seed: str) -> list[str]:
             f"late completion of lapsed task must not double-release budget "
             f"(expected 1 held after b2+b3, got {obs.get('held_after_b2_b3')})"
         )
-    if obs.get("b3_evictable_while_b2_held") != [True, True, True, True]:
-        errs.append(f"b3 must wait unlocked behind b2, got {obs.get('b3_evictable_while_b2_held')}")
+    b3_ev = obs.get("b3_evictable_while_b2_held")
+    if not isinstance(b3_ev, list) or not b3_ev or not all(b3_ev):
+        errs.append(f"b3 must wait unlocked behind b2, got {b3_ev}")
     if obs.get("final_read_locked") != 0:
         errs.append(f"leaked read locks: {obs.get('final_read_locked')}")
     return errs
