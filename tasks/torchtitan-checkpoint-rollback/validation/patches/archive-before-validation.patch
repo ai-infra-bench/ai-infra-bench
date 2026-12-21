@@ -1,0 +1,210 @@
+diff --git a/torchtitan/components/checkpointer/base.py b/torchtitan/components/checkpointer/base.py
+index 479d89bf9..a6dae23d1 100644
+--- a/torchtitan/components/checkpointer/base.py
++++ b/torchtitan/components/checkpointer/base.py
+@@ -12,6 +12,7 @@ import queue
+ import re
+ import threading
+ import time
++import uuid
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable
+ from concurrent.futures import Future
+@@ -222,6 +223,10 @@ class CheckpointStorage(Protocol):
+         """Recursively delete the directory ``path``."""
+         ...
+ 
++    def rename(self, src: str, dst: str) -> None:
++        """Move the directory ``src`` to ``dst``, creating parent directories."""
++        ...
++
+ 
+ class BaseCheckpointManager(Configurable, ABC):
+     """Contract every TorchTitan checkpoint manager implements.
+@@ -271,8 +276,11 @@ class BaseCheckpointManager(Configurable, ABC):
+             model_only = False
+             from_hf = False
+             from_quantized = False
++            explicit_step = step != -1
+ 
+             has_checkpoint_folder = self._storage.isdir(self.folder)
++            if explicit_step and has_checkpoint_folder and not self.load_only:
++                self._archive_newer_checkpoints(step)
+             load_step = -1
+             if has_checkpoint_folder:
+                 load_step = self._find_load_step() if step == -1 else step
+@@ -501,6 +509,59 @@ class BaseCheckpointManager(Configurable, ABC):
+         match = re.fullmatch(self._STEP_DIR_PATTERN, dirname)
+         return None if match is None else int(match.group(1))
+ 
++    def _parse_entry_step(
++        self, dirname: str, staging_dir_prefix: str | None = None
++    ) -> tuple[int | None, bool]:
++        """Parse an active checkpoint or staging directory name.
++
++        Returns the step and whether the name is a backend staging directory
++        rather than a published ``step-N``.
++        """
++        step = self._parse_step(dirname)
++        if step is not None:
++            return step, False
++        if staging_dir_prefix and dirname.startswith(staging_dir_prefix):
++            step = self._parse_step(dirname.removeprefix(staging_dir_prefix))
++            if step is not None:
++                return step, True
++        return None, False
++
++    def _staging_dir_prefix(self) -> str | None:
++        """Prefix for in-flight backend staging directories, if any."""
++        return None
++
++    def _archive_newer_checkpoints(self, step: int) -> None:
++        """Move active entries newer than ``step`` into a rollback archive.
++
++        The archive lives under the existing checkpoint folder but outside the
++        active ``step-N`` namespace, so automatic resume and retention ignore
++        it. Each call uses a fresh archive directory, preserving earlier
++        rollback generations when the same steps are later archived again.
++        """
++        staging_prefix = self._staging_dir_prefix()
++        newer = []
++        for dirname in self._storage.listdir(self.folder):
++            entry_step, _ = self._parse_entry_step(dirname, staging_prefix)
++            if entry_step is None or entry_step <= step:
++                continue
++            if self._storage.isdir(filesystem.join(self.folder, dirname)):
++                newer.append(dirname)
++        if not newer:
++            return
++        archive_root = filesystem.join(
++            self.folder, f".rollback-{uuid.uuid4().hex}"
++        )
++        for dirname in sorted(newer):
++            source = filesystem.join(self.folder, dirname)
++            destination = filesystem.join(archive_root, dirname)
++            logger.info(
++                "Archiving checkpoint entry %s to %s before rolling back to step %s.",
++                source,
++                destination,
++                step,
++            )
++            self._storage.rename(source, destination)
++
+     @abstractmethod
+     def _is_valid_checkpoint(self, checkpoint_dir: str) -> bool:
+         """Whether ``checkpoint_dir`` holds a completed checkpointer.
+@@ -556,32 +617,23 @@ class BaseCheckpointManager(Configurable, ABC):
+     ) -> None:
+         """Delete abandoned entries and reserve one retained slot for this save."""
+         if self._should_purge():
+-            saving_dirnames = {f"step-{saving_step}"}
+-            if staging_dir_prefix:
+-                saving_dirnames.add(f"{staging_dir_prefix}step-{saving_step}")
+-
+-            staging_pattern = (
+-                re.compile(rf"{re.escape(staging_dir_prefix)}step-(0|[1-9]\d*)")
+-                if staging_dir_prefix
+-                else None
+-            )
+             checkpoints: list[tuple[int, str]] = []
+             abandoned: list[str] = []
+ 
+             for dirname in self._storage.listdir(self.folder):
+-                if dirname in saving_dirnames:
++                step, is_staging = self._parse_entry_step(
++                    dirname, staging_dir_prefix
++                )
++                # Entries at or past the current step can be rewritten by this
++                # or a later save. Deletes run asynchronously, so queuing them
++                # could remove the checkpoint this run is about to commit.
++                if step is None or step >= saving_step:
+                     continue
+ 
+                 checkpoint_dir = filesystem.join(self.folder, dirname)
+-                # torch_checkpointing uses this pattern for staging directories.
+-                if staging_pattern and staging_pattern.fullmatch(dirname):
++                if is_staging:
+                     abandoned.append(checkpoint_dir)
+-                    continue
+-
+-                step = self._parse_step(dirname)
+-                if step is None:
+-                    continue
+-                if self._is_valid_checkpoint(checkpoint_dir):
++                elif self._is_valid_checkpoint(checkpoint_dir):
+                     checkpoints.append((step, checkpoint_dir))
+                 else:
+                     abandoned.append(checkpoint_dir)
+diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
+index 6c7b8e151..da1138a4b 100644
+--- a/torchtitan/components/checkpointer/dcp.py
++++ b/torchtitan/components/checkpointer/dcp.py
+@@ -86,6 +86,9 @@ class _FilesystemCheckpointStorage:
+     def remove(self, path: str) -> None:
+         filesystem.rmtree(path)
+ 
++    def rename(self, src: str, dst: str) -> None:
++        filesystem.rename(src, dst)
++
+ 
+ class CheckpointManager(BaseCheckpointManager):
+     """This class manages the checkpointing logic for the TorchTitan trainer.
+diff --git a/torchtitan/components/checkpointer/torch_checkpointing.py b/torchtitan/components/checkpointer/torch_checkpointing.py
+index 420e2441d..a427046a0 100644
+--- a/torchtitan/components/checkpointer/torch_checkpointing.py
++++ b/torchtitan/components/checkpointer/torch_checkpointing.py
+@@ -111,6 +111,11 @@ class _BackendCheckpointStorage:
+     def remove(self, path: str) -> None:
+         self._storage.rmdir(Path(path))
+ 
++    def rename(self, src: str, dst: str) -> None:
++        src_path, dst_path = Path(src), Path(dst)
++        self._storage.mkdir(dst_path.parent, recursive=True)
++        self._storage.rename(src_path, dst_path, is_directory=True)
++
+ 
+ def _init_subprocess_logging(
+     structured_logger_init_fn: Callable[[], None],
+@@ -453,6 +458,9 @@ class TorchCheckpointingManager(BaseCheckpointManager):
+ 
+         return True
+ 
++    def _staging_dir_prefix(self) -> str | None:
++        return self._manager_config.save.writer_config.temp_dir_prefix
++
+     def _is_resumable_checkpoint(self, checkpoint_dir: str) -> bool:
+         """Whether automatic loading may select ``checkpoint_dir``.
+ 
+diff --git a/torchtitan/tools/filesystem.py b/torchtitan/tools/filesystem.py
+index 073a9a9f4..ab509e36a 100644
+--- a/torchtitan/tools/filesystem.py
++++ b/torchtitan/tools/filesystem.py
+@@ -84,6 +84,28 @@ def listdir(path: str | os.PathLike) -> list[str]:
+     return os.listdir(path)
+ 
+ 
++def rename(src: str | os.PathLike, dst: str | os.PathLike) -> None:
++    """Move the directory ``src`` to ``dst``, creating parent directories.
++
++    Both paths must use the same storage. Local paths use ``os.rename``;
++    remote URIs use fsspec's recursive move.
++    """
++    if is_remote(src) != is_remote(dst):
++        raise ValueError("Cannot rename between a local path and a remote URI")
++    if is_remote(src):
++        fs, src_path = _resolve(src)
++        _, dst_path = _resolve(dst)
++        parent = posixpath.dirname(str(dst_path).rstrip("/"))
++        if parent and parent != "/":
++            fs.makedirs(parent, exist_ok=True)
++        fs.mv(src_path, dst_path, recursive=True)
++        return
++    parent = os.path.dirname(os.fspath(dst))
++    if parent:
++        os.makedirs(parent, exist_ok=True)
++    os.rename(src, dst)
++
++
+ def rmtree(path: str | os.PathLike) -> None:
+     if is_remote(path):
+         fs, p = _resolve(path)

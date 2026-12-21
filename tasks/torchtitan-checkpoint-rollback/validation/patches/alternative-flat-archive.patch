@@ -1,0 +1,20 @@
+diff --git a/torchtitan/components/checkpointer/base.py b/torchtitan/components/checkpointer/base.py
+--- a/torchtitan/components/checkpointer/base.py
++++ b/torchtitan/components/checkpointer/base.py
+@@ -563,12 +563,12 @@
+                 newer.append(dirname)
+         if not newer:
+             return
+-        archive_root = filesystem.join(
+-            self.folder, f".rollback-{uuid.uuid4().hex}"
+-        )
++        archive_id = uuid.uuid4().hex
+         for dirname in sorted(newer):
+             source = filesystem.join(self.folder, dirname)
+-            destination = filesystem.join(archive_root, dirname)
++            destination = filesystem.join(
++                self.folder, f"archived-{archive_id}-{dirname}"
++            )
+             logger.info(
+                 "Archiving checkpoint entry %s to %s before rolling back to step %s.",
+                 source,
