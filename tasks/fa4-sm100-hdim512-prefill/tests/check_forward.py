@@ -75,15 +75,18 @@ def run_case(worker, directory, length, causal, *, dim=512, heads=2, batch=1,
         seeds = [secrets.randbits(48) for _ in range(count)]
         send(worker, dict(seeds=seeds))
         receive(worker, "FA4 LOADED")
-        start = time.monotonic_ns()
-        send(worker, {"run": True})
-        receive(worker, "FA4 DONE")
         rows = list(range(length))
         if limit:
             rows = sorted(secrets.SystemRandom().sample(rows, 8))
+        start = time.monotonic_ns()
+        send(worker, {"run": True})
+        receive(worker, "FA4 DONE")
+        # Keep the sample private until the full batch has finished.
         send(worker, dict(rows=rows))
-        peak = int(receive(worker, "FA4 SAVED ").split()[-1])
+        receive(worker, "FA4 SAMPLED")
         timings.append((time.monotonic_ns() - start) / (count * 1e6))
+        send(worker, {"save": True})
+        peak = int(receive(worker, "FA4 SAVED ").split()[-1])
         if limit:
             # Outputs for the entire batch of calls remain live until collection.
             outputs = count * batch * length * heads * dim * 2

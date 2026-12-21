@@ -33,18 +33,23 @@ def main():
             torch.cuda.synchronize()
             peak = torch.cuda.max_memory_allocated() - before
             print("FA4 DONE", flush=True)
-        else:
+        elif "rows" in message:
+            samples = {}
             rows = torch.tensor(message["rows"], dtype=torch.long, device="cuda")
             for i, (out, lse) in enumerate(results):
                 assert out.dtype == torch.bfloat16 and out.shape == tensors[i][0].shape
-                out.index_select(1, rows).float().cpu().numpy().tofile(output_dir / f"o{i}")
+                samples[f"o{i}"] = out.index_select(1, rows).float().cpu()
                 if case["want_lse"]:
                     assert lse.dtype == torch.float32 and tuple(lse.shape) == (
                         case["batch"], case["heads"], case["length"])
-                    lse.index_select(2, rows).cpu().numpy().tofile(output_dir / f"l{i}")
+                    samples[f"l{i}"] = lse.index_select(2, rows).cpu()
                 else:
                     assert lse is None
-            del tensors, results, out, lse
+            print("FA4 SAMPLED", flush=True)
+        elif "save" in message:
+            for name, sample in samples.items():
+                sample.numpy().tofile(output_dir / name)
+            del tensors, results, out, lse, samples, sample
             print(f"FA4 SAVED {peak}", flush=True)
 
 
