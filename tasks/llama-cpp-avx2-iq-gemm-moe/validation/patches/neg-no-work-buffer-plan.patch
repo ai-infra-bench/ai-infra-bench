@@ -1,0 +1,26 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 87a329f..6fb71aa 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2884,10 +2884,6 @@ struct ggml_cplan ggml_graph_plan(
+                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
+                         }
+ 
+-                        // the IQ panel path needs one scratch panel per thread past the q8_K rows
+-                        if (ggml_cpu_iqp_supports_mul_mat(node)) {
+-                            cur = GGML_PAD(cur, 64) + n_tasks * ggml_cpu_iqp_scratch_size(node);
+-                        }
+                     } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+@@ -2907,10 +2903,6 @@ struct ggml_cplan ggml_graph_plan(
+                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                         // atomic_current_chunk
+                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+-                        // the IQ panel path needs one scratch panel per thread on top of that
+-                        if (ggml_cpu_iqp_supports_mul_mat_id(node)) {
+-                            cur += n_tasks * ggml_cpu_iqp_scratch_size(node) + 64;
+-                        }
+                     } break;
+                 case GGML_OP_OUT_PROD:
+                     {

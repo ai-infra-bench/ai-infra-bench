@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-cpu/iqp.cpp b/ggml/src/ggml-cpu/iqp.cpp
+index b9201db..4e31328 100644
+--- a/ggml/src/ggml-cpu/iqp.cpp
++++ b/ggml/src/ggml-cpu/iqp.cpp
+@@ -287,7 +287,7 @@ static void iqp_decode_iq2_xs(const void * GGML_RESTRICT vx,
+ 
+     for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+         iscales[2 * ib32 + 0] = (int8_t) (2 * (x->scales[ib32] & 0xf) + 1);
+-        iscales[2 * ib32 + 1] = (int8_t) (2 * (x->scales[ib32] >> 4) + 1);
++        iscales[2 * ib32 + 1] = (int8_t) (2 * (x->scales[ib32] & 0xf) + 1);
+ 
+         const uint16_t * q = x->qs + 4 * ib32;
+ 
