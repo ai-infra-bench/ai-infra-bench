@@ -1,0 +1,11 @@
+--- a/lmcache/v1/distributed/storage_controllers/write_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/write_policy.py
+@@ -118,7 +118,7 @@
+         Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
+         with a warning.
+         """
+-        unfull = [key for key in keys if is_unfull_chunk(key)]
++        unfull = list(filter(is_unfull_chunk, keys))
+         if not unfull:
+             return {l1_managers[0].l1_manager_id: list(keys)}
+         unfull_l1 = next(

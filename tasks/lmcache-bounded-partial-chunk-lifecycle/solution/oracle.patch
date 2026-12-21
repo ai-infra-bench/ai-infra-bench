@@ -1,0 +1,917 @@
+diff --git a/lmcache/v1/distributed/api.py b/lmcache/v1/distributed/api.py
+index ecbd4135..347b9f31 100644
+--- a/lmcache/v1/distributed/api.py
++++ b/lmcache/v1/distributed/api.py
+@@ -54,24 +54,10 @@ group: serving a prefix needs every chunk of it present."""
+ 
+ _VALID_FETCHING_POLICIES = frozenset(get_args(FetchingPolicy))
+ 
+-
+-def get_kv_worker_ids(world_size: int, tp_replicas: int, dcp_shards: int) -> list[int]:
+-    """Return the worker IDs that key a group's distinct KV shards.
+-
+-    Args:
+-        world_size: Number of workers in the KV world.
+-        tp_replicas: Consecutive workers sharing the group; must be positive.
+-        dcp_shards: Distinct token shards within each replicated group.
+-
+-    Returns:
+-        The first worker holding each shard, in rank order. With no replication
+-        (``tp_replicas == dcp_shards == 1``), every worker keys its own object.
+-    """
+-    return [
+-        first + shard
+-        for first in range(0, world_size, tp_replicas)
+-        for shard in range(dcp_shards)
+-    ]
++UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
++"""``extra_attributes`` flag on the key of an unfull chunk (the trailing
++partial chunk of a prompt); see :func:`is_unfull_chunk` and
++:func:`is_l1_only`."""
+ 
+ 
+ def _lookup_kv_ranks(
+@@ -107,6 +93,17 @@ def _lookup_kv_ranks(
+     ]
+ 
+ 
++def _get_object_identity_tags(
++    request_configs: Mapping[str, object] | None,
++    chunk_size: int | None,
++) -> Mapping[str, str]:
++    """Return request tags plus the internal unfull-chunk namespace."""
++    tags = get_request_tags(request_configs)
++    if chunk_size is None:
++        return tags
++    return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
++
++
+ class Tier(str, enum.Enum):
+     """A cache tier.
+ 
+@@ -194,64 +191,142 @@ class MemoryTags:
+     """Where the bytes reside relative to this host."""
+ 
+ 
+-def get_request_tags(
+-    request_configs: Mapping[str, object] | None,
+-) -> Mapping[str, str]:
+-    """Extract and canonicalize matching tags from request configuration.
++@dataclass(frozen=True)
++class ShardReplicationDesc:
++    """Per object group, how one chunk's KV is spread over the kv ranks.
+ 
+-    Args:
+-        request_configs: Request metadata whose ``lmcache.tag.*`` entries
+-            define matching dimensions.
++    ``group_tp_replicas[g]`` consecutive kv ranks (one tensor-parallel group)
++    hold identical copies of object group ``g``, so they store it once; ``1``
++    stores the group per rank. Under decode context parallelism those ranks
++    hold ``group_dcp_shards[g]`` token shards instead of full copies, rank
++    ``w`` holding shard ``w % group_dcp_shards[g]``. Both tuples are indexed
++    by object group and are empty when no group is replicated, the default.
+ 
+-    Returns:
+-        An immutable mapping with the prefix removed and names sorted.
++    Examples, for one chunk of object group ``0`` with 8 kv ranks:
+ 
+-    Raises:
+-        ValueError: A matching tag name is empty, reserved for internal use,
+-            or its value is not a string.
++    - ``ShardReplicationDesc()``: every rank holds its own shard. 8 objects, keyed
++      by ranks 0..7, each read by 1 worker.
++    - ``ShardReplicationDesc((8,), (1,))``: a model whose group is replicated on
++      every rank (multi-head latent attention). 1 object, keyed by rank 0,
++      read by 8 workers.
++    - ``ShardReplicationDesc((8,), (2,))``: the same model under DCP=2. 2 objects,
++      keyed by ranks 0 and 1, each read by 4 workers.
++    - ``ShardReplicationDesc((8,), (8,))``: DCP=8. 8 objects, keyed by ranks 0..7,
++      each read by 1 worker.
++    - ``ShardReplicationDesc((8, 1), (2, 1))``: a hybrid model whose object group
++      ``1`` is head-sharded: group ``0`` as in the DCP=2 row, group ``1`` as
++      in the first row.
+     """
+-    tags: dict[str, str] = {}
+-    for name, value in (request_configs or {}).items():
+-        if not name.startswith("lmcache.tag."):
+-            continue
+-        if not isinstance(value, str):
+-            raise ValueError("tags require non-empty string names and string values")
+-        tag_name = name.removeprefix("lmcache.tag.")
+-        if tag_name == CHUNK_SIZE_TAG:
++
++    group_tp_replicas: tuple[int, ...] = ()
++    group_dcp_shards: tuple[int, ...] = ()
++
++    def __post_init__(self) -> None:
++        if self.group_dcp_shards and len(self.group_dcp_shards) != len(
++            self.group_tp_replicas
++        ):
+             raise ValueError(
+-                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
++                f"ShardReplicationDesc: group_dcp_shards has "
++                f"{len(self.group_dcp_shards)} entries but group_tp_replicas "
++                f"has {len(self.group_tp_replicas)}"
+             )
+-        tags[tag_name] = value
+-    validate_identity_tags(tags)
+-    return freeze_dict(tags, sort_keys=True)
+ 
++    @property
++    def num_object_groups(self) -> int:
++        """Object groups described; ``0`` for the no-replication default."""
++        return len(self.group_tp_replicas)
+ 
+-def _get_object_identity_tags(
+-    request_configs: Mapping[str, object] | None,
+-    chunk_size: int | None,
+-) -> Mapping[str, str]:
+-    """Return request tags plus the internal unfull-chunk namespace."""
+-    tags = get_request_tags(request_configs)
+-    if chunk_size is None:
+-        return tags
+-    return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
++    def tp_replicas(self, object_group_idx: int) -> int:
++        """Consecutive kv ranks holding identical copies of the group; 1 when
++        the group is stored per rank."""
++        if not self.group_tp_replicas:
++            return 1
++        return self.group_tp_replicas[object_group_idx]
+ 
++    def dcp_shards(self, object_group_idx: int) -> int:
++        """Token shards the group's ``tp_replicas`` consecutive ranks are
++        split into; 1 without DCP."""
++        if not self.group_dcp_shards:
++            return 1
++        return self.group_dcp_shards[object_group_idx]
+ 
+-L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
+-"""``extra_attributes`` flag on a key whose object is read from L1 only, so
+-the store controller never sends it to an L2 adapter."""
++    def num_kv_readers(self, object_group_idx: int) -> int:
++        """Workers that retrieve one object of the group: the ranks sharing
++        one token shard, ``tp_replicas // dcp_shards`` (8 for TP=8 DCP=1, 4
++        for TP=8 DCP=2); 1 for a group stored per rank."""
++        return max(
++            1, self.tp_replicas(object_group_idx) // self.dcp_shards(object_group_idx)
++        )
+ 
+ 
+-def is_l1_only(key: "ObjectKey") -> bool:
+-    """Return whether ``key``'s object must never be stored to L2.
++DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
++"""Every object group stored per rank; the default when a registration
++replicates nothing."""
+ 
+-    Args:
+-        key: The object key to check.
+ 
+-    Returns:
+-        True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
++class PrefetchLockMode(enum.Enum):
++    """Whether a prefetch read-locks the objects it makes resident.
++
++    ``LOCK`` -- the prefetched objects are read-locked until the caller
++    releases them.
++
++    ``NO_LOCK`` -- the prefetched objects are left resident and unlocked
++    (immediately evictable).
+     """
+-    return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
++
++    LOCK = enum.auto()
++    NO_LOCK = enum.auto()
++
++
++class PrefetchPriority(enum.Enum):
++    """The order in which waiting prefetch requests are admitted.
++
++    ``NORMAL`` -- waits in arrival order under the in-flight watermark.
++
++    ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
++    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
++    new lookups cannot take the budget an admitted lookup needs to finish.
++    """
++
++    NORMAL = enum.auto()
++    HIGH = enum.auto()
++
++
++@dataclass(frozen=True)
++class ModuleMemoryCapacity:
++    """One compartment's declared capacity: an L1 medium or an L2 adapter.
++
++    Keyed on the same ``(tier, backend)`` axis cache events use.
++
++    Attributes:
++        tier: ``Tier.L1`` or ``Tier.L2``.
++        backend: Medium within the tier (``"dram"``, ``"devdax"``,
++            ``"gds"``, or an L2 adapter type such as ``"s3"``).
++        capacity_bytes: Declared usable capacity. ``0`` means undeclared --
++            reported as unknown, not as full.
++        shared: Set when instances mount this pool, so its capacity must
++            not be summed across them.
++    """
++
++    tier: "Tier"
++    backend: str
++    capacity_bytes: int
++    shared: bool = False
++
++
++@dataclass(frozen=True)
++class CapacitySnapshot:
++    """This server's memory capacities at one point in time.
++
++    Carries no revision: the cache-event subscriber numbers declarations as
++    it emits them, on the single event-bus drain thread, so the number and
++    the topology it labels cannot come apart.
++
++    Attributes:
++        modules: One entry per memory compartment.
++    """
++
++    modules: tuple["ModuleMemoryCapacity", ...]
+ 
+ 
+ @dataclass(frozen=True, init=False)
+@@ -535,43 +610,6 @@ class EncodedObjectKey:
+         )
+ 
+ 
+-@dataclass(frozen=True)
+-class ModuleMemoryCapacity:
+-    """One compartment's declared capacity: an L1 medium or an L2 adapter.
+-
+-    Keyed on the same ``(tier, backend)`` axis cache events use.
+-
+-    Attributes:
+-        tier: ``Tier.L1`` or ``Tier.L2``.
+-        backend: Medium within the tier (``"dram"``, ``"devdax"``,
+-            ``"gds"``, or an L2 adapter type such as ``"s3"``).
+-        capacity_bytes: Declared usable capacity. ``0`` means undeclared --
+-            reported as unknown, not as full.
+-        shared: Set when instances mount this pool, so its capacity must
+-            not be summed across them.
+-    """
+-
+-    tier: "Tier"
+-    backend: str
+-    capacity_bytes: int
+-    shared: bool = False
+-
+-
+-@dataclass(frozen=True)
+-class CapacitySnapshot:
+-    """This server's memory capacities at one point in time.
+-
+-    Carries no revision: the cache-event subscriber numbers declarations as
+-    it emits them, on the single event-bus drain thread, so the number and
+-    the topology it labels cannot come apart.
+-
+-    Attributes:
+-        modules: One entry per memory compartment.
+-    """
+-
+-    modules: tuple["ModuleMemoryCapacity", ...]
+-
+-
+ @dataclass(frozen=True)
+ class KeyEntry:
+     """One entry in a :class:`KeyListPage` including the encoded object
+@@ -593,107 +631,6 @@ class KeyListPage:
+     verbatim to the next call to fetch the next page."""
+ 
+ 
+-@dataclass(frozen=True)
+-class ShardReplicationDesc:
+-    """Per object group, how one chunk's KV is spread over the kv ranks.
+-
+-    ``group_tp_replicas[g]`` consecutive kv ranks (one tensor-parallel group)
+-    hold identical copies of object group ``g``, so they store it once; ``1``
+-    stores the group per rank. Under decode context parallelism those ranks
+-    hold ``group_dcp_shards[g]`` token shards instead of full copies, rank
+-    ``w`` holding shard ``w % group_dcp_shards[g]``. Both tuples are indexed
+-    by object group and are empty when no group is replicated, the default.
+-
+-    Examples, for one chunk of object group ``0`` with 8 kv ranks:
+-
+-    - ``ShardReplicationDesc()``: every rank holds its own shard. 8 objects, keyed
+-      by ranks 0..7, each read by 1 worker.
+-    - ``ShardReplicationDesc((8,), (1,))``: a model whose group is replicated on
+-      every rank (multi-head latent attention). 1 object, keyed by rank 0,
+-      read by 8 workers.
+-    - ``ShardReplicationDesc((8,), (2,))``: the same model under DCP=2. 2 objects,
+-      keyed by ranks 0 and 1, each read by 4 workers.
+-    - ``ShardReplicationDesc((8,), (8,))``: DCP=8. 8 objects, keyed by ranks 0..7,
+-      each read by 1 worker.
+-    - ``ShardReplicationDesc((8, 1), (2, 1))``: a hybrid model whose object group
+-      ``1`` is head-sharded: group ``0`` as in the DCP=2 row, group ``1`` as
+-      in the first row.
+-    """
+-
+-    group_tp_replicas: tuple[int, ...] = ()
+-    group_dcp_shards: tuple[int, ...] = ()
+-
+-    def __post_init__(self) -> None:
+-        if self.group_dcp_shards and len(self.group_dcp_shards) != len(
+-            self.group_tp_replicas
+-        ):
+-            raise ValueError(
+-                f"ShardReplicationDesc: group_dcp_shards has "
+-                f"{len(self.group_dcp_shards)} entries but group_tp_replicas "
+-                f"has {len(self.group_tp_replicas)}"
+-            )
+-
+-    @property
+-    def num_object_groups(self) -> int:
+-        """Object groups described; ``0`` for the no-replication default."""
+-        return len(self.group_tp_replicas)
+-
+-    def tp_replicas(self, object_group_idx: int) -> int:
+-        """Consecutive kv ranks holding identical copies of the group; 1 when
+-        the group is stored per rank."""
+-        if not self.group_tp_replicas:
+-            return 1
+-        return self.group_tp_replicas[object_group_idx]
+-
+-    def dcp_shards(self, object_group_idx: int) -> int:
+-        """Token shards the group's ``tp_replicas`` consecutive ranks are
+-        split into; 1 without DCP."""
+-        if not self.group_dcp_shards:
+-            return 1
+-        return self.group_dcp_shards[object_group_idx]
+-
+-    def num_kv_readers(self, object_group_idx: int) -> int:
+-        """Workers that retrieve one object of the group: the ranks sharing
+-        one token shard, ``tp_replicas // dcp_shards`` (8 for TP=8 DCP=1, 4
+-        for TP=8 DCP=2); 1 for a group stored per rank."""
+-        return max(
+-            1, self.tp_replicas(object_group_idx) // self.dcp_shards(object_group_idx)
+-        )
+-
+-
+-DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
+-"""Every object group stored per rank; the default when a registration
+-replicates nothing."""
+-
+-
+-class PrefetchLockMode(enum.Enum):
+-    """Whether a prefetch read-locks the objects it makes resident.
+-
+-    ``LOCK`` -- the prefetched objects are read-locked until the caller
+-    releases them.
+-
+-    ``NO_LOCK`` -- the prefetched objects are left resident and unlocked
+-    (immediately evictable).
+-    """
+-
+-    LOCK = enum.auto()
+-    NO_LOCK = enum.auto()
+-
+-
+-class PrefetchPriority(enum.Enum):
+-    """The order in which waiting prefetch requests are admitted.
+-
+-    ``NORMAL`` -- waits in arrival order under the in-flight watermark.
+-
+-    ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
+-    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
+-    new lookups cannot take the budget an admitted lookup needs to finish.
+-    """
+-
+-    NORMAL = enum.auto()
+-    HIGH = enum.auto()
+-
+-
+ @dataclass(frozen=True)
+ class GroupedObjectKeys:
+     """The object keys of one ``(object group, kv rank)`` row of a prefetch.
+@@ -878,6 +815,86 @@ class PrefetchResult:
+         return self._l2_hit_count
+ 
+ 
++def get_kv_worker_ids(world_size: int, tp_replicas: int, dcp_shards: int) -> list[int]:
++    """Return the worker IDs that key a group's distinct KV shards.
++
++    Args:
++        world_size: Number of workers in the KV world.
++        tp_replicas: Consecutive workers sharing the group; must be positive.
++        dcp_shards: Distinct token shards within each replicated group.
++
++    Returns:
++        The first worker holding each shard, in rank order. With no replication
++        (``tp_replicas == dcp_shards == 1``), every worker keys its own object.
++    """
++    return [
++        first + shard
++        for first in range(0, world_size, tp_replicas)
++        for shard in range(dcp_shards)
++    ]
++
++
++def get_request_tags(
++    request_configs: Mapping[str, object] | None,
++) -> Mapping[str, str]:
++    """Extract and canonicalize matching tags from request configuration.
++
++    Args:
++        request_configs: Request metadata whose ``lmcache.tag.*`` entries
++            define matching dimensions.
++
++    Returns:
++        An immutable mapping with the prefix removed and names sorted.
++
++    Raises:
++        ValueError: A matching tag name is empty, reserved for internal use,
++            or its value is not a string.
++    """
++    tags: dict[str, str] = {}
++    for name, value in (request_configs or {}).items():
++        if not name.startswith("lmcache.tag."):
++            continue
++        if not isinstance(value, str):
++            raise ValueError("tags require non-empty string names and string values")
++        tag_name = name.removeprefix("lmcache.tag.")
++        if tag_name == CHUNK_SIZE_TAG:
++            raise ValueError(
++                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
++            )
++        tags[tag_name] = value
++    validate_identity_tags(tags)
++    return freeze_dict(tags, sort_keys=True)
++
++
++def is_unfull_chunk(key: "ObjectKey") -> bool:
++    """Return whether ``key`` is the key of an unfull chunk.
++
++    The default write policy places such keys in the unfull-chunk L1 (see
++    ``StorageManagerConfig.unfull_chunk_l1_size_in_bytes``).
++
++    Args:
++        key: The object key to check.
++
++    Returns:
++        True when ``key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE]`` is true.
++    """
++    return bool(key.extra_attributes.get(UNFULL_CHUNK_ATTRIBUTE, False))
++
++
++def is_l1_only(key: "ObjectKey") -> bool:
++    """Return whether ``key``'s object must never be stored to L2.
++
++    Args:
++        key: The object key to check.
++
++    Returns:
++        True for the key of an unfull chunk (:func:`is_unfull_chunk`):
++        lookups read unfull chunks from L1 only, so an L2 copy would never be
++        read.
++    """
++    return is_unfull_chunk(key)
++
++
+ def ipc_key_to_object_keys(
+     ipc_key: "IPCCacheServerKey",
+     chunk_hashes: list[bytes],
+diff --git a/lmcache/v1/distributed/config.py b/lmcache/v1/distributed/config.py
+index dff94b8c..cff05cc8 100644
+--- a/lmcache/v1/distributed/config.py
++++ b/lmcache/v1/distributed/config.py
+@@ -166,6 +166,59 @@ def _parse_l1_common(
+     )
+ 
+ 
++def _unfull_chunk_l1_size_in_bytes(args: argparse.Namespace) -> int:
++    """Return ``--unfull-chunk-l1-size-gb`` in bytes (0 when absent).
++
++    Raises:
++        ValueError: If the size is negative or not finite.
++    """
++    size_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0) or 0.0
++    if not math.isfinite(size_gb) or size_gb < 0:
++        raise ValueError(f"--unfull-chunk-l1-size-gb must be >= 0, got {size_gb}")
++    return int(size_gb * (1 << 30))
++
++
++def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig":
++    """Build the configuration of the unfull-chunk L1.
++
++    A DRAM pool of its own with the first L1's lock TTLs and allocation
++    settings (lazy allocation, initial size, alignment), no shared memory, no
++    hugepages and no Device-DAX. Its eviction
++    is fixed: FIFO (a read does not refresh a tail; the request reading one
++    replaces it with a newer tail soon after) with a high watermark and a
++    small ratio, since a tail store that finds no room only skips that tail.
++
++    Args:
++        config: The storage manager configuration, with
++            ``unfull_chunk_l1_size_in_bytes`` above 0.
++
++    Returns:
++        The unfull-chunk L1's configuration.
++    """
++    first = config.l1_manager_config
++    memory = first.memory_config
++    defaults = config.eviction_config
++    return _TailPool(
++        memory_config=L1MemoryManagerConfig(
++            size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
++            use_lazy=memory.use_lazy,
++            init_size_in_bytes=memory.init_size_in_bytes,
++            align_bytes=memory.align_bytes,
++            shm_name="",
++        ),
++        write_ttl_seconds=first.write_ttl_seconds,
++        read_ttl_seconds=first.read_ttl_seconds,
++        tag=UNFULL_CHUNK_L1_TAG,
++        eviction=EvictionConfig(
++            eviction_policy="FIFO",
++            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
++            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
++            extra_logging_enabled=defaults.extra_logging_enabled,
++            extra_logging_interval=defaults.extra_logging_interval,
++        ),
++    )
++
++
+ # 2 MiB hugepage size (MAP_HUGE_2MB). MP-mode L1 memory is shared across
+ # processes, so when hugepages are requested the bytes must come from the
+ # pre-allocated 2 MiB pool rather than regular 4 KiB pinned memory.
+@@ -490,7 +543,7 @@ class EvictionConfig:
+     The configuration for eviction policies (L1 and optionally L2).
+     """
+ 
+-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop"]
++    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
+     """ The eviction policy to use. """
+ 
+     trigger_watermark: float = field(default=0.8)
+@@ -748,6 +801,20 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
+         )
+ 
+ 
++class _TailPool(L1ManagerConfig):
++    """Distinguish generated pools from user-provided reserved tags."""
++
++
++UNFULL_CHUNK_L1_TAG = "_unfull_chunks"
++"""Tag of the unfull-chunk L1; reserved, no configured L1 may use it."""
++
++UNFULL_CHUNK_L1_TRIGGER_WATERMARK = 0.95
++"""Usage of the unfull-chunk L1 at which its eviction runs."""
++
++UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
++"""Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
++
++
+ @dataclass
+ class StorageManagerConfig:
+     """
+@@ -785,11 +852,39 @@ class StorageManagerConfig:
+     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
+     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
+ 
++    unfull_chunk_l1_size_in_bytes: int = 0
++    """Size of the unfull-chunk L1, a DRAM pool of its own for the objects of
++    unfull chunks (keys for which ``is_unfull_chunk`` is true). Above 0,
++    initialization appends its configuration, tagged ``UNFULL_CHUNK_L1_TAG``,
++    to ``l1_manager_configs``; the default write policy places the marked
++    keys there. 0 creates none, and the server then stores no unfull
++    chunks."""
++
+     def __post_init__(self) -> None:
++        if self.unfull_chunk_l1_size_in_bytes < 0:
++            raise ValueError(
++                "unfull_chunk_l1_size_in_bytes must be >= 0, got "
++                f"{self.unfull_chunk_l1_size_in_bytes}"
++            )
+         if not self.l1_manager_configs:
+             self.l1_manager_configs = [self.l1_manager_config]
+         else:
+             self.l1_manager_config = self.l1_manager_configs[0]
++        has_unfull_chunk_l1 = any(
++            c.tag == UNFULL_CHUNK_L1_TAG for c in self.l1_manager_configs
++        )
++        if any(c.tag == UNFULL_CHUNK_L1_TAG and not isinstance(c, _TailPool)
++               for c in self.l1_manager_configs):
++            raise ValueError(
++                f"L1 tag {UNFULL_CHUNK_L1_TAG!r} is reserved for the "
++                "unfull-chunk L1; set unfull_chunk_l1_size_in_bytes instead"
++            )
++        # Already present when the config is initialized again (replace()).
++        if self.unfull_chunk_l1_size_in_bytes > 0 and not has_unfull_chunk_l1:
++            self.l1_manager_configs = [
++                *self.l1_manager_configs,
++                _unfull_chunk_l1_config(self),
++            ]
+         tags = [c.tag for c in self.l1_manager_configs]
+         if any(not isinstance(tag, str) or not tag.strip() for tag in tags):
+             raise ValueError("L1 tags must be non-empty strings")
+@@ -958,6 +1053,15 @@ def add_storage_manager_args(
+         default=None,
+         help="The size of L1 memory in GB.",
+     )
++    memory_group.add_argument(
++        "--unfull-chunk-l1-size-gb",
++        type=float,
++        default=0.0,
++        help="Size in GB of a separate host DRAM pool that stores unfull "
++        "chunks (the partial last chunk of a prompt, stored when the "
++        "connector sets lmcache.mp.save_unfull_chunk), in addition to "
++        "--l1-size-gb. 0 (default) stores no unfull chunks.",
++    )
+     memory_group.add_argument(
+         "--l1-use-lazy",
+         action=argparse.BooleanOptionalAction,
+@@ -1268,6 +1372,7 @@ def parse_args_to_config(
+             prefetch_policy=args.l2_prefetch_policy,
+             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
+             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
++            unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+         )
+     if args.l1_size_gb is None or defaults is None:
+         raise ValueError(
+@@ -1352,6 +1457,7 @@ def parse_args_to_config(
+         prefetch_policy=args.l2_prefetch_policy,
+         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
+         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
++        unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+     )
+     return config
+ 
+diff --git a/lmcache/v1/distributed/eviction_policy/__init__.py b/lmcache/v1/distributed/eviction_policy/__init__.py
+index 2ea35c6d..30d81ae3 100644
+--- a/lmcache/v1/distributed/eviction_policy/__init__.py
++++ b/lmcache/v1/distributed/eviction_policy/__init__.py
+@@ -10,6 +10,9 @@ from lmcache.v1.distributed.eviction_policy.arc import (
+ from lmcache.v1.distributed.eviction_policy.factory import (
+     CreateEvictionPolicy,
+ )
++from lmcache.v1.distributed.eviction_policy.fifo import (
++    FIFOEvictionPolicy,
++)
+ from lmcache.v1.distributed.eviction_policy.isolated_lru import (
+     IsolatedLRUEvictionPolicy,
+ )
+@@ -22,6 +25,7 @@ from lmcache.v1.distributed.eviction_policy.noop import (
+ 
+ __all__ = [
+     "ARCEvictionPolicy",
++    "FIFOEvictionPolicy",
+     "LRUEvictionPolicy",
+     "NoOpEvictionPolicy",
+     "IsolatedLRUEvictionPolicy",
+diff --git a/lmcache/v1/distributed/eviction_policy/factory.py b/lmcache/v1/distributed/eviction_policy/factory.py
+index 954dbfdb..a7c56eef 100644
+--- a/lmcache/v1/distributed/eviction_policy/factory.py
++++ b/lmcache/v1/distributed/eviction_policy/factory.py
+@@ -4,6 +4,7 @@
+ from lmcache.v1.distributed.config import EvictionConfig
+ from lmcache.v1.distributed.eviction import EvictionPolicy
+ from lmcache.v1.distributed.eviction_policy.arc import ARCEvictionPolicy
++from lmcache.v1.distributed.eviction_policy.fifo import FIFOEvictionPolicy
+ from lmcache.v1.distributed.eviction_policy.isolated_lru import (
+     IsolatedLRUEvictionPolicy,
+ )
+@@ -23,6 +24,8 @@ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
+     """
+     if eviction_config.eviction_policy == "LRU":
+         return LRUEvictionPolicy()
++    elif eviction_config.eviction_policy == "FIFO":
++        return FIFOEvictionPolicy()
+     elif eviction_config.eviction_policy == "ARC":
+         return ARCEvictionPolicy()
+     elif eviction_config.eviction_policy == "IsolatedLRU":
+diff --git a/lmcache/v1/distributed/eviction_policy/fifo.py b/lmcache/v1/distributed/eviction_policy/fifo.py
+new file mode 100644
+index 00000000..80ac138d
+--- /dev/null
++++ b/lmcache/v1/distributed/eviction_policy/fifo.py
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: Apache-2.0
++"""
++FIFO (First In, First Out) eviction policy implementation
++"""
++
++# First Party
++from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
++
++
++class FIFOEvictionPolicy(LRUEvictionPolicy):
++    """
++    FIFO eviction policy: keys are evicted in the order they were created.
++
++    Same bookkeeping as :class:`LRUEvictionPolicy`, except that an access does
++    not refresh a key. The unfull-chunk L1 uses it: a tail is read by the
++    request that replaces it with a newer tail a few seconds later, so
++    refreshing on read would keep exactly the tails nobody will read again.
++    """
++
++    def on_keys_touched(self, keys: list[ObjectKey]):
++        """Ignore accesses: the eviction order stays the creation order.
++
++        Args:
++            keys: The keys that have been accessed.
++        """
+diff --git a/lmcache/v1/distributed/storage_controllers/write_policy.py b/lmcache/v1/distributed/storage_controllers/write_policy.py
+index f45ba4d5..85d7e754 100644
+--- a/lmcache/v1/distributed/storage_controllers/write_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/write_policy.py
+@@ -11,9 +11,13 @@ batch, before any allocation.
+ from abc import ABC, abstractmethod
+ 
+ # First Party
+-from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.common.logging import init_logger
++from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
++from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
+ from lmcache.v1.distributed.internal_api import L1ManagerInterface
+ 
++logger = init_logger(__name__)
++
+ 
+ class WritePolicy(ABC):
+     """
+@@ -98,7 +102,9 @@ def create_write_policy(name: str) -> WritePolicy:
+ 
+ class DefaultWritePolicy(WritePolicy):
+     """
+-    Default write policy: every key goes to the first L1 in placement order.
++    Default write policy: unfull-chunk keys (see
++    :func:`~lmcache.v1.distributed.api.is_unfull_chunk`) go to the unfull-chunk
++    L1, every other key to the first L1 in placement order.
+     """
+ 
+     def select_write_targets(
+@@ -106,8 +112,31 @@ class DefaultWritePolicy(WritePolicy):
+         keys: list[ObjectKey],
+         l1_managers: list[L1ManagerInterface],
+     ) -> dict[int, list[ObjectKey]]:
+-        """Reserve all keys in the first L1 manager."""
+-        return {l1_managers[0].l1_manager_id: list(keys)}
++        """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
++        first L1.
++
++        Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
++        with a warning.
++        """
++        unfull = [key for key in keys if is_unfull_chunk(key)]
++        if not unfull:
++            return {l1_managers[0].l1_manager_id: list(keys)}
++        unfull_l1 = next(
++            (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
++        )
++        if unfull_l1 is None:
++            logger.warning(
++                "No unfull-chunk L1: placing %d unfull-chunk keys in the first "
++                "L1, please use --unfull-chunk-l1-size-gb to configure memory "
++                "for unfull chunks",
++                len(unfull),
++            )
++            return {l1_managers[0].l1_manager_id: list(keys)}
++        targets = {unfull_l1.l1_manager_id: unfull}
++        rest = [key for key in keys if not is_unfull_chunk(key)]
++        if rest:
++            targets[l1_managers[0].l1_manager_id] = rest
++        return targets
+ 
+ 
+ register_write_policy("default", DefaultWritePolicy)
+diff --git a/lmcache/v1/multiprocess/engine_context.py b/lmcache/v1/multiprocess/engine_context.py
+index 6ebb1283..f28d9df0 100644
+--- a/lmcache/v1/multiprocess/engine_context.py
++++ b/lmcache/v1/multiprocess/engine_context.py
+@@ -9,22 +9,25 @@ import threading
+ # First Party
+ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+ from lmcache.v1.common.custom_types import IPCCacheServerKey
++from lmcache.v1.common.logging import init_logger
+ from lmcache.v1.common.token_hasher import TokenHasher
+ from lmcache.v1.distributed.api import (
+     DEFAULT_SHARD_REPLICATION_DESC,
+-    L1_ONLY_ATTRIBUTE,
++    UNFULL_CHUNK_ATTRIBUTE,
+     MemoryLayoutDesc,
+     ObjectKey,
+     ShardReplicationDesc,
+     ipc_key_to_object_keys,
+ )
+-from lmcache.v1.distributed.config import StorageManagerConfig
++from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
+ from lmcache.v1.distributed.storage_manager import StorageManager
+ from lmcache.v1.mp_observability.event import EventType
+ from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
+ from lmcache.v1.multiprocess.session import SessionManager
+ from lmcache.v1.transport.errors import InvalidRequestError
+ 
++logger = init_logger(__name__)
++
+ 
+ class ShmPoolInfo(TypedDict):
+     """Shared-memory pool metadata returned during registration."""
+@@ -470,12 +473,20 @@ class MPCacheServerContext:
+         self._requires_global_chunk_size = requires_global_chunk_size
+         self._separate_object_groups = separate_object_groups
+         self._full_sw_kv = full_sw_kv
+-        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
+ 
+         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
+             storage_manager_config
+         )
+         self._storage_manager = StorageManager(storage_manager_config)
++        self._stores_unfull_chunks = any(
++            m.config.tag == UNFULL_CHUNK_L1_TAG
++            for m in self._storage_manager.l1_managers()
++        )
++        if not self._stores_unfull_chunks:
++            logger.info(
++                "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
++                "unfull chunks are not stored"
++            )
+         self._default_token_hasher = TokenHasher(
+             chunk_size=chunk_size, hash_algorithm=hash_algorithm
+         )
+@@ -496,9 +507,9 @@ class MPCacheServerContext:
+     def stores_unfull_chunks(self) -> bool:
+         """Whether a STORE also writes the key's unfull chunk (its tail).
+ 
+-        False under the ``skip_l1`` store policy: there L1 is only a write
+-        buffer that the L2 store empties, and tails never go to L2, so nothing
+-        would free them. The full chunks of the same STORE are still written.
++        True when the storage manager has an unfull-chunk L1
++        (``--unfull-chunk-l1-size-gb`` above 0), the only place tails are
++        kept. Without one the full chunks of the same STORE are still written.
+         """
+         return self._stores_unfull_chunks
+ 
+@@ -661,7 +672,8 @@ class MPCacheServerContext:
+         Returns:
+             One object key per entry of ``object_group_ids``, in order. Each
+             key is tagged with the registration's effective full chunk size
+-            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2.
++            and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
++            the unfull-chunk L1, and it is never stored to L2.
+ 
+         Raises:
+             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
+@@ -684,10 +696,9 @@ class MPCacheServerContext:
+                 token_hasher.chunk_size,
+             )
+         ]
+-        # Lookups read tails from L1 only, so an L2 copy is never read
+-        # (#6747). Each key owns its extra_attributes copy.
++        # Each key owns its extra_attributes copy.
+         for unfull_key in unfull_keys:
+-            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
++            unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
+         return unfull_keys
+ 
+     @staticmethod
+diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
+index ddbab9f3..ab22034e 100644
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -806,12 +806,22 @@ class LookupModule(DiscoverableModule):
+             locked_keys = session.get_prefetch_owners()
+             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
+                 obj_keys.extend(unfull_obj_keys)
++        # Extra ranges name actual hit boundaries, even if a subsequent
++        # lookup has replaced the session's ownership record.
++        for start, end in extra_ranges:
++            if start < end and end % chunk_size and self._ctx.stores_unfull_chunks:
++                obj_keys.extend(self._all_object_keys(
++                    key, _key_unfull_chunk_hashes(
++                        token_hasher, key, end // chunk_size, [end]
++                    ), chunk_size,
++                ))
+         if not obj_keys:
+             return
+ 
+-        finish_lookup_read(
+-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
+-        )
++        owners = self._ctx.get_read_owners(key.request_id)
++        if owners is not None and any(k not in owners for k in obj_keys):
++            owners = None  # locate read-locked copies across the local pools
++        finish_lookup_read(self._ctx, key, obj_keys, owners)
+ 
+     @request_handler(HandlerType.BLOCKING)
+     def end_session(self, request_id: str) -> None:
+@@ -1118,8 +1128,13 @@ class LookupModule(DiscoverableModule):
+             )
+         # A connector that does not load unfull chunks sends an aligned end
+         # and no grid, so it has no candidate. A key carrying chunk hashes
+-        # has no tokens to hash an unfull chunk from.
+-        if not candidate_boundaries or key.chunk_hashes:
++        # has no tokens to hash an unfull chunk from. A server without an
++        # unfull-chunk L1 holds no unfull chunks.
++        if (
++            not candidate_boundaries
++            or key.chunk_hashes
++            or not self._ctx.stores_unfull_chunks
++        ):
+             return 0, 0, {}
+         group_layout_descs = (
+             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
