@@ -1,0 +1,184 @@
+diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distributed/checkpoint/fsspec_filesystem.py
+index 2f04106..8aec9f7 100644
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -160,12 +160,178 @@ class FsspecWriter(FileSystemWriter):
+         return _FileSystem.validate_checkpoint_id(checkpoint_id)
+ 
+ 
++def _can_batch(fs):
++    from fsspec.asyn import AsyncFileSystem
++    from fsspec.implementations.cached import CachingFileSystem
++
++    seen = set()
++    while fs is not None:
++        if (
++            id(fs) in seen
++            or isinstance(fs, CachingFileSystem)
++            or not isinstance(fs, AsyncFileSystem)
++            or not fs.async_impl
++        ):
++            return False
++        seen.add(id(fs))
++        fs = getattr(fs, "fs", None)
++    return bool(seen)
++
++
++def _disjoint(pairs):
++    spans = []
++    for dst, _ in pairs:
++        if dst.device.type != "cpu" or not dst.is_contiguous():
++            return False
++        start = dst.data_ptr()
++        spans.append((start, start + dst.numel() * dst.element_size()))
++    spans.sort()
++    return all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
++
++
+ class FsspecReader(FileSystemReader):
+-    def __init__(self, path: str | os.PathLike, **kwargs) -> None:
++    def __init__(
++        self,
++        path: str | os.PathLike,
++        *,
++        batched=True,
++        io_workers=2,
++        cpu_workers=4,
++        max_batch_size=1024,
++        max_batch_bytes=268435456,
++        **kwargs,
++    ) -> None:
++        if min(io_workers, cpu_workers, max_batch_size, max_batch_bytes) < 1:
++            raise ValueError("worker counts and batch limits must be positive")
++        self.batched = batched
++        self.io_workers = io_workers
++        self.cpu_workers = cpu_workers
++        self.max_batch_size = max_batch_size
++        self.max_batch_bytes = max_batch_bytes
+         super().__init__(path)
+         self.fs = _FileSystem()
+         self.path = self.fs.init_path(path, **kwargs)
+ 
++    def _batches(self, plan):
++        def key(req):
++            info = self.storage_data[req.storage_index]
++            return info.relative_path, info.offset
++
++        batch = []
++        size = 0
++        for req in sorted(plan.items, key=key):
++            info = self.storage_data[req.storage_index]
++            if batch and (
++                len(batch) == self.max_batch_size
++                or size + info.length > self.max_batch_bytes
++            ):
++                yield batch
++                batch = []
++                size = 0
++            batch.append((req, info))
++            size += info.length
++        if batch:
++            yield batch
++
++    def _fetch(self, batch):
++        chunks = self.fs.fs.cat_ranges(
++            [self.fs.concat_path(self.path, m.relative_path) for _, m in batch],
++            [m.offset for _, m in batch],
++            [m.offset + m.length for _, m in batch],
++            on_error="raise",
++        )
++        if len(chunks) != len(batch):
++            raise IOError("unexpected range count")
++        for chunk, (_, info) in zip(chunks, batch):
++            if isinstance(chunk, BaseException):
++                raise chunk
++            if len(chunk) != info.length:
++                raise IOError("invalid range length")
++        return chunks
++
++    def _decode(self, item, chunk):
++        import torch
++        from torch.distributed._shard._utils import narrow_tensor_by_index
++        from .planner import LoadItemType
++
++        req, info = item
++        stream = self.transforms.transform_load_stream(
++            req, info.transform_descriptors or (), io.BytesIO(chunk)
++        )
++        if req.type == LoadItemType.BYTE_IO:
++            return io.BytesIO(stream.read())
++        if not stream.seekable():
++            stream = io.BytesIO(stream.read())
++        tensor = torch.load(stream, map_location="cpu", weights_only=True)
++        return narrow_tensor_by_index(tensor, req.storage_offsets, req.lengths)
++
++    def _apply_batch(self, batch, chunks, planner, pool):
++        from .default_planner import DefaultLoadPlanner
++        from .planner import LoadItemType
++
++        pending = []
++
++        def copy(pair):
++            pair[0].copy_(pair[1])
++
++        def flush():
++            pairs = [(dst, src) for _, dst, src in pending]
++            if len(pairs) > 1 and _disjoint(pairs):
++                list(pool.map(copy, pairs))
++            else:
++                for pair in pairs:
++                    copy(pair)
++            for req, dst, _ in pending:
++                planner.commit_tensor(req, dst)
++            pending.clear()
++
++        for (req, _), data in zip(batch, pool.map(self._decode, batch, chunks)):
++            if req.type == LoadItemType.BYTE_IO:
++                flush()
++                planner.load_bytes(req, data)
++                continue
++            dst = planner.resolve_tensor(req).detach()
++            if dst.size() != data.size():
++                raise AssertionError(f"shape mismatch for {req.storage_index}")
++            pending.append((req, dst, data))
++            # Subclasses may reuse a scratch tensor on every resolve.
++            if type(planner) is not DefaultLoadPlanner:
++                flush()
++        flush()
++
++    def read_data(self, plan, planner):
++        from collections import deque
++        from concurrent.futures import ThreadPoolExecutor
++        from torch.futures import Future
++
++        if not self.batched or not _can_batch(self.fs.fs):
++            return super().read_data(plan, planner)
++        with (
++            ThreadPoolExecutor(self.io_workers) as io_pool,
++            ThreadPoolExecutor(self.cpu_workers) as cpu_pool,
++        ):
++            batches = self._batches(plan)
++            queue = deque()
++
++            def schedule():
++                batch = next(batches, None)
++                if batch:
++                    queue.append((batch, io_pool.submit(self._fetch, batch)))
++                return batch is not None
++
++            while len(queue) < self.io_workers and schedule():
++                pass
++            while queue:
++                batch, future = queue.popleft()
++                chunks = future.result()
++                del future
++                schedule()
++                self._apply_batch(batch, chunks, planner, cpu_pool)
++                del chunks
++        result = Future()
++        result.set_result(None)
++        return result
++
+     @classmethod
+     def validate_checkpoint_id(cls, checkpoint_id: str | os.PathLike) -> bool:
+         return _FileSystem.validate_checkpoint_id(checkpoint_id)

@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -319,7 +319,7 @@
+                     queue.append((batch, io_pool.submit(self._fetch, batch)))
+                 return batch is not None
+ 
+-            while len(queue) < self.io_workers and schedule():
++            while schedule():
+                 pass
+             while queue:
+                 batch, future = queue.popleft()
