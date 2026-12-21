@@ -57,6 +57,7 @@ for path in logs.iterdir():
         shutil.rmtree(path)
 PROTECT
 
+chmod 700 /tests
 umask 022
 rm -rf /opt/vllm-verifier
 install -d -o root -g root -m 755 /opt/vllm-verifier
