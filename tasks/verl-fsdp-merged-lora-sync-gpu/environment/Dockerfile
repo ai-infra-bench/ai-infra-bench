@@ -49,7 +49,7 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:e7b19790cd4e8ddd505d0d41567dfc8c7d88f97544002251f2ea1a11aec04967) is embedded inline so this
+# Exact task dependency lock (sha256:60542fe99540aa9234935127f5a9bc8356da0fc589ef3845de42c9d9df6a7a90) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
@@ -67,7 +67,6 @@ aiohappyeyeballs==2.7.1
 aiohttp==3.14.1
     # via
     #   aiohttp-cors
-    #   datasets
     #   fsspec
     #   ray
     #   vllm
@@ -169,13 +168,13 @@ cuda-tile==1.3.0
     # via flashinfer-python
 cuda-toolkit==13.0.2
     # via torch
-datasets==2.14.4
+datasets==5.0.0
     # via -r environment/lock/extras.in
 depyf==0.20.0
     # via vllm
 detect-installer==0.1.0
     # via fastapi-cloud-cli
-dill==0.3.7
+dill==0.4.1
     # via
     #   -r environment/lock/extras.in
     #   datasets
@@ -219,6 +218,7 @@ fastsafetensors==0.3.3
     # via vllm
 filelock==3.29.7
     # via
+    #   datasets
     #   huggingface-hub
     #   python-discovery
     #   ray
@@ -234,7 +234,7 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-fsspec==2026.6.0
+fsspec==2026.4.0
     # via
     #   datasets
     #   huggingface-hub
@@ -272,6 +272,7 @@ httptools==0.8.0
 httpx==0.28.1
     # via
     #   anthropic
+    #   datasets
     #   fastapi
     #   fastapi-cloud-cli
     #   mcp
@@ -361,7 +362,7 @@ multidict==6.7.1
     # via
     #   aiohttp
     #   yarl
-multiprocess==0.70.15
+multiprocess==0.70.19
     # via datasets
 networkx==3.6.1
     # via torch
@@ -972,7 +973,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=verl-project/verl \
       ai.infra.bench.base-commit=d45a68d588b46c1f308f21f93fce0708ad25b7b0 \
       ai.infra.bench.dependency-cutoff=2026-07-15T12:31:06Z \
-      ai.infra.bench.requirements-sha256=e7b19790cd4e8ddd505d0d41567dfc8c7d88f97544002251f2ea1a11aec04967
+      ai.infra.bench.requirements-sha256=60542fe99540aa9234935127f5a9bc8356da0fc589ef3845de42c9d9df6a7a90
 
 USER agent
 ENTRYPOINT []

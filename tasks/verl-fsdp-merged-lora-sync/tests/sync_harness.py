@@ -15,9 +15,11 @@ import asyncio
 import gc
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import types
 import uuid
@@ -135,6 +137,9 @@ def install_cpu_platform():
 class Receiver:
     """The rollout engine process, driven over its stdin/stdout."""
 
+    # Fail fast if the engine never comes up (a hang would otherwise cost the whole scenario timeout).
+    READY_TIMEOUT_S = 300
+
     def __init__(self, spec, zmq_handle, env):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rollout_receiver.py")
         self.proc = subprocess.Popen(
@@ -144,13 +149,25 @@ class Receiver:
             text=True,
             env=env,
         )
-        self._expect("ready")
+        self._lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self._expect("ready", timeout=self.READY_TIMEOUT_S)
 
-    def _expect(self, word):
+    def _read(self):
+        for line in self.proc.stdout:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def _expect(self, word, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"the rollout receiver exited (code {self.proc.poll()}) before '{word}'")
+            try:
+                line = self._lines.get(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                self.proc.kill()
+                raise RuntimeError(f"the rollout receiver did not report '{word}' within {timeout} s") from None
+            if line is None:
+                raise RuntimeError(f"the rollout receiver exited (code {self.proc.wait()}) before '{word}'")
             if line.strip() == word:
                 return
 
@@ -347,12 +364,15 @@ class Harness:
         if self.rank != 0 or self.receiver is not None:
             return
         self.zmq_handle = self.spec.get("zmq_handle") or f"ipc://{self.spec['out_dir']}/zmq-{uuid.uuid4().hex[:12]}.sock"
-        env = dict(os.environ)
-        env.pop("RANK", None)
-        env.pop("LOCAL_RANK", None)
-        env.pop("WORLD_SIZE", None)
-        env.pop("MASTER_ADDR", None)
-        env.pop("MASTER_PORT", None)
+        # The receiver is a separate single-process engine: drop every variable torchrun set for this rank.
+        # (TORCHELASTIC_USE_AGENT_STORE in particular makes a single-rank init_process_group wait forever
+        # for an agent-hosted TCPStore.)
+        launcher_vars = {"RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"}
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in launcher_vars and not key.startswith(("TORCHELASTIC_", "GROUP_", "ROLE_"))
+        }
         if self.device.type == "cuda":
             # Colocated with rank 0: the rollout engine runs on rank 0's GPU, as verl's colocated rollout does.
             visible = os.environ.get("CUDA_VISIBLE_DEVICES")
