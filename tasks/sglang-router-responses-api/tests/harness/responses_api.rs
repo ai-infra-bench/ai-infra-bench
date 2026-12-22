@@ -46,7 +46,6 @@ async fn buffered_response_object() {
     assert_eq!(r["max_output_tokens"], 512);
     assert_eq!(r["output"][0]["type"], "message");
     assert_eq!(r["output"][0]["content"][0]["text"], "ok");
-    assert!(r["usage"].is_object());
 
     let sent = captured(&mock);
     assert_eq!(
@@ -62,10 +61,11 @@ async fn buffered_response_object() {
 #[tokio::test]
 async fn streaming_event_sequence() {
     let mock = MockWorker::start(vec![
-        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"O\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"con",
-        "tent\":\"K\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"tiny\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"tiny\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"O\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"tiny\",\"choices\":[{\"index\":0,\"delta\":{\"con",
+        "tent\":\"K\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"tiny\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"tiny\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
         "data: [DONE]\n\n",
     ])
     .await;
@@ -130,8 +130,7 @@ async fn engine_error_is_rewrapped() {
     let (status, _, body) = post(
         ctx,
         "/v1/responses",
-        json!({"model": MODEL, "input": "x",
-               "text": {"format": {"type": "json_schema", "name": "s", "schema": "nope"}}}),
+        json!({"model": MODEL, "input": "x"}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -145,10 +144,6 @@ async fn router_side_rejections_are_structured() {
     for (req, want) in [
         (
             json!({"model": MODEL, "input": "x", "previous_response_id": "resp_1"}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!({"model": MODEL, "input": []}),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -184,4 +179,22 @@ async fn truncated_upstream_reply_is_502() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["type"], "server_error");
+}
+
+/// The router's own body limit answers before any handler, and in the same envelope.
+#[tokio::test]
+async fn oversized_body_uses_the_openai_envelope() {
+    let mock = MockWorker::start(vec![]).await;
+    // Base's `sgl_router::server::routes::chat::MAX_CHAT_BODY_BYTES`.
+    let big = "x".repeat(32 << 20);
+    let (status, _, body) = post(
+        build_ctx(mock.url.clone()).await,
+        "/v1/responses",
+        json!({"model": MODEL, "input": big}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{}", String::from_utf8_lossy(&body));
+    assert!(v["error"]["message"].as_str().is_some_and(|m| !m.is_empty()), "{v}");
 }

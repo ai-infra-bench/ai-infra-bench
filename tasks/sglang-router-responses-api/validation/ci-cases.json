@@ -2,50 +2,26 @@
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "cases": [
     {
-      "name": "alt-engine-shaped-items",
-      "patch": "patches/alt-engine-shaped-items.patch",
+      "name": "alt-openai-shapes",
+      "patch": "patches/alt-openai-shapes.patch",
       "expected_reward": 1,
-      "patch_sha256": "1e401bcfc006386439eea34cf08230bae7816cffb3715a3b64caf73db2f27194",
-      "reason": "Alternative output shapes that the engine itself produces: a replayed tool-call turn without text carries no `content` key, call IDs are minted by the router instead of copied from the model output, and custom tool call items carry no status.",
-      "apply_after": "oracle"
-    },
-    {
-      "name": "alt-engine-non-harmony-statuses",
-      "patch": "patches/alt-engine-non-harmony-statuses.patch",
-      "expected_reward": 1,
-      "patch_sha256": "77b8dbd2c797f6d7e93441bc583b99eac4bdf9a30934e6b3294fc12b30606215",
-      "reason": "The engine's own stream statuses at an end when its tool parser tracks unfinished calls (Kimi-K3's at Base): text and reasoning close `completed` at a cut-off or an abort, and only a call that was still being generated is marked `incomplete`.",
-      "apply_after": "oracle"
-    },
-    {
-      "name": "alt-engine-untracked-call-statuses",
-      "patch": "patches/alt-engine-untracked-call-statuses.patch",
-      "expected_reward": 1,
-      "patch_sha256": "5f7a9ebf8000cf99e64201b7e8bedd76da9f75a26ec4b43ef7798a1533bdc294",
-      "reason": "Oracle, but every open item closes `completed` at a cut-off, including a call that was still being generated. This is the engine's general stream path with a tool parser that does not track unfinished calls, which at Base is every parser except Kimi-K3's.",
+      "patch_sha256": "9682e21375de92b8a46b8918e2128af771671793bfa3332a5158c88effb93a05",
+      "reason": "Oracle with other shapes that the engine, the OpenAI API or a chat template treat as the same: a replayed tool-call turn without text carries `content: null`, call IDs are minted by the router instead of copied from the model output, custom tool call items carry a status, and the item that a cut-off stream was still generating closes `incomplete`.",
       "apply_after": "oracle"
     },
     {
       "name": "alt-independent-implementation",
       "patch": "patches/alt-independent-implementation.patch",
       "expected_reward": 1,
-      "patch_sha256": "17ec19760446185de96b2ac75dfeb547a09cb0be7c431df3aba0e3e33604f01b",
-      "reason": "An independent implementation, written from the same instruction by GPT-6.1-sol in a trial on an earlier revision of this task; it shares no code with the reference solution.",
+      "patch_sha256": "7e5803270d8bcef7c5114e064de413fa3c95645b9b2d90f00308e29dc0798129",
+      "reason": "An independent implementation, written by GPT-6.1-sol in a trial on an earlier revision of this task, whose decoding of custom tool input was then rewritten as a character-by-character reader, because the original decoded the whole input again for every delta. It shares no code with the reference solution.",
       "apply_after": "base"
-    },
-    {
-      "name": "neg-router-validates-text-format",
-      "patch": "patches/neg-router-validates-text-format.patch",
-      "expected_reward": 0,
-      "patch_sha256": "f72a69cbbbcef823e73f7c29784f7b5fe7b8b9cb94112f5ef3b8e10b88d725a1",
-      "reason": "Oracle plus a router-side check that refuses a `json_schema` `text.format` whose `schema` is not an object; that request must reach the engine and come back with the engine's own 4xx.",
-      "apply_after": "oracle"
     },
     {
       "name": "neg-custom-tools-as-functions",
       "patch": "patches/neg-custom-tools-as-functions.patch",
       "expected_reward": 0,
-      "patch_sha256": "d296dd8585681207dfa0e64678e222ef2a47749df1464b333cf7e92628623af2",
+      "patch_sha256": "9399439341c87aefcf26e565e65444cafd46d649adc97f4cc4d3eef1f62547d1",
       "reason": "Oracle, but custom tools are offered to the model as ordinary function tools and their calls come back as `function_call` items instead of `custom_tool_call` items.",
       "apply_after": "oracle"
     },
@@ -53,7 +29,7 @@
       "name": "neg-chat-route-bypass",
       "patch": "patches/neg-chat-route-bypass.patch",
       "expected_reward": 0,
-      "patch_sha256": "4737dfda0b2ad33f88bc47233af80936eb4e3a2aeebded2fa826ea7a01a2da2e",
+      "patch_sha256": "6179d46810fad13077b338d51bb29d40d9966e6505c9d4ea76670b6569b0a73e",
       "reason": "Oracle, but the converted request goes straight to the model's first worker instead of through the chat route, so it is neither retried on another worker nor dispatched to prefill and decode.",
       "apply_after": "oracle"
     },
@@ -63,6 +39,30 @@
       "expected_reward": 0,
       "patch_sha256": "7eed5b25d61fda2ad2c14d0629e19212f40507bc03dbe740151aa13e27680215",
       "reason": "Oracle, but `/v1/messages` wraps a forwarded engine error in the OpenAI envelope instead of Anthropic's, as a careless reuse of the shared reply code would; the router's Base tests for `/v1/messages`, which the verifier runs against the router process, catch it.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-custom-input-decoded-again",
+      "patch": "patches/neg-custom-input-decoded-again.patch",
+      "expected_reward": 0,
+      "patch_sha256": "b7c5f503a7e1330a4794c024e1d8ede1f268171f4df2864d9bdf3b08f41c2fdf",
+      "reason": "Oracle, but every delta of a custom tool's input decodes all the arguments received so far again, as the engine's `decode_custom_tool_input_prefix` does. The events are the same, but the work per event grows with the input, so 32,000 token-sized deltas take more than 8 times as long as 8,000.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-custom-input-held-until-done",
+      "patch": "patches/neg-custom-input-held-until-done.patch",
+      "expected_reward": 0,
+      "patch_sha256": "0afe14b664f8fb73d9f42f1a21b7a7676eef876dd9a4cda1056a112eff1cc780",
+      "reason": "Oracle, but a custom tool's input is sent whole when the call ends, as the upstream router does (sgl-project/sglang#42314, #51637), so the client sees none of it while the engine would already be streaming it, and a call that is cut off returns its raw JSON arguments.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbounded-stream-buffer",
+      "patch": "patches/neg-unbounded-stream-buffer.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c520933cd2994bb04295cfd716e6fa59cdeb862046aa11a96b2fdd3727acf83f",
+      "reason": "Oracle, but a detached task reads the worker's stream into an unbounded channel. A client that keeps up gets the same events, but a slow one no longer slows the worker down, and the worker keeps streaming after its client has left.",
       "apply_after": "oracle"
     },
     {

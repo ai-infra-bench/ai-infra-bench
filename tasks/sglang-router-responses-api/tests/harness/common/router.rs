@@ -220,6 +220,21 @@ impl Router {
         }
     }
 
+    /// Posts `body` and returns the response as soon as its headers arrive, so the caller decides
+    /// when to read the stream. Dropping it closes the connection. No overall timeout applies.
+    pub async fn open_stream(&self, path: &str, body: &Value) -> reqwest::Response {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = client
+            .post(format!("{}{path}", self.url))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body).unwrap())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        res
+    }
+
     /// A request with an optional JSON body; returns the status, content type and body.
     pub async fn send(
         &self,

@@ -1,0 +1,12 @@
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+index 095b708..6653e81 100644
+--- a/sgl-router/src/protocol/responses/stream.rs
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -61,6 +61,7 @@ impl CustomInput {
+     /// Decodes what `args` gained since the last call and returns the input it adds.
+     fn advance(&mut self, args: &str) -> &str {
+         let from = self.sent.len();
++        *self = Self::default();
+         loop {
+             let (token, next) = match self.stage {
+                 InputStage::Key => ("\"input\"", InputStage::Colon),

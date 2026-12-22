@@ -15,10 +15,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, MethodRouter};
 use axum::Json;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,6 +48,40 @@ pub struct MockWorker {
     pub abort_log: Arc<Mutex<Vec<Value>>>,
     server_info: Arc<Mutex<Value>>,
     _shutdown: oneshot::Sender<()>,
+}
+
+/// What a scripted worker's chat streams have done so far.
+#[derive(Default)]
+pub struct StreamLog {
+    requests: AtomicUsize,
+    sent: AtomicUsize,
+    closed: AtomicUsize,
+}
+
+impl StreamLog {
+    /// Chat requests received.
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    /// Body bytes the worker's connections have taken from the scripts.
+    pub fn sent(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
+    }
+
+    /// Streams that are over, because the script ended or the router closed the connection.
+    pub fn closed(&self) -> usize {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts a stream as closed when its connection drops it.
+struct OpenStream(Arc<StreamLog>);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.closed.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn abort_request_route<S>(log: Arc<Mutex<Vec<Value>>>) -> MethodRouter<S>
@@ -199,6 +234,49 @@ impl MockWorker {
             server_info,
             _shutdown: shutdown,
         }
+    }
+
+    /// Start a worker whose chat route streams `script(request)`. An `Err` item cuts the
+    /// connection, as when the worker dies.
+    pub async fn start_scripted<F, S>(script: F) -> (Self, Arc<StreamLog>)
+    where
+        F: Fn(Value) -> S + Send + Sync + 'static,
+        S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    {
+        let captured = Arc::new(Mutex::new(CapturedHeaders::default()));
+        let abort_log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_info = tiny_server_info();
+        let log = Arc::new(StreamLog::default());
+        let script = Arc::new(script);
+        let (seen, counts) = (captured.clone(), log.clone());
+        let scripted = post(move |body: Bytes| {
+            let (seen, counts, script) = (seen.clone(), counts.clone(), script.clone());
+            async move {
+                counts.requests.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().last_body = Some(body.clone());
+                let open = OpenStream(counts);
+                let stream = script(serde_json::from_slice(&body).unwrap()).map(move |chunk| {
+                    if let Ok(bytes) = &chunk {
+                        open.0.sent.fetch_add(bytes.len(), Ordering::SeqCst);
+                    }
+                    chunk
+                });
+                ([("content-type", "text/event-stream")], Body::from_stream(stream))
+            }
+        });
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", scripted)
+            .route("/server_info", server_info_route(server_info.clone()))
+            .route("/abort_request", abort_request_route(abort_log.clone()));
+        let (url, shutdown) = serve(app).await;
+        let worker = Self {
+            url,
+            captured,
+            abort_log,
+            server_info,
+            _shutdown: shutdown,
+        };
+        (worker, log)
     }
 
     /// Bind to a random port and start a worker that ALWAYS returns the given
@@ -423,12 +501,14 @@ async fn chat(State(s): State<MockWorkerState>, headers: HeaderMap, body: Bytes)
     let resp = serde_json::json!({
         "id": "chatcmpl-test",
         "object": "chat.completion",
+        "created": 1,
         "model": v["model"].as_str().unwrap_or("unknown"),
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": "ok"},
             "finish_reason": "stop"
-        }]
+        }],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
     });
     Json(resp).into_response()
 }

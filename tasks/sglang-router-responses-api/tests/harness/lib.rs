@@ -18,3 +18,4 @@ mod proxy_forwarding;
 mod responses_api;
 mod responses_parity;
 mod responses_routing;
+mod responses_streaming;
