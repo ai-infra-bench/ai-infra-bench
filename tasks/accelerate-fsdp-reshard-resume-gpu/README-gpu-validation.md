@@ -1,10 +1,18 @@
 # GPU validation runbook: `accelerate-fsdp-reshard-resume-gpu`
 
-This task has not been built or run on a GPU yet. Its `environment/image-manifest.json` holds the
-placeholder `image_id` `sha256:0000…0000`, which you must replace with the ID of the image you build
-(step 4). Its CPU sibling, `tasks/accelerate-fsdp-reshard-resume`, uses the same instruction, oracle,
-control patches and verifier, driven through `accelerate.utils` on gloo. That sibling has been
-validated end to end with Harbor.
+Status: a GPU checker ran the full case set on a rented 4 x A100 host with NCCL,
+using this verifier (device `cuda`, API `accelerator`). Every case matched its expected reward: base 0,
+Oracle 1 (twice), both alternatives 1, all 8 negatives 0, about 135 s per case. That run was not done
+from this exact commit, and its image ID was not recorded here. So `environment/image-manifest.json`
+still holds the placeholder `image_id` `sha256:0000…0000`, which you must replace with the ID of the
+image you build (step 4) before CI.
+
+The CPU sibling, `tasks/accelerate-fsdp-reshard-resume`, shares the oracle, control patches, cases and
+verifier byte for byte. Only `tests/fsdp_settings.json` differs: `{"device": "cpu", "api": "utils"}`
+versus `{"device": "cuda", "api": "accelerator"}`. The sibling drives `accelerate.utils` on gloo and has
+been validated end to end with Harbor. To check that the shared files have not drifted, run
+`python3 tasks/accelerate-fsdp-reshard-resume-gpu/validation/tools/check_shared_files.py`. Edit shared
+files in the CPU task and copy them here.
 
 What differs on GPU:
 
@@ -48,6 +56,7 @@ docker buildx build --load --provenance=false --platform linux/amd64 \
   -t "$IMAGE" -f tasks/$TASK/environment/Dockerfile "$ctx"
 
 # 4. Record the image ID in the manifest, replacing the placeholder, then check the static contract
+#    and that the verifier, solution and controls still match the CPU sibling
 IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE")
 python3 - "$IMAGE_ID" <<'EOF'
 import json, sys
@@ -57,6 +66,7 @@ open(p, "w").write(json.dumps(m, indent=2) + "\n")
 EOF
 uv run -q --python 3.12 --no-project python tools/normalize_image_manifests.py --check
 uv run -q --python 3.12 --no-project python .github/scripts/task_ci.py validate $TASK
+python3 tasks/$TASK/validation/tools/check_shared_files.py
 
 # 5. Smoke test: CUDA is visible inside the image, as the non-root agent user
 docker run --rm --gpus all "$IMAGE" python -c \
@@ -100,14 +110,9 @@ Each case runs 8 pytest cases (`check_junit.py` requires exactly 8). Every pytes
 
 ## GPU-specific risks to watch for
 
-These have not been checked on hardware:
-
-- The GPU flow (`api = "accelerator"`) was pre-validated only on CPU, by forcing Accelerate's
-  `DistributedType.FSDP` in a curator-only dev mode (`FSDP_VERIFIER_DEV_FORCE_FSDP_STATE=1`). Real CUDA
-  and NCCL paths, including `Accelerator.prepare`'s FSDP2 wrapping, have not run yet.
-- Models train in float64 and TF32 is disabled. If an NCCL float64 reduction on your GPUs differs from
-  the float64 CPU reference by more than the stated `1e-6` relative plus `1e-9` absolute tolerance,
-  the oracle will fail. Report this rather than loosening the tolerance silently.
+- The 4 x A100 run above passed at the stated `1e-6` relative plus `1e-9` absolute float64 tolerance
+  (TF32 disabled). On other GPU models, if an NCCL float64 reduction differs from the CPU reference by
+  more than that, the Oracle will fail. Report this rather than loosening the tolerance silently.
 - `NCCL_SOCKET_IFNAME=lo` and `NCCL_IB_DISABLE=1` are set for the single-node workers. Some VM images
-  need `NCCL_P2P_DISABLE=1`; if the Oracle hangs during initialization, add it to the `env` that
-  `_launch` builds in `tests/test_fsdp_reshard_resume.py`.
+  need `NCCL_P2P_DISABLE=1`. If the Oracle hangs during initialization, add it to the `env` that
+  `_launch` builds in `tests/test_fsdp_reshard_resume.py`, in both tasks: it is a shared file.

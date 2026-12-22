@@ -143,8 +143,8 @@ install -o root -g root -m 644 /tests/fsdp_resume_harness.py /tests/fsdp_model.p
 install -d -o root -g root -m 755 /logs/verifier/work
 
 cd /
-unset PYTHONPATH PYTEST_ADDOPTS
-export FSDP_VERIFIER_DEVICE=cuda FSDP_VERIFIER_API=accelerator
+unset PYTHONPATH PYTEST_ADDOPTS FSDP_VERIFIER_DEVICE FSDP_VERIFIER_API FSDP_VERIFIER_DEV_FORCE_FSDP_STATE
+# Device and API come from /tests/fsdp_settings.json (the only test file that differs between twins).
 # verifier_lib.py is root-only now. Grade only after it confirms that no agent process is left.
 stop_agent() {
   /usr/local/bin/python -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'

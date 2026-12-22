@@ -29,8 +29,12 @@ sys.path.insert(0, HERE)
 import fsdp_model as fm  # noqa: E402
 import verifier_lib  # noqa: E402
 
-DEVICE = os.environ.get("FSDP_VERIFIER_DEVICE", "cpu")
-API = os.environ.get("FSDP_VERIFIER_API", "utils")
+# The only per-task difference between the CPU and GPU twins: device and API entry point.
+with open(os.path.join(HERE, "fsdp_settings.json"), encoding="utf-8") as _fh:
+    SETTINGS = json.load(_fh)
+# Environment overrides exist for curator dev runs only; test.sh unsets them.
+DEVICE = os.environ.get("FSDP_VERIFIER_DEVICE", SETTINGS["device"])
+API = os.environ.get("FSDP_VERIFIER_API", SETTINGS["api"])
 DEV_FORCE_FSDP_STATE = os.environ.get("FSDP_VERIFIER_DEV_FORCE_FSDP_STATE") == "1"
 CANDIDATE_SRC = "/workspace/accelerate/src"
 BASE_SRC = "/opt/accelerate-base-src"
