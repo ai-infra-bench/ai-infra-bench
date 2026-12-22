@@ -355,9 +355,11 @@ def main() -> None:
                 ),
             }
 
-            # Concrete negative-base check as well
+            # Concrete negative-base check as well (20 is not divisible by 16 so
+            # ModularIndexing.eval does not fold it away, and x - 20*FloorDiv(x, 16)
+            # is negative for x in [16, 20))
             expr_neg_concrete = ModularIndexing(
-                sympy.expand(x - 32 * FloorDiv(x, 16)), 1, 16
+                sympy.expand(x - 20 * FloorDiv(x, 16)), 1, 16
             )
             m_neg_c = BlockPatternMatcher.match_mod_div_block_expr(
                 expr_neg_concrete, {x: sympy.Integer(32)}
