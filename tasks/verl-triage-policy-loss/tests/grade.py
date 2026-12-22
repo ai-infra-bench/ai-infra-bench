@@ -281,6 +281,21 @@ def build_challenge() -> dict[str, Any]:
                         [1, 1, 1, 1, 1, 1],
                     ],
                 },
+                "nan_penalty_case": {
+                    "triage": {"repair_segment_size": 3},
+                    "delta": [
+                        [None, -0.2, 0.0, None, 0.05, 0.2, None],
+                        [0.0, None, -0.5, -0.4, None, None, -0.3],
+                    ],
+                    "adv": [
+                        [5.0, 1.0, 1.0, 5.0, 1.0, 1.0, 5.0],
+                        [0.0, 5.0, -1.0, -1.0, 5.0, 5.0, -1.0],
+                    ],
+                    "mask": [
+                        [0, 1, 1, 0, 1, 1, 0],
+                        [0, 0, 1, 1, 0, 0, 1],
+                    ],
+                },
             },
             "microbatch_grad_accum_equivalence": {
                 "triage": {"gate_segment_size": 2, "repair_segment_size": 3},
@@ -492,8 +507,45 @@ def check_repair_penalty_and_zero_segments(obs: dict[str, Any], cfg: dict[str, A
         got = obs[f"penalty_{tag}"]
         if got["dtype"] != str(dt):
             errs.append(f"penalty_{tag} dtype mismatch: expected {dt}, got {got['dtype']}")
+        if not got["value_is_finite"] or not got["grad_is_finite"]:
+            errs.append(f"penalty_{tag} produced non-finite value/grad: {got}")
         errs.extend(_assert_scalar_close(got["value"], float(exp_pen.item()), f"penalty_{tag}.value", atol=tol, rtol=tol))
         errs.extend(_assert_close(got["grad"], exp_grad, f"penalty_{tag}.grad", atol=tol, rtol=tol))
+        errs.extend(_assert_scalar_close(got["baseline_loss"], 0.0, f"penalty_{tag}.baseline_loss", atol=tol, rtol=tol))
+        if got["has_repair_metric_r0"]:
+            errs.append(f"penalty_{tag} repair_coef=0 must omit actor/triage_repair_loss")
+        rm = got["repair_metric_r1"]
+        if not rm["is_metric"] or rm["aggregation"] != "sum":
+            errs.append(f"penalty_{tag} actor/triage_repair_loss must be Metric(SUM), got {rm}")
+        errs.extend(
+            _assert_scalar_close(rm["value"], float(exp_pen.item()), f"penalty_{tag}.repair_metric", atol=tol, rtol=tol)
+        )
+
+    nc = cfg["nan_penalty_case"]
+    nt_cfg = _merge_triage(nc["triage"])
+    n_delta = torch.tensor(
+        [[float("nan") if v is None else v for v in row] for row in nc["delta"]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    n_adv = torch.tensor(nc["adv"], dtype=torch.float32)
+    n_mask = torch.tensor(nc["mask"], dtype=torch.bool)
+    exp_npen = _ref_repair_penalty(n_delta, n_adv, n_mask, nt_cfg)
+    exp_ngrad = torch.autograd.grad(exp_npen, n_delta)[0]
+    ngot = obs["nan_penalty_case"]
+    if not ngot["value_is_finite"] or not ngot["grad_is_finite"]:
+        errs.append(f"nan_penalty_case produced non-finite value/grad: {ngot}")
+    errs.extend(_assert_scalar_close(ngot["value"], float(exp_npen.item()), "nan_penalty_case.value", atol=1e-6, rtol=1e-6))
+    errs.extend(_assert_close(ngot["grad"], exp_ngrad, "nan_penalty_case.grad", atol=1e-6, rtol=1e-6))
+    errs.extend(_assert_scalar_close(ngot["baseline_loss"], 0.0, "nan_penalty_case.baseline_loss", atol=1e-6, rtol=1e-6))
+    if ngot["has_repair_metric_r0"]:
+        errs.append("nan_penalty_case repair_coef=0 must omit actor/triage_repair_loss")
+    nrm = ngot["repair_metric_r1"]
+    if not nrm["is_metric"] or nrm["aggregation"] != "sum":
+        errs.append(f"nan_penalty_case actor/triage_repair_loss must be Metric(SUM), got {nrm}")
+    errs.extend(
+        _assert_scalar_close(nrm["value"], float(exp_npen.item()), "nan_penalty_case.repair_metric", atol=1e-6, rtol=1e-6)
+    )
 
     zs = obs["zero_segments"]
     if zs["count"] != 0 or not zs["loss_is_finite"] or not zs["grad_is_finite"]:
@@ -511,6 +563,10 @@ def check_repair_penalty_and_zero_segments(obs: dict[str, Any], cfg: dict[str, A
     errs.extend(_assert_scalar_close(c0["gated_metric"]["value"], 0.5, "repair_coef_zero.gated_frac"))
     errs.extend(_assert_scalar_close(c0["loss"], 1.0, "repair_coef_zero.loss"))
 
+    if obs.get("repair_coef_pos_prepare_info") != {"num_repair_segments": 1}:
+        errs.append(
+            f"repair_coef>0 should return {{'num_repair_segments': 1}}, got {obs.get('repair_coef_pos_prepare_info')}"
+        )
     if obs.get("missing_segments_exc") != "ValueError":
         errs.append(f"missing num_repair_segments should raise ValueError, got {obs.get('missing_segments_exc')}")
     return errs

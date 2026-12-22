@@ -291,26 +291,93 @@ def scenario_gate_weights_and_mass_conservation(cfg: dict[str, Any]) -> dict[str
 
 def scenario_repair_penalty_and_zero_segments(cfg: dict[str, Any]) -> dict[str, Any]:
     from verl.trainer.ppo.core_algos import compute_policy_loss_triage
-    from verl.trainer.ppo.triage import compute_repair_penalty, count_segments, prepare_triage_mini_batch
-    from verl.workers.config.actor import TriageConfig
+    from verl.trainer.ppo.triage import count_segments, prepare_triage_mini_batch
     from tensordict import TensorDict
 
     obs: dict[str, Any] = {}
 
+    def _run_repair_via_public_loss(
+        raw_delta: torch.Tensor,
+        adv: torch.Tensor,
+        mask: torch.Tensor,
+        triage_kwargs: dict[str, Any],
+        torch_dtype: torch.dtype,
+    ) -> dict[str, Any]:
+        # Zero out pg_loss via rollout_is_weights=0 and diff repair_coef=1.0 vs 0.0
+        # so Repair penalty value and gradient are measured strictly via the public loss API.
+        finite_delta = torch.where(mask, raw_delta, torch.zeros_like(raw_delta))
+        rollout_lp = torch.where(mask, torch.zeros_like(raw_delta), raw_delta)
+        old_lp = finite_delta.detach()
+        zero_is = torch.zeros_like(finite_delta)
+        n_tok = int(mask.sum().item())
+        bsz = int(mask.shape[0])
+
+        cur_r1 = finite_delta.detach().clone().to(torch_dtype).requires_grad_(True)
+        cfg_r1 = _make_actor_config("token-mean", **triage_kwargs, repair_coef=1.0)
+        cfg_r1.global_batch_info.update(dp_size=1, batch_num_tokens=n_tok, global_batch_size=bsz)
+        loss_r1, metrics_r1 = compute_policy_loss_triage(
+            old_log_prob=old_lp,
+            log_prob=cur_r1,
+            advantages=adv,
+            response_mask=mask,
+            loss_agg_mode="token-mean",
+            config=cfg_r1,
+            rollout_is_weights=zero_is,
+            rollout_log_probs=rollout_lp,
+            num_repair_segments=1,
+        )
+        loss_r1.backward()
+
+        cur_r0 = finite_delta.detach().clone().to(torch_dtype).requires_grad_(True)
+        cfg_r0 = _make_actor_config("token-mean", **triage_kwargs, repair_coef=0.0)
+        cfg_r0.global_batch_info.update(dp_size=1, batch_num_tokens=n_tok, global_batch_size=bsz)
+        loss_r0, metrics_r0 = compute_policy_loss_triage(
+            old_log_prob=old_lp,
+            log_prob=cur_r0,
+            advantages=adv,
+            response_mask=mask,
+            loss_agg_mode="token-mean",
+            config=cfg_r0,
+            rollout_is_weights=zero_is,
+            rollout_log_probs=rollout_lp,
+            num_repair_segments=None,
+        )
+        loss_r0.backward()
+
+        pen_diff = loss_r1.detach() - loss_r0.detach()
+        grad_diff = cur_r1.grad - cur_r0.grad
+        return {
+            "value": float(pen_diff.item()),
+            "value_is_finite": bool(torch.isfinite(pen_diff).item()),
+            "dtype": str(pen_diff.dtype),
+            "grad": grad_diff.tolist(),
+            "grad_is_finite": bool(torch.isfinite(grad_diff).all().item()),
+            "baseline_loss": float(loss_r0.item()),
+            "has_repair_metric_r0": "actor/triage_repair_loss" in metrics_r0,
+            "repair_metric_r1": _metric_obs(metrics_r1["actor/triage_repair_loss"]),
+        }
+
     # Part A: One-sided pseudo-Huber Repair penalty + gradients (float32 and float64)
     p_case = cfg["penalty_case"]
-    t_cfg = TriageConfig(**p_case["triage"])
     for dtype_name, torch_dtype in (("fp32", torch.float32), ("fp64", torch.float64)):
-        delta = torch.tensor(p_case["delta"], dtype=torch_dtype, requires_grad=True)
+        delta = torch.tensor(p_case["delta"], dtype=torch_dtype)
         adv = torch.tensor(p_case["adv"], dtype=torch_dtype)
         mask = torch.tensor(p_case["mask"], dtype=torch.bool)
-        pen = compute_repair_penalty(delta, adv, mask, t_cfg)
-        pen.backward()
-        obs[f"penalty_{dtype_name}"] = {
-            "value": float(pen.item()),
-            "dtype": str(pen.dtype),
-            "grad": delta.grad.tolist(),
-        }
+        obs[f"penalty_{dtype_name}"] = _run_repair_via_public_loss(
+            delta, adv, mask, p_case["triage"], torch_dtype
+        )
+
+    # Part A2: Masked NaN rollout log-probs and masked advantage leakage
+    n_case = cfg["nan_penalty_case"]
+    n_delta = torch.tensor(
+        [[float("nan") if v is None else v for v in row] for row in n_case["delta"]],
+        dtype=torch.float32,
+    )
+    n_adv = torch.tensor(n_case["adv"], dtype=torch.float32)
+    n_mask = torch.tensor(n_case["mask"], dtype=torch.bool)
+    obs["nan_penalty_case"] = _run_repair_via_public_loss(
+        n_delta, n_adv, n_mask, n_case["triage"], torch.float32
+    )
 
     # Part B: All-masked batch (zero nonempty repair segments)
     z_mask = torch.zeros((2, 6), dtype=torch.bool)
@@ -366,9 +433,13 @@ def scenario_repair_penalty_and_zero_segments(cfg: dict[str, Any]) -> dict[str, 
         "gated_metric": _metric_obs(c0_metrics["actor/triage_gated_token_frac"]),
     }
 
-    # Part D: repair_coef > 0 with num_repair_segments=None raises ValueError
+    # Part D: repair_coef > 0 returns segment count and rejects num_repair_segments=None
     pos_actor = _make_actor_config("token-mean", repair_coef=0.015)
     pos_actor.global_batch_info.update(dp_size=1, batch_num_tokens=2, global_batch_size=1)
+    pos_batch = TensorDict({"response_mask": torch.ones(1, 2, dtype=torch.bool)}, batch_size=[1])
+    obs["repair_coef_pos_prepare_info"] = prepare_triage_mini_batch(
+        pos_batch, pos_actor, dp_group=None, dp_size=1
+    )
     try:
         compute_policy_loss_triage(
             old_log_prob=c0_cur.detach(),
