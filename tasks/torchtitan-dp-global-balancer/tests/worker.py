@@ -409,9 +409,17 @@ def _run_single_rank_and_validation(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def _run_wiring_checks() -> dict[str, Any]:
     from dataclasses import dataclass
+    import types
     from torchtitan.components.data.balancing import MicrobatchBalancer
     from torchtitan.components.data.collators import Collator
     from torchtitan.components.data.loader import GrainDataLoader
+
+    if "renderers" not in sys.modules:
+        _renderers_stub = types.ModuleType("renderers")
+        for _attr in ("build_training_sample", "Message", "Renderer", "ToolSpec"):
+            setattr(_renderers_stub, _attr, object)
+        sys.modules["renderers"] = _renderers_stub
+
     from torchtitan.trainer import Trainer
 
     events: list[str] = []
