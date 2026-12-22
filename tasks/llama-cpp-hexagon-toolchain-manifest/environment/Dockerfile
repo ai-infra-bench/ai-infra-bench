@@ -6,6 +6,8 @@ RUN git init /workspace/llama.cpp \
     && git -C /workspace/llama.cpp fetch --depth=1 origin 26c4f74c721af944961d61e71f27a9ad41021027 \
     && git -C /workspace/llama.cpp checkout --detach FETCH_HEAD \
     && git -C /workspace/llama.cpp remote remove origin \
+    && rm -rf /workspace/llama.cpp/.git/logs \
+    && rm -f /workspace/llama.cpp/.git/FETCH_HEAD /workspace/llama.cpp/.git/ORIG_HEAD \
     && git -C /workspace/llama.cpp reflog expire --expire=now --all \
     && git -C /workspace/llama.cpp gc --prune=now
 RUN useradd --create-home --uid 1000 agent && chown -R agent:agent /workspace
