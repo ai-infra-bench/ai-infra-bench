@@ -17,7 +17,7 @@ In `/workspace/vllm`, `MooncakeStoreConnector` supports fine-grained prefix cach
 Fix the Mooncake store connector and engine core KV-cache initialization so that:
 
 1. Hybrid Full-Attention + Mamba (`mamba_cache_mode="align"`) prompts—with and without EAGLE block drop, across short sub-block prompts, chunked prefills, decode saves, shared-prefix junctions, and preemption resumes—round-trip and verify external prefix-cache hits cleanly while preserving non-EAGLE, pure Full-Attention, SWA + Full-Attention HMA, and non-prefix-cacheable scratch-group behavior.
-2. Every block read by an asynchronous save or finished partial-tail upload is pinned in `BlockPool` until all worker ranks complete and then cleanly released (without pinning `NULL_BLOCK_ID` or unrelated interior blocks), with consistent TP boundary-put ownership and core-to-scheduler/worker hit-alignment parity.
+2. Every block read by an asynchronous save or finished partial-tail upload is pinned in `BlockPool` until all worker ranks complete and then cleanly released (without pinning `NULL_BLOCK_ID` or unrelated interior blocks), with consistent TP boundary-put ownership and core-to-scheduler/worker hit-alignment parity. Partial hash hits should only be enabled when `cache_hit_alignment_tokens` is set and strictly smaller than the scheduler block size, and disabled when it is `None`.
 
 ## Running Tests Locally
 
