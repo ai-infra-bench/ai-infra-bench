@@ -40,23 +40,34 @@ def instrument(stage, counts):
     module = stage.submod
     run_backward = stage.backward_one_chunk
     run_weight = stage.backward_weight_one_chunk
+    # Counts every gradient computed for a stage parameter, whether autograd accumulates it into
+    # .grad or returns it from torch.autograd.grad.
+    computed = [0]
+
+    def on_param_grad(grad):
+        computed[0] += 1
+
+    for param in module.parameters():
+        param.register_hook(on_param_grad)
 
     def backward_one_chunk(*args, **kwargs):
         full = kwargs.get("full_backward", args[2] if len(args) > 2 else True)
-        before = snapshot(module)
+        before, fired = snapshot(module), computed[0]
         result = run_backward(*args, **kwargs)
         key = "full" if full else "input"
         counts[key] += 1
         if changed(before, module):
             counts[key + "_changed_grads"] += 1
+        counts[key + "_param_grads_computed"] += computed[0] - fired
         return result
 
     def backward_weight_one_chunk(*args, **kwargs):
-        before = snapshot(module)
+        before, fired = snapshot(module), computed[0]
         result = run_weight(*args, **kwargs)
         counts["weight"] += 1
         if changed(before, module):
             counts["weight_changed_grads"] += 1
+        counts["weight_param_grads_computed"] += computed[0] - fired
         return result
 
     stage.backward_one_chunk = backward_one_chunk
@@ -108,7 +119,17 @@ def main():
             stage = PipelineStage(module, s, num_stages, device)
             counts[s] = {
                 key: 0
-                for key in ("input", "full", "weight", "input_changed_grads", "full_changed_grads", "weight_changed_grads")
+                for key in (
+                    "input",
+                    "full",
+                    "weight",
+                    "input_changed_grads",
+                    "full_changed_grads",
+                    "weight_changed_grads",
+                    "input_param_grads_computed",
+                    "full_param_grads_computed",
+                    "weight_param_grads_computed",
+                )
             }
             instrument(stage, counts[s])
             stages.append(stage)

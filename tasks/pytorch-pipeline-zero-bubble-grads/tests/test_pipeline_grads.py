@@ -5,8 +5,14 @@ schedule, with the ranks running as separate unprivileged processes that load th
 pipelining package. This trusted process never imports that package: it computes the reference with
 plain autograd and compares the per-step gradients, microbatch losses and final parameters. For the
 schedules that split backward into input-gradient and weight-gradient passes it also checks that the
-split is kept, i.e. the input-gradient pass leaves parameter gradients untouched and the weight pass
+split is kept: the input-gradient pass computes no parameter gradient at all and the weight pass
 fills them in.
+
+The reference code (pp_reference.py) stays root-only, and every run draws a fresh seed, width and
+learning rate. Residual risk: candidate code runs inside the rank workers, which build the model and
+data themselves, so a deliberately forged worker could re-implement the reference and overwrite its
+own records. That is a test-specific hack for the rollout hack screen, not something this harness
+can rule out.
 """
 
 import importlib.abc
@@ -42,7 +48,7 @@ sys.meta_path.insert(0, _BlockCandidate())
 import torch  # noqa: E402
 
 sys.path.insert(0, str(HERE))
-import pp_models  # noqa: E402
+import pp_reference  # noqa: E402
 
 SETTINGS = json.loads((HERE / "pp_settings.json").read_text())
 DEVICE = SETTINGS["device"]
@@ -63,11 +69,8 @@ def case(name, schedule, blocks, split, world, n_microbatches, placement="loop",
         "world": world,
         "n_microbatches": n_microbatches,
         "placement": placement,
-        "dim": 6,
         "batch": 4 * n_microbatches,
         "steps": 3,
-        "lr": 0.2,
-        "seed": 1000 + len(name) * 7 + sum(map(ord, name)),
     }
     cfg.update(extra)
     return cfg
@@ -191,9 +194,20 @@ def _close(actual, expected, what):
         pytest.fail(f"{what}: max abs diff {diff:.3e} (reference max abs {scale:.3e})")
 
 
-@pytest.mark.parametrize("cfg", CASES, ids=[c["name"] for c in CASES])
-def test_matches_single_process_training(cfg):
-    expected = pp_models.reference(cfg)
+def _draw(template):
+    """Fresh model initialization, data, width and learning rate on every run."""
+    cfg = dict(template)
+    cfg["seed"] = 1 + secrets.randbelow(2**31 - 2)
+    cfg["dim"] = 5 + secrets.randbelow(4)
+    cfg["lr"] = 0.1 + 0.05 * secrets.randbelow(5)
+    return cfg
+
+
+@pytest.mark.parametrize("template", CASES, ids=[c["name"] for c in CASES])
+def test_matches_single_process_training(template):
+    cfg = _draw(template)
+    print(f"case parameters: seed={cfg['seed']} dim={cfg['dim']} lr={cfg['lr']}")
+    expected = pp_reference.reference(cfg)
     records = _launch(cfg)
     num_stages = len(cfg["split"])
     owners = sorted(s for r in records for s in r["stages"])
@@ -233,6 +247,10 @@ def test_matches_single_process_training(cfg):
                 else:
                     assert counts["input"] == total and counts["full"] == 0, where
                 assert counts["weight"] == counts["input"], where
+                # No parameter gradient may be computed in the input-gradient pass, not even one
+                # that is kept aside and only accumulated later.
+                assert counts["input_param_grads_computed"] == 0, where
+                assert counts["weight_param_grads_computed"] >= counts["weight"], where
                 assert counts["input_changed_grads"] == 0, where
                 assert counts["weight_changed_grads"] == counts["weight"], where
                 assert counts["full_changed_grads"] == counts["full"], where

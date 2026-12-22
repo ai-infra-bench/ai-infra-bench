@@ -15,6 +15,7 @@ SHARED = [
     "tests/test.sh",
     "tests/test_pipeline_grads.py",
     "tests/pp_models.py",
+    "tests/pp_reference.py",
     "tests/pp_worker.py",
     "tests/pp_stage_candidate.py",
     "tests/verifier_lib.py",
