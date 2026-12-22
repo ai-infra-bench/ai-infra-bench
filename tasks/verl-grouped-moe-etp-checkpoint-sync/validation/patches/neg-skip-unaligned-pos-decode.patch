@@ -1,0 +1,14 @@
+diff --git a/verl/workers/rollout/sglang/utils/delta_loader.py b/verl/workers/rollout/sglang/utils/delta_loader.py
+index d9db5f9..7437350 100644
+--- a/verl/workers/rollout/sglang/utils/delta_loader.py
++++ b/verl/workers/rollout/sglang/utils/delta_loader.py
+@@ -182,8 +182,7 @@ def _decode_indices(positions: torch.Tensor, p: dict) -> torch.Tensor:
+     pos_b = positions[p["pos_start"] : p["pos_end"]]
+     # An odd count of int32 positions can precede an int64 piece. A contiguous
+     # slice can still have a storage offset unsuitable for view(dtype).
+-    if pos_b.storage_offset() % width:
+-        pos_b = pos_b.clone()
++    pass
+     return pos_b.view(torch.int64 if width == 8 else torch.int32).long()
+ 
+ 

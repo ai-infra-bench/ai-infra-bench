@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+index dd866bd..7c3147d 100644
+--- a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+@@ -645,7 +645,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
+             local_runs_by_name: dict[str, list[tuple[int, int, int]]] = {}
+             row_exp_meta: list[tuple[str, tuple[int, ...], str]] = []
+             for entry, slot_runs in zip(raw_entries, raw_runs, strict=True):
+-                expanded = expand_fused_moe_entry(entry.name, entry.shape, entry.dtype, model_type)
++                expanded = [entry]
+                 if len(expanded) == 1:
+                     static_entries.append(entry)
+                     local_runs_by_name[entry.name] = slot_runs

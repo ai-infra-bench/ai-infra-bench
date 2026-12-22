@@ -1,0 +1,13 @@
+diff --git a/verl/workers/engine/megatron/utils/delta_export.py b/verl/workers/engine/megatron/utils/delta_export.py
+index 5b26763..a2fb49f 100644
+--- a/verl/workers/engine/megatron/utils/delta_export.py
++++ b/verl/workers/engine/megatron/utils/delta_export.py
+@@ -491,7 +491,7 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
+         module = task.megatron_module
+         local_shape = tuple(int(x) for x in param.shape)
+ 
+-        is_expert = mapping.is_expert and (ep_size > 1 or tp_world > 1 or etp_size > 1)
++        is_expert = mapping.is_expert and (ep_size > 1 or tp_world > 1)
+         is_tp_sharded = getattr(param, "tensor_model_parallel", False) and tp_world > 1
+ 
+         if pp_world > 1:

@@ -1,0 +1,1223 @@
+diff --git a/verl/checkpoint_engine/delta_checkpoint_engine.py b/verl/checkpoint_engine/delta_checkpoint_engine.py
+index 620e932b29b..8a92a9ffd06 100644
+--- a/verl/checkpoint_engine/delta_checkpoint_engine.py
++++ b/verl/checkpoint_engine/delta_checkpoint_engine.py
+@@ -41,7 +41,7 @@
+     --_GatherQueue--> per-SLOT delta on rank 0 --_bucket_*--> _FlushPiece
+     --_FlushBucket--> FLUSH (DeltaFlush) --_publish_flush--> wire
+ 
+-Wire encodings: ``indices`` (int32 positions + values; every steady sync) and
++Wire encodings: ``indices`` (int32/int64 positions + values; every steady sync) and
+ ``values`` (values only; the seed). The values meta tag is ``"dense"`` for
+ protocol continuity with the receiver's delta_loader.
+ 
+@@ -97,6 +97,10 @@ def _prodshape(shape) -> int:
+     return n
+ 
+ 
++def _position_dtype(numel: int) -> torch.dtype:
++    return torch.int64 if numel >= 1 << 31 else torch.int32
++
++
+ @dataclass(slots=True)
+ class _FlushPiece:
+     """One (possibly sliced) per-parameter piece buffered for a pending indices flush."""
+@@ -159,14 +163,14 @@ def emit(self, is_last: bool) -> None:
+ def _bucket_sliced(bkt: _FlushBucket, name: str, dtype_str: str, shape, aidx: torch.Tensor, aval: torch.Tensor) -> None:
+     """Slice one param's (idx, val) delta into <= MAX_ENTRY_ELEMS pieces and bucket
+     them (bounds the receiver-side decode transient; the masked apply is sequential,
+-    so splitting is transparent). Bucket bytes = actual wire bytes (int32 positions
+-    + values)."""
++    so splitting is transparent). Account for the actual index width on the wire."""
+     max_elems = DeltaShardedCheckpointEngine.MAX_ENTRY_ELEMS
++    width = _position_dtype(_prodshape(shape)).itemsize
+     for s in range(0, aidx.numel(), max_elems):
+         e = min(s + max_elems, aidx.numel())
+         bkt.add(
+             _FlushPiece(name, dtype_str, list(shape), aidx[s:e], aval[s:e]),
+-            (e - s) * (4 + aval.element_size()),
++            (e - s) * (width + aval.element_size()),
+         )
+ 
+ 
+@@ -390,7 +394,7 @@ def receive_weights(self, global_steps: int | None = None) -> Iterator[tuple[lis
+         """Yield delta flushes for the rollout adapter to consume.
+ 
+         Each ``(named_tensors, is_last)`` item contains a JSON manifest, optional
+-        int32 position bytes, and patch values. The generator keeps at most one
++        position bytes, and patch values. The generator keeps at most one
+         received GPU flush live at a time.
+         """
+         assert self.rank > 0, "Rank 0 should not receive weights."
+@@ -453,7 +457,7 @@ def _assemble_flush(self, per_param: list[_FlushPiece]) -> DeltaFlush:
+         ``per_param``: :class:`_FlushPiece` entries whose ``idx`` are within-parameter
+         flat positions (== what the receiver decodes).
+ 
+-        Positions stay on the GPU end to end (int32 pieces -> one cat -> uint8 view);
++        Positions stay on the GPU end to end (per-piece uint8 views -> one cat);
+         the wire broadcasts from the GPU anyway, and a host round-trip here
+         (``.cpu().numpy().tobytes()`` + join) dominated the whole send at scale
+         (~2.4s/sync at 7B steady state, ~83s on the full seed).
+@@ -464,13 +468,10 @@ def _assemble_flush(self, per_param: list[_FlushPiece]) -> DeltaFlush:
+         pos_off = val_off = 0
+         for piece in per_param:
+             nnz = int(piece.idx.numel())
+-            # positions ride the wire as int32 (pos_width=4); a parameter bigger than
+-            # 2^31 elements would silently wrap, so fail loud instead. DeltaParam
+-            # carries pos_width for a future 8-byte escalation if a model needs it.
+-            assert _prodshape(piece.shape) < (1 << 31), (
+-                f"{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding"
+-            )
+-            idx_pieces.append(piece.idx.to(torch.int32))
++            dtype = _position_dtype(_prodshape(piece.shape))
++            width = dtype.itemsize
++            # Concatenate bytes, not integers: one flush can contain both widths.
++            idx_pieces.append(piece.idx.to(dtype).contiguous().view(torch.uint8))
+             val_pieces.append(piece.val)
+             params.append(
+                 DeltaParam(
+@@ -478,22 +479,20 @@ def _assemble_flush(self, per_param: list[_FlushPiece]) -> DeltaFlush:
+                     dtype=piece.dtype_str,
+                     shape=list(piece.shape),
+                     pos_start=pos_off,
+-                    pos_end=pos_off + nnz * 4,
+-                    pos_width=4,
++                    pos_end=pos_off + nnz * width,
++                    pos_width=width,
+                     val_start=val_off,
+                     val_end=val_off + nnz,
+                 )
+             )
+-            pos_off += nnz * 4
++            pos_off += nnz * width
+             val_off += nnz
+ 
+         values_gpu = (
+             torch.cat(val_pieces) if val_pieces else torch.empty(0, dtype=self.rollout_dtype, device=get_device_name())
+         )
+         positions_u8 = (
+-            torch.cat(idx_pieces).contiguous().view(torch.uint8)
+-            if idx_pieces
+-            else torch.empty(0, dtype=torch.uint8, device=values_gpu.device)
++            torch.cat(idx_pieces) if idx_pieces else torch.empty(0, dtype=torch.uint8, device=values_gpu.device)
+         )
+         cks = _checksum(positions_u8, values_gpu)
+         return DeltaFlush(
+@@ -655,7 +654,7 @@ def _bucket_slot_delta(
+             if aidx is None or aidx.numel() == 0:
+                 return
+             changed_elems += int(aidx.numel())
+-            wire_bytes += int(aidx.numel()) * (4 + aval.element_size())
++            wire_bytes += int(aidx.numel()) * (_position_dtype(full_numel).itemsize + aval.element_size())
+             _bucket_sliced(bkt, name, dtype_str, full_shape, aidx, aval)
+ 
+         gq = _GatherQueue(batch_k, self.bucket_size, is_r0, _bucket_slot_delta)
+diff --git a/verl/checkpoint_engine/delta_sync/encode.py b/verl/checkpoint_engine/delta_sync/encode.py
+index 995cbc542ff..63f5ec3f090 100644
+--- a/verl/checkpoint_engine/delta_sync/encode.py
++++ b/verl/checkpoint_engine/delta_sync/encode.py
+@@ -13,8 +13,8 @@
+ # limitations under the License.
+ """On-wire schema for delta sync: per-parameter manifest, flush container, checksum.
+ 
+-One layout: a uint8 positions blob (``indices`` encoding -- int32 absolute
+-positions, 4 bytes / nnz) plus a parameter-dtype values tensor, described by a
++One layout: a uint8 positions blob (``indices`` encoding -- int32 or int64
++absolute positions) plus a parameter-dtype values tensor, described by a
+ per-parameter manifest. Values are sent verbatim in the parameter's dtype.
+ """
+ 
+@@ -44,7 +44,7 @@ class DeltaParam:
+     shape: list[int]
+     pos_start: int
+     pos_end: int
+-    pos_width: int  # 2 or 4
++    pos_width: int  # 4 or 8 bytes per absolute position
+     val_start: int
+     val_end: int
+ 
+diff --git a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+index 2123b38ed42..dd866bd9764 100644
+--- a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+@@ -77,6 +77,7 @@
+     plan_rank_local_writes,
+     plan_writes,
+     slices_digest,
++    split_indexed_runs_for_expanded,
+ )
+ from verl.workers.rollout.base import RolloutLayout
+ 
+@@ -223,6 +224,7 @@ def __init__(
+         # src -> (ranges, writes)
+         self._plan_cache: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
+         self._entries_by_src: dict[str, list[ParamEntry]] = {}
++        self._hf_raw_keys: dict[str, list[tuple]] = {}
+         self._uses_hf_shard_export = False
+         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
+         self._sync_counter = 0
+@@ -618,22 +620,86 @@ def _build_layout(self, engine) -> BucketLayout:
+         return layout
+ 
+     def _build_hf_layout(self, engine) -> BucketLayout:
+-        """Build the layout from backend-converted HF-coordinate shards."""
++        """Build the layout from backend-converted HF-coordinate shards.
++
++        Handles both standard 2-D per-expert HF exports (e.g. Qwen3-MoE) and
++        Megatron-Bridge ``is_grouped_export=True`` 3-D fused-MoE exports
++        (e.g. Qwen3.5-MoE, Qwen3-VL-MoE), where multiple per-expert rows share
++        one stacked 3-D HF slot name (``*.mlp.experts.gate_up_proj`` /
++        ``down_proj``). Any 3-D fused-MoE slot is expanded via
++        :func:`expand_fused_moe_entry` into per-expert 2-D entries so
++        ``LayoutBuilder`` sees unique names, ``owned_name_filter`` preserves
++        vLLM EP filtering, and bucket order stays monotonic across rows.
++        """
++        model_type = self._model_type(engine)
++        raw_keys: dict[str, list[tuple]] = {}
++        rows: list[tuple[str, list[ParamEntry], dict[str, list[tuple[int, int, int]]]]] = []
++        local_expanded_per_row: list[list[tuple[str, tuple[int, ...], str]]] = []
++        has_expanded = False
++
++        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
++            raw_entries = self._hf_entries(src_name, slots, dtype_name)
++            raw_keys[src_name] = [e.key() for e in raw_entries]
++            raw_runs = index_runs(counts, indices)
++            static_entries: list[ParamEntry] = []
++            local_runs_by_name: dict[str, list[tuple[int, int, int]]] = {}
++            row_exp_meta: list[tuple[str, tuple[int, ...], str]] = []
++            for entry, slot_runs in zip(raw_entries, raw_runs, strict=True):
++                expanded = expand_fused_moe_entry(entry.name, entry.shape, entry.dtype, model_type)
++                if len(expanded) == 1:
++                    static_entries.append(entry)
++                    local_runs_by_name[entry.name] = slot_runs
++                else:
++                    has_expanded = True
++                    for sub, sub_runs in split_indexed_runs_for_expanded(expanded, slot_runs):
++                        local_runs_by_name[sub.name] = sub_runs
++                        row_exp_meta.append((sub.name, sub.shape, str(sub.dtype).removeprefix("torch.")))
++            rows.append((src_name, static_entries, local_runs_by_name))
++            local_expanded_per_row.append(row_exp_meta)
++            del counts, indices, values
++
++        # When any 3-D grouped-export MoE slots were expanded, gather the per-row active
++        # sub-entries across all trainer ranks once so every rank builds the exact same
++        # global BucketLayout in deterministic row-then-rank order.
++        if has_expanded:
++            if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
++                gathered_expanded: list[list[list[tuple[str, tuple[int, ...], str]]]] = [
++                    None  # type: ignore[list-item]
++                ] * torch.distributed.get_world_size()
++                torch.distributed.all_gather_object(gathered_expanded, local_expanded_per_row)
++            else:
++                gathered_expanded = [local_expanded_per_row]
++        else:
++            gathered_expanded = []
++
+         builder = LayoutBuilder(self.bucket_size, self.align)
+         entries_by_src: dict[str, list[ParamEntry]] = {}
+-        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
+-            entries = self._hf_entries(src_name, slots, dtype_name)
+-            entries_by_src[src_name] = entries
+-            for entry in entries:
++        hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}
++        seen_expanded: set[str] = set()
++
++        for row_idx, (src_name, static_entries, local_runs_by_name) in enumerate(rows):
++            row_entries = list(static_entries)
++            if has_expanded:
++                for rank_rows in gathered_expanded:
++                    for sub_name, sub_shape, sub_dt_str in rank_rows[row_idx]:
++                        if sub_name in seen_expanded:
++                            continue
++                        seen_expanded.add(sub_name)
++                        sub_dtype = getattr(torch, sub_dt_str)
++                        row_entries.append(ParamEntry(sub_name, tuple(sub_shape), sub_dtype, src_name, 0))
++            entries_by_src[src_name] = row_entries
++            hf_runs[src_name] = [local_runs_by_name.get(e.name, []) for e in row_entries]
++            for entry in row_entries:
+                 builder.add(entry)
+-            del counts, indices, values
++
+         layout = builder.build()
+         self._entries_by_src = entries_by_src
+-        self._plan_cache = {}
+-        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
+-            runs = self._hf_runs[src_name] = index_runs(counts, indices)
+-            self._plan_cache[src_name] = (None, plan_indexed_writes(layout, entries_by_src[src_name], runs))
+-            del slots, dtype_name, counts, indices, values
++        self._hf_raw_keys = raw_keys
++        self._hf_runs = hf_runs
++        self._plan_cache = {
++            src_name: (None, plan_indexed_writes(layout, row_entries, hf_runs[src_name]))
++            for src_name, row_entries in entries_by_src.items()
++        }
+         self._uses_hf_shard_export = True
+         self._named_need = None
+         return layout
+@@ -844,8 +910,8 @@ async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
+             if self._uses_hf_shard_export:
+                 src_name, slots, dtype_name, counts, indices, local, _group = record
+                 entries = self._hf_entries(src_name, slots, dtype_name)
+-                cached = self._entries_by_src.get(src_name)
+-                if cached is None or [e.key() for e in cached] != [e.key() for e in entries]:
++                cached = self._hf_raw_keys.get(src_name)
++                if cached is None or [e.key() for e in entries] != cached:
+                     raise RuntimeError(f"sharded_nixl: HF shard export changed between syncs at {src_name!r}")
+                 n_idx = local.numel() if indices is None else indices.numel()
+                 if sum(counts.tolist()) != local.numel() or n_idx != local.numel():
+@@ -858,18 +924,27 @@ async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
+                 if cached is None or [e.key() for e in cached] != [e.key() for e in exp]:
+                     raise RuntimeError(f"sharded_nixl: shard export changed between syncs at {src_name!r}")
+             slices = box_plan.get(src_name, []) if wire_format == RANK_LOCAL else self._plan_cache[src_name][1]
+-            if not slices:
+-                continue
+-            local = local.detach()
+-            if local.is_floating_point() and local.dtype != self.rollout_dtype:
+-                local = local.to(self.rollout_dtype)
+-            u8 = local.contiguous().view(-1).view(torch.uint8)
+-            for s_ in slices:
+-                while s_.bucket_id > next_k:
++            if slices:
++                local = local.detach()
++                if local.is_floating_point() and local.dtype != self.rollout_dtype:
++                    local = local.to(self.rollout_dtype)
++                u8 = local.contiguous().view(-1).view(torch.uint8)
++                for s_ in slices:
++                    while s_.bucket_id > next_k:
++                        await _flush(next_k, pending)
++                        pending = []
++                        next_k += 1
++                    pending.append((s_, u8))
++            # Advancing the HF iterator can enter the next ETP collective. Even a
++            # rank with no writes must send SNX for completed buckets first, or
++            # the owner can be waiting for its ACK while this rank waits in NCCL.
++            # Only the last bucket of the global row can still receive later rows.
++            if self._uses_hf_shard_export and (row := self._entries_by_src[src_name]):
++                last_bucket = layout.slots_by_name[row[-1].name][-1].bucket_id
++                while next_k < last_bucket:
+                     await _flush(next_k, pending)
+                     pending = []
+                     next_k += 1
+-                pending.append((s_, u8))
+         # the remaining buckets, including empty ones (their SNX is still due)
+         for k in range(next_k, layout.num_buckets):
+             await _flush(k, pending)
+diff --git a/verl/checkpoint_engine/sharded_nixl_layout.py b/verl/checkpoint_engine/sharded_nixl_layout.py
+index 6f93983bc87..f5d9aefc232 100644
+--- a/verl/checkpoint_engine/sharded_nixl_layout.py
++++ b/verl/checkpoint_engine/sharded_nixl_layout.py
+@@ -330,6 +330,43 @@ def expand_fused_moe_entry(
+     return [ParamEntry(src_name, shape, dtype, src_name, 0)]
+ 
+ 
++def split_indexed_runs_for_expanded(
++    expanded: list[ParamEntry],
++    slot_runs: list[tuple[int, int, int]],
++) -> list[tuple[ParamEntry, list[tuple[int, int, int]]]]:
++    """Clip a 3-D fused-MoE slot's :func:`index_runs` into its expanded per-expert sub-entries.
++
++    ``expanded`` is the sorted, contiguous partition returned by :func:`expand_fused_moe_entry`
++    with ``len(expanded) > 1``. Only sub-entries receiving at least one element from ``slot_runs``
++    are returned, each rebased to ``src_elem_offset=0`` with sub-entry-local
++    ``(hf_elem, value_elem, n)`` runs.
++    """
++    if not slot_runs:
++        return []
++    starts = [e.src_elem_offset for e in expanded]
++    out: dict[int, list[tuple[int, int, int]]] = {}
++    for hf, val, n in slot_runs:
++        run_end = hf + n
++        idx = bisect.bisect_right(starts, hf) - 1
++        if idx < 0:
++            idx = 0
++        while idx < len(expanded):
++            sub = expanded[idx]
++            sub_start = sub.src_elem_offset
++            if sub_start >= run_end:
++                break
++            sub_end = sub_start + sub.numel
++            lo = max(hf, sub_start)
++            hi = min(run_end, sub_end)
++            if lo < hi:
++                out.setdefault(idx, []).append((lo - sub_start, val + (lo - hf), hi - lo))
++            idx += 1
++    return [
++        (ParamEntry(expanded[i].name, expanded[i].shape, expanded[i].dtype, expanded[i].src_name, 0), runs)
++        for i, runs in sorted(out.items())
++    ]
++
++
+ # ---------------------------------------------------------------------------
+ # Trainer-side contribution range and write planning
+ # ---------------------------------------------------------------------------
+diff --git a/verl/checkpoint_engine/vllm_weight_transfer.py b/verl/checkpoint_engine/vllm_weight_transfer.py
+index 9fa25265060..c32ece3f92e 100644
+--- a/verl/checkpoint_engine/vllm_weight_transfer.py
++++ b/verl/checkpoint_engine/vllm_weight_transfer.py
+@@ -17,7 +17,7 @@
+ 
+ import time
+ from collections.abc import Iterator, Mapping
+-from functools import cached_property
++from functools import cached_property, lru_cache
+ from typing import Any
+ 
+ import ray
+@@ -42,6 +42,53 @@
+ }
+ 
+ _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
++_SPARSE_INDEX_LIMIT = 1 << 31
++
++
++def _large_expert_layout(name: str, shape: tuple[int, ...], dtype: torch.dtype, hf_config: Any):
++    """vLLM requires int32 positions. Use the same 2-D Linear names as sharded_nixl."""
++    from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
++
++    model_type = getattr(hf_config, "model_type", None)
++    hidden = getattr(getattr(hf_config, "text_config", hf_config), "hidden_size", None)
++    gate_up = name.endswith(".mlp.experts.gate_up_proj")
++    if len(shape) != 3 or not (gate_up or name.endswith(".mlp.experts.down_proj")) or model_type == "gpt_oss":
++        raise ValueError(f"{name}: vLLM sparse_nccl requires int32 positions; cannot split shape {shape}")
++    if hidden not in shape[1:]:
++        raise ValueError(f"{name}: cannot identify hidden axis of {shape} with hidden_size={hidden}")
++    transpose = shape[2 if gate_up else 1] != hidden
++    canonical = (shape[0], shape[2], shape[1]) if transpose else shape
++    parts = expand_fused_moe_entry(name, canonical, dtype, model_type)
++    if parts[0].numel >= _SPARSE_INDEX_LIMIT:
++        raise ValueError(f"{name}: even a single expert projection exceeds the int32 position limit")
++    return parts, transpose
++
++
++def _split_large_expert_delta(
++    parts, transpose: bool, shape: tuple[int, ...], indices: torch.Tensor, values: torch.Tensor
++) -> Iterator[tuple[str, tuple[int, ...], torch.Tensor, torch.Tensor]]:
++    """Map sparse checkpoint coordinates to uniform expert projections without densifying."""
++    if indices.dtype != torch.int64:
++        raise ValueError("large expert positions must be int64 before rebasing")
++    if transpose:
++        rows, cols = shape[1:]
++        expert, offset = indices // (rows * cols), indices % (rows * cols)
++        indices = expert * (rows * cols) + (offset % cols) * rows + offset // cols
++    size = parts[0].numel
++    groups = indices // size
++    # Transposed gate/up columns can interleave within every original row.
++    if transpose and len(parts) > shape[0]:
++        order = groups.argsort(stable=True)
++        groups, indices, values = groups[order], indices[order], values[order]
++    ids, counts = torch.unique_consecutive(groups, return_counts=True)
++    start = 0
++    for part_id, count in zip(ids.tolist(), counts.tolist(), strict=True):
++        if not 0 <= part_id < len(parts):
++            raise ValueError(f"expert projection index {part_id} outside shape {shape}")
++        part = parts[part_id]
++        end = start + count
++        yield part.name, part.shape, (indices[start:end] - part.src_elem_offset).int(), values[start:end]
++        start = end
+ 
+ 
+ def resolve_vllm_weight_transfer_backend(
+@@ -396,6 +443,7 @@ def _send_sparse_weights(self, engine: Any, trainer_engine: Any) -> dict[str, fl
+         pending: list[Any] = []
+         pending_bytes = flushes = changed_elems = total_elems = wire_bytes = 0
+         started = False
++        hf_config = getattr(getattr(engine, "model_config", None), "hf_config", None)
+ 
+         def _push(name: str, shape: tuple[int, ...], indices: torch.Tensor, values: torch.Tensor) -> None:
+             nonlocal pending_bytes, flushes, changed_elems, wire_bytes, started
+@@ -419,6 +467,12 @@ def _push(name: str, shape: tuple[int, ...], indices: torch.Tensor, values: torc
+                 pending.append(SparseWeightPatch(name=name, indices=indices[s:e], values=values[s:e], full_shape=shape))
+                 pending_bytes += pb
+ 
++        def _seed(name: str, tensor: torch.Tensor) -> None:
++            flat = tensor.contiguous().view(-1)
++            for s in range(0, flat.numel(), _SPARSE_MAX_ENTRY_ELEMS):
++                e = min(s + _SPARSE_MAX_ENTRY_ELEMS, flat.numel())
++                _push(name, tuple(tensor.shape), torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
++
+         if not self._shard_seeded:
+             if not self.skip_seed:
+                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
+@@ -430,22 +484,38 @@ def _push(name: str, shape: tuple[int, ...], indices: torch.Tensor, values: torc
+                     if not is_sender:
+                         del tensor
+                         continue
+-                    flat = tensor.contiguous().reshape(-1)
+-                    numel, shape = int(flat.numel()), tuple(tensor.shape)
+-                    total_elems += numel
+-                    for s in range(0, numel, _SPARSE_MAX_ENTRY_ELEMS):
+-                        e = min(s + _SPARSE_MAX_ENTRY_ELEMS, numel)
+-                        _push(name, shape, torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
++                    total_elems += tensor.numel()
++                    if tensor.numel() < _SPARSE_INDEX_LIMIT:
++                        _seed(name, tensor)
++                    else:
++                        parts, transpose = _large_expert_layout(name, tuple(tensor.shape), tensor.dtype, hf_config)
++                        canonical = tensor.transpose(1, 2) if transpose else tensor
++                        # Keep copies bounded to one projection, even for transposed checkpoints.
++                        for part in parts:
++                            expert, offset = divmod(part.src_elem_offset, canonical[0].numel())
++                            row = offset // part.shape[1]
++                            _seed(part.name, canonical[expert, row : row + part.shape[0]])
+             engine.prime_delta_snapshots()
+             self._shard_seeded = True
+         else:
+             weights, _ = engine.get_per_tensor_param_delta_shard()
+ 
++            # Consecutive per-expert rows share the same stacked slot. Expand
++            # its names once per layer, not once per expert.
++            @lru_cache(maxsize=4)
++            def _layout(name, shape, dtype):
++                return _large_expert_layout(name, shape, dtype, hf_config)
++
+             def _consume(name, _dtype_str, full_shape, full_numel, aidx, aval):
+                 nonlocal total_elems
+                 total_elems += int(full_numel)
+                 if aidx is not None and aval is not None and aidx.numel() > 0:
+-                    _push(name, tuple(full_shape), aidx.contiguous().to(dtype=torch.int32), aval.contiguous())
++                    if full_numel < _SPARSE_INDEX_LIMIT:
++                        _push(name, tuple(full_shape), aidx.contiguous().int(), aval.contiguous())
++                    else:
++                        parts, transpose = _layout(name, tuple(full_shape), aval.dtype)
++                        for patch in _split_large_expert_delta(parts, transpose, full_shape, aidx, aval):
++                            _push(*patch)
+ 
+             gq = _GatherQueue(self.batch_gather, self.bucket_size, is_sender, _consume)
+             for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 9f06f08dfe6..7ce16d4fa53 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -1177,10 +1177,12 @@ def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
+         """Yield complete local shards converted into final HF coordinates.
+         ``with_indices=False`` yields ``hf_idx=None`` and skips the NaN probe
+         (cached source runs); values keep the ``with_indices=True`` order."""
+-        from ..utils import hf_shard_export
++        from .utils.delta_export import mcore_hf_shard_export
+ 
+         gen, _ = self.get_per_tensor_param_shard()
+-        return hf_shard_export(gen, self._hf_delta_entry, with_indices), None
++        return mcore_hf_shard_export(
++            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
++        ), None
+ 
+     def get_per_tensor_param_delta_shard(self, **kwargs):
+         """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries
+diff --git a/verl/workers/engine/megatron/utils/delta_export.py b/verl/workers/engine/megatron/utils/delta_export.py
+index 2444152326c..5b267635ad6 100644
+--- a/verl/workers/engine/megatron/utils/delta_export.py
++++ b/verl/workers/engine/megatron/utils/delta_export.py
+@@ -50,9 +50,12 @@
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import copy
+ import logging
+-from dataclasses import dataclass
++import math
++import re
++from dataclasses import dataclass, replace
+ from typing import Any, Optional
+ 
+ import torch
+@@ -61,6 +64,171 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++_EXPERT_ID_PATTERNS = (
++    r"local_experts\.(\d+)",
++    r"(?:weight|bias)(\d+)",
++    r"experts\.(\d+)",
++)
++
++
++def _extract_expert_id(param_name: str) -> int:
++    """Extract the global expert index from a Megatron global parameter name.
++
++    Mirrors ``megatron.bridge.utils.common_utils.extract_expert_number_from_param``
++    with a regex fallback so CPU unit tests do not require Megatron-Bridge.
++    """
++    try:
++        from megatron.bridge.utils.common_utils import extract_expert_number_from_param
++
++        return int(extract_expert_number_from_param(param_name))
++    except ImportError:
++        for pattern in _EXPERT_ID_PATTERNS:
++            match = re.search(pattern, param_name)
++            if match:
++                return int(match.group(1))
++        raise ValueError(f"No expert number found in parameter name: {param_name}") from None
++
++
++def _get_num_moe_experts(megatron_model, module) -> int:
++    """Resolve ``num_moe_experts`` from the task module or unwrapped model config."""
++    candidates = [module]
++    if isinstance(megatron_model, list | tuple):
++        candidates.extend(megatron_model)
++    elif megatron_model is not None:
++        candidates.append(megatron_model)
++    for obj in candidates:
++        cur = obj
++        while cur is not None:
++            cfg = getattr(cur, "config", None)
++            num_experts = getattr(cfg, "num_moe_experts", None)
++            if num_experts is not None:
++                num_experts = int(num_experts)
++                if num_experts <= 0:
++                    raise ValueError(f"Expected positive num_moe_experts, got {num_experts}")
++                return num_experts
++            cur = getattr(cur, "module", None)
++    raise ValueError("Could not determine num_moe_experts for grouped-export MoE parameter")
++
++
++# Sentinel cache entry recording that every shard header has already been walked.
++_SCANNED_SHARDS = "\0scanned-shards"
++
++
++def _get_hf_expected_shape(
++    bridge,
++    key: str,
++    cache: dict[str, Optional[tuple[int, ...]]],
++) -> Optional[tuple[int, ...]]:
++    """Read an HF tensor's expected shape without loading tensor bytes when possible.
++
++    For ``is_grouped_export=True`` mappings this is the only external ground truth the
++    probe has: it both mirrors ``MegatronModelBridge._accumulate_grouped_export``'s
++    adaptive transpose check and lets ``mcore_hf_delta_entry`` verify that the stacked
++    slot shape it reports actually matches the checkpoint.
++    """
++    if key in cache:
++        return cache[key]
++    shape: Optional[tuple[int, ...]] = None
++    hf_pretrained = getattr(bridge, "hf_pretrained", None)
++    hf_state = getattr(hf_pretrained, "state", None) if hf_pretrained is not None else None
++    if hf_state is not None:
++        source = getattr(hf_state, "source", None)
++        if source is not None and hasattr(source, "path") and hasattr(source, "key_to_filename_map"):
++            try:
++                from safetensors import safe_open
++
++                file_path = None
++                filename = (source.key_to_filename_map or {}).get(key)
++                if filename:
++                    candidate = source.path / filename
++                    if candidate.exists():
++                        file_path = candidate
++                if file_path is not None:
++                    with safe_open(file_path, framework="pt", device="cpu") as f:
++                        if key in f.keys():
++                            shape = tuple(int(d) for d in f.get_slice(key).get_shape())
++                elif _SCANNED_SHARDS not in cache:
++                    # No index to resolve this key, so walk the shards once and cache
++                    # every header shape rather than re-globbing for each key.
++                    cache[_SCANNED_SHARDS] = None
++                    for candidate in sorted(source.path.glob("*.safetensors")):
++                        with safe_open(candidate, framework="pt", device="cpu") as f:
++                            for k in f.keys():
++                                cache.setdefault(k, tuple(int(d) for d in f.get_slice(k).get_shape()))
++                    shape = cache.get(key)
++            except Exception as e:  # pragma: no cover - defensive fallback to state dict
++                logger.debug("safetensors header shape lookup failed for %s: %s", key, e)
++        if shape is None:
++            try:
++                if key in hf_state:
++                    shape = tuple(int(d) for d in hf_state[key].shape)
++            except Exception as e:  # pragma: no cover - defensive
++                logger.debug("hf_state shape lookup failed for %s: %s", key, e)
++    cache[key] = shape
++    return shape
++
++
++def _slot_idx_dtype(slots: list[tuple[str, tuple[int, ...]]]) -> torch.dtype:
++    """Choose the flat-index dtype for a directory row from its global slot table.
++
++    Every rank shares the identical ``rec.slots`` table after ``_exchange_slot_tables``,
++    so all ranks agree on ``idx_dtype`` even for zero-count or PP placeholder rows.
++    Keeps ``int32`` whenever every slot fits in signed 32-bit offsets and promotes to
++    ``int64`` if any stacked tensor has ``>= 2**31`` elements to avoid silent wraparound.
++    """
++    return torch.int64 if any(math.prod(shape) >= (1 << 31) for _, shape in slots) else torch.int32
++
++
++@dataclass(frozen=True)
++class _GroupedExportMeta:
++    """Metadata for a Megatron-Bridge ``is_grouped_export=True`` parameter.
++
++    Mappings such as ``FusedGatedExpertMapping`` / ``FusedExpertMapping``
++    (Qwen3.5-MoE, Qwen3-VL-MoE, Gemma4(-VL), stacked-key GLM4.5(-V), Step3.5/3.7)
++    emit one per-expert slice under a shared HF tensor name and rely on
++    ``MegatronModelBridge._accumulate_grouped_export`` to stack all
++    ``num_experts`` slices along dim 0 (and optionally transpose the last two
++    dims when ``transpose_on_export=True``).
++
++    Because the probe invokes ``megatron_to_hf`` directly per task, each task
++    promotes its per-expert slice into stacked ``(num_experts, *slice_shape)``
++    coordinates by shifting flat indices by ``expert_id * slice_numel``.
++    """
++
++    expert_id: int
++    num_experts: int
++    transpose_on_export: bool = False
++    expected_shapes: Optional[dict[str, tuple[int, ...]]] = None
++
++
++def _apply_grouped_transpose(
++    outs: dict[str, torch.Tensor], ge: Optional[_GroupedExportMeta], transposed: Optional[set[str]] = None
++) -> dict[str, torch.Tensor]:
++    """Mirror ``MegatronModelBridge._accumulate_grouped_export``'s adaptive transpose."""
++    if ge is None or not ge.transpose_on_export:
++        return outs
++    transformed: dict[str, torch.Tensor] = {}
++    for sname, out in outs.items():
++        if out.ndim >= 2:
++            stacked_shape = (ge.num_experts, *(int(x) for x in out.shape))
++            transposed_shape = (
++                ge.num_experts,
++                *(int(x) for x in out.shape[:-2]),
++                int(out.shape[-1]),
++                int(out.shape[-2]),
++            )
++            expected = ge.expected_shapes.get(sname) if ge.expected_shapes else None
++            if expected is None or (stacked_shape != expected and transposed_shape == expected):
++                out = out.transpose(-1, -2).contiguous()
++                if (
++                    transposed is not None
++                    and out.ndim == 2
++                    and sname.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
++                ):
++                    transposed.add(sname)
++        transformed[sname] = out
++    return transformed
++
+ 
+ class _ProbeGroup:
+     """Size/rank-faithful stand-in for a process group on probe copies: value
+@@ -149,6 +317,9 @@ def _stub(c):
+             setattr(c, attr, _ProbeGroup(get_pg_size(g), get_pg_rank(g)))
+ 
+         def _gather_tp(tensor, _c=c):
++            override = getattr(_c, "_override_tp_chunks", None)
++            if override is not None:
++                return list(override)
+             # what a real all_gather over the tp group would produce, minus the
+             # other ranks' data: our shard rides at its true rank index, every
+             # other chunk is a pooled read-only NaN block (those ranks export
+@@ -182,6 +353,46 @@ def _inject(m):
+     return _inject(mapping)
+ 
+ 
++def _is_row_parallel_mapping(probe, param: torch.Tensor) -> bool:
++    """True when an ETP-sharded 2D+ expert parameter is column-sharded
++    (``RowParallelMapping`` / ``partition_dim == 1``) so each local shard
++    would decompose into O(rows) tiny scattered runs in row-major HF layout."""
++    if param.ndim < 2:
++        return False
++    inner = getattr(probe, "_mapping", probe)
++    if type(inner).__name__ == "RowParallelMapping":
++        return True
++    return getattr(param, "partition_dim", None) == 1
++
++
++@contextlib.contextmanager
++def _override_probe_tp_chunks(probe, chunks: list[torch.Tensor]):
++    """Temporarily feed real gathered TP/ETP chunks into a probe's
++    ``gather_from_tp_ranks`` stub (recursively across composite mappings)."""
++    nodes: list[Any] = []
++    seen: set[int] = set()
++
++    def _collect(obj):
++        if obj is None or isinstance(obj, _ProbeGroup) or id(obj) in seen:
++            return
++        seen.add(id(obj))
++        if hasattr(obj, "gather_from_tp_ranks"):
++            nodes.append(obj)
++        for v in getattr(obj, "__dict__", {}).values():
++            if not isinstance(v, _ProbeGroup) and hasattr(v, "gather_from_tp_ranks"):
++                _collect(v)
++
++    _collect(probe)
++    for node in nodes:
++        node._override_tp_chunks = chunks
++    try:
++        yield
++    finally:
++        for node in nodes:
++            if hasattr(node, "_override_tp_chunks"):
++                delattr(node, "_override_tp_chunks")
++
++
+ @dataclass
+ class McoreParamExport:
+     """One mcore parameter's export record: geometry + probe + module handle.
+@@ -199,6 +410,18 @@ class McoreParamExport:
+     # full-shard ``(counts, source runs)`` discovered once by :func:`_shard_runs`;
+     # runs is None when the mapping is not a pure rearrangement (NaN probe kept).
+     shard_runs: Optional[tuple] = None
++    # Set for Megatron-Bridge ``is_grouped_export=True`` expert parameters so
++    # ``mcore_hf_delta_entry`` promotes each per-expert slice into stacked
++    # ``(num_experts, *slice_shape)`` coordinates.
++    grouped_export: Optional[_GroupedExportMeta] = None
++    # When set (only for ``etp_size > 1`` RowParallel expert params),
++    # ``(etp_group, etp_rank, etp_size, owner_etp_rank)`` used by
++    # :func:`mcore_hf_shard_export` to gather column-sharded strips over
++    # intra-node ETP NVLink into one contiguous run per expert.
++    etp_coalesce: Optional[tuple[Any, int, int, int]] = None
++    # A separate run cache and slot table only for fused experts whose checkpoint
++    # axes differ from the per-expert Linear weights consumed by sharded_nixl.
++    shard_view: Optional[McoreParamExport] = None
+ 
+ 
+ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -> list[McoreParamExport]:
+@@ -224,17 +447,27 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
+     """
+     from megatron.core import parallel_state as mpu
+ 
++    if slot_cache is None:
++        slot_cache = {}
++
+     pp_world = mpu.get_pipeline_model_parallel_world_size()
+     tp_group = mpu.get_tensor_model_parallel_group()
+     tp_world = torch.distributed.get_world_size(group=tp_group)
+     ep_size = mpu.get_expert_model_parallel_world_size()
++    etp_size = (
++        mpu.get_expert_tensor_parallel_world_size() if hasattr(mpu, "get_expert_tensor_parallel_world_size") else 1
++    )
++    etp_group = mpu.get_expert_tensor_parallel_group() if etp_size > 1 else None
++    etp_rank = mpu.get_expert_tensor_parallel_rank() if etp_size > 1 else 0
+     edp_world = mpu.get_expert_data_parallel_world_size()
+     edp_rank = mpu.get_expert_data_parallel_rank()
+     world = torch.distributed.group.WORLD
+ 
+     tasks = bridge.get_conversion_tasks(megatron_model)
++    hf_shape_cache: dict[str, Optional[tuple[int, ...]]] = {}
+     index: list[McoreParamExport] = []
+     n_expert = 0
++    n_etp_coalesce = 0
+     for task in tasks:
+         mapping = task.mapping
+         param = task.param_weight
+@@ -258,7 +491,7 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
+         module = task.megatron_module
+         local_shape = tuple(int(x) for x in param.shape)
+ 
+-        is_expert = mapping.is_expert and (ep_size > 1 or tp_world > 1)
++        is_expert = mapping.is_expert and (ep_size > 1 or tp_world > 1 or etp_size > 1)
+         is_tp_sharded = getattr(param, "tensor_model_parallel", False) and tp_world > 1
+ 
+         if pp_world > 1:
+@@ -304,13 +537,55 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
+             # directly, replicas stay in lockstep via zero counts).
+             spec = ShardSpec(full_shape=local_shape)
+ 
++        grouped_export: Optional[_GroupedExportMeta] = None
++        if getattr(mapping, "is_grouped_export", False):
++            expert_id = _extract_expert_id(name)
++            num_experts = _get_num_moe_experts(megatron_model, module)
++            assert 0 <= expert_id < num_experts, (
++                f"{name}: extracted global expert_id={expert_id} out of range [0, {num_experts})"
++            )
++            transpose_on_export = bool(getattr(mapping, "transpose_on_export", False))
++            # Always resolve the checkpoint shape, not just for transpose_on_export:
++            # it is the only check that can catch a wrong num_experts or a slice that
++            # already carries a leading expert dim. Header-only reads, cached per key.
++            expected_shapes: dict[str, tuple[int, ...]] = {}
++            candidate_keys: list[str] = []
++            hf_param = getattr(mapping, "hf_param", None)
++            if isinstance(hf_param, str):
++                candidate_keys.append(hf_param)
++            elif isinstance(hf_param, dict):
++                candidate_keys.extend(v for v in hf_param.values() if isinstance(v, str))
++            group_key = getattr(mapping, "group_key", None)
++            if isinstance(group_key, str) and group_key not in candidate_keys:
++                candidate_keys.append(group_key)
++            for hf_key in candidate_keys:
++                exp_shape = _get_hf_expected_shape(bridge, hf_key, hf_shape_cache)
++                if exp_shape is not None:
++                    expected_shapes[hf_key] = exp_shape
++            grouped_export = _GroupedExportMeta(
++                expert_id=expert_id,
++                num_experts=num_experts,
++                transpose_on_export=transpose_on_export,
++                expected_shapes=expected_shapes or None,
++            )
++
++        probe = make_probe(mapping, module)
++        etp_coalesce: Optional[tuple[Any, int, int, int]] = None
++        if etp_size > 1 and mapping.is_expert and _is_row_parallel_mapping(probe, param):
++            # Round-robin ownership across ETP ranks spreads staging memory and
++            # RDMA/NVLink send load evenly across the ETP group.
++            etp_coalesce = (etp_group, etp_rank, etp_size, n_etp_coalesce % etp_size)
++            n_etp_coalesce += 1
++
+         index.append(
+             McoreParamExport(
+                 megatron_name=name,
+                 param=param,
+                 spec=spec,
+-                probe=make_probe(mapping, module),
++                probe=probe,
+                 module=module,
++                grouped_export=grouped_export,
++                etp_coalesce=etp_coalesce,
+             )
+         )
+ 
+@@ -354,11 +629,12 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
+         if rec.param is None:
+             local_rows.append(None)
+             continue
+-        if rec.megatron_name not in slot_cache:
++        transposed = set() if rec.grouped_export and rec.grouped_export.transpose_on_export else None
++        if rec.megatron_name not in slot_cache or transposed is not None:
+             empty_idx = torch.empty(0, dtype=torch.int64, device=rec.param.device)
+             empty_val = torch.empty(0, dtype=torch.bfloat16, device=rec.param.device)
+-            mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache)
+-        local_rows.append(slot_cache[rec.megatron_name])
++            mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache, transposed=transposed)
++        local_rows.append((slot_cache[rec.megatron_name], tuple(transposed or ())))
+ 
+     world = torch.distributed.get_world_size()
+     gathered: list = [None] * world
+@@ -370,13 +646,25 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
+     )
+     for k, rec in enumerate(index):
+         union: dict = {}
++        transposed = set()
+         for rows in gathered:  # rank order -> identical result on every rank
+             row = rows[k]
+             if row is None:
+                 continue
+-            for slot in row:
++            slots, swapped = row
++            transposed.update(swapped)
++            for slot in slots:
+                 union[(slot[0], tuple(slot[1]))] = None  # ordered-set semantics
+         rec.slots = [(n, tuple(shape)) for (n, shape) in union.keys()] if union else None
++        if transposed:
++            # Delta patches address the original HF tensor. The sharded path
++            # instead unfuses into [out, in] Linear weights. Keep the probe's
++            # pre-transpose coordinates there, including on PP placeholders.
++            canonical = [(n, (s[0], s[2], s[1]) if n in transposed else s) for n, s in rec.slots]
++            ge = rec.grouped_export
++            if ge is not None:
++                ge = replace(ge, transpose_on_export=False, expected_shapes=dict(canonical))
++            rec.shard_view = replace(rec, slots=canonical, grouped_export=ge, shard_runs=None)
+ 
+ 
+ _MAX_SHARD_RUNS = 4096
+@@ -395,13 +683,17 @@ def _shard_runs(rec: McoreParamExport, lval: torch.Tensor, slot_cache: dict) ->
+     position marker through the probe, validated against the NaN probe."""
+     lidx = torch.arange(lval.numel(), dtype=torch.int64, device=lval.device)
+     _slots, _dtype, counts, hf_idx, hf_val = mcore_hf_delta_entry(rec, 0, lidx, lval, slot_cache)
++    ge = rec.grouped_export
+     try:
+-        outs = rec.probe.megatron_to_hf(lidx.view(rec.param.shape), rec.module)
++        outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(lidx.view(rec.param.shape), rec.module), ge)
+         dst, src = [], []
+         for name, _shape in rec.slots:
+             flat = outs[name].reshape(-1) if name in outs else lidx[:0]
+             pos = (flat >= 0).nonzero(as_tuple=False).view(-1)
+-            dst.append(pos)
++            if ge is not None and pos.numel():
++                dst.append(pos + ge.expert_id * flat.numel())
++            else:
++                dst.append(pos)
+             src.append(flat[pos])
+         src = torch.cat(src)
+         starts = torch.cat([src.new_zeros(1), (src[1:] != src[:-1] + 1).nonzero(as_tuple=False).view(-1) + 1])
+@@ -422,7 +714,15 @@ def _shard_runs(rec: McoreParamExport, lval: torch.Tensor, slot_cache: dict) ->
+     return counts, runs
+ 
+ 
+-def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval: torch.Tensor, slot_cache: dict):
++def mcore_hf_delta_entry(
++    rec: McoreParamExport,
++    _place,
++    lidx: torch.Tensor,
++    lval: torch.Tensor,
++    slot_cache: dict,
++    *,
++    transposed: Optional[set[str]] = None,
++):
+     """Probe one mcore param's shard-local delta into its final HF-coordinate
+     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
+ 
+@@ -456,15 +756,16 @@ def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval
+         # unsized entry would silently misalign the batched gather).
+         assert cached is not None, f"{rec.megatron_name}: slot table not pre-seeded for a non-owned PP param"
+         assert lidx.numel() == 0, f"{rec.megatron_name}: delta reported for a param this rank does not own"
+-    if lidx.numel() == 0 and cached is not None:
++    if lidx.numel() == 0 and cached is not None and transposed is None:
+         # empty delta: the slot table froze after the first probe, so the
+         # zero-count lockstep entry needs no probe run at all -- skip the
+         # buffer build, the transform and the full-output NaN scan.
++        idx_dtype = _slot_idx_dtype(cached)
+         return (
+             cached,
+             dtype_str,
+             torch.zeros(len(cached), dtype=torch.int64),
+-            torch.empty(0, dtype=torch.int32, device=lval.device),
++            torch.empty(0, dtype=idx_dtype, device=lval.device),
+             torch.empty(0, dtype=lval.dtype, device=lval.device),
+         )
+ 
+@@ -472,7 +773,8 @@ def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval
+     if lidx.numel():
+         buf.view(-1)[lidx] = lval
+ 
+-    outs = rec.probe.megatron_to_hf(buf, rec.module)
++    ge = rec.grouped_export
++    outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(buf, rec.module), ge, transposed)
+ 
+     key = rec.megatron_name
+     slots = rec.slots if rec.slots is not None else slot_cache.get(key)
+@@ -480,30 +782,171 @@ def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval
+         # only reachable from the index-build exchange itself, which probes a
+         # zero delta to reveal this rank's local list before the row unions
+         # are installed on the recs; steady entries always find rec.slots.
+-        slots = [(n, tuple(int(x) for x in t.shape)) for n, t in outs.items()]
++        if ge is not None:
++            slots = [(n, (ge.num_experts, *(int(x) for x in t.shape))) for n, t in outs.items()]
++        else:
++            slots = [(n, tuple(int(x) for x in t.shape)) for n, t in outs.items()]
+         slot_cache[key] = slots
+     unknown = set(outs) - {n for n, _ in slots}
+     assert not unknown, (
+         f"{key}: probe emitted slots missing from the global table {sorted(unknown)[:4]} -- "
+         "non-deterministic converter naming would misalign the batched gather"
+     )
++    idx_dtype = _slot_idx_dtype(slots)
+     counts = torch.zeros(len(slots), dtype=torch.int64)
+     idx_pieces: list[torch.Tensor] = []
+     val_pieces: list[torch.Tensor] = []
+-    for s_i, (sname, _sshape) in enumerate(slots):
++    for s_i, (sname, sshape) in enumerate(slots):
+         out = outs.get(sname)
+         if out is None:
+             continue  # another rank's slot (e.g. its ep-local experts): zero count here
++        if ge is not None:
++            expected_slot_shape = (ge.num_experts, *(int(x) for x in out.shape))
++            assert tuple(sshape) == expected_slot_shape, (
++                f"{key}/{sname}: grouped-export slice shape {tuple(out.shape)} with "
++                f"num_experts={ge.num_experts} does not match slot shape {tuple(sshape)}"
++            )
++            # The assert above only proves this rank agrees with the shared slot
++            # table, which was built from the same probe; the checkpoint header is
++            # the only independent witness that num_experts is right and that the
++            # slice is a single expert rather than an already-stacked tensor.
++            checkpoint_shape = ge.expected_shapes.get(sname) if ge.expected_shapes else None
++            assert checkpoint_shape is None or tuple(sshape) == checkpoint_shape, (
++                f"{key}/{sname}: stacked slot shape {tuple(sshape)} (num_experts="
++                f"{ge.num_experts} x slice {tuple(out.shape)}) does not match the "
++                f"checkpoint tensor shape {checkpoint_shape}"
++            )
+         fl = out.reshape(-1)
+         p_ = (~torch.isnan(fl)).nonzero(as_tuple=False).view(-1)
+         if p_.numel():
+             counts[s_i] = p_.numel()
+-            idx_pieces.append(p_.to(torch.int32))
+             val_pieces.append(fl[p_])
++            if ge is not None:
++                p_ = p_ + ge.expert_id * fl.numel()
++            idx_pieces.append(p_.to(idx_dtype))
+     if idx_pieces:
+         hf_idx = torch.cat(idx_pieces)
+         hf_val = torch.cat(val_pieces)
+     else:
+-        hf_idx = torch.empty(0, dtype=torch.int32, device=lval.device)
++        hf_idx = torch.empty(0, dtype=idx_dtype, device=lval.device)
+         hf_val = torch.empty(0, dtype=lval.dtype, device=lval.device)
+     return slots, dtype_str, counts, hf_idx, hf_val
++
++
++def _mcore_etp_coalesced_entry(
++    rec: McoreParamExport,
++    local: torch.Tensor,
++    slot_cache: dict,
++    with_indices: bool,
++):
++    """Gather a column-sharded (RowParallel) expert parameter across its intra-node
++    ``etp_group`` so the designated ``owner_etp_rank`` emits a single contiguous
++    HF tensor (1 run instead of O(hidden_size) tiny scattered strips) and the
++    other ETP ranks emit empty counts.
++
++    Every rank in ``etp_group`` has the same ``spec.contributes`` value. The
++    consumer must advance bucket notifications even on ranks with no writes
++    before requesting the next collective.
++    """
++    etp_group, etp_rank, etp_size, owner_etp_rank = rec.etp_coalesce
++    dtype_str = str(local.dtype).replace("torch.", "")
++    slots = rec.slots if rec.slots is not None else slot_cache[rec.megatron_name]
++    idx_dtype = _slot_idx_dtype(slots)
++
++    gathered = torch.empty((etp_size, *rec.param.shape), dtype=local.dtype, device=local.device)
++    torch.distributed.all_gather_into_tensor(gathered, local.view(rec.param.shape), group=etp_group)
++
++    if etp_rank != owner_etp_rank:
++        return (
++            slots,
++            dtype_str,
++            torch.zeros(len(slots), dtype=torch.int64),
++            torch.empty(0, dtype=idx_dtype, device=local.device) if with_indices else None,
++            torch.empty(0, dtype=local.dtype, device=local.device),
++        )
++
++    chunks = list(gathered.unbind(0))
++    ge = rec.grouped_export
++    with _override_probe_tp_chunks(rec.probe, chunks):
++        outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(chunks[etp_rank], rec.module), ge)
++
++    unknown = set(outs) - {n for n, _ in slots}
++    assert not unknown, (
++        f"{rec.megatron_name}: probe emitted slots missing from the global table {sorted(unknown)[:4]} -- "
++        "non-deterministic converter naming would misalign the batched gather"
++    )
++    counts = torch.zeros(len(slots), dtype=torch.int64)
++    idx_pieces: list[torch.Tensor] = []
++    val_pieces: list[torch.Tensor] = []
++    for s_i, (sname, sshape) in enumerate(slots):
++        out = outs.get(sname)
++        if out is None:
++            continue
++        if ge is not None:
++            expected_slot_shape = (ge.num_experts, *(int(x) for x in out.shape))
++            assert tuple(sshape) == expected_slot_shape, (
++                f"{rec.megatron_name}/{sname}: grouped-export slice shape {tuple(out.shape)} with "
++                f"num_experts={ge.num_experts} does not match slot shape {tuple(sshape)}"
++            )
++            checkpoint_shape = ge.expected_shapes.get(sname) if ge.expected_shapes else None
++            assert checkpoint_shape is None or tuple(sshape) == checkpoint_shape, (
++                f"{rec.megatron_name}/{sname}: stacked slot shape {tuple(sshape)} (num_experts="
++                f"{ge.num_experts} x slice {tuple(out.shape)}) does not match the "
++                f"checkpoint tensor shape {checkpoint_shape}"
++            )
++        fl = out.contiguous().view(-1)
++        if fl.numel():
++            counts[s_i] = fl.numel()
++            val_pieces.append(fl)
++            if with_indices:
++                pos = torch.arange(fl.numel(), dtype=idx_dtype, device=fl.device)
++                if ge is not None:
++                    pos = pos + ge.expert_id * fl.numel()
++                idx_pieces.append(pos)
++
++    hf_val = torch.cat(val_pieces) if val_pieces else torch.empty(0, dtype=local.dtype, device=local.device)
++    if with_indices:
++        hf_idx = torch.cat(idx_pieces) if idx_pieces else torch.empty(0, dtype=idx_dtype, device=local.device)
++    else:
++        hf_idx = None
++    return slots, dtype_str, counts, hf_idx, hf_val
++
++
++def mcore_hf_shard_export(
++    gen,
++    records_by_name: dict[str, McoreParamExport],
++    slot_cache: dict,
++    with_indices: bool = True,
++):
++    """Convert complete local mcore shards into final HF-coordinate entries for
++    the sharded checkpoint engines (``sharded_nixl`` / ``sharded_p2p``).
++
++    Identical to :func:`verl.workers.engine.utils.hf_shard_export`, except that
++    under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
++    coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
++    of O(hidden_size) tiny scattered strips (preventing multi-million-slice
++    planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
++    :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
++    """
++    from verl.workers.engine.spec import derive_dtensor_placement
++
++    for name, local, spec in gen:
++        local = local.detach().contiguous().view(-1)
++        if spec.place is not None:
++            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
++        else:
++            place, contributes, pg = derive_dtensor_placement(spec)
++
++        rec = records_by_name[name]
++        rec = rec.shard_view or rec
++        if contributes and rec.etp_coalesce is not None:
++            yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg
++            continue
++
++        if contributes:
++            lidx = torch.arange(local.numel(), dtype=torch.int64, device=local.device) if with_indices else None
++            lval = local
++        else:
++            lidx = torch.empty(0, dtype=torch.int64, device=local.device)
++            lval = torch.empty(0, dtype=local.dtype, device=local.device)
++        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg
+diff --git a/verl/workers/engine/utils.py b/verl/workers/engine/utils.py
+index 124fdb66679..f0e8958007d 100644
+--- a/verl/workers/engine/utils.py
++++ b/verl/workers/engine/utils.py
+@@ -201,11 +201,12 @@ def _prodshape(shape) -> int:
+ 
+ def _hf_entry_identity(name, spec, place, lidx, lval):
+     """Identity profile: the param IS its own single slot (weight name == HF name)
+-    -- translate the shard-local delta to within-param coordinates. int32
+-    positions: the wire is int32 anyway and the engine asserts the range."""
++    -- translate the shard-local delta to within-param coordinates. Use the full
++    shape so empty ranks agree on the gather dtype and large offsets survive."""
+     from .spec import translate_flat_indices
+ 
+-    gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(torch.int32)
++    dtype = torch.int64 if _prodshape(spec.full_shape) >= 1 << 31 else torch.int32
++    gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(dtype)
+     counts = torch.zeros(1, dtype=torch.int64)
+     counts[0] = int(gidx.numel())
+     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
+diff --git a/verl/workers/rollout/sglang/utils/delta_loader.py b/verl/workers/rollout/sglang/utils/delta_loader.py
+index 72e7157604e..d9db5f9ef8e 100644
+--- a/verl/workers/rollout/sglang/utils/delta_loader.py
++++ b/verl/workers/rollout/sglang/utils/delta_loader.py
+@@ -28,7 +28,7 @@
+ * ``__delta_spec__`` — uint8 tensor holding a JSON manifest
+   ``{"encoding", "params": [DeltaParam-dict...], "checksum"}``.
+ * ``__positions__`` — uint8 blob of packed positions (per-param slices are
+-  byte offsets ``pos_start:pos_end``; ``indices`` packs little-endian int32
++  byte offsets ``pos_start:pos_end``; ``pos_width`` selects int32 or int64
+   absolute positions).
+ * ``__values__``  — the changed values in the flush's (uniform) dtype;
+   per-param slices are element offsets ``val_start:val_end``.
+@@ -174,13 +174,21 @@ def snap_then_copy_(self: torch.Tensor, src: torch.Tensor, *args, _touched=touch
+             )
+ 
+ 
+-def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict) -> torch.Tensor:
+-    """Densify one param's sparse delta into a full-shape NaN-masked tensor.
++def _decode_indices(positions: torch.Tensor, p: dict) -> torch.Tensor:
++    """Reinterpret the packed positions without narrowing a large HF slot."""
++    width = p.get("pos_width", 4)
++    if width not in (4, 8):
++        raise ValueError(f"unsupported delta position width: {width}")
++    pos_b = positions[p["pos_start"] : p["pos_end"]]
++    # An odd count of int32 positions can precede an int64 piece. A contiguous
++    # slice can still have a storage offset unsuitable for view(dtype).
++    if pos_b.storage_offset() % width:
++        pos_b = pos_b.clone()
++    return pos_b.view(torch.int64 if width == 8 else torch.int32).long()
+ 
+-    ``indices`` positions are reinterpreted via an int32 view (8 B/element
+-    transient) rather than a per-byte int64 unpack (32 B/element), so even a
+-    full-seed flush of a large embedding stays within a few GiB.
+-    """
++
++def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict) -> torch.Tensor:
++    """Densify one param's sparse delta into a full-shape NaN-masked tensor."""
+     numel = math.prod(p["shape"])
+     dtype = getattr(torch, p["dtype"])
+     flat = torch.full((numel,), float("nan"), dtype=dtype, device=values.device)
+@@ -188,10 +196,8 @@ def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p:
+     if vals.numel() == 0:
+         return flat.view(p["shape"])
+ 
+-    pos_b = positions[p["pos_start"] : p["pos_end"]]
+     if encoding == "indices":
+-        # pos_start is always int32-aligned (each entry packs nnz * 4 bytes).
+-        idx = pos_b.view(torch.int32).to(torch.int64)
++        idx = _decode_indices(positions, p)
+     else:
+         raise ValueError(f"unsupported delta encoding: {encoding!r}")
+ 

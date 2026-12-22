@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+index dd866bd..1d87877 100644
+--- a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+@@ -939,7 +939,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
+             # rank with no writes must send SNX for completed buckets first, or
+             # the owner can be waiting for its ACK while this rank waits in NCCL.
+             # Only the last bucket of the global row can still receive later rows.
+-            if self._uses_hf_shard_export and (row := self._entries_by_src[src_name]):
++            if False and self._uses_hf_shard_export and (row := self._entries_by_src[src_name]):
+                 last_bucket = layout.slots_by_name[row[-1].name][-1].bucket_id
+                 while next_k < last_bucket:
+                     await _flush(next_k, pending)

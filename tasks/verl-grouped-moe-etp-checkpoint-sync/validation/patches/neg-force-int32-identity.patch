@@ -1,0 +1,13 @@
+diff --git a/verl/workers/engine/utils.py b/verl/workers/engine/utils.py
+index f0e8958..8a2dc9d 100644
+--- a/verl/workers/engine/utils.py
++++ b/verl/workers/engine/utils.py
+@@ -205,7 +205,7 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
+     shape so empty ranks agree on the gather dtype and large offsets survive."""
+     from .spec import translate_flat_indices
+ 
+-    dtype = torch.int64 if _prodshape(spec.full_shape) >= 1 << 31 else torch.int32
++    dtype = torch.int32
+     gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(dtype)
+     counts = torch.zeros(1, dtype=torch.int64)
+     counts[0] = int(gidx.numel())
