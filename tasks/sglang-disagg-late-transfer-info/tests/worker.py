@@ -71,29 +71,13 @@ def main() -> int:
                 raise AttributeError(name)
             return lambda *a, **kw: (a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn))
 
-    import importlib.abc as _imp_abc
-    import importlib.machinery as _imp_mach
-
-    class _TritonStubFinder(_imp_abc.MetaPathFinder, _imp_abc.Loader):
-        def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-            if fullname == "triton" or fullname.startswith("triton."):
-                return _imp_mach.ModuleSpec(fullname, self, is_package=True)
-            return None
-
-        def create_module(self, spec: Any) -> Any:
-            mod = _StubMod(spec.name)
-            mod.__path__ = []  # type: ignore[attr-defined]
-            if spec.name == "triton":
-                mod.__version__ = "3.0.0"  # type: ignore[attr-defined]
-                mod.cdiv = lambda a, b: (a + b - 1) // b  # type: ignore[attr-defined]
-                mod.next_power_of_2 = lambda n: 1 << (max(1, int(n)) - 1).bit_length()  # type: ignore[attr-defined]
-            return mod
-
-        def exec_module(self, module: Any) -> None:
-            pass
-
-    if "triton" not in _sys.modules:
-        _sys.meta_path.insert(0, _TritonStubFinder())
+    # Pure-CPU container has no GPU triton; never stub 'triton' itself (so torch._inductor
+    # accurately sees triton is absent). Stub only the GPU-only SGLang leaf modules that
+    # common/conn.py imports transitively but never executes on CPU.
+    if "sglang.srt.mem_cache.page_interleave" not in _sys.modules:
+        _pi = _StubMod("sglang.srt.mem_cache.page_interleave")
+        _pi.get_kv_shard_group = lambda *a, **kw: None  # type: ignore[attr-defined]
+        _sys.modules["sglang.srt.mem_cache.page_interleave"] = _pi
     if "sglang.srt.utils.triton_utils" not in _sys.modules:
         _tu = _StubMod("sglang.srt.utils.triton_utils")
         _tu.__all__ = ["support_triton", "next_power_of_2", "CachedKernel", "cached_triton_kernel"]  # type: ignore[attr-defined]
