@@ -49,13 +49,17 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:5ec6dbd9368afe9c96b8dc0d2f941d8cde4445ded58066cd10ad04ade40b3e0f) is embedded inline so this
+# Exact task dependency lock (sha256:b286319ccac2ea1ecc1205cd403e7702ef3c44587d1af594f21a581fc461dd8b) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
 cat > /tmp/python-requirements.lock <<'PYTHON_REQUIREMENTS_EOF'
 # Generated with uv 0.13.10 for verl-project/verl (3.12 / x86_64-manylinux_2_28).
 # Packages newer than 2026-12-15T13:19:06Z were excluded during resolution.
+accelerate==1.16.0
+    # via
+    #   -r environment/lock/extras.in
+    #   peft
 aiohappyeyeballs==2.7.1
     # via aiohttp
 aiohttp==3.14.5
@@ -81,6 +85,8 @@ attrs==26.1.0
     #   aiohttp
     #   jsonschema
     #   referencing
+cachetools==8.0.5
+    # via -r environment/lock/extras.in
 certifi==2026.11.20
     # via requests
 cffi==2.1.1
@@ -99,12 +105,20 @@ colorful==0.5.8
     # via ray
 cryptography==51.0.1
     # via google-auth
-dill==0.4.1
+datasets==5.2.0
     # via -r environment/lock/extras.in
+dill==0.4.1
+    # via
+    #   -r environment/lock/extras.in
+    #   datasets
+    #   multiprocess
 distlib==0.4.5
     # via virtualenv
+einops==0.8.2
+    # via -r environment/lock/extras.in
 filelock==4.6.1
     # via
+    #   datasets
     #   huggingface-hub
     #   python-discovery
     #   ray
@@ -116,6 +130,7 @@ frozenlist==1.8.0
     #   aiosignal
 fsspec==2026.9.0
     # via
+    #   datasets
     #   huggingface-hub
     #   torch
 google-api-core==2.46.1
@@ -136,6 +151,9 @@ httpx2==2.18.1
     # via huggingface-hub
 huggingface-hub==2.7.0
     # via
+    #   accelerate
+    #   datasets
+    #   peft
     #   tokenizers
     #   transformers
 hydra-core==1.3.8
@@ -172,12 +190,17 @@ multidict==7.2.1
     # via
     #   aiohttp
     #   yarl
+multiprocess==0.70.19
+    # via datasets
 networkx==3.7
     # via torch
 numpy==2.5.5
     # via
     #   -r environment/lock/extras.in
+    #   accelerate
+    #   datasets
     #   pandas
+    #   peft
     #   scipy
     #   tensordict
     #   transformers
@@ -212,8 +235,11 @@ orjson==3.13.0
 packaging==26.4
     # via
     #   -r environment/lock/extras.in
+    #   accelerate
+    #   datasets
     #   huggingface-hub
     #   hydra-core
+    #   peft
     #   pytest
     #   ray
     #   tensordict
@@ -221,6 +247,10 @@ packaging==26.4
     #   virtualenv
     #   wheel
 pandas==3.1.2
+    # via
+    #   -r environment/lock/extras.in
+    #   datasets
+peft==0.22.0
     # via -r environment/lock/extras.in
 platformdirs==4.15.1
     # via virtualenv
@@ -243,8 +273,14 @@ protobuf==7.37.0
     #   opentelemetry-proto
     #   proto-plus
     #   ray
+psutil==7.2.2
+    # via
+    #   accelerate
+    #   peft
 py-spy==0.4.4
     # via ray
+pyarrow==26.0.1
+    # via datasets
 pyasn1==0.6.5
     # via pyasn1-modules
 pyasn1-modules==0.4.2
@@ -276,8 +312,11 @@ pyvers==0.2.3
     # via tensordict
 pyyaml==6.0.5
     # via
+    #   accelerate
+    #   datasets
     #   huggingface-hub
     #   omegaconf
+    #   peft
     #   ray
     #   transformers
 pyzmq==27.3.0
@@ -294,6 +333,7 @@ requests==2.34.2
     # via
     #   google-api-core
     #   ray
+    #   torchdata
 rich==15.0.0
     # via typer
 rpds-py==2026.9.1
@@ -301,7 +341,10 @@ rpds-py==2026.9.1
     #   jsonschema
     #   referencing
 safetensors==0.8.0
-    # via transformers
+    # via
+    #   accelerate
+    #   peft
+    #   transformers
 scipy==1.18.1
     # via -r environment/lock/extras.in
 setuptools==84.2.1
@@ -323,13 +366,22 @@ tokenizers==0.23.3
 torch==2.15.0+cpu
     # via
     #   -r environment/lock/extras.in
+    #   accelerate
+    #   peft
     #   tensordict
+    #   torchdata
+torchdata==0.11.0
+    # via -r environment/lock/extras.in
 tqdm==4.70.1
     # via
+    #   datasets
     #   huggingface-hub
+    #   peft
     #   transformers
 transformers==5.18.0
-    # via -r environment/lock/extras.in
+    # via
+    #   -r environment/lock/extras.in
+    #   peft
 truststore==0.10.5
     # via
     #   httpcore2
@@ -358,13 +410,17 @@ typing-inspection==0.4.5
 tzdata==2026.6
     # via python-dateutil
 urllib3==2.8.1
-    # via requests
+    # via
+    #   requests
+    #   torchdata
 virtualenv==21.18.1
     # via ray
 wheel==0.48.0
     # via -r environment/lock/extras.in
 wrapt==2.5.2
     # via smart-open
+xxhash==4.1.0
+    # via datasets
 yarl==1.25.1
     # via aiohttp
 zipp==4.1.2
@@ -392,7 +448,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=verl-project/verl \
       ai.infra.bench.base-commit=91b5caeb49f31fb8812c570b172879af8a19a403 \
       ai.infra.bench.dependency-cutoff=2026-12-15T13:19:06Z \
-      ai.infra.bench.requirements-sha256=5ec6dbd9368afe9c96b8dc0d2f941d8cde4445ded58066cd10ad04ade40b3e0f
+      ai.infra.bench.requirements-sha256=b286319ccac2ea1ecc1205cd403e7702ef3c44587d1af594f21a581fc461dd8b
 
 USER agent
 ENTRYPOINT []
