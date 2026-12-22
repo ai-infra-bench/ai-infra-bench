@@ -1,0 +1,79 @@
+diff --git a/torch/distributed/pipelining/_backward.py b/torch/distributed/pipelining/_backward.py
+index 7e8f418a02d4a6d9a5bd8ee328cb9eb9ee43a0ba..acd3f69aade4e9c4b680d9bd0330903d4867d770 100644
+--- a/torch/distributed/pipelining/_backward.py
++++ b/torch/distributed/pipelining/_backward.py
+@@ -179,6 +179,7 @@ def stage_backward_input(
+     output_grads: list[torch.Tensor] | None,
+     input_values: list[torch.Tensor],
+     weights: Iterator[Parameter],
++    detach_outputs: bool = True,
+ ) -> tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]]]:
+     """
+     Compute the gradients for only the stage inputs with
+@@ -247,8 +248,9 @@ def stage_backward_input(
+ 
+     # stage_outputs_or_loss are not used in backwards after this point, so we can safely remove it from the autograd graph
+     # this allows autograd to clear up the graph dedicated for this tensor and free up significant memory
+-    for t in stage_outputs_or_loss:
+-        t.detach_()
++    if detach_outputs:
++        for t in stage_outputs_or_loss:
++            t.detach_()
+ 
+     # hooks are no longer necessary, clean up for consistency
+     for handle in handles:
+diff --git a/torch/distributed/pipelining/stage.py b/torch/distributed/pipelining/stage.py
+index 839ba1809f9054478a85fe79ed51c5ff747d02c6..bd5156c4887d07eea3c019ac2f3cc383c3825d19 100644
+--- a/torch/distributed/pipelining/stage.py
++++ b/torch/distributed/pipelining/stage.py
+@@ -755,11 +755,14 @@ class _PipelineStageBase(ABC):
+                     None,
+                 )
+             elif backward_type == "input":
++                # Keep the stage graph alive: the weight pass replays the stage backward from the
++                # stage outputs, so weights reused inside the stage are accumulated exactly once.
+                 return lambda: stage_backward_input(
+                     bwd_kwargs["stage_output"],
+                     bwd_kwargs["output_grads"],
+                     bwd_kwargs["input_values"],
+                     self.submod.parameters(),
++                    detach_outputs=False,
+                 )
+             elif backward_type == "weight":
+                 return lambda: (
+@@ -997,7 +1000,7 @@ class _PipelineStageBase(ABC):
+             )
+         self.bwd_cache[bwd_chunk_id] = grads_input[:num_fwd_args]
+ 
+-        if self.is_last and not self.is_first:
++        if self.is_last and not self.is_first and full_backward:
+             # Autograd dependencies:
+             #    rest_of_autograd_graph -> stage_output -> loss
+             # stage_output is no longer used in the last stage for backward and only needed
+@@ -1031,13 +1034,24 @@ class _PipelineStageBase(ABC):
+             ) = self.backward_state.pop(bwd_chunk_id)
+ 
+             if self.stage_index != 0:
++                # Replay the full stage backward for the weights. The input gradients were already
++                # produced by the input pass, so drop them here instead of accumulating twice.
++                for inp in input_values:
++                    if isinstance(inp, torch.Tensor):
++                        inp.grad = None
++                if output_grads is None and isinstance(stage_output, tuple) and len(stage_output) == 1:
++                    stage_output = stage_output[0]
+                 bwd_kwargs = {
+                     "stage_output": stage_output,
+-                    "param_groups": param_groups,
++                    "output_grads": output_grads,
++                    "input_values": input_values,
+                 }
+                 self.backward_maybe_with_nosync(
+-                    "weight", bwd_kwargs, last_backward=last_backward
++                    "full", bwd_kwargs, last_backward=last_backward
+                 )
++                for inp in input_values:
++                    if isinstance(inp, torch.Tensor):
++                        inp.grad = None
+             else:
+                 # TODO: figure out a better way to do this:
+                 # if inputs does not require gradient,

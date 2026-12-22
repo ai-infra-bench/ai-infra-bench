@@ -1,0 +1,36 @@
+diff --git a/torch/distributed/pipelining/_backward.py b/torch/distributed/pipelining/_backward.py
+index 7e8f418a02d4a6d9a5bd8ee328cb9eb9ee43a0ba..87de364218d7cb710db609171e67aa8c61da0efe 100644
+--- a/torch/distributed/pipelining/_backward.py
++++ b/torch/distributed/pipelining/_backward.py
+@@ -286,6 +286,31 @@ def stage_backward_weight(
+         # `hook` -> cell -> param_group -> intermediates -> `hook`
+         # because we install the hook function onto each of the intermediate autograd nodes.
+         # We need to keep intermediates alive up until backward_weight, but we can free it now.
++        intermediates = list(param_group["intermediates"])
++        if len(intermediates) > 1:
++            # The innermost site's saved gradient already contains the flow from every later
++            # site, so seed only the sites that do not flow into another site of the group.
++            def reaches(src, dst):
++                seen, stack = set(), [src]
++                while stack:
++                    node = stack.pop()
++                    for nxt, _ in node.next_functions:
++                        if nxt is None or nxt in seen:
++                            continue
++                        if nxt is dst:
++                            return True
++                        seen.add(nxt)
++                        stack.append(nxt)
++                return False
++
++            valid_edges, valid_grad_outputs = [], []
++            for grads_tuple, node in zip(param_group["grads"], intermediates):
++                if any(other is not node and reaches(node, other) for other in intermediates):
++                    continue
++                for i, grad in enumerate(grads_tuple):
++                    if grad is not None:
++                        valid_edges.append(GradientEdge(node, i))
++                        valid_grad_outputs.append(grad)
+         del param_group["intermediates"]
+ 
+         if valid_edges:  # Only call autograd.grad if we have valid gradients
