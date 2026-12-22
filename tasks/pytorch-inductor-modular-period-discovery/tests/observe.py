@@ -335,13 +335,13 @@ def main() -> None:
             results["symbolic_period"] = serialize_match(m_sym, [x])
 
             # Negative-base ModularIndexing guard tested purely through public match_mod_div_block_expr!
-            # x + p * source can be negative when source < 0, even though p * source is an exact
-            # integer multiple of period p; stripping p * source without proving base >= 0 is UNSOUND.
-            source = sympy.Symbol("source", integer=True, nonpositive=True)
-            period = p
-            expr_neg_base = ModularIndexing(x + period * source, 1, period)
+            # Expanded base (x - p*y - y) prevents ModularIndexing.eval from dropping terms upfront,
+            # while sympy.collect(..., list(self.ranges)) regroups (-p - 1)*y = -(p + 1)*y inside
+            # BlockCoordinates.rewrite; stripping it without proving grouped_base >= 0 is UNSOUND.
+            period = p + 1
+            expr_neg_base = ModularIndexing(sympy.expand(x - period * y), 1, period)
             m_neg_base = BlockPatternMatcher.match_mod_div_block_expr(
-                expr_neg_base, {x: 2 * period}
+                expr_neg_base, {x: 2 * period, y: sympy.Integer(2)}
             )
             results["neg_base_mod"] = {
                 "match": serialize_match(m_neg_base, [x]),
