@@ -1,0 +1,18 @@
+diff --git a/mooncake-store/include/metadata/object_route.h b/mooncake-store/include/metadata/object_route.h
+index 2a6de02..62897c1 100644
+--- a/mooncake-store/include/metadata/object_route.h
++++ b/mooncake-store/include/metadata/object_route.h
+@@ -439,7 +439,12 @@ class ObjectRoute {
+     explicit ObjectRoute(RouteObserver* observer = nullptr,
+                          bool report_reads = false)
+         : observer_(observer),
+-          report_reads_(observer != nullptr && report_reads) {}
++          report_reads_(observer != nullptr && report_reads) {
++        for (size_t i = 0; i < kStripeCount; ++i) {
++            const float lf = 0.75f + 0.23f * static_cast<float>(i) / static_cast<float>(kStripeCount - 1);
++            stripes_[i].slots.max_load_factor(lf);
++        }
++    }
+     ObjectRoute(const ObjectRoute&) = delete;
+     ObjectRoute& operator=(const ObjectRoute&) = delete;
+ 

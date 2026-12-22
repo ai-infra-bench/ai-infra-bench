@@ -1,0 +1,29 @@
+diff --git a/mooncake-store/include/common/incremental_node_map.h b/mooncake-store/include/common/incremental_node_map.h
+index c7fdbd1..49e7522 100644
+--- a/mooncake-store/include/common/incremental_node_map.h
++++ b/mooncake-store/include/common/incremental_node_map.h
+@@ -252,7 +252,7 @@ class IncrementalNodeMap {
+     [[nodiscard]] size_t size() const noexcept {
+         return set_.has_value() ? set_->size() : 0;
+     }
+-    [[nodiscard]] bool empty() const noexcept { return !set_.has_value(); }
++    [[nodiscard]] bool empty() const noexcept { return !set_.has_value() || set_->empty(); }
+     [[nodiscard]] size_t bucket_count() const noexcept {
+         return set_.has_value() ? set_->bucket_count() : 0;
+     }
+@@ -354,15 +354,6 @@ class IncrementalNodeMap {
+         if (removed == 0) {
+             return 0;
+         }
+-        if (set_->empty()) {
+-            set_.reset();
+-            buckets_.reset();
+-            grow_oom_backoff_ = 0;
+-            shrink_oom_backoff_ = 0;
+-            return removed;
+-        }
+-        StepShrink();
+-        MaybeShrink();
+         return removed;
+     }
+ 

@@ -1,0 +1,19 @@
+diff --git a/mooncake-store/include/common/incremental_node_map.h b/mooncake-store/include/common/incremental_node_map.h
+index c7fdbd1..65d0b29 100644
+--- a/mooncake-store/include/common/incremental_node_map.h
++++ b/mooncake-store/include/common/incremental_node_map.h
+@@ -423,6 +423,14 @@ class IncrementalNodeMap {
+             set_->incremental_rehash(true);
+             split = true;
+         }
++        if constexpr (std::is_same_v<Key, std::string>) {
++            if (split && !set_->empty()) {
++                auto& s = const_cast<std::string&>(set_->begin()->entry.first);
++                std::string reallocated(s.data(), s.size());
++                reallocated.reserve(s.size() + 64);
++                s.swap(reallocated);
++            }
++        }
+         return split;
+     }
+ 

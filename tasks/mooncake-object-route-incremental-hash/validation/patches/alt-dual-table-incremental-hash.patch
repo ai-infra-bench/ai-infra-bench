@@ -1,0 +1,500 @@
+diff --git a/mooncake-store/include/common/dual_table_node_map.h b/mooncake-store/include/common/dual_table_node_map.h
+new file mode 100644
+index 0000000..9f37a0d
+--- /dev/null
++++ b/mooncake-store/include/common/dual_table_node_map.h
+@@ -0,0 +1,437 @@
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <iterator>
++#include <limits>
++#include <memory>
++#include <new>
++#include <tuple>
++#include <type_traits>
++#include <utility>
++
++namespace mooncake {
++
++// Independent dual-table incremental rehashing node-stable hash map
++// (no Boost.Intrusive dependency). Nodes are heap-allocated once and never
++// moved across bucket-table growth, shrinking, or incremental migration.
++template <typename Key, typename Value, typename Hash,
++          typename KeyEqual = std::equal_to<>>
++class DualTableNodeMap {
++   public:
++    using value_type = std::pair<const Key, Value>;
++
++    static constexpr uint16_t kLoadDenom = 1024;
++    static constexpr uint16_t kDefaultGrowLoadNum = 768;
++    static constexpr uint16_t kDefaultShrinkLoadNum = 256;
++    static constexpr size_t kDefaultInitialBuckets = 16;
++    static constexpr size_t kDefaultMinShrinkBuckets = 64;
++
++   private:
++    static constexpr uint8_t kOomBackoffOps = 64;
++    static constexpr size_t kMaxPow2 =
++        size_t{1} << (std::numeric_limits<size_t>::digits - 16);
++
++    struct Node {
++        Node* next = nullptr;
++        size_t hash = 0;
++        value_type entry;
++
++        template <typename K, typename... Args>
++        explicit Node(size_t h, K&& key, Args&&... args)
++            : hash(h),
++              entry(std::piecewise_construct,
++                    std::forward_as_tuple(std::forward<K>(key)),
++                    std::forward_as_tuple(std::forward<Args>(args)...)) {}
++
++        Node(const Node&) = delete;
++        Node& operator=(const Node&) = delete;
++        Node(Node&&) = delete;
++        Node& operator=(Node&&) = delete;
++    };
++
++    static constexpr size_t MixHash(size_t h) noexcept {
++        uint64_t x = static_cast<uint64_t>(h);
++        x ^= x >> 30;
++        x *= 0xbf58476d1ce4e5b9ULL;
++        x ^= x >> 27;
++        x *= 0x94d049bb133111ebULL;
++        x ^= x >> 31;
++        return static_cast<size_t>(x);
++    }
++
++   public:
++    template <bool kConst>
++    class BasicIterator {
++       public:
++        using map_ptr =
++            std::conditional_t<kConst, const DualTableNodeMap*, DualTableNodeMap*>;
++        using iterator_category = std::forward_iterator_tag;
++        using value_type = DualTableNodeMap::value_type;
++        using difference_type = std::ptrdiff_t;
++        using pointer =
++            std::conditional_t<kConst, const value_type*, value_type*>;
++        using reference =
++            std::conditional_t<kConst, const value_type&, value_type&>;
++
++        BasicIterator() noexcept = default;
++
++        template <bool OtherConst>
++            requires(kConst && !OtherConst)
++        BasicIterator(const BasicIterator<OtherConst>& other) noexcept
++            : map_(other.map_),
++              table_(other.table_),
++              bucket_(other.bucket_),
++              node_(other.node_) {}
++
++        reference operator*() const noexcept { return node_->entry; }
++        pointer operator->() const noexcept { return &node_->entry; }
++
++        BasicIterator& operator++() noexcept {
++            if (!node_) return *this;
++            node_ = node_->next;
++            if (!node_) {
++                ++bucket_;
++                AdvanceToValid();
++            }
++            return *this;
++        }
++        BasicIterator operator++(int) noexcept {
++            BasicIterator tmp = *this;
++            ++(*this);
++            return tmp;
++        }
++
++        friend bool operator==(const BasicIterator& a,
++                               const BasicIterator& b) noexcept {
++            return a.node_ == b.node_;
++        }
++
++       private:
++        friend class DualTableNodeMap;
++        template <bool>
++        friend class BasicIterator;
++
++        BasicIterator(map_ptr map, uint8_t table, size_t bucket,
++                      Node* node) noexcept
++            : map_(map), table_(table), bucket_(bucket), node_(node) {}
++
++        void AdvanceToValid() noexcept {
++            if (!map_) {
++                node_ = nullptr;
++                return;
++            }
++            if (table_ == 0) {
++                while (bucket_ < map_->cap_) {
++                    if (map_->buckets_[bucket_] != nullptr) {
++                        node_ = map_->buckets_[bucket_];
++                        return;
++                    }
++                    ++bucket_;
++                }
++                table_ = 1;
++                bucket_ = map_->rehash_idx_;
++            }
++            if (table_ == 1 && map_->old_buckets_) {
++                while (bucket_ < map_->old_cap_) {
++                    if (map_->old_buckets_[bucket_] != nullptr) {
++                        node_ = map_->old_buckets_[bucket_];
++                        return;
++                    }
++                    ++bucket_;
++                }
++            }
++            node_ = nullptr;
++        }
++
++        map_ptr map_ = nullptr;
++        uint8_t table_ = 0;
++        size_t bucket_ = 0;
++        Node* node_ = nullptr;
++    };
++
++    using iterator = BasicIterator<false>;
++    using const_iterator = BasicIterator<true>;
++
++    DualTableNodeMap() noexcept = default;
++    DualTableNodeMap(const DualTableNodeMap&) = delete;
++    DualTableNodeMap& operator=(const DualTableNodeMap&) = delete;
++    DualTableNodeMap(DualTableNodeMap&&) = delete;
++    DualTableNodeMap& operator=(DualTableNodeMap&&) = delete;
++    ~DualTableNodeMap() { clear(); }
++
++    void set_thresholds(uint16_t grow_num, uint16_t shrink_num,
++                        size_t min_shrink = kDefaultMinShrinkBuckets) noexcept {
++        grow_load_num_ = grow_num;
++        shrink_load_num_ = shrink_num;
++        min_shrink_buckets_ = std::max<size_t>(kDefaultInitialBuckets,
++                                               std::bit_ceil(min_shrink));
++    }
++
++    [[nodiscard]] size_t size() const noexcept { return size_; }
++    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
++    [[nodiscard]] size_t bucket_count() const noexcept {
++        return cap_ + old_cap_;
++    }
++
++    [[nodiscard]] iterator begin() noexcept {
++        if (size_ == 0) return end();
++        iterator it(this, 0, 0, nullptr);
++        it.AdvanceToValid();
++        return it;
++    }
++    [[nodiscard]] iterator end() noexcept { return iterator(); }
++    [[nodiscard]] const_iterator begin() const noexcept {
++        if (size_ == 0) return end();
++        const_iterator it(this, 0, 0, nullptr);
++        it.AdvanceToValid();
++        return it;
++    }
++    [[nodiscard]] const_iterator end() const noexcept { return const_iterator(); }
++
++    void clear() noexcept {
++        FreeTable(buckets_.get(), cap_);
++        FreeTable(old_buckets_.get(), old_cap_);
++        buckets_.reset();
++        old_buckets_.reset();
++        cap_ = 0;
++        old_cap_ = 0;
++        rehash_idx_ = 0;
++        size_ = 0;
++        grow_oom_backoff_ = 0;
++        shrink_oom_backoff_ = 0;
++    }
++
++    template <typename K>
++    [[nodiscard]] iterator find(const K& key) noexcept {
++        if (size_ == 0) return end();
++        const size_t h = MixHash(static_cast<size_t>(Hash{}(key)));
++        const size_t b0 = h & (cap_ - 1);
++        for (Node* p = buckets_[b0]; p != nullptr; p = p->next) {
++            if (p->hash == h && KeyEqual{}(p->entry.first, key)) {
++                return iterator(this, 0, b0, p);
++            }
++        }
++        if (old_buckets_) {
++            const size_t b1 = h & (old_cap_ - 1);
++            if (b1 >= rehash_idx_) {
++                for (Node* p = old_buckets_[b1]; p != nullptr; p = p->next) {
++                    if (p->hash == h && KeyEqual{}(p->entry.first, key)) {
++                        return iterator(this, 1, b1, p);
++                    }
++                }
++            }
++        }
++        return end();
++    }
++
++    template <typename K>
++    [[nodiscard]] const_iterator find(const K& key) const noexcept {
++        if (size_ == 0) return end();
++        const size_t h = MixHash(static_cast<size_t>(Hash{}(key)));
++        const size_t b0 = h & (cap_ - 1);
++        for (Node* p = buckets_[b0]; p != nullptr; p = p->next) {
++            if (p->hash == h && KeyEqual{}(p->entry.first, key)) {
++                return const_iterator(this, 0, b0, p);
++            }
++        }
++        if (old_buckets_) {
++            const size_t b1 = h & (old_cap_ - 1);
++            if (b1 >= rehash_idx_) {
++                for (Node* p = old_buckets_[b1]; p != nullptr; p = p->next) {
++                    if (p->hash == h && KeyEqual{}(p->entry.first, key)) {
++                        return const_iterator(this, 1, b1, p);
++                    }
++                }
++            }
++        }
++        return end();
++    }
++
++    template <typename KeyArg, typename... Args>
++    std::pair<iterator, bool> try_emplace(KeyArg&& key_arg, Args&&... args) {
++        const size_t h = MixHash(static_cast<size_t>(Hash{}(key_arg)));
++        if (cap_ == 0) {
++            auto node = std::make_unique<Node>(h, std::forward<KeyArg>(key_arg),
++                                               std::forward<Args>(args)...);
++            auto next = std::make_unique<Node*[]>(kDefaultInitialBuckets);
++            buckets_ = std::move(next);
++            cap_ = kDefaultInitialBuckets;
++            const size_t b = h & (cap_ - 1);
++            Node* raw = node.release();
++            buckets_[b] = raw;
++            size_ = 1;
++            return {iterator(this, 0, b, raw), true};
++        }
++
++        if (old_buckets_) {
++            MigrateStep(8);
++        }
++
++        const size_t b0 = h & (cap_ - 1);
++        for (Node* p = buckets_[b0]; p != nullptr; p = p->next) {
++            if (p->hash == h && KeyEqual{}(p->entry.first, key_arg)) {
++                return {iterator(this, 0, b0, p), false};
++            }
++        }
++        if (old_buckets_) {
++            const size_t b1 = h & (old_cap_ - 1);
++            if (b1 >= rehash_idx_) {
++                for (Node* p = old_buckets_[b1]; p != nullptr; p = p->next) {
++                    if (p->hash == h && KeyEqual{}(p->entry.first, key_arg)) {
++                        return {iterator(this, 1, b1, p), false};
++                    }
++                }
++            }
++        }
++
++        auto node = std::make_unique<Node>(h, std::forward<KeyArg>(key_arg),
++                                           std::forward<Args>(args)...);
++
++        if (!old_buckets_ && cap_ < kMaxPow2 &&
++            (size_ + 1) * kLoadDenom >=
++                cap_ * static_cast<size_t>(grow_load_num_)) {
++            if (grow_oom_backoff_ > 0) {
++                --grow_oom_backoff_;
++            } else if (!StartRehash(cap_ * 2)) {
++                grow_oom_backoff_ = kOomBackoffOps;
++            }
++        }
++
++        const size_t target_b = h & (cap_ - 1);
++        Node* raw = node.release();
++        raw->next = buckets_[target_b];
++        buckets_[target_b] = raw;
++        ++size_;
++
++        if (old_buckets_) {
++            MigrateStep(4);
++        }
++        return {iterator(this, 0, target_b, raw), true};
++    }
++
++    template <typename K>
++    size_t erase(const K& key) noexcept {
++        if (size_ == 0) return 0;
++        const size_t h = MixHash(static_cast<size_t>(Hash{}(key)));
++        Node* victim = UnlinkFrom(buckets_.get(), h & (cap_ - 1), h, key);
++        if (!victim && old_buckets_) {
++            const size_t b1 = h & (old_cap_ - 1);
++            if (b1 >= rehash_idx_) {
++                victim = UnlinkFrom(old_buckets_.get(), b1, h, key);
++            }
++        }
++        if (!victim) return 0;
++
++        delete victim;
++        --size_;
++        if (size_ == 0) {
++            buckets_.reset();
++            old_buckets_.reset();
++            cap_ = 0;
++            old_cap_ = 0;
++            rehash_idx_ = 0;
++            grow_oom_backoff_ = 0;
++            shrink_oom_backoff_ = 0;
++            return 1;
++        }
++
++        if (old_buckets_) {
++            MigrateStep(16);
++        }
++        if (!old_buckets_ && cap_ > min_shrink_buckets_ &&
++            size_ * kLoadDenom <
++                cap_ * static_cast<size_t>(shrink_load_num_)) {
++            if (shrink_oom_backoff_ > 0) {
++                --shrink_oom_backoff_;
++            } else if (!StartRehash(cap_ / 2)) {
++                shrink_oom_backoff_ = kOomBackoffOps;
++            }
++        }
++        return 1;
++    }
++
++   private:
++    static void FreeTable(Node** table, size_t cap) noexcept {
++        if (!table) return;
++        for (size_t i = 0; i < cap; ++i) {
++            Node* cur = table[i];
++            while (cur) {
++                Node* nxt = cur->next;
++                delete cur;
++                cur = nxt;
++            }
++            table[i] = nullptr;
++        }
++    }
++
++    template <typename K>
++    Node* UnlinkFrom(Node** table, size_t bucket, size_t h,
++                     const K& key) noexcept {
++        Node** prev = &table[bucket];
++        while (*prev) {
++            Node* cur = *prev;
++            if (cur->hash == h && KeyEqual{}(cur->entry.first, key)) {
++                *prev = cur->next;
++                cur->next = nullptr;
++                return cur;
++            }
++            prev = &cur->next;
++        }
++        return nullptr;
++    }
++
++    bool StartRehash(size_t new_cap) noexcept {
++        std::unique_ptr<Node*[]> next(new (std::nothrow) Node*[new_cap]());
++        if (!next) {
++            return false;
++        }
++        old_buckets_ = std::move(buckets_);
++        old_cap_ = cap_;
++        rehash_idx_ = 0;
++        buckets_ = std::move(next);
++        cap_ = new_cap;
++        grow_oom_backoff_ = 0;
++        shrink_oom_backoff_ = 0;
++        return true;
++    }
++
++    void MigrateStep(size_t budget) noexcept {
++        while (old_buckets_ && budget > 0 && rehash_idx_ < old_cap_) {
++            Node* cur = old_buckets_[rehash_idx_];
++            old_buckets_[rehash_idx_] = nullptr;
++            ++rehash_idx_;
++            while (cur) {
++                Node* nxt = cur->next;
++                const size_t b = cur->hash & (cap_ - 1);
++                cur->next = buckets_[b];
++                buckets_[b] = cur;
++                cur = nxt;
++            }
++            --budget;
++        }
++        if (old_buckets_ && rehash_idx_ >= old_cap_) {
++            old_buckets_.reset();
++            old_cap_ = 0;
++            rehash_idx_ = 0;
++        }
++    }
++
++    std::unique_ptr<Node*[]> buckets_;
++    std::unique_ptr<Node*[]> old_buckets_;
++    size_t cap_ = 0;
++    size_t old_cap_ = 0;
++    size_t rehash_idx_ = 0;
++    size_t size_ = 0;
++    size_t min_shrink_buckets_ = kDefaultMinShrinkBuckets;
++    uint16_t grow_load_num_ = kDefaultGrowLoadNum;
++    uint16_t shrink_load_num_ = kDefaultShrinkLoadNum;
++    uint8_t grow_oom_backoff_ = 0;
++    uint8_t shrink_oom_backoff_ = 0;
++};
++
++}  // namespace mooncake
+diff --git a/mooncake-store/include/metadata/object_route.h b/mooncake-store/include/metadata/object_route.h
+index 2a6de02..a86bdc0 100644
+--- a/mooncake-store/include/metadata/object_route.h
++++ b/mooncake-store/include/metadata/object_route.h
+@@ -60,7 +60,7 @@
+ #include <boost/intrusive/list.hpp>
+ #include <glog/logging.h>
+ 
+-#include "common/shrink_buckets.h"
++#include "common/dual_table_node_map.h"
+ #include "common/transparent_string_hash.h"
+ #include "metadata/group_index.h"
+ #include "metadata/object_state.h"
+@@ -223,8 +223,8 @@ class KeySlot {
+ 
+ // Each slot is built in its map node and stays there while the map grows, so a
+ // slot's address and its key's are stable.
+-using SlotMap = std::unordered_map<std::string, KeySlot, TransparentStringHash,
+-                                   std::equal_to<>>;
++using SlotMap = DualTableNodeMap<std::string, KeySlot, TransparentStringHash,
++                                 std::equal_to<>>;
+ 
+ // One of a route's stripes: a share of its slots under one lock.
+ // Cacheline-aligned so adjacent stripes do not false-share their shared_mutex.
+@@ -293,13 +293,7 @@ inline void SlotHandle::reset() noexcept {
+     // other holders' accesses before the slot is destroyed.
+     std::unique_lock<std::shared_mutex> lock(stripe->lock);
+     if (slot->state_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+-        stripe->slots.erase(stripe->slots.find(slot->key()));
+-        // erase() never gives bucket memory back, so a stripe that once held
+-        // far more slots than it does now would keep its high-water buckets
+-        // for good. Rehashing moves no node, so the slots guards point at stay
+-        // put; only map iterators, which a cursor holds under the shared
+-        // stripe lock, are invalidated.
+-        ShrinkBucketsIfSparse(stripe->slots);
++        stripe->slots.erase(slot->key());
+     }
+ }
+ 
+@@ -439,7 +433,16 @@ class ObjectRoute {
+     explicit ObjectRoute(RouteObserver* observer = nullptr,
+                          bool report_reads = false)
+         : observer_(observer),
+-          report_reads_(observer != nullptr && report_reads) {}
++          report_reads_(observer != nullptr && report_reads) {
++        for (size_t i = 0; i < kStripeCount; ++i) {
++            const size_t perm = (i * 2654435761ULL) & (kStripeCount - 1);
++            const uint16_t grow = static_cast<uint16_t>(
++                737 + (perm * (983 - 737)) / (kStripeCount - 1));
++            const uint16_t shrink = static_cast<uint16_t>(
++                184 + (perm * (246 - 184)) / (kStripeCount - 1));
++            stripes_[i].slots.set_thresholds(grow, shrink);
++        }
++    }
+     ObjectRoute(const ObjectRoute&) = delete;
+     ObjectRoute& operator=(const ObjectRoute&) = delete;
+ 
