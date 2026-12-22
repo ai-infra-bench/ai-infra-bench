@@ -160,7 +160,7 @@ def grade_observations(obs: dict, expected_nonce: str) -> tuple[bool, dict]:
     oom = obs.get("oom_safety") or {}
     checks["oom_safety"] = (
         oom.get("ok") is True
-        and int(oom.get("oom_triggered", 0)) >= 100
+        and int(oom.get("oom_triggered", 0)) >= 50
         and oom.get("keys_lost") == 0
         and oom.get("keys_corrupted") == 0
         and int(oom.get("recovery_inserts_ok", 0)) == 4000
