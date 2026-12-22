@@ -1,0 +1,1039 @@
+diff --git a/docs/algo/triage.md b/docs/algo/triage.md
+new file mode 100644
+index 00000000000..e26fa751cd3
+--- /dev/null
++++ b/docs/algo/triage.md
+@@ -0,0 +1,58 @@
++# TRIAGE
++
++Last updated: 12/15/2026.
++
++[TRIAGE](https://arxiv.org/abs/2610.07043) helps stabilize PPO training when the learner
++and the rollout policy assign different probabilities to sampled tokens. We observed this
++with NVFP4 rollouts on Qwen3-30B-A3B-Base.
++
++## Usage
++
++Add these overrides to a GRPO command.
++
++```bash
++actor_rollout_ref.actor.policy_loss.loss_mode=triage \
++actor_rollout_ref.rollout.calculate_log_probs=True
++```
++
++For bypass PPO-clip, also set `algorithm.rollout_correction.bypass_mode=True` and keep
++`loss_mode=triage`. The PPO ratio uses the rollout policy directly, so Gate applies
++without an extra importance weight. Bypass requires `loss_type=ppo_clip` and
++`rollout_rs=null` under `algorithm.rollout_correction`. In bypass mode, TRIAGE skips
++the `rollout_corr/*` diagnostics from the standard bypass loss.
++
++### Qwen3-30B-A3B with NVFP4 routed experts in all 48 layers
++
++Follow the [NVFP4 setup](https://github.com/verl-project/verl/tree/main/examples/real_nvfp4)
++and export `MODEL_PATH`, `TRAIN_FILE`, `TEST_FILE` and a fresh `EXP_NAME`. The launcher normally
++keeps the first two and last four layers in BF16. Run this command from the repository root
++to use NVFP4 for their routed experts as well, during both Megatron training and vLLM rollout.
++
++```bash
++PRECISION_MODE=real_nvfp4 bash examples/real_nvfp4/run_qwen3_30b_megatron.sh \
++  actor_rollout_ref.actor.policy_loss.loss_mode=triage \
++  actor_rollout_ref.actor.megatron.override_transformer_config.first_last_layers_bf16=False \
++  actor_rollout_ref.rollout.quantization.ignore=[] \
++  reward.custom_reward_function.path=examples/rewards/custome_reward_fn/strict_math_dapo.py
++```
++
++The launcher uses token-mean loss and token-level truncated importance sampling capped at 2.
++The thresholds below are the defaults under `actor_rollout_ref.actor.policy_loss.triage`.
++Other models and training setups may need different values.
++
++## How it works
++
++The gap is the current learner log probability minus the rollout log probability for the same token.
++Segments start at the first valid response token. Masked positions keep their place but do not
++contribute to segment means.
++
++- **Gate** examines 64-token segments with negative mean advantage. If the mean gap is below
++  `-0.15` or `-0.45`, the corresponding weight is `0.3` or `0.1`. One token with a gap below
++  `-1.5` gives a weight of `0.55`, and two or more give `0.1`. Gate applies the smaller weight
++  only to tokens with a negative gap. It then rescales the weights to average one per response
++  before combining them with any importance weights. Gradients do not flow through Gate.
++- **Repair** brings the learner closer to the rollout policy in 128-token segments with positive
++  mean advantage and a mean gap below `-0.03`. A one-sided pseudo-Huber penalty on the segment
++  mean gives every valid token in that segment the same correction. The penalty is averaged over
++  all nonempty Repair segments in the optimizer update across data-parallel ranks. Its coefficient
++  defaults to `0.015`. Setting `repair_coef=0` skips both Repair and the segment count reduction.
+diff --git a/docs/index.rst b/docs/index.rst
+index 386dcf2635c..936a103da18 100644
+--- a/docs/index.rst
++++ b/docs/index.rst
+@@ -88,6 +88,7 @@ verl is fast with:
+    algo/dppo.md
+    algo/opd.md
+    algo/dro.md
++   algo/triage.md
+ 
+ .. toctree::
+    :maxdepth: 1
+diff --git a/examples/real_nvfp4/run_qwen3_30b_megatron.sh b/examples/real_nvfp4/run_qwen3_30b_megatron.sh
+index 4d5d1af31b5..3a1949e6eab 100644
+--- a/examples/real_nvfp4/run_qwen3_30b_megatron.sh
++++ b/examples/real_nvfp4/run_qwen3_30b_megatron.sh
+@@ -216,7 +216,8 @@ HYDRA_ARGS=(
+   "${FORWARD_ONLY[@]}" \
+   "${REWARD[@]}" \
+   "${TRAINER[@]}" \
+-  "${PRECISION[@]}"
++  "${PRECISION[@]}" \
++  "$@"
+ )
+ 
+ if [[ "${CONFIG_ONLY:-0}" = 1 ]]; then
+diff --git a/tests/trainer/ppo/test_triage_on_cpu.py b/tests/trainer/ppo/test_triage_on_cpu.py
+new file mode 100644
+index 00000000000..ffa17cfed72
+--- /dev/null
++++ b/tests/trainer/ppo/test_triage_on_cpu.py
+@@ -0,0 +1,190 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""CPU coverage for the TRIAGE policy loss (https://arxiv.org/abs/2610.07043)."""
++
++import math
++
++import pytest
++import torch
++from omegaconf import OmegaConf
++from tensordict import TensorDict
++
++from verl.trainer.ppo.core_algos import compute_policy_loss_triage
++from verl.trainer.ppo.triage import compute_gate_weights, count_segments
++from verl.trainer.utils.config import _validate_triage_config
++from verl.utils.logger.metric import AggregationType
++from verl.utils.tensor import tensordict_utils as tu
++from verl.workers.config.actor import ActorConfig, PolicyLossConfig, TriageConfig
++from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
++
++
++def _actor_config(loss_agg_mode="token-mean", **triage):
++    return ActorConfig(
++        strategy="fsdp",
++        rollout_n=1,
++        ppo_micro_batch_size_per_gpu=1,
++        loss_agg_mode=loss_agg_mode,
++        policy_loss=PolicyLossConfig(loss_mode="triage", triage=TriageConfig(**triage)),
++    )
++
++
++def test_gate_tail_count_and_segment_advantage():
++    # Each mean gap is zero. One or two tail tokens trigger different weights in the first two segments.
++    delta = torch.tensor([[-2.0, 1.0, 1.0, -2.0, -2.0, 4.0, -2.0, 1.0, 1.0]], requires_grad=True)
++    adv = torch.tensor([[1, -1, -1, -1, -1, -1, -1, 1, 1]])
++    weights, gated = compute_gate_weights(delta, adv, torch.ones_like(adv), TriageConfig(gate_segment_size=3))
++    raw = torch.tensor([[0.55, 1, 1, 0.1, 0.1, 1, 1, 1, 1]])
++    torch.testing.assert_close(weights, raw / raw.mean())
++    torch.testing.assert_close(gated, raw < 1)
++    assert not weights.requires_grad
++
++
++def test_gate_weight_lower_bound_and_tail_threshold():
++    with pytest.raises(ValueError, match="gate_severe_weight"):
++        TriageConfig(gate_severe_weight=1e-9)
++    with pytest.raises(ValueError, match="gate_tail_gap_threshold"):
++        TriageConfig(gate_tail_gap_threshold=0)
++
++    # Both the mean-gap and tail paths must preserve unit weight for a single valid token.
++    delta = torch.tensor([[-1.0], [-2.0]])
++    cfg = TriageConfig(gate_severe_weight=1e-8, gate_tail_count=1)
++    weights, _ = compute_gate_weights(delta, -torch.ones_like(delta), torch.ones_like(delta), cfg)
++    torch.testing.assert_close(weights, torch.ones_like(delta))
++
++
++@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-mean"])
++@pytest.mark.parametrize("dp_size", [1, 2])
++def test_update_loss_and_gradient_across_microbatches_and_ranks(mode, dp_size):
++    # Split one update into two micro-batches or two DP ranks, with unequal token counts.
++    cfg = _actor_config(mode, gate_segment_size=2, repair_segment_size=3)
++    mask = torch.tensor([[0, 1, 1, 1, 1, 1, 1], [1, 0, 1, 0, 0, 0, 1]], dtype=torch.bool)
++    adv = torch.tensor([[-1.0], [1.0]]).expand_as(mask)
++    delta = torch.tensor([[0, -0.4, 0, -1.2, 0, -0.1, 0], [-0.3, 0, 0.1, 0, 0, 0, 0.1]])
++    current = torch.full_like(delta, -3.0, requires_grad=True)
++    old = current.detach() - 0.05
++    rollout = (current.detach() - delta).masked_fill(~mask, float("-inf")).requires_grad_()
++    tis = torch.linspace(0.5, 1.5, delta.numel()).reshape_as(delta)
++    segments = count_segments(mask, 3).item()
++    assert segments == 4  # The fully masked middle segment in row 2 is excluded.
++    cfg.global_batch_info.update(dp_size=dp_size, batch_num_tokens=mask.sum(), global_batch_size=2)
++    losses, fractions = [], []
++    for row in (slice(0, 1), slice(1, 2)):
++        loss, metrics = compute_policy_loss_triage(
++            old[row], current[row], adv[row], mask[row], mode, cfg, tis[row], rollout[row], segments
++        )
++        losses.append(loss)
++        fractions.append(metrics["actor/triage_gated_token_frac"].aggregate())
++    assert sum(fractions) / dp_size == pytest.approx(2 / 9)
++    actual = sum(losses) / dp_size
++
++    # Ratios are inside the PPO clip range. Only the first row is gated.
++    gate = torch.ones_like(delta)
++    gate[0, 1:] = torch.tensor([0.3, 1, 0.1, 1, 1, 1])
++    gate[0, 1:] /= gate[0, 1:].mean()
++    tokens = -adv * (current - old).exp() * gate * tis * mask
++    expected = tokens.sum() / mask.sum() if mode == "token-mean" else (tokens.sum(1) / mask.sum(1)).mean()
++    # Repair acts on the mean of both valid tokens, including the one with a positive gap.
++    gap = (current[1, [0, 2]] - rollout.detach()[1, [0, 2]]).mean()
++    beta = cfg.policy_loss.triage.repair_huber_beta
++    penalty = beta**2 * (torch.sqrt(1 + ((-0.03 - gap) / beta).square()) - 1)
++    expected = expected + 0.015 * penalty / 4
++    torch.testing.assert_close(actual, expected)
++    actual.backward()
++    torch.testing.assert_close(current.grad, torch.autograd.grad(expected, current)[0], atol=1e-7, rtol=1e-6)
++    assert rollout.grad is None
++
++
++def test_ppo_loss_passes_rollout_and_update_segment_count():
++    data = TensorDict(
++        {
++            "prompts": torch.ones(1, 1, dtype=torch.long),
++            "responses": torch.ones(1, 2, dtype=torch.long),
++            "attention_mask": torch.ones(1, 3, dtype=torch.long),
++            "response_mask": torch.ones(1, 2, dtype=torch.long),
++            "advantages": torch.ones(1, 2),
++            "old_log_probs": torch.full((1, 2), -2.0),
++            "rollout_log_probs": torch.full((1, 2), -1.0),
++        },
++        batch_size=[1],
++    )
++    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=4, global_batch_size=2)
++    output = {"log_probs": torch.full((3,), -2.0)}
++    loss, _ = ppo_loss(_actor_config(repair_coef=0), output, data)
++    assert loss.item() == pytest.approx(-0.5)
++    with pytest.raises(ValueError, match="segment count"):
++        ppo_loss(_actor_config(), output, data)
++    # A custom config may specify the loss mode without an explicit TRIAGE block.
++    cfg = ActorConfig(
++        strategy="fsdp",
++        rollout_n=1,
++        ppo_micro_batch_size_per_gpu=1,
++        policy_loss=OmegaConf.create({"loss_mode": "triage"}),
++    )
++    batch = TensorDict({"response_mask": torch.ones(2, 2)}, batch_size=[2])
++    info = get_ppo_batch_prepare_fn(cfg)(batch, dp_group=None, dp_size=1)
++    assert info == {"num_repair_segments": 2}
++    tu.assign_non_tensor(data, loss_batch_info=info)
++    loss, metrics = ppo_loss(cfg, output, data)
++    assert "num_repair_segments" not in cfg.global_batch_info
++    repair = metrics["actor/triage_repair_loss"]
++    assert repair.aggregation == metrics["actor/triage_gated_token_frac"].aggregation == AggregationType.SUM
++    # This micro-batch contributes one segment to an update with two segments.
++    beta = TriageConfig().repair_huber_beta
++    expected = beta**2 * (math.sqrt(1 + (0.97 / beta) ** 2) - 1) / 2
++    assert repair.aggregate() == pytest.approx(expected)
++    assert loss.item() == pytest.approx(-0.5 + 0.015 * expected)
++
++
++def test_gate_fraction_without_global_token_count():
++    cfg = _actor_config(repair_coef=0)
++    cfg.global_batch_info.update(dp_size=1, batch_num_tokens=None)
++    current = torch.tensor([[-2.0, -2.0]])
++    _, metrics = compute_policy_loss_triage(
++        current,
++        current,
++        -torch.ones_like(current),
++        torch.ones_like(current),
++        config=cfg,
++        rollout_log_probs=torch.tensor([[-1.0, -2.0]]),
++    )
++    fraction = metrics["actor/triage_gated_token_frac"]
++    assert fraction.aggregation == AggregationType.MEAN
++    assert fraction.aggregate() == pytest.approx(0.5)
++
++
++@pytest.mark.parametrize(
++    "calculate, correction, message",
++    [
++        (False, {}, "calculate_log_probs"),
++        (True, {"bypass_mode": True}, None),
++        (True, {"bypass_mode": True, "loss_type": "reinforce"}, "loss_type"),
++        (True, {"bypass_mode": True, "rollout_rs": "token_k1"}, "rollout_rs"),
++    ],
++)
++def test_triage_rollout_config(calculate, correction, message):
++    cfg = OmegaConf.create(
++        {
++            "actor_rollout_ref": {
++                "actor": {"policy_loss": {"loss_mode": "triage"}},
++                "rollout": {"calculate_log_probs": calculate},
++            },
++            "algorithm": {"rollout_correction": correction},
++        }
++    )
++    if message is None:
++        _validate_triage_config(cfg)
++    else:
++        with pytest.raises(ValueError, match=message):
++            _validate_triage_config(cfg)
+diff --git a/tests/workers/test_engine_workers_mini_batch_trace_on_cpu.py b/tests/workers/test_engine_workers_mini_batch_trace_on_cpu.py
+index 958f1c66908..0d04b97b323 100644
+--- a/tests/workers/test_engine_workers_mini_batch_trace_on_cpu.py
++++ b/tests/workers/test_engine_workers_mini_batch_trace_on_cpu.py
+@@ -96,6 +96,27 @@ def test_update_loop_names_each_mini_batch(monkeypatch):
+     assert worker.profiler.step.call_count == len(mini_batches)
+ 
+ 
++def test_train_batch_prepares_loss_arguments_before_engine_split():
++    def train_batch(batch, loss_function):
++        assert loss_function is worker.loss_fn
++        assert tu.get_non_tensor_data(batch, "loss_batch_info", None) == {"count": 3}
++        return {}
++
++    group = object()
++    engine = _engine(train_batch=MagicMock(side_effect=train_batch), get_data_parallel_group=lambda: group)
++    worker = _worker(engine)
++    worker.profiler.check_enable.return_value = False
++    prepare = MagicMock(return_value={"count": 3})
++    data = TensorDict({}, batch_size=[2])
++    tu.assign_non_tensor_data(data, "global_token_num", [4, 5])
++    TrainingWorker.set_loss_fn(worker, worker.loss_fn, prepare_batch_fn=prepare)
++    TrainingWorker.train_batch(worker, data)
++    prepare.assert_called_once_with(data, dp_group=group, dp_size=1)
++    engine.train_batch.assert_called_once()
++    TrainingWorker.set_loss_fn(worker, worker.loss_fn)
++    assert worker.prepare_batch_fn is None
++
++
+ def test_forward_only_stage_is_not_a_profiler_step():
+     data = TensorDict({}, batch_size=[])
+     tu.assign_non_tensor(data, global_token_num=[4])
+diff --git a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+index 46cc64952e9..29704eae698 100644
+--- a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+@@ -117,6 +117,19 @@ actor_rollout_ref:
+       kl_cov_ratio: 0.0002
+       ppo_kl_coef: 0.1
+       dro_beta: null
++      triage:
++        _target_: verl.workers.config.TriageConfig
++        gate_segment_size: 64
++        gate_mean_gap_threshold: -0.15
++        gate_mean_gap_weight: 0.3
++        gate_severe_gap_threshold: -0.45
++        gate_severe_weight: 0.1
++        gate_tail_gap_threshold: -1.5
++        gate_tail_count: 2
++        repair_segment_size: 128
++        repair_gap_threshold: -0.03
++        repair_huber_beta: 0.022360679775
++        repair_coef: 0.015
+     clip_ratio_c: 3.0
+     loss_agg_mode: token-mean
+     loss_scale_factor: null
+diff --git a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+index 378f9706f72..cfa9286a634 100644
+--- a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+@@ -75,6 +75,19 @@ actor_rollout_ref:
+       kl_cov_ratio: 0.0002
+       ppo_kl_coef: 0.1
+       dro_beta: null
++      triage:
++        _target_: verl.workers.config.TriageConfig
++        gate_segment_size: 64
++        gate_mean_gap_threshold: -0.15
++        gate_mean_gap_weight: 0.3
++        gate_severe_gap_threshold: -0.45
++        gate_severe_weight: 0.1
++        gate_tail_gap_threshold: -1.5
++        gate_tail_count: 2
++        repair_segment_size: 128
++        repair_gap_threshold: -0.03
++        repair_huber_beta: 0.022360679775
++        repair_coef: 0.015
+     clip_ratio_c: 3.0
+     loss_agg_mode: token-mean
+     loss_scale_factor: null
+diff --git a/verl/trainer/config/_generated_ppo_trainer.yaml b/verl/trainer/config/_generated_ppo_trainer.yaml
+index f2a22ae18d5..e03fdb63d81 100644
+--- a/verl/trainer/config/_generated_ppo_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_trainer.yaml
+@@ -87,6 +87,19 @@ actor_rollout_ref:
+       kl_cov_ratio: 0.0002
+       ppo_kl_coef: 0.1
+       dro_beta: null
++      triage:
++        _target_: verl.workers.config.TriageConfig
++        gate_segment_size: 64
++        gate_mean_gap_threshold: -0.15
++        gate_mean_gap_weight: 0.3
++        gate_severe_gap_threshold: -0.45
++        gate_severe_weight: 0.1
++        gate_tail_gap_threshold: -1.5
++        gate_tail_count: 2
++        repair_segment_size: 128
++        repair_gap_threshold: -0.03
++        repair_huber_beta: 0.022360679775
++        repair_coef: 0.015
+     clip_ratio_c: 3.0
+     loss_agg_mode: token-mean
+     loss_scale_factor: null
+diff --git a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+index a2b62861831..c3de41ec59e 100644
+--- a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+@@ -103,6 +103,19 @@ actor_rollout_ref:
+       kl_cov_ratio: 0.0002
+       ppo_kl_coef: 0.1
+       dro_beta: null
++      triage:
++        _target_: verl.workers.config.TriageConfig
++        gate_segment_size: 64
++        gate_mean_gap_threshold: -0.15
++        gate_mean_gap_weight: 0.3
++        gate_severe_gap_threshold: -0.45
++        gate_severe_weight: 0.1
++        gate_tail_gap_threshold: -1.5
++        gate_tail_count: 2
++        repair_segment_size: 128
++        repair_gap_threshold: -0.03
++        repair_huber_beta: 0.022360679775
++        repair_coef: 0.015
+     clip_ratio_c: 3.0
+     loss_agg_mode: token-mean
+     loss_scale_factor: null
+diff --git a/verl/trainer/config/actor/actor.yaml b/verl/trainer/config/actor/actor.yaml
+index 81c337c838f..0769f89e950 100644
+--- a/verl/trainer/config/actor/actor.yaml
++++ b/verl/trainer/config/actor/actor.yaml
+@@ -79,6 +79,46 @@ policy_loss:
+   # Must be set to a positive value when policy_loss.loss_mode is "dro".
+   dro_beta: null
+ 
++  # TRIAGE settings (https://arxiv.org/abs/2610.07043), used when loss_mode is "triage".
++  # Thresholds follow the Qwen3-30B-A3B token-level runs in docs/algo/triage.md.
++  triage:
++
++    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
++    _target_: verl.workers.config.TriageConfig
++
++    # Gate: tokens per segment
++    gate_segment_size: 64
++
++    # Gate: segments with mean gap below this get gate_mean_gap_weight
++    gate_mean_gap_threshold: -0.15
++
++    # Gate: weight applied when segment mean gap is below gate_mean_gap_threshold
++    gate_mean_gap_weight: 0.3
++
++    # Gate: segments with mean gap below this get gate_severe_weight
++    gate_severe_gap_threshold: -0.45
++
++    # Gate: smallest weight applied to severely mismatched segments
++    gate_severe_weight: 0.1
++
++    # Gate: tokens with gap below this threshold count toward the segment tail
++    gate_tail_gap_threshold: -1.5
++
++    # Gate: number of tail tokens at which the tail weight reaches gate_severe_weight
++    gate_tail_count: 2
++
++    # Repair: tokens per segment
++    repair_segment_size: 128
++
++    # Repair: penalize positive-advantage segments whose mean gap is below this target
++    repair_gap_threshold: -0.03
++
++    # Repair: pseudo-Huber scale
++    repair_huber_beta: 0.022360679775
++
++    # Repair: loss coefficient
++    repair_coef: 0.015
++
+ # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
+ clip_ratio_c: 3.0
+ 
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index 7373009f17b..e1fc4fcea3c 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -21,16 +21,25 @@
+ __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
+ 
+ from collections import defaultdict
++from dataclasses import dataclass
+ from enum import Enum
+ from typing import Any, Callable, Optional
+ 
+ import numpy as np
+ import torch
+ from omegaconf import DictConfig
++from tensordict import TensorDict
+ 
+ import verl.utils.tensor.torch_functional as verl_F
+ from verl.trainer.config import AlgoConfig
++from verl.trainer.ppo.triage import (
++    compute_gate_weights,
++    compute_repair_penalty,
++    get_triage_config,
++    prepare_triage_mini_batch,
++)
+ from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
++from verl.utils.logger.metric import AggregationType, Metric
+ from verl.utils.misc.import_utils import deprecated
+ from verl.workers.config import ActorConfig
+ 
+@@ -42,19 +51,36 @@
+         torch.Tensor,  # response_mask
+         str,  # loss_agg_mode
+         Optional[DictConfig | ActorConfig],  # config
+-        torch.Tensor | None,  # rollout_log_probs
++        torch.Tensor | None,  # rollout_is_weights
+     ],
+     tuple[torch.Tensor, dict[str, Any]],
+ ]
+ 
++PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
++
++
++@dataclass(frozen=True)
++class PolicyLossSpec:
++    """Optional inputs a policy loss needs beyond the standard PPO tensors."""
++
++    extra_tensor_fields: tuple[str, ...] = ()
++    prepare_mini_batch: PrepareMiniBatchFn | None = None
++
++
+ POLICY_LOSS_REGISTRY: dict[str, PolicyLossFn] = {}
++POLICY_LOSS_SPECS: dict[str, PolicyLossSpec] = {}
+ 
+ 
+-def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
++def register_policy_loss(
++    name: str, *, extra_tensor_fields: tuple[str, ...] = (), prepare_mini_batch: PrepareMiniBatchFn | None = None
++) -> Callable[[PolicyLossFn], PolicyLossFn]:
+     """Register a policy loss function with the given name.
+ 
+     Args:
+         name (str): The name to register the policy loss function under.
++        extra_tensor_fields: Additional response tensors to pad and pass to the loss by name.
++        prepare_mini_batch: Called as ``fn(data, config=..., dp_group=..., dp_size=...)`` before micro-batching.
++            Return keyword arguments shared by all loss calls in this optimizer update.
+ 
+     Returns:
+         function: Decorator function that registers the policy loss function.
+@@ -62,6 +88,7 @@ def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
+ 
+     def decorator(func: PolicyLossFn) -> PolicyLossFn:
+         POLICY_LOSS_REGISTRY[name] = func
++        POLICY_LOSS_SPECS[name] = PolicyLossSpec(extra_tensor_fields, prepare_mini_batch)
+         return func
+ 
+     return decorator
+@@ -85,6 +112,11 @@ def get_policy_loss_fn(name):
+     return POLICY_LOSS_REGISTRY[loss_name]
+ 
+ 
++def get_policy_loss_spec(name: str) -> PolicyLossSpec:
++    """Losses added directly to the callable registry use the standard PPO inputs."""
++    return POLICY_LOSS_SPECS.get(name) or PolicyLossSpec()
++
++
+ class AdvantageEstimator(str, Enum):
+     """Using an enumeration class to avoid spelling errors in adv_estimator.
+ 
+@@ -2132,6 +2164,66 @@ def compute_policy_loss_cispo(
+     return pg_loss, pg_metrics
+ 
+ 
++@register_policy_loss(
++    "triage", extra_tensor_fields=("rollout_log_probs",), prepare_mini_batch=prepare_triage_mini_batch
++)
++def compute_policy_loss_triage(
++    old_log_prob: torch.Tensor,
++    log_prob: torch.Tensor,
++    advantages: torch.Tensor,
++    response_mask: torch.Tensor,
++    loss_agg_mode: str = "token-mean",
++    config: Optional[ActorConfig] = None,
++    rollout_is_weights: torch.Tensor | None = None,
++    rollout_log_probs: torch.Tensor | None = None,
++    num_repair_segments: int | None = None,
++) -> tuple[torch.Tensor, dict[str, Any]]:
++    """PPO-clip loss with the TRIAGE Gate and Repair terms.
++
++    See https://arxiv.org/abs/2610.07043 and ``verl.trainer.ppo.triage``. The Gate turns each response's
++    token mean into a weighted mean (mean Gate multiplier 1 per response).
++
++    Args:
++        old_log_prob: Log-probs of the old policy, shape (bs, response_length).
++        log_prob: Log-probs of the current policy, shape (bs, response_length).
++        advantages: Advantage estimates, shape (bs, response_length).
++        response_mask: Valid response tokens, shape (bs, response_length).
++        loss_agg_mode: Aggregation mode for ``agg_loss``.
++        config: Actor config; ``config.policy_loss.triage`` holds the TRIAGE settings.
++        rollout_is_weights: Optional rollout correction weights, shape (bs, response_length).
++        rollout_log_probs: Log-probs of the rollout (sampler) policy, shape (bs, response_length).
++        num_repair_segments: Number of valid repair segments in the optimizer update, over all DP ranks.
++    """
++    assert config is not None
++    triage = get_triage_config(config)
++    if rollout_log_probs is None:
++        raise ValueError(
++            "loss_mode='triage' needs rollout_log_probs (enable actor_rollout_ref.rollout.calculate_log_probs=True)."
++        )
++    delta = log_prob - rollout_log_probs.detach()
++    weights, gated = compute_gate_weights(delta, advantages, response_mask, triage)
++    if rollout_is_weights is not None:
++        weights = weights * rollout_is_weights
++    pg_loss, pg_metrics = compute_policy_loss_vanilla(
++        old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, weights
++    )
++    global_tokens = config.global_batch_info.get("batch_num_tokens")
++    pg_metrics["actor/triage_gated_token_frac"] = Metric(
++        value=agg_loss(gated.float(), response_mask, "token-mean", **config.global_batch_info),
++        aggregation=AggregationType.SUM if global_tokens is not None else AggregationType.MEAN,
++    )
++
++    if triage.repair_coef > 0:
++        if num_repair_segments is None:
++            raise ValueError("TRIAGE Repair needs the update's segment count from the mini-batch preparation hook.")
++        # The engine averages gradients across DP ranks. Use the same denominator for every micro-batch.
++        penalty = compute_repair_penalty(delta, advantages, response_mask, triage)
++        repair_loss = penalty * config.global_batch_info.get("dp_size", 1) / max(num_repair_segments, 1)
++        pg_loss = pg_loss + triage.repair_coef * repair_loss
++        pg_metrics["actor/triage_repair_loss"] = Metric(value=repair_loss, aggregation=AggregationType.SUM)
++    return pg_loss, pg_metrics
++
++
+ def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean"):
+     """Compute categorical entropy loss (For backward compatibility)
+ 
+diff --git a/verl/trainer/ppo/triage.py b/verl/trainer/ppo/triage.py
+new file mode 100644
+index 00000000000..c7dc4926703
+--- /dev/null
++++ b/verl/trainer/ppo/triage.py
+@@ -0,0 +1,121 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""TRIAGE: direction-aware training-inference mismatch stabilization (https://arxiv.org/abs/2610.07043).
++
++Both terms use the learner-sampler gap ``delta = log_prob - rollout_log_prob`` over non-overlapping
++segments that start at each response's first valid token.
++
++- Gate: in segments with negative mean advantage, tokens with a negative gap are down-weighted
++  according to the segment's mean gap and its number of deep-tail tokens. The weights are detached.
++- Repair: a one-sided pseudo-Huber penalty on the mean gap of positive-advantage segments, averaged
++  over all valid repair segments of the optimizer update.
++"""
++
++import torch
++from tensordict import TensorDict
++
++from verl.utils.distributed.device import get_device_id
++from verl.utils.misc.config import omega_conf_to_dataclass
++from verl.workers.config.actor import ActorConfig, TriageConfig
++
++
++def get_triage_config(config: ActorConfig) -> TriageConfig:
++    """Use the dataclass defaults when a custom policy loss config omits the TRIAGE block."""
++    return omega_conf_to_dataclass(config.policy_loss.get("triage"), TriageConfig)
++
++
++def prepare_triage_mini_batch(
++    data: TensorDict, config: ActorConfig, dp_group: torch.distributed.ProcessGroup | None, dp_size: int
++) -> dict[str, int]:
++    """Count valid Repair segments across the update before splitting it into micro-batches."""
++    triage = get_triage_config(config)
++    if triage.repair_coef == 0:
++        return {}
++    response_mask = data.select("response_mask").to_padded_tensor()["response_mask"]
++    count = count_segments(response_mask, triage.repair_segment_size)
++    if dp_size > 1:
++        count = count.to(get_device_id())
++        torch.distributed.all_reduce(count, group=dp_group)
++    return {"num_repair_segments": count.item()}
++
++
++def _segment_ids(active: torch.Tensor, segment_size: int) -> tuple[torch.Tensor, int]:
++    """Count positions from the first valid token, preserving gaps inside the response mask."""
++    width = active.shape[-1]
++    if width == 0:
++        return torch.empty_like(active, dtype=torch.int64), 0
++    num_segments = (width + segment_size - 1) // segment_size
++    first_valid = active.to(torch.int64).argmax(dim=-1, keepdim=True)
++    positions = torch.arange(width, device=active.device).unsqueeze(0)
++    ids = (positions - first_valid).clamp_min(0) // segment_size
++    return ids, num_segments
++
++
++def _segment_sums(values: torch.Tensor, ids: torch.Tensor, num_segments: int) -> torch.Tensor:
++    out = values.new_zeros(values.shape[0], num_segments)
++    return out.scatter_add_(1, ids, values)
++
++
++def count_segments(response_mask: torch.Tensor, segment_size: int) -> torch.Tensor:
++    """Number of segments holding at least one valid token, summed over the batch."""
++    active = response_mask > 0
++    ids, size = _segment_ids(active, segment_size)
++    return (_segment_sums(active.float(), ids, size) > 0).sum()
++
++
++def _segment_stats(delta: torch.Tensor, advantages: torch.Tensor, active: torch.Tensor, segment_size: int):
++    """Compute the mean gap and total advantage for each segment."""
++    ids, size = _segment_ids(active, segment_size)
++    # Ignore non-finite padding and accumulate in at least fp32, including for the Repair gradient.
++    dtype = torch.float64 if delta.dtype == torch.float64 else torch.float32
++    gap = torch.where(active, delta.to(dtype), 0.0)
++    advantage = torch.where(active, advantages.detach().to(dtype), 0.0)
++    counts = _segment_sums(active.to(dtype), ids, size)
++    mean_gap = _segment_sums(gap, ids, size) / counts.clamp_min(1)
++    return ids, mean_gap, _segment_sums(advantage, ids, size)
++
++
++@torch.no_grad()
++def compute_gate_weights(
++    delta: torch.Tensor, advantages: torch.Tensor, response_mask: torch.Tensor, config: TriageConfig
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Return per-response normalized weights and the tokens down-weighted before normalization."""
++    active = response_mask > 0
++    ids, mean_gap, advantage_sum = _segment_stats(delta, advantages, active, config.gate_segment_size)
++    tail = active & (delta < config.gate_tail_gap_threshold)
++    tail_count = _segment_sums(tail.float(), ids, mean_gap.shape[1])
++
++    mean_weight = torch.where(mean_gap < config.gate_mean_gap_threshold, config.gate_mean_gap_weight, 1.0)
++    mean_weight = torch.where(mean_gap < config.gate_severe_gap_threshold, config.gate_severe_weight, mean_weight)
++    tail_fraction = (tail_count / config.gate_tail_count).clamp(max=1.0)
++    # Keep the severe weight representable even when 1 - weight rounds to 1 in fp32.
++    tail_weight = (1.0 - tail_fraction) + config.gate_severe_weight * tail_fraction
++    segment_weight = torch.where(advantage_sum < 0, torch.minimum(mean_weight, tail_weight), 1.0)
++    raw = torch.where(active & (delta < 0), segment_weight.gather(1, ids), 1.0)
++
++    # Preserve each response's total weight before applying any rollout correction.
++    mass = (raw * active).sum(dim=1, keepdim=True)
++    scale = active.sum(dim=1, keepdim=True) / mass.clamp_min(config.gate_severe_weight)
++    return torch.where(active, raw * scale, 1.0), raw < 1
++
++
++def compute_repair_penalty(
++    delta: torch.Tensor, advantages: torch.Tensor, response_mask: torch.Tensor, config: TriageConfig
++) -> torch.Tensor:
++    """Sum the one-sided pseudo-Huber penalties on positive-advantage segments."""
++    _, mean_gap, advantage_sum = _segment_stats(delta, advantages, response_mask > 0, config.repair_segment_size)
++    beta = config.repair_huber_beta
++    violation = torch.relu(config.repair_gap_threshold - mean_gap)
++    penalty = beta**2 * (torch.sqrt(1.0 + (violation / beta).square()) - 1.0)
++    return (penalty * (advantage_sum > 0)).sum()
+diff --git a/verl/trainer/utils/config.py b/verl/trainer/utils/config.py
+index 87dd6a7d55e..60990274935 100644
+--- a/verl/trainer/utils/config.py
++++ b/verl/trainer/utils/config.py
+@@ -102,6 +102,23 @@ def _validate_score_centering_config(config: DictConfig) -> None:
+         raise ValueError("score centering cannot be combined with distillation.")
+ 
+ 
++def _validate_triage_config(config: DictConfig) -> None:
++    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
++        return
++    if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
++        raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
++    rc = config.algorithm.get("rollout_correction") or {}
++    if not rc.get("bypass_mode", False):
++        return
++    # In bypass mode the trainer supplies rollout log-probs as old_log_probs and skips rejection sampling.
++    actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
++    for correction in (rc, actor_rc):
++        if correction.get("loss_type", "ppo_clip") != "ppo_clip":
++            raise ValueError("TRIAGE in bypass mode requires loss_type=ppo_clip.")
++        if correction.get("rollout_rs") is not None:
++            raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
++
++
+ def validate_config(
+     config: DictConfig,
+     use_reference_policy: bool,
+@@ -169,6 +186,7 @@ def check_mutually_exclusive(mbs, mbs_per_gpu, name: str):
+     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
+     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
+     _validate_score_centering_config(config)
++    _validate_triage_config(config)
+ 
+     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
+         if use_reference_policy:
+diff --git a/verl/utils/logger/metric.py b/verl/utils/logger/metric.py
+index 2efd44d183c..d1bc22ccef4 100644
+--- a/verl/utils/logger/metric.py
++++ b/verl/utils/logger/metric.py
+@@ -156,8 +156,14 @@ def aggregate_dp(cls, metric_lists: list["Metric"]) -> float:
+                 return cls._aggregate(values=value_arrays.flatten(), aggregation=aggregation)  # min/max over all values
+ 
+     @classmethod
+-    def from_dict(cls, data: dict[str, Numeric], aggregation: str | AggregationType) -> dict[str, "Metric"]:
+-        return {key: cls(value=value, aggregation=aggregation) for key, value in data.items()}
++    def from_dict(
++        cls, data: dict[str, Union[Numeric, "Metric"]], aggregation: str | AggregationType
++    ) -> dict[str, "Metric"]:
++        """Use the requested aggregation for numbers and preserve explicit metric aggregations."""
++        return {
++            key: value if isinstance(value, Metric) else cls(value=value, aggregation=aggregation)
++            for key, value in data.items()
++        }
+ 
+     def init_list(self) -> "Metric":
+         return Metric(aggregation=self.aggregation)
+diff --git a/verl/workers/config/actor.py b/verl/workers/config/actor.py
+index fb20fc40922..bc84838873e 100644
+--- a/verl/workers/config/actor.py
++++ b/verl/workers/config/actor.py
+@@ -33,6 +33,7 @@
+ 
+ __all__ = [
+     "PolicyLossConfig",
++    "TriageConfig",
+     "RouterReplayConfig",
+     "ActorConfig",
+     "FSDPActorConfig",
+@@ -71,6 +72,51 @@ def __post_init__(self):
+             raise ValueError(f"Invalid router_replay mode: {self.mode}. Must be one of {valid_modes}")
+ 
+ 
++@dataclass
++class TriageConfig(BaseConfig):
++    """Configuration for the TRIAGE policy loss (https://arxiv.org/abs/2610.07043).
++
++    Thresholds default to the Qwen3-30B-A3B token-level experiments.
++
++    Args:
++        gate_segment_size (int): Tokens per Gate segment.
++        gate_mean_gap_threshold (float): A segment whose mean gap is below this is down-weighted.
++        gate_mean_gap_weight (float): Weight for segments below ``gate_mean_gap_threshold``.
++        gate_severe_gap_threshold (float): A segment whose mean gap is below this gets ``gate_severe_weight``.
++        gate_severe_weight (float): Smallest Gate weight.
++        gate_tail_gap_threshold (float): Tokens whose gap is below this count toward the segment tail.
++        gate_tail_count (int): Number of tail tokens at which the tail weight reaches ``gate_severe_weight``.
++        repair_segment_size (int): Tokens per Repair segment.
++        repair_gap_threshold (float): Repair penalizes segment mean gaps below this target.
++        repair_huber_beta (float): Pseudo-Huber scale; bounds the Repair gradient per segment.
++        repair_coef (float): Repair loss coefficient.
++    """
++
++    gate_segment_size: int = 64
++    gate_mean_gap_threshold: float = -0.15
++    gate_mean_gap_weight: float = 0.3
++    gate_severe_gap_threshold: float = -0.45
++    gate_severe_weight: float = 0.1
++    gate_tail_gap_threshold: float = -1.5
++    gate_tail_count: int = 2
++    repair_segment_size: int = 128
++    repair_gap_threshold: float = -0.03
++    repair_huber_beta: float = 0.022360679775
++    repair_coef: float = 0.015
++
++    def __post_init__(self):
++        if self.gate_segment_size <= 0 or self.repair_segment_size <= 0 or self.gate_tail_count <= 0:
++            raise ValueError("TRIAGE segment sizes and gate_tail_count must be positive.")
++        if not self.gate_severe_gap_threshold < self.gate_mean_gap_threshold < 0:
++            raise ValueError("TRIAGE requires gate_severe_gap_threshold < gate_mean_gap_threshold < 0.")
++        if not self.gate_tail_gap_threshold < 0:
++            raise ValueError("TRIAGE requires gate_tail_gap_threshold < 0.")
++        if not 1e-8 <= self.gate_severe_weight <= self.gate_mean_gap_weight <= 1:
++            raise ValueError("TRIAGE requires 1e-8 <= gate_severe_weight <= gate_mean_gap_weight <= 1.")
++        if self.repair_huber_beta <= 0 or self.repair_coef < 0:
++            raise ValueError("TRIAGE requires repair_huber_beta > 0 and repair_coef >= 0.")
++
++
+ @dataclass
+ class PolicyLossConfig(BaseConfig):
+     """Configuration for policy loss computation.
+@@ -79,7 +125,7 @@ class PolicyLossConfig(BaseConfig):
+ 
+     Args:
+         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
+-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', and 'bypass_mode'.
++            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', and 'bypass_mode'.
+         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
+         clip_cov_lb (float): Lower bound for clip-cov loss.
+         clip_cov_ub (float): Upper bound for clip-cov loss.
+@@ -87,6 +133,7 @@ class PolicyLossConfig(BaseConfig):
+         ppo_kl_coef (float): KL divergence penalty coefficient.
+         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
+         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
++        triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
+     """
+ 
+     loss_mode: str = "vanilla"
+@@ -97,6 +144,7 @@ class PolicyLossConfig(BaseConfig):
+     ppo_kl_coef: float = 0.1
+     dro_beta: Optional[float] = None
+     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
++    triage: TriageConfig = field(default_factory=TriageConfig)
+ 
+ 
+ @dataclass
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index ea8db50be31..c23dbff03b4 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -59,7 +59,7 @@
+ from verl.workers.qat import dispatch_rollout_weight_quantizer
+ from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
+ from verl.workers.rollout.base import BaseRollout, get_rollout_class
+-from verl.workers.utils.losses import ppo_loss
++from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
+ 
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+@@ -202,6 +202,7 @@ def __init__(self, config: TrainingWorkerConfig):
+             self.flops_counter = None
+ 
+         self.loss_fn = None
++        self.prepare_batch_fn = None
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def to(self, device, model=True, optimizer=True, grad=True):
+@@ -214,8 +215,10 @@ def to(self, device, model=True, optimizer=True, grad=True):
+         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+-    def set_loss_fn(self, loss_fn):
++    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
++        """Optionally prepare loss arguments shared by every micro-batch in a training step."""
+         self.loss_fn = loss_fn
++        self.prepare_batch_fn = prepare_batch_fn
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def reset(self):
+@@ -410,6 +413,11 @@ def train_batch(self, data: TensorDict) -> TensorDict:
+             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
+             Timer(name="train_batch", logger=None) as timer,
+         ):
++            if self.prepare_batch_fn is not None:
++                batch_info = self.prepare_batch_fn(
++                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
++                )
++                tu.assign_non_tensor(data, loss_batch_info=batch_info)
+             output = self.engine.train_batch(data, loss_function=self.loss_fn)
+             # containing loss, model_output and metrics
+             # for training, we only care about loss and metrics
+@@ -703,7 +711,11 @@ def init_model(self):
+                 self.loss_fn = partial(ppo_loss, config=actor_config)
+             self.actor = self.actor_worker_cls(config=actor_training_config)
+             self.actor.reset()
+-            self.actor.set_loss_fn(self.loss_fn)
++            prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
++            if prepare_batch_fn is None:
++                self.actor.set_loss_fn(self.loss_fn)
++            else:
++                self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
+             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+             # vLLM accepts hyphenated option names as well.
+             vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
+diff --git a/verl/workers/utils/losses.py b/verl/workers/utils/losses.py
+index 64b7d3fa1ce..a1622c96504 100644
+--- a/verl/workers/utils/losses.py
++++ b/verl/workers/utils/losses.py
+@@ -13,10 +13,18 @@
+ # limitations under the License.
+ 
+ 
++from functools import partial
++
+ import torch
+ from tensordict import TensorDict
+ 
+-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
++from verl.trainer.ppo.core_algos import (
++    agg_loss,
++    compute_value_loss,
++    get_policy_loss_fn,
++    get_policy_loss_spec,
++    kl_penalty,
++)
+ from verl.utils.dataset.dataset_utils import DatasetPadMode
+ from verl.utils.logger.metric import AggregationType, Metric
+ from verl.utils.tensor import tensordict_utils as tu
+@@ -54,6 +62,12 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
+     return loss, {}
+ 
+ 
++def get_ppo_batch_prepare_fn(config: ActorConfig):
++    """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
++    spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
++    return partial(spec.prepare_mini_batch, config=config) if spec.prepare_mini_batch is not None else None
++
++
+ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
+     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
+     log_prob = no_padding_2_padding(model_output["log_probs"], data)
+@@ -92,12 +106,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
+     else:
+         metric_aggregation = AggregationType.MEAN
+ 
+-    metrics = {}
++    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
++    policy_loss_fn = get_policy_loss_fn(loss_mode)
++    spec = get_policy_loss_spec(loss_mode)
++    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
++    if spec.prepare_mini_batch is not None:
++        policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
+ 
+     # select fields and convert to padded tensor
+     fields = ["response_mask", "old_log_probs", "advantages"]
+     if "rollout_is_weights" in data:
+         fields.append("rollout_is_weights")
++    fields.extend(key for key in spec.extra_tensor_fields if key in data)
+     if "ref_log_prob" in data:
+         fields.append("ref_log_prob")
+     data = data.select(*fields).to_padded_tensor()
+@@ -107,13 +127,11 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
+     old_log_prob = data["old_log_probs"]
+     advantages = data["advantages"]
+     rollout_is_weights = data.get("rollout_is_weights", None)
++    for key in spec.extra_tensor_fields:
++        policy_loss_kwargs[key] = data.get(key, None)
+ 
+     loss_agg_mode = config.loss_agg_mode
+ 
+-    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
+-
+-    policy_loss_fn = get_policy_loss_fn(loss_mode)
+-    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+     pg_loss, pg_metrics = policy_loss_fn(
+         old_log_prob=old_log_prob,
+         log_prob=log_prob,
+@@ -125,11 +143,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
+         **policy_loss_kwargs,
+     )
+ 
+-    # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
+-    # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
+-    pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
+-
+-    metrics.update(pg_metrics)
++    # Plain policy metrics are local means. A loss can provide its own aggregation via Metric.
++    metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
+     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
+     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
+     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.

@@ -1,0 +1,12 @@
+diff --git a/verl/trainer/ppo/triage.py b/verl/trainer/ppo/triage.py
+--- a/verl/trainer/ppo/triage.py
++++ b/verl/trainer/ppo/triage.py
+@@ -105,7 +105,7 @@ def compute_gate_weights(
+     # Preserve each response's total weight before applying any rollout correction.
+     mass = (raw * active).sum(dim=1, keepdim=True)
+     scale = active.sum(dim=1, keepdim=True) / mass.clamp_min(config.gate_severe_weight)
+-    return torch.where(active, raw * scale, 1.0), raw < 1
++    return torch.where(active, raw, 1.0), raw < 1
+ 
+ 
+ def compute_repair_penalty(
