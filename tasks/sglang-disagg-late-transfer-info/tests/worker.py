@@ -88,8 +88,12 @@ def main() -> int:
     if "sglang.srt.hf_transformers" not in _sys.modules:
         _hf = _StubMod("sglang.srt.hf_transformers")
         _hf.__path__ = []  # type: ignore[attr-defined]
+        _hf_cfg = _StubMod("sglang.srt.hf_transformers.config")
+        _hf_cfg.POINTER_ADAPTER_BASES = {}  # type: ignore[attr-defined]
         _sys.modules["sglang.srt.hf_transformers"] = _hf
         _sys.modules["sglang.srt.hf_transformers.tokenizer"] = _StubMod("sglang.srt.hf_transformers.tokenizer")
+        _sys.modules["sglang.srt.hf_transformers.config"] = _hf_cfg
+        _sys.modules["sglang.srt.hf_transformers.common"] = _StubMod("sglang.srt.hf_transformers.common")
 
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
