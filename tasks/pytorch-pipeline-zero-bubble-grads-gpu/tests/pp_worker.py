@@ -13,6 +13,7 @@ import datetime
 import json
 import os
 import sys
+import traceback
 
 import torch
 import torch.distributed as dist
@@ -151,8 +152,14 @@ def main():
         }
         torch.save(record, out_path)
         dist.barrier()
-    finally:
-        dist.destroy_process_group()
+    except BaseException:
+        # Exit at once: tearing down a process group with peers still blocked in a collective
+        # can hang (NCCL), which would keep this rank, and so the whole case, from failing.
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":
