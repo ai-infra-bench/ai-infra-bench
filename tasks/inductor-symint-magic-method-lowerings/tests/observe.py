@@ -279,27 +279,30 @@ def observe_registry_isolation_and_reregistration(payload: dict) -> dict:
             out1 = torch.compile(fn, dynamic=True, fullgraph=True)(x)
         results["after_opt_in"] = {"types": seen1, "equal": bool(torch.allclose(out1, fn(x)))}
 
-        # 2. Re-register globally with default symint_args=False -> reverts to sympy.Expr
-        seen2 = []
-
-        def impl2(x, s):
-            seen2.append(_type_tag(s))
-            return add(x, s)
-
-        register_lowering(op)(impl2)
-        torch._dynamo.reset()
-        with config.patch(fx_graph_cache=False):
-            out2 = torch.compile(fn, dynamic=True, fullgraph=True)(x)
-        results["after_reregister_default"] = {"types": seen2, "equal": bool(torch.allclose(out2, fn(x)))}
+        # 2. Re-register globally with default symint_args=False -> GraphLowering must pass sympy.Expr
+        register_lowering(op)(lambda x, s: add(x, s))
+        outer_seen2 = []
+        with mock.patch.dict(lowerings, {op: _wrap_recording(lowerings[op], outer_seen2)}):
+            torch._dynamo.reset()
+            with config.patch(fx_graph_cache=False):
+                out2 = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        results["after_reregister_default"] = {
+            "types": [_type_tag(args[1]) for args, _ in outer_seen2],
+            "equal": bool(torch.allclose(out2, fn(x))),
+        }
 
         # 3. Register with symint_args=True into a private lowering_dict -> must NOT affect global lowerings
         custom_dict = {}
         register_lowering(op, symint_args=True, lowering_dict=custom_dict)(lambda x, s: add(x, s))
-        torch._dynamo.reset()
-        seen2.clear()
-        with config.patch(fx_graph_cache=False):
-            out3 = torch.compile(fn, dynamic=True, fullgraph=True)(x)
-        results["after_custom_dict_opt_in"] = {"types": list(seen2), "equal": bool(torch.allclose(out3, fn(x)))}
+        outer_seen3 = []
+        with mock.patch.dict(lowerings, {op: _wrap_recording(lowerings[op], outer_seen3)}):
+            torch._dynamo.reset()
+            with config.patch(fx_graph_cache=False):
+                out3 = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        results["after_custom_dict_opt_in"] = {
+            "types": [_type_tag(args[1]) for args, _ in outer_seen3],
+            "equal": bool(torch.allclose(out3, fn(x))),
+        }
     finally:
         lowerings.pop(op, None)
     return results
