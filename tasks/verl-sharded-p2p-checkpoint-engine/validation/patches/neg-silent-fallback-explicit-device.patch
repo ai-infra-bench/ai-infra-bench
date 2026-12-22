@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+index 5f66f24..6a39b4c 100644
+--- a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+@@ -390,7 +390,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
+                     f"sharded_p2p: no P2P backend available for p2p_backend={self.p2p_backend!r} "
+                     f"on platform {platform.vendor_name!r}"
+                 )
+-            if self._auto_device and self.device != "cpu" and self._is_host_only_p2p():
++            if self.device != "cpu" and self._is_host_only_p2p():
+                 logger.info(
+                     "sharded_p2p: P2P backend is Host-RoCE-only; switching device='auto' from %r to 'cpu' host staging",
+                     self.device,

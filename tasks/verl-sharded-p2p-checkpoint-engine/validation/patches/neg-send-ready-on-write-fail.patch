@@ -1,0 +1,19 @@
+diff --git a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+index 5f66f24..a7aa6f8 100644
+--- a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+@@ -1040,9 +1040,11 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
+             snx: bytes,
+         ) -> None:
+             assert self.p2p is not None
+-            await self.p2p.write_ranges(local_mem, remote_region, ranges)
+-            if self._attempt == attempt and self.channel is not None:
+-                self.channel.send_notif(g_peer.name, snx)
++            try:
++                await self.p2p.write_ranges(local_mem, remote_region, ranges)
++            finally:
++                if self._attempt == attempt and self.channel is not None:
++                    self.channel.send_notif(g_peer.name, snx)
+ 
+         async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
+             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
