@@ -160,7 +160,7 @@ if [ "$cleanup_rc" -eq 0 ]; then
       -p no:cacheprovider -v --junitxml=/logs/verifier/junit.xml \
       /tests/test_kv_head_sharding.py || pytest_rc=$?
   stop_agent || cleanup_rc=$?
-  /usr/local/bin/python -I /tests/check_junit.py /logs/verifier/junit.xml 16 || integrity_rc=$?
+  /usr/local/bin/python -I /tests/check_junit.py /logs/verifier/junit.xml 21 || integrity_rc=$?
 else
   echo "agent processes are still running; not grading"
 fi
