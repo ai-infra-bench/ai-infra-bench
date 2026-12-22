@@ -299,13 +299,14 @@ class Harness:
         return torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]), ids[:, 1:].reshape(-1))
 
     def train(self, steps):
-        self.engine.module.train()
-        for _ in range(steps):
+        # verl's train mode loads offloaded parameters/gradients to the device and offloads them on exit.
+        with self.engine.train_mode():
+            for _ in range(steps):
+                self.engine.optimizer_zero_grad()
+                loss = self.loss(self.batch())
+                loss.backward()
+                self.engine.optimizer_step()
             self.engine.optimizer_zero_grad()
-            loss = self.loss(self.batch())
-            loss.backward()
-            self.engine.optimizer_step()
-        self.engine.optimizer_zero_grad()
 
     def probe_loss(self):
         self.engine.module.eval()
