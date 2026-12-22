@@ -1,17 +1,41 @@
 FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 cmake ninja-build build-essential openssh-client && rm -rf /var/lib/apt/lists/*
-RUN git init /workspace/llama.cpp \
-    && git -C /workspace/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
-    && git -C /workspace/llama.cpp fetch --depth=1 origin 26c4f74c721af944961d61e71f27a9ad41021027 \
-    && git -C /workspace/llama.cpp checkout --detach FETCH_HEAD \
-    && git -C /workspace/llama.cpp remote remove origin \
-    && rm -rf /workspace/llama.cpp/.git/logs \
-    && rm -f /workspace/llama.cpp/.git/FETCH_HEAD /workspace/llama.cpp/.git/ORIG_HEAD \
-    && git -C /workspace/llama.cpp reflog expire --expire=now --all \
-    && git -C /workspace/llama.cpp gc --prune=now
-RUN useradd --create-home --uid 1000 agent && chown -R agent:agent /workspace
-WORKDIR /workspace/llama.cpp
-USER agent
 
+ARG LLAMA_BASE=26c4f74c721af944961d61e71f27a9ad41021027
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+USER root
+WORKDIR /workspace/llama.cpp
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        git \
+        ninja-build \
+        python3; \
+    rm -rf /var/lib/apt/lists/*; \
+    useradd --create-home --shell /bin/bash agent
+
+RUN set -eux; \
+    git init -q .; \
+    git config core.logAllRefUpdates false; \
+    git config user.name "AI Infra Bench"; \
+    git config user.email "noreply@ai-infra-bench.local"; \
+    git remote add origin https://github.com/ggml-org/llama.cpp.git; \
+    git fetch --no-tags --depth=1 origin "$LLAMA_BASE"; \
+    git checkout -q -b benchmark-base "$LLAMA_BASE"; \
+    test "$(git rev-parse HEAD)" = "$LLAMA_BASE"; \
+    git remote remove origin; \
+    rm -rf .git/logs; \
+    rm -f .git/FETCH_HEAD .git/ORIG_HEAD; \
+    test -z "$(git remote)"; \
+    test -z "$(git rev-list --all --not "$LLAMA_BASE")"; \
+    test -z "$(git fsck --full --no-reflogs --unreachable --no-progress)"; \
+    test -z "$(git status --porcelain)"; \
+    chown -R agent:agent /workspace/llama.cpp
+
+USER agent
 CMD ["sleep", "infinity"]
