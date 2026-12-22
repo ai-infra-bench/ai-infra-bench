@@ -505,8 +505,10 @@ def main() -> None:
                 base_offset=sympy.Integer(8),
             )
             bp_sum = bp1 + bp2
-            bp_sorted, _ = bp_sum.maybe_sort_with_stride_order(g.sizevars.shape_env)
-            bp_filtered = bp_sorted.filter_dims([False, True, False])
+            bp_sorted, _ = bp_sum.maybe_sort_with_stride_order(
+                BlockParameters.TensorDecriptorStrideSorter, g.sizevars.shape_env
+            )
+            bp_filtered = bp_sorted.remove_dims([False, True, False])
             results["bp_offset"] = {
                 "sum": str(bp_sum.base_offset),
                 "sorted": str(bp_sorted.base_offset),
