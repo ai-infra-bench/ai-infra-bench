@@ -1,0 +1,17 @@
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index ed4494f..8b6f5b1 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -287,11 +287,7 @@ class GlobalBalancer(MicrobatchBalancer):
+         the all-gather) and gloo send/recv work only completes inside
+         ``wait()``, so they block normally.
+         """
+-        while not work.is_completed():
+-            if self._closed.is_set():
+-                raise RuntimeError("GlobalBalancer closed while waiting for peers")
+-            time.sleep(0.01)
+-        work.wait()  # raises gloo errors and timeouts
++        work.wait()  # BUG: blocks without checking close()
+ 
+     @staticmethod
+     def _plan_window(

@@ -1,0 +1,29 @@
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index ed4494f..1abc6bf 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -340,20 +340,10 @@ class GlobalBalancer(MicrobatchBalancer):
+         ``[[0, 1], [3, 2]]``: rank 0 keeps 9 and sends 8 to rank 1; rank 1
+         keeps 4 and sends 3 to rank 0.
+         """
+-        assignments = []
+-        for row_start in range(0, len(owners), num_ranks):
+-            slots: list[int | None] = [None] * num_ranks
+-            moved = []
+-            for bin_index in range(row_start, row_start + num_ranks):
+-                if slots[owners[bin_index]] is None:
+-                    slots[owners[bin_index]] = bin_index
+-                else:
+-                    moved.append(bin_index)
+-            free = [rank for rank in range(num_ranks) if slots[rank] is None]
+-            for rank, bin_index in zip(free, moved):
+-                slots[rank] = bin_index
+-            assignments.append([i for i in slots if i is not None])
+-        return assignments
++        return [
++            list(range(row_start, row_start + num_ranks))
++            for row_start in range(0, len(owners), num_ranks)
++        ]
+ 
+     @staticmethod
+     def _unpickle(payload: bytes) -> Any:

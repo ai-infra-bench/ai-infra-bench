@@ -1,0 +1,13 @@
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index ed4494f..3753b39 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -381,7 +381,7 @@ class GlobalBalancer(MicrobatchBalancer):
+         leaves here, and exchanges the rest point to point (pickled; one round
+         of sizes, one of payloads).
+         """
+-        group = self._dp_gloo_group
++        group = None  # BUG: ignore cross-rank group and only reorder locally
+         if group is None:  # a single data-parallel rank: heaviest first
+             plan = self._plan_window([[self._cost_fn(r) for r in rows]])
+             return [rows[step[0][1]] for step in plan]

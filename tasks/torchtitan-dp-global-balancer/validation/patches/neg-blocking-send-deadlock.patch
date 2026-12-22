@@ -1,0 +1,24 @@
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index ed4494f..70b4b33 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -412,15 +412,10 @@ class GlobalBalancer(MicrobatchBalancer):
+             ]
+ 
+             def exchange(recv: dict[int, torch.Tensor], send: list[torch.Tensor]):
+-                ops = [
+-                    dist.P2POp(dist.irecv, recv[k], group=group, group_peer=s, tag=k)
+-                    for k, s in recvs
+-                ] + [
+-                    dist.P2POp(dist.isend, t, group=group, group_peer=d, tag=k)
+-                    for (k, d, _), t in zip(sends, send)
+-                ]
+-                for work in dist.batch_isend_irecv(ops) if ops else []:
+-                    work.wait()
++                for (k, d, _), t in zip(sends, send):
++                    dist.send(t, group=group, group_dst=d, tag=k)
++                for k, s in recvs:
++                    dist.recv(recv[k], group=group, group_src=s, tag=k)
+ 
+             # 3. Pickle the rows I send, then exchange sizes (so receivers can
+             # allocate buffers) and payloads.
