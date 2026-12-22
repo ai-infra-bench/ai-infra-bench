@@ -1,0 +1,20 @@
+diff --git a/torch/_inductor/lowering.py b/torch/_inductor/lowering.py
+index 0a9cda7..9ba2103 100644
+--- a/torch/_inductor/lowering.py
++++ b/torch/_inductor/lowering.py
+@@ -635,11 +635,10 @@ def _register_lowering(
+     aten_fn = get_overloads(aten_fn)
+ 
+     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
+-    if lowering_dict is lowerings:
+-        if symint_args:
+-            symint_lowerings.update(aten_fn)
+-        else:
+-            symint_lowerings.difference_update(aten_fn)
++    if symint_args:
++        symint_lowerings.update(aten_fn)
++    elif lowering_dict is lowerings:
++        symint_lowerings.difference_update(aten_fn)
+     return wrapped
+ 
+ 

@@ -1,0 +1,20 @@
+diff --git a/torch/_inductor/graph.py b/torch/_inductor/graph.py
+index c5157ce..f936b07 100644
+--- a/torch/_inductor/graph.py
++++ b/torch/_inductor/graph.py
+@@ -1641,13 +1641,11 @@ class GraphLowering(torch.fx.Interpreter):
+                     V.active_user_lowering_ops.add(target)
+                     try:
+                         if target in symint_lowerings:
+-                            user_args, user_kwargs = pytree.tree_map(
++                            args, kwargs = pytree.tree_map(
+                                 _sym_to_expr, (args, kwargs)
+                             )
+-                        else:
+-                            user_args, user_kwargs = args, kwargs
+                         # pyrefly: ignore[bad-index]
+-                        out = user_lowerings[target](*user_args, **user_kwargs)
++                        out = user_lowerings[target](*args, **kwargs)
+                     finally:
+                         V.active_user_lowering_ops.discard(target)
+ 

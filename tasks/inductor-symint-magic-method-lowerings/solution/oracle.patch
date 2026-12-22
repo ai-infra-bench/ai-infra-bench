@@ -1,0 +1,238 @@
+diff --git a/torch/_inductor/graph.py b/torch/_inductor/graph.py
+index 0c8e4d4c47a30..c5157ced5b300 100644
+--- a/torch/_inductor/graph.py
++++ b/torch/_inductor/graph.py
+@@ -60,6 +60,7 @@
+ )
+ from torch.fx.node import Node
+ from torch.fx.passes.reinplace import _is_view_op
++from torch.utils import _pytree as pytree
+ from torch.utils._mode_utils import no_dispatch
+ from torch.utils._ordered_set import OrderedSet
+ from torch.utils._sympy.numbers import int_oo
+@@ -101,17 +102,20 @@
+     TorchBindObject,
+ )
+ from .lowering import (
++    _sym_to_expr,
+     constrain_to_fake_tensors,
+     constrain_to_fx_strides,
+     FALLBACK_ALLOW_LIST,
+     fallback_handler,
+     fallback_node_due_to_unsupported_type,
++    fetch_symint_args_kwargs,
+     lowerings,
+     make_fallback,
+     maybe_layout_constraints,
+     mutate_to,
+     needs_realized_inputs,
+     require_contiguous,
++    symint_lowerings,
+     tag_to_layout_constraint,
+     unsupported_output_tensor,
+     user_lowerings,
+@@ -1636,8 +1640,14 @@ def normalize(args: Any, kwargs: Any) -> tuple[Any, Any]:
+                     # User-registered lowering takes priority, with recursion guard
+                     V.active_user_lowering_ops.add(target)
+                     try:
++                        if target in symint_lowerings:
++                            user_args, user_kwargs = pytree.tree_map(
++                                _sym_to_expr, (args, kwargs)
++                            )
++                        else:
++                            user_args, user_kwargs = args, kwargs
+                         # pyrefly: ignore[bad-index]
+-                        out = user_lowerings[target](*args, **kwargs)
++                        out = user_lowerings[target](*user_args, **user_kwargs)
+                     finally:
+                         V.active_user_lowering_ops.discard(target)
+ 
+@@ -2054,6 +2064,13 @@ def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
+             if isinstance(ir_value, ir.TensorBox):
+                 ir_value.realize()
+ 
++    def fetch_args_kwargs_from_env(
++        self, n: torch.fx.Node
++    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
++        if n.target in symint_lowerings:
++            return fetch_symint_args_kwargs(self.env, n)
++        return super().fetch_args_kwargs_from_env(n)
++
+     def run_node(self, n: torch.fx.Node) -> object:
+         """Lower and execute a single FX node into Inductor IR."""
+ 
+diff --git a/torch/_inductor/lowering.py b/torch/_inductor/lowering.py
+index 219a616269703..0a9cda7b0278c 100644
+--- a/torch/_inductor/lowering.py
++++ b/torch/_inductor/lowering.py
+@@ -137,6 +137,8 @@
+ # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
+ _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
+ fallbacks = OrderedSet[torch._ops.OpOverload]()
++# Lowerings that receive the FX graph's SymInts as-is instead of sympy.Expr.
++symint_lowerings = OrderedSet[torch._ops.OpOverload]()
+ aten = torch.ops.aten
+ tr_c10d = torch.ops.tr_c10d
+ prims = torch.ops.prims
+@@ -538,6 +540,42 @@ def wrapped(*args: Any, **kwargs: Any) -> Any:
+     return wrapped
+ 
+ 
++def _sym_to_expr(a: Any) -> Any:
++    return a.node.expr if isinstance(a, SymTypes) else a
++
++
++def _contains_symtype(a: Any) -> bool:
++    if isinstance(a, SymTypes):
++        return True
++    if isinstance(a, (list, tuple)):
++        return any(map(_contains_symtype, a))
++    if isinstance(a, dict):
++        return any(map(_contains_symtype, a.values()))
++    return False
++
++
++# TODO: temporary; remove once env holds SymInts.
++def fetch_symint_args_kwargs(
++    env: dict[torch.fx.Node, Any], n: torch.fx.Node
++) -> tuple[tuple[Any, ...], dict[str, Any]]:
++    """
++    Like Interpreter.fetch_args_kwargs_from_env, but passes the SymInts recorded
++    in meta["val"], since env holds symbolic scalars as sympy.Expr.
++    """
++
++    def fetch(a: torch.fx.Node) -> Any:
++        val = a.meta.get("val")
++        if isinstance(val, SymTypes):
++            return val
++        val = env[a]
++        if isinstance(val, sympy.Basic) and not val.is_number:
++            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
++            raise AssertionError(msg)
++        return val
++
++    return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
++
++
+ def _register_lowering(
+     aten_fn,
+     decomp_fn: Callable[..., Any],
+@@ -545,6 +583,7 @@ def _register_lowering(
+     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
+     convert_input_to_bool: bool,
+     lowering_dict: dict[Callable[..., Any] | str, Callable[..., Any]],
++    symint_args: bool = False,
+ ):
+     """
+     Add a lowering to lowerings dict
+@@ -555,12 +594,17 @@ def _register_lowering(
+         broadcast: True to apply broadcasting to tensor inputs
+         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
+         convert_input_to_bool: some logical ops require inputs are converted to bool
++        symint_args: decomp_fn receives the SymInts from the FX graph, and its
++            symbolic results are returned as sympy. Only takes effect when
++            lowering_dict is the global lowerings dict.
+     """
+ 
+     @functools.wraps(decomp_fn)
+     def wrapped(*args, **kwargs):
+         args: list[Any] = list(args)
+         kwargs: dict[str, Any] = dict(kwargs)
++        if not symint_args and _contains_symtype((args, kwargs)):
++            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
+         unpacked = False
+         # TODO maybe we need to use pytrees here
+         if len(args) == 1 and isinstance(args[0], (list, tuple)):
+@@ -582,6 +626,8 @@ def wrapped(*args, **kwargs):
+             args = [args]
+ 
+         out = decomp_fn(*args, **kwargs)
++        if symint_args:
++            out = pytree.tree_map(_sym_to_expr, out)
+         validate_ir(out)
+ 
+         return out
+@@ -589,6 +635,11 @@ def wrapped(*args, **kwargs):
+     aten_fn = get_overloads(aten_fn)
+ 
+     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
++    if lowering_dict is lowerings:
++        if symint_args:
++            symint_lowerings.update(aten_fn)
++        else:
++            symint_lowerings.difference_update(aten_fn)
+     return wrapped
+ 
+ 
+@@ -599,6 +650,7 @@ def register_lowering(
+     | None = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+     convert_input_to_bool=False,
+     lowering_dict=lowerings,
++    symint_args=False,
+ ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
+     """
+     Shim to support decorator syntax.
+@@ -610,6 +662,7 @@ def register_lowering(
+         type_promotion_kind=type_promotion_kind,
+         convert_input_to_bool=convert_input_to_bool,
+         lowering_dict=lowering_dict,
++        symint_args=symint_args,
+     )
+ 
+ 
+@@ -9704,31 +9757,9 @@ def sym_numel(a):
+     return a.get_numel()
+ 
+ 
+-def _unwrap_symbolic_magic_arg(x):
+-    if isinstance(x, SymTypes):
+-        return x.node.expr
+-    if isinstance(x, (int, float, bool)):
+-        return sympy.sympify(x)
+-    return x
+-
+-
+-for method, func in magic_methods.items():
+-
+-    @register_lowering(method_to_operator(method))
+-    def wrapped(*args, _func=func, **kwargs):
+-        node = V.graph.current_node
+-        meta_val = node.meta.get("val") if node is not None else None
+-        if isinstance(meta_val, SymTypes):
+-            return meta_val.node.expr
+-        if any(
+-            isinstance(x, (SymTypes, sympy.Basic))
+-            for x in itertools.chain(args, kwargs.values())
+-        ):
+-            return _func(
+-                *(_unwrap_symbolic_magic_arg(x) for x in args),
+-                **{k: _unwrap_symbolic_magic_arg(v) for k, v in kwargs.items()},
+-            )
+-        return _func(*args, **kwargs)
++for method in magic_methods:
++    op = method_to_operator(method)
++    register_lowering(op, symint_args=True)(op)
+ 
+ 
+ @register_lowering(torch.sym_sum)
+diff --git a/torch/_inductor/subgraph_lowering.py b/torch/_inductor/subgraph_lowering.py
+index ecef2740b2574..3d2f4c91383b2 100644
+--- a/torch/_inductor/subgraph_lowering.py
++++ b/torch/_inductor/subgraph_lowering.py
+@@ -102,6 +102,16 @@ def register_buffer(self, buffer: ir.Buffer, *, set_name: bool = False) -> str:
+     def __getattr__(self, name: str) -> Any:
+         return getattr(self.root_graph, name)
+ 
++    def fetch_args_kwargs_from_env(
++        self, n: torch.fx.Node
++    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
++        from .lowering import fetch_symint_args_kwargs, symint_lowerings
++
++        additional = self.additional_lowerings or {}
++        if n.target in symint_lowerings and n.target not in additional:
++            return fetch_symint_args_kwargs(self.env, n)
++        return super().fetch_args_kwargs_from_env(n)
++
+     def call_function(
+         self,
+         target: TargetType,

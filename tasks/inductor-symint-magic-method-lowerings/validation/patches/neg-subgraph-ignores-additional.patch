@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/subgraph_lowering.py b/torch/_inductor/subgraph_lowering.py
+index 3d2f4c9..e63c424 100644
+--- a/torch/_inductor/subgraph_lowering.py
++++ b/torch/_inductor/subgraph_lowering.py
+@@ -108,7 +108,7 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
+         from .lowering import fetch_symint_args_kwargs, symint_lowerings
+ 
+         additional = self.additional_lowerings or {}
+-        if n.target in symint_lowerings and n.target not in additional:
++        if n.target in symint_lowerings:
+             return fetch_symint_args_kwargs(self.env, n)
+         return super().fetch_args_kwargs_from_env(n)
+ 
