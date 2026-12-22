@@ -273,7 +273,7 @@ static void test_select_preempt_victim() {
         server_task t_rt(SERVER_TASK_TYPE_REALTIME); t_rt.id = 3;
         server_task t_aw(SERVER_TASK_TYPE_COMPLETION); t_aw.id = 4;
         server_task t_pu(SERVER_TASK_TYPE_COMPLETION); t_pu.id = 5;
-        auto s_aw = make_slot(2, &t_aw, &p); s_aw.audio_wait = true;
+        auto s_aw = make_slot(2, &t_aw, &p); s_aw.audio_wait = true; s_aw.is_alora = true;
         auto s_pu = make_slot(3, &t_pu, &p_empty, true, false, true);
         require_eq(-1, sched.select_preempt_victim({
             make_slot(0, &t_solo, &p),
