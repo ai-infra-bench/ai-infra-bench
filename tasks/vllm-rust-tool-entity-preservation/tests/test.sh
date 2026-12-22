@@ -263,7 +263,7 @@ import json
 import os
 import sys
 
-reward, build_rc, source_tests_rc, pytest_rc, integrity_rc, rust_rc, opencode_rc, cleanup_rc = (int(v) for v in sys.argv[1:8])
+reward, build_rc, source_tests_rc, pytest_rc, integrity_rc, rust_rc, opencode_rc, cleanup_rc = (int(v) for v in sys.argv[1:])
 outputs = [
     ("reward.txt", f"{reward}\n"),
     (

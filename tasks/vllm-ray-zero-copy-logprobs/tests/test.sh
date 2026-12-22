@@ -241,7 +241,7 @@ import json
 import os
 import sys
 
-reward, pytest_rc, integrity_rc, ray_cluster_rc, ray_channel_rc, ray_channel_integrity_rc, cleanup_rc = (int(v) for v in sys.argv[1:7])
+reward, pytest_rc, integrity_rc, ray_cluster_rc, ray_channel_rc, ray_channel_integrity_rc, cleanup_rc = (int(v) for v in sys.argv[1:])
 outputs = [
     ("reward.txt", f"{reward}\n"),
     (
