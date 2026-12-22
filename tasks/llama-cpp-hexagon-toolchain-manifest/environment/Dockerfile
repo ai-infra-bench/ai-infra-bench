@@ -11,3 +11,5 @@ RUN git init /workspace/llama.cpp \
 RUN useradd --create-home --uid 1000 agent && chown -R agent:agent /workspace
 WORKDIR /workspace/llama.cpp
 USER agent
+
+CMD ["sleep", "infinity"]
