@@ -50,7 +50,14 @@ def attention_fn(case):
             )
 
         return fn
-    if entry == "op_xla":
+    if entry == "op_mosaic_gpu_split_k":
+        from tokamax._src.ops.attention import pallas_mosaic_gpu
+
+        config = pallas_mosaic_gpu.ConfigSM80(
+            block_q=case["block"][0], block_kv=case["block"][1], split_k=case["split_k"]
+        )
+        op = pallas_mosaic_gpu.PallasMosaicGpuFlashAttention(config=config)
+    elif entry == "op_xla":
         op = base.DotProductAttention()
     elif entry == "op_xla_chunked":
         op = xla_chunked.XlaChunkedDotProductAttention(chunk_size=tuple(case["chunk_size"]))
@@ -68,11 +75,16 @@ def run(case):
     import jax.numpy as jnp
 
     arrays = {name: decode(spec) for name, spec in case["arrays"].items()}
-    q, k, v = (jnp.asarray(arrays[name]) for name in ("q", "k", "v"))
+    dtype = jnp.dtype(case.get("dtype", "float32"))
+    q, k, v = (jnp.asarray(arrays[name]).astype(dtype) for name in ("q", "k", "v"))
     bias = None if arrays.get("bias") is None else jnp.asarray(arrays["bias"])
     mask = None if arrays.get("mask") is None else jnp.asarray(arrays["mask"])
     cotangent = jnp.asarray(arrays["cotangent"])
     fn = attention_fn(case)
+
+    if not case.get("grads", True):
+        out = jax.jit(lambda q, k, v: fn(q, k, v, bias, mask))(q, k, v)
+        return {"out": encode(np.asarray(out.astype(jnp.float32)))}
 
     if bias is None:
         out, vjp = jax.vjp(lambda q, k, v: fn(q, k, v, None, mask), q, k, v)
@@ -82,7 +94,7 @@ def run(case):
         out, vjp = jax.vjp(lambda q, k, v, b: fn(q, k, v, b, mask), q, k, v, bias)
         dq, dk, dv, dbias = vjp(cotangent)
     result = {
-        "out": encode(np.asarray(out, dtype=np.float32) if out.dtype == jnp.float32 else out),
+        "out": encode(np.asarray(out.astype(jnp.float32))),
         "dq": encode(dq),
         "dk": encode(dk),
         "dv": encode(dv),

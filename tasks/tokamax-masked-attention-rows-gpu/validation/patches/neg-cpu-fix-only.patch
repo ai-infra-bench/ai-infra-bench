@@ -1,0 +1,102 @@
+diff --git a/tokamax/_src/ops/attention/base.py b/tokamax/_src/ops/attention/base.py
+index 6cc611803b638f8d500ee7124a9b09d880af1e3e..d526925a140fd856a8e61e48f86e89d2efb23ecf 100644
+--- a/tokamax/_src/ops/attention/base.py
++++ b/tokamax/_src/ops/attention/base.py
+@@ -730,10 +730,7 @@ class DotProductAttention[C, K: Hashable](
+     mask: jax.Array | None = mask.as_array(q_len_or_indices, k_len_or_indices)
+ 
+     if mask is not None:
+-      # This is not `-inf` as this can lead to `NaN`s when a full softmax row is
+-      # masked (with stable softmax). This is because the maximum value for the
+-      # row will be `-inf`, leading to `(-inf) - (-inf)` in the softmax.
+-      logits = jnp.where(mask, logits, float(jnp.finfo(logits.dtype).min))
++      logits = jnp.where(mask, logits, -float("inf"))
+ 
+     weights, softmax_residuals = _softmax(logits, normalize_output)
+ 
+@@ -774,9 +771,11 @@ def _softmax(x: jax.Array, normalize: bool) -> tuple[jax.Array, Residuals]:
+   # Always perform reductions in at least f32 precision.
+   dtype = jnp.promote_types(x.dtype, jnp.float32)
+   x_max = jnp.max(x.astype(dtype), axis=-1, keepdims=True)
+-  unnormalized = jnp.exp(x - x_max)
++  safe_x_max = jnp.where(jnp.isneginf(x_max), 0.0, x_max)
++  unnormalized = jnp.exp(x - safe_x_max)
+   denom = jnp.sum(unnormalized, axis=-1, keepdims=True)
+-  out = (unnormalized / denom) if normalize else unnormalized
++  safe_denom = jnp.where(denom == 0.0, 1.0, denom)
++  out = (unnormalized / safe_denom) if normalize else unnormalized
+   return out, (jnp.squeeze(x_max, -1), jnp.squeeze(denom, -1))
+ 
+ 
+@@ -786,11 +785,17 @@ def _softmax_jvp(normalize, primals, tangents):
+   (x_dot,) = tangents
+   y, residual = _softmax(x, normalize)
+   if normalize:
+-    y_dot = y * (x_dot - (y * x_dot).sum(axis=-1, keepdims=True))
++    y_dot = jnp.where(
++        y == 0.0, 0.0, y * (x_dot - (y * x_dot).sum(axis=-1, keepdims=True))
++    )
+   else:
+     x_max = residual[0][..., None]
+-    x_dot_max_mean = jnp.mean(x_dot, axis=-1, keepdims=True, where=(x == x_max))
+-    y_dot = y * (x_dot - x_dot_max_mean)
++    x_dot_max_mean = jnp.where(
++        jnp.isneginf(x_max),
++        0.0,
++        jnp.mean(x_dot, axis=-1, keepdims=True, where=(x == x_max)),
++    )
++    y_dot = jnp.where(y == 0.0, 0.0, y * (x_dot - x_dot_max_mean))
+   return (y, residual), (y_dot, jax.tree.map(jnp.zeros_like, residual))
+ 
+ 
+diff --git a/tokamax/_src/ops/attention/xla_chunked.py b/tokamax/_src/ops/attention/xla_chunked.py
+index ad86425cd48deaab9bcfc8fe8efee48b4b775f46..90ecd70af9244ea9f30564623ce117e00c6eb521 100644
+--- a/tokamax/_src/ops/attention/xla_chunked.py
++++ b/tokamax/_src/ops/attention/xla_chunked.py
+@@ -77,14 +77,17 @@ def _attend_chunk(
+     logits = logits_soft_cap * jnp.tanh(logits / logits_soft_cap)
+ 
+   if mask is not None:
+-    mask_value = float(jnp.finfo(logits.dtype).min)
++    mask_value = -float("inf")
+     logits = jnp.where(jnp.asarray(mask), logits, mask_value)
+ 
+   logits = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+   loc_x_max = jnp.max(logits, axis=-1)
+   new_x_max = jnp.maximum(x_max, loc_x_max)
+-  weights = jnp.exp(logits - new_x_max[..., None])
+-  alpha = jnp.exp(x_max - new_x_max)
++  safe_new_x_max = jnp.where(jnp.isneginf(new_x_max), 0.0, new_x_max)
++  weights = jnp.exp(logits - safe_new_x_max[..., None])
++  alpha = jnp.where(
++      jnp.isneginf(x_max), 0.0, jnp.exp(x_max - safe_new_x_max)
++  )
+ 
+   x_max = new_x_max
+   accum *= alpha.mT[..., None]
+@@ -234,7 +237,11 @@ def _attend_chunked(
+ 
+     # Final normalization by the denominator.
+     _, acc, _, denom = carry
+-    out = acc / denom.mT[..., None] if normalize_output else acc
++    out = (
++        acc / jnp.where(denom == 0.0, 1.0, denom).mT[..., None]
++        if normalize_output
++        else acc
++    )
+     return q_chunk_idx + q_chunk_size, out.astype(q.dtype)
+ 
+   def remat_q_loop_fn(size):
+@@ -325,7 +332,11 @@ def _attend_paged(
+ 
+       # Final normalization by the denominator.
+       acc, _, denom = carry
+-      out = acc / denom.mT[..., None] if normalize_output else acc
++      out = (
++          acc / jnp.where(denom == 0.0, 1.0, denom).mT[..., None]
++          if normalize_output
++          else acc
++      )
+       return -1, out.astype(q.dtype)
+ 
+     if seq_q % chunk_size != 0:

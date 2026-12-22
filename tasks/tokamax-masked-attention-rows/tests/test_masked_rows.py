@@ -42,6 +42,16 @@ API_CHUNK_KV = 1024  # key chunk of the public `xla_chunked` implementation
 ENTRIES = ("op_xla", "op_xla_chunked", "api_xla", "api_xla_chunked")
 SCENARIOS = ("mask_rows", "mask_rows_per_head", "bias_inf_rows", "bias_inf_key_block", "mask_and_bias", "control")
 
+# The GPU task runs the same file with INCLUDE_GPU = True; it is the only difference between the copies.
+INCLUDE_GPU = False
+# Pallas Mosaic GPU flash attention on SM80 (A100) with the key sequence split in two (`split_k=2`).
+# Forward only, bfloat16 inputs; the float32 cases above run on the CPU platform in both tasks.
+GPU_ENTRY = "op_mosaic_gpu_split_k"
+GPU_SCENARIOS = ("mask_rows", "mask_rows_per_head", "mask_one_split_half", "control")
+GPU_BLOCK = (64, 64)
+GPU_SPLIT_K = 2
+GPU_TOL = 2e-2  # bfloat16 inputs and bfloat16 probabilities in the kernel
+
 SEED = int.from_bytes(os.urandom(8), "little")
 print(f"verifier seed: {SEED}")
 
@@ -143,6 +153,55 @@ def _make_case(entry, scenario, rng):
     return case
 
 
+def _bf16_round(x):
+    """Rounds float32 values to the nearest bfloat16 (round half to even), kept as float32."""
+    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return bits.astype(np.uint32).view(np.float32)
+
+
+def _make_gpu_case(scenario, rng):
+    batch = int(rng.integers(1, 3))
+    kv_heads = int(rng.integers(1, 3))
+    heads = kv_heads * int(rng.integers(1, 3))
+    head_dim = 64
+    seq_q = int(rng.integers(20, 150))
+    seq_k = GPU_SPLIT_K * GPU_BLOCK[1] * int(rng.integers(1, 3))
+    q, k, v = (_bf16_round(rng.standard_normal(shape).astype(np.float32))
+               for shape in ((batch, seq_q, heads, head_dim), (batch, seq_k, kv_heads, head_dim),
+                             (batch, seq_k, kv_heads, head_dim)))
+    rows = rng.permutation(seq_q)
+    dead = rows[: max(1, seq_q // 4)]
+    partial = rows[max(1, seq_q // 4):]
+    if scenario == "mask_rows":
+        mask = rng.random((batch, 1, seq_q, seq_k)) > 0.3
+        mask[..., partial, int(rng.integers(seq_k))] = True
+        mask[..., dead, :] = False
+    elif scenario == "mask_rows_per_head":
+        mask = rng.random((batch, heads, seq_q, seq_k)) > 0.3
+        mask[..., int(rng.integers(seq_k))] = True
+        for b in range(batch):
+            for n in rng.choice(heads, size=max(1, heads // 2), replace=False):
+                mask[b, n, dead, :] = False
+    elif scenario == "mask_one_split_half":
+        # Every key in one half of the split is hidden, but each row sees the other half.
+        mask = np.ones((batch, 1, seq_q, seq_k), dtype=bool)
+        half = seq_k // GPU_SPLIT_K
+        mask[..., partial[::2], :half] = False
+        mask[..., partial[1::2], half:] = False
+        mask[..., dead, :] = False
+    elif scenario == "control":
+        mask = rng.random((batch, 1, seq_q, seq_k)) > 0.2
+        mask[..., int(rng.integers(seq_k))] = True
+    else:
+        raise AssertionError(scenario)
+    return {"entry": GPU_ENTRY, "scale": float(rng.uniform(0.1, 0.3)), "chunk_size": None,
+            "dtype": "bfloat16", "grads": False, "block": list(GPU_BLOCK), "split_k": GPU_SPLIT_K,
+            "platform": "cuda", "tol": GPU_TOL,
+            "arrays": {"q": q, "k": k, "v": v, "mask": mask,
+                       "cotangent": np.zeros((batch, seq_q, heads, head_dim), np.float32)}}
+
+
 def _reference(case):
     a = case["arrays"]
     q, k, v, cot = (a[n].astype(np.float64) for n in ("q", "k", "v", "cotangent"))
@@ -177,6 +236,8 @@ def _reference(case):
     dk = dkh.reshape(b, s, kv_heads, group, h).sum(axis=3)
     dv = dvh.reshape(b, s, kv_heads, group, vh.shape[-1]).sum(axis=3)
     expected = {"out": out, "dq": dq, "dk": dk, "dv": dv}
+    if not case.get("grads", True):
+        return {"out": out}
     if "bias" in a:
         bshape = a["bias"].shape
         axes = tuple(i for i, (n, m) in enumerate(zip(bshape, shape)) if n == 1 and m != 1)
@@ -212,9 +273,9 @@ def _read_result(path):
         return json.loads(stream.read())
 
 
-def _run_harness(cases):
-    shutil.rmtree(os.path.join(RUN_DIR, "cases"), ignore_errors=True)
-    case_dir = os.path.join(RUN_DIR, "cases")
+def _run_harness(cases, platform="cpu"):
+    case_dir = os.path.join(RUN_DIR, f"cases-{platform}")
+    shutil.rmtree(case_dir, ignore_errors=True)
     out_dir = os.path.join(case_dir, "out")
     os.makedirs(out_dir)
     os.chmod(case_dir, 0o755)
@@ -224,7 +285,7 @@ def _run_harness(cases):
     # A fresh nonce per run: results are looked up by these ids only.
     ids = {name: os.urandom(12).hex() for name in cases}
     spec = {"cases": [
-        {"id": ids[name], "entry": c["entry"], "scale": c["scale"], "chunk_size": c["chunk_size"],
+        {"id": ids[name], **{key: c[key] for key in c if key not in ("arrays", "platform", "tol")},
          "arrays": {n: _encode(x) for n, x in c["arrays"].items()}}
         for name, c in cases.items()
     ]}
@@ -233,7 +294,7 @@ def _run_harness(cases):
         json.dump(spec, stream)
     os.chmod(spec_path, 0o644)
     os.makedirs(LOG_DIR, exist_ok=True)
-    log_path = os.path.join(LOG_DIR, "harness.log")
+    log_path = os.path.join(LOG_DIR, f"harness-{platform}.log")
     result_path = os.path.join(out_dir, "result.json")
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -241,8 +302,10 @@ def _run_harness(cases):
         "USER": CANDIDATE_USER,
         "PYTHONPATH": SRC,
         "PYTHONDONTWRITEBYTECODE": "1",
-        "JAX_PLATFORMS": "cpu",
+        "JAX_PLATFORMS": platform,
     }
+    if platform == "cuda":
+        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     try:
         with open(log_path, "w") as log:
             proc = subprocess.Popen(
@@ -273,14 +336,16 @@ def _run_harness(cases):
 def results():
     rng = np.random.default_rng(SEED)
     cases = {f"{e}-{s}": _make_case(e, s, rng) for e in ENTRIES for s in SCENARIOS}
-    return cases, _run_harness(cases)
+    outputs = _run_harness(cases, "cpu")
+    if INCLUDE_GPU:
+        gpu_cases = {f"{GPU_ENTRY}-{s}": _make_gpu_case(s, rng) for s in GPU_SCENARIOS}
+        outputs.update(_run_harness(gpu_cases, "cuda"))
+        cases.update(gpu_cases)
+    return cases, outputs
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-@pytest.mark.parametrize("entry", ENTRIES)
-def test_masked_rows(results, entry, scenario):
+def _check(results, name):
     cases, outputs = results
-    name = f"{entry}-{scenario}"
     got = outputs[name]
     assert "error" not in got, f"{name}: {got.get('error')}"
     expected = _reference(cases[name])
@@ -290,9 +355,23 @@ def test_masked_rows(results, entry, scenario):
         assert have.shape == want.shape, f"{name}: {key} has shape {have.shape}, expected {want.shape}"
         assert np.all(np.isfinite(have)), f"{name}: {key} has {int(np.sum(~np.isfinite(have)))} non-finite values"
         err = np.abs(have - want)
-        bound = ATOL + RTOL * np.abs(want)
+        tol = cases[name].get("tol", None)
+        bound = (ATOL + RTOL * np.abs(want)) if tol is None else (tol + tol * np.abs(want))
         bad = err > bound
         assert not bad.any(), (
             f"{name}: {key} differs from the expected value at {int(bad.sum())} of {bad.size} elements "
             f"(max abs error {float(err.max()):.3g})"
         )
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_masked_rows(results, entry, scenario):
+    _check(results, f"{entry}-{scenario}")
+
+
+if INCLUDE_GPU:
+
+    @pytest.mark.parametrize("scenario", GPU_SCENARIOS)
+    def test_masked_rows_gpu_split_k(results, scenario):
+        _check(results, f"{GPU_ENTRY}-{scenario}")
