@@ -249,10 +249,17 @@ def main() -> int:
             os.chmod(candidate_root, 0o555)
 
             # Upstream torchtitan tracks 5 non-Python doc/requirements symlinks under torchtitan/;
-            # still reject any Python symlink or non-symlink unsafe entry (hardlink, FIFO, device).
+            # reject ANY other symlink (including agent-planted escapes) or unsafe entry.
+            upstream_symlinks = {
+                "experiments/graph_trainer/AGENTS.md",
+                "models/flux/requirements-flux.txt",
+                "models/kimi_k3/requirements.txt",
+                "models/qwen3_5/requirements.txt",
+                "rl/requirements.txt",
+            }
             unsafe_entries = [
                 e for e in snap["rejected_entries"]
-                if e.get("reason") != "symlink" or str(e.get("path", "")).endswith(".py")
+                if e.get("reason") != "symlink" or str(e.get("path", "")) not in upstream_symlinks
             ]
             if unsafe_entries:
                 errors.append(

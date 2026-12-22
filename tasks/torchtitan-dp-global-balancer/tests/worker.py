@@ -502,6 +502,9 @@ def _run_wiring_checks() -> dict[str, Any]:
             torch.distributed.get_process_group_ranks = _fake_get_pg_ranks  # type: ignore[assignment]
 
             class _FakeMesh:
+                def __init__(self) -> None:
+                    self.mesh = torch.tensor([3, 7], dtype=torch.int64)
+
                 def size(self) -> int:
                     return 2
 
