@@ -1,0 +1,32 @@
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8b..63adce3 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -92,18 +92,17 @@ void server_queue::pop_deferred_tasks(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     QUE_DBG("pop %zu deferred tasks, id_slot = %d\n", queue_tasks_deferred.size(), id_slot);
+ 
+-    const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
+-        return task.id_slot == id_slot;
+-    });
+-    if (it != queue_tasks_deferred.end()) {
+-        std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
++    if (!queue_tasks_deferred.empty()) {
++        auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
++            return task.id_slot == id_slot;
++        });
++        if (it == queue_tasks_deferred.end()) {
++            it = queue_tasks_deferred.begin();
++        }
++        queue_tasks.emplace_front(std::move(*it));
++        queue_tasks_deferred.erase(it);
+     }
+ 
+-    queue_tasks.insert(queue_tasks.begin(),
+-            std::make_move_iterator(queue_tasks_deferred.begin()),
+-            std::make_move_iterator(queue_tasks_deferred.end()));
+-    queue_tasks_deferred.clear();
+-
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+ }

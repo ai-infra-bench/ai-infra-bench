@@ -1,0 +1,568 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 36ee9ef4cc60..15c6fd6d93fe 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1768,6 +1768,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_idle_slots = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--kv-unified-preempt"},
++        {"--no-kv-unified-preempt"},
++        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.kv_unified_preempt = value;
++        }
++    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"--context-shift"},
+         {"--no-context-shift"},
+diff --git a/common/common.h b/common/common.h
+index 9f20aae95a39..57c1e6f95ee0 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -679,6 +679,7 @@ struct common_params {
+     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
+     bool    cache_prompt        = true;  // whether to enable prompt caching
+     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
++    bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 146beba21c71..3fc319a7dcb0 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -586,6 +586,9 @@ struct server_metrics {
+     uint64_t n_decode     = 0;
+     uint64_t n_busy_slots = 0;
+ 
++    uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
++    uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
++
+     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
+     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
+     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c7ce06aeeaee..7907794b1519 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -146,6 +146,7 @@ enum slot_state {
+     SLOT_STATE_PROCESSING_PROMPT,
+     SLOT_STATE_DONE_PROMPT,
+     SLOT_STATE_GENERATING,
++    SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
+ };
+ 
+ struct server_slot; // forward declaration
+@@ -232,6 +233,14 @@ struct server_batch {
+         tokens.resize(n);
+     }
+ 
++    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
++    void remove_slot(int32_t id_slot, int32_t from) {
++        tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
++            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
++            return t.id_slot == id_slot;
++        }), tokens.end());
++    }
++
+     void set_output(int32_t idx, bool output) {
+         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
+         tokens[idx].output = output;
+@@ -363,6 +372,12 @@ struct server_slot {
+     // some cells of the sequence may belong to another slot too, they must not be shifted
+     // set on both slots by copy_prefix_to(), stays until the sequence is removed
+     bool shares_cells = false;
++    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
++    // the checkpoints stay valid, the recompute makes the same tokens
++    llama_tokens preempt_tokens;
++    decltype(server_prompt::checkpoints) preempt_checkpoints;
++    slot_state   preempt_state = SLOT_STATE_IDLE;
++    uint64_t     preempt_epoch = 0;
+ 
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+@@ -479,6 +494,9 @@ struct server_slot {
+         generated_token_probs.clear();
+         json_schema = json();
+ 
++        preempt_tokens.clear();
++        preempt_checkpoints.clear();
++
+         task_prev = std::move(task);
+         task.reset();
+ 
+@@ -1195,6 +1213,9 @@ struct server_context_impl {
+ 
+     int n_empty_consecutive = 0;
+ 
++    // KV preemption: number of released slots, a paused request retries only after this changes
++    uint64_t n_slot_release = 0;
++
+     std::unique_ptr<server_prompt_cache> prompt_cache;
+ 
+     server_metrics metrics;
+@@ -1698,7 +1719,8 @@ struct server_context_impl {
+             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+ 
+             slot.callback_on_release = [this](int id_slot) {
+-                queue_tasks.pop_deferred_task(id_slot);
++                n_slot_release++;
++                queue_tasks.pop_deferred_tasks(id_slot);
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
+@@ -1969,7 +1991,17 @@ struct server_context_impl {
+     std::vector<server_slot_info> get_slot_infos() const {
+         std::vector<server_slot_info> res;
+         for (const server_slot & slot : slots) {
+-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx });
++            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
++
++            info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
++            info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
++            info.is_alora = lora_all_alora(slot.lora);
++            info.is_text_only = slot.prompt.tokens.n_media() == 0;
++            info.audio_wait = slot.audio_wait;
++            info.preempt_epoch = slot.preempt_epoch;
++            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
++
++            res.push_back(info);
+         }
+         return res;
+     }
+@@ -4026,6 +4058,22 @@ struct server_context_impl {
+ 
+     void pre_decode() {
+         start_waiting_slots();
++        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
++        iterate(slots, [&](server_slot & slot) {
++            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
++                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
++                slot.state = slot.preempt_state;
++                slot.preempt_tokens.clear();
++                slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
++
++                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
++                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                }
++
++                // to prevent starvation, requests that waited while a request was paused can start again
++                queue_tasks.pop_deferred_tasks(slot.id);
++            }
++        });
+ 
+         // apply context-shift if needed
+         // TODO: simplify and improve
+@@ -4275,6 +4323,25 @@ struct server_context_impl {
+                     return;
+                 }
+ 
++                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
++                if (slot.state == SLOT_STATE_PREEMPTED) {
++                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
++                        return;
++                    }
++
++                    // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
++                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
++                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
++                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
++                        slot.prompt.tokens.push_back(cur_tok);
++                    }
++
++                    if (!slot_batched) {
++                        slot_batched = &slot;
++                    }
++                    return;
++                }
++
+                 // this slot still has a prompt to be processed
+                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                     const auto & input_tokens = slot.task->tokens;
+@@ -4923,6 +4990,75 @@ struct server_context_impl {
+         return true;
+     }
+ 
++    // the KV cache is full: pause the request that the scheduler picks so that the others can go on
++    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
++    // returns false when no request can be paused to make room
++    bool preempt_slot(int32_t off) {
++        GGML_ASSERT(off >= 0 && off < batch.size());
++
++        // tokens of each slot in the batch that are not decoded yet
++        std::vector<int32_t> n_undecoded;
++        for (const auto & slot : slots) {
++            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
++        }
++
++        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
++        if (id_victim < 0) {
++            return false;
++        }
++
++        server_slot * victim = get_slot_by_id(id_victim);
++
++        // the entries of the victim that are not decoded yet and sit before batch index i
++        const auto n_removed_before = [&](int32_t i) {
++            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
++                    [&](const auto & t) { return t.id_slot == victim->id; });
++        };
++
++        // fix the batch index of the other slots, then drop the entries of the victim
++        victim->i_batch = -1;
++
++        for (auto & slot : slots) {
++            if (slot.i_batch >= 0) {
++                slot.i_batch -= n_removed_before(slot.i_batch);
++            }
++            for (auto & i : slot.spec_i_batch) {
++                i -= n_removed_before(i);
++            }
++        }
++
++        const int32_t n_removed = n_removed_before(batch.size());
++        batch.remove_slot(victim->id, off);
++
++        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
++
++        // the drafts were in the entries removed above, they are made again after resuming
++        if (victim->can_speculate()) {
++            victim->spec_draft.clear();
++            victim->spec_draft_q.clear();
++            victim->spec_i_batch.clear();
++            victim->spec_ckpt.clear();
++            victim->spec_is_replay = false;
++        }
++
++        if (victim->state != SLOT_STATE_PREEMPTED) {
++            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
++            victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
++            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
++        }
++
++        metrics.n_kv_preempted++;
++        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
++
++        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
++        // prompt_clear() ends the sharing, the recompute fills cells of its own
++        victim->prompt_clear();
++        victim->state         = SLOT_STATE_PREEMPTED;
++        victim->preempt_epoch = n_slot_release;
++
++        return true;
++    }
++
+     // returns true = success ; false = retry with smaller batch size
+     // throw std::runtime_error on fatal error
+     bool decode(int32_t & n_batch, int32_t off) {
+@@ -4967,6 +5103,18 @@ struct server_context_impl {
+         });
+ 
+         if (ret != 0) {
++            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
++            // get a cell and no smaller batch can fit: make room by pausing a request.
++            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
++            // a request is paused at the first failure
++            // TODO: should a request be paused before n_batch is halved down to 1?
++            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
++                // idle slots keep their cells until the next task, free them before pausing a running request
++                if (try_clear_idle_slots() || preempt_slot(off)) {
++                    return false; // retry, cells were freed
++                }
++            }
++
+             {
+                 std::string err;
+ 
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 108134bcd04a..1275b8ba961f 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <iterator>
+ #include <thread>
+ 
+ #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -87,27 +88,22 @@ int server_queue::get_new_id() {
+     return new_id;
+ }
+ 
+-void server_queue::pop_deferred_task(int id_slot) {
++void server_queue::pop_deferred_tasks(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+-    if (!queue_tasks_deferred.empty()) {
+-        // try to find a task that uses the specified slot
+-        bool found = false;
+-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+-            if (it->id_slot == id_slot) {
+-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
+-                queue_tasks_deferred.erase(it);
+-                found = true;
+-                break;
+-            }
+-        }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+-        if (!found) {
+-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+-            queue_tasks_deferred.pop_front();
+-        }
++    QUE_DBG("pop %zu deferred tasks, id_slot = %d\n", queue_tasks_deferred.size(), id_slot);
++
++    const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
++        return task.id_slot == id_slot;
++    });
++    if (it != queue_tasks_deferred.end()) {
++        std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
+     }
++
++    queue_tasks.insert(queue_tasks.begin(),
++            std::make_move_iterator(queue_tasks_deferred.begin()),
++            std::make_move_iterator(queue_tasks_deferred.end()));
++    queue_tasks_deferred.clear();
++
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+ }
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 3d4c77c04e9c..2e3f628b95da 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -62,9 +62,10 @@ struct server_queue {
+     // Get the next id for creating a new task
+     int get_new_id();
+ 
+-    // Call when the state of one slot is changed, it will move one task from deferred to main queue
+-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
+-    void pop_deferred_task(int id_slot);
++    // Call when the state of one slot is changed, it will move all the deferred tasks to the front of the main queue
++    // the first task that asks for the specified slot goes first, the others keep their order
++    // the tasks that still cannot start are deferred again in the same order
++    void pop_deferred_tasks(int id_slot);
+ 
+     // if sleeping, request exiting sleep state and wait until it is done
+     // returns immediately if not sleeping
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 31bc0c9be8a1..4c5b980d899a 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -953,6 +953,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     bool update_cache = false;
+ 
++    // a new request would take the cells that a paused request needs to resume, so it waits
++    for (const auto & slot : slots) {
++        if (slot.is_paused) {
++            return {};
++        }
++    }
++
+     // if a specific slot is requested, use it (still goes through cache update logic below)
+     if (task.id_slot != -1 && !slots.empty()) {
+         // note: allow id_slot to be out of bounds (wrap around)
+@@ -1123,3 +1130,134 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
+ 
+     return ret;
+ }
++
++// can the request of this slot be paused and recomputed later?
++static bool can_preempt(const server_slot_info & slot) {
++    // an idle slot holds no request, and only plain completions are replayed: the other task types are stateless (embedding, rerank) or run their own decode loop (TTS, realtime)
++    if (!slot.is_processing || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
++        return false;
++    }
++
++    // parallel completions (several outputs from one prompt): the children wait for the shared prefix of the parent and share its cells, pausing either side could break that hand-over
++    // requests that only reuse a cached prefix are fine
++    if (slot.task->is_parent() || slot.task->is_child() || slot.task->n_tokens_shared > 0) {
++        return false;
++    }
++
++    // the tokens before the invocation of an aLoRA are processed without the adapter, the recompute does not
++    if (slot.is_alora) {
++        return false;
++    }
++
++    if (slot.is_paused) {
++        // only when the recompute is under way, otherwise it holds no cells
++        if (slot.prompt->n_tokens() == 0) {
++            return false;
++        }
++    } else if (!slot.is_running) {
++        return false;
++    }
++
++    return slot.is_text_only;
++}
++
++// is the request of this slot running and able to release cells when it ends?
++static bool can_release_cells(const server_slot_info & slot) {
++    if (!slot.is_processing || slot.audio_wait) {
++        return false;
++    }
++
++    // they drive their own decode loop and may stay open, nothing is gained by waiting for them
++    if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
++        return false;
++    }
++
++    // paused requests that are not recomputing yet do not run
++    return !slot.is_paused || slot.prompt->n_tokens() > 0;
++}
++
++int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
++    GGML_ASSERT(slots.size() == n_undecoded.size());
++
++    const server_slot_info * victim = nullptr;
++    int32_t n_cached_victim = 0;
++    int n_candidates = 0;
++
++    for (size_t i = 0; i < slots.size(); i++) {
++        const auto & slot = slots[i];
++
++        if (!can_preempt(slot)) {
++            continue;
++        }
++
++        // tokens of this slot with cells in the cache
++        const int32_t n_cached = slot.prompt->n_tokens() - n_undecoded[i];
++        GGML_ASSERT(n_cached >= 0);
++
++        // a request with nothing in the cache frees nothing
++        if (n_cached == 0) {
++            continue;
++        }
++
++        n_candidates++;
++
++        // pause the newest request
++        if (!victim || slot.task->id > victim->task->id) {
++            victim = &slot;
++            n_cached_victim = n_cached;
++        }
++    }
++
++    if (!victim) {
++        return -1;
++    }
++
++    // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
++    if (n_candidates == 1 && victim->id == id_failed) {
++        const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
++            return slot.id != victim->id && can_release_cells(slot);
++        });
++
++        if (!has_others) {
++            return -1;
++        }
++    }
++
++    SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n", n_cached_victim, n_candidates);
++
++    return victim->id;
++}
++
++bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const {
++    const server_slot_info * slot = nullptr;
++    for (const auto & other : slots) {
++        if (other.id == id_slot) {
++            slot = &other;
++            break;
++        }
++    }
++
++    GGML_ASSERT(slot);
++
++    if (slot->prompt->n_tokens() > 0) {
++        return true; // recompute under way
++    }
++
++    // tokens held by the running requests, each one also needs a cell for its next token
++    // a request that recomputes is going to hold all of its tokens again
++    int64_t n_others = 0;
++
++    for (const auto & other : slots) {
++        if (other.id != slot->id && can_release_cells(other)) {
++            n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
++        }
++    }
++
++    if (n_others == 0) {
++        return true;
++    }
++
++    // the recompute would fill the cache and pause a request again, which wastes the work
++    return slot->preempt_epoch != n_release &&
++           n_others + (int64_t) slot->n_preempt_tokens + 1 <= (int64_t) n_ctx;
++}
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index bb88f274f474..3b905ac67104 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -217,7 +217,7 @@ struct server_prompt_cache {
+ // what the scheduler needs to know about a slot
+ struct server_slot_info {
+     int id = -1;
+-    const server_task * task = nullptr; // only for logging
++    const server_task * task = nullptr; // for logging and the KV preemption policy
+ 
+     bool is_processing = false;
+     int64_t t_last_used = -1;
+@@ -231,6 +231,14 @@ struct server_slot_info {
+ 
+     // tokens of the task that are processed, -1 if the task has not started yet
+     int32_t n_task_done = -1;
++    // KV preemption
++    bool is_running = false; // processes its prompt or generates
++    bool is_paused = false; // paused because the KV cache was full, its cells are freed
++    bool is_alora = false;
++    bool is_text_only = true; // the tokens can be replayed from the history, media chunks cannot
++    bool audio_wait = false;
++    uint64_t preempt_epoch = 0; // number of released requests when it was paused
++    int32_t n_preempt_tokens = 0; // tokens that a paused request has to recompute
+ };
+ 
+ struct server_slot_plan {
+@@ -264,9 +272,17 @@ struct server_slot_sched {
+ 
+     // lora: the lora config of the task
+     // prompt_cache: nullptr if disabled
++    // no slot while a request is paused
+     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+ 
+     // id_slot: the slot of the task
+     // n_have: tokens of the task that its slot already has
+     server_slot_donor select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const;
++    // the KV cache is full: the request to pause so that the token of the slot `id_failed` can get a cell, -1 if none can be paused
++    // n_undecoded: for each slot, the tokens in the batch that are not decoded yet, so they have no cells
++    int select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const;
++
++    // a paused request resumes after another request is released and its tokens fit next to the running ones, or when no other request can release cells
++    // n_release: number of released requests so far, n_ctx: size of the KV cache in tokens
++    bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const;
+ };
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index e72d4067660f..eb668d84f01a 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1701,6 +1701,14 @@ std::string server_task_result_metrics::to_metrics() {
+             "n_tokens_max",
+             "Largest observed sequence length (prompt + generation)",
+             (double) metrics.n_tokens_max
++        }, {
++            "kv_preemptions_total",
++            "Requests paused to recompute later because the KV cache was full",
++            (double) metrics.n_kv_preempted
++        }, {
++            "kv_preempted_tokens_total",
++            "Tokens whose KV cells were freed by preemption and must be recomputed",
++            (double) metrics.n_kv_preempted_tokens
+         }, {
+             "spec_decode_num_draft_tokens_total",
+             "Speculative: Total draft tokens generated",

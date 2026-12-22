@@ -1,0 +1,19 @@
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..bf91baa 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -953,12 +953,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     bool update_cache = false;
+ 
+-    // a new request would take the cells that a paused request needs to resume, so it waits
+-    for (const auto & slot : slots) {
+-        if (slot.is_paused) {
+-            return {};
+-        }
+-    }
++    // pause admission gate intentionally omitted
++
+ 
+     // if a specific slot is requested, use it (still goes through cache update logic below)
+     if (task.id_slot != -1 && !slots.empty()) {

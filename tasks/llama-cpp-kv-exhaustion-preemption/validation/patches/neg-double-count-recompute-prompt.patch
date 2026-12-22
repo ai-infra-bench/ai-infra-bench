@@ -1,0 +1,13 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794..4d519b3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4332,7 +4332,7 @@ private:
+                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
+                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+-                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
++                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ true);
+                         slot.prompt.tokens.push_back(cur_tok);
+                     }
+ 

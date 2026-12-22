@@ -1,0 +1,13 @@
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..8c3b60a 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1257,7 +1257,5 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots,
+         return true;
+     }
+ 
+-    // the recompute would fill the cache and pause a request again, which wastes the work
+-    return slot->preempt_epoch != n_release &&
+-           n_others + (int64_t) slot->n_preempt_tokens + 1 <= (int64_t) n_ctx;
++    return true; // epoch and headroom guard intentionally omitted
+ }
