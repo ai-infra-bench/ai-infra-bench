@@ -1,0 +1,25 @@
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index 82a220c..d786b67 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -493,7 +493,7 @@ class SizeVarAllocator:
+             return FloorDiv(base, divisor)
+ 
+         def visit_modular_indexing(base, divisor, modulus):
+-            can_remove_mod = statically_known_nonnegative(base) and statically_known(
++            can_remove_mod = (bool(extra_axioms) or statically_known_nonnegative(base)) and statically_known(
+                 base < modulus * divisor
+             )
+             base = remove_zero_terms(base, divisor)
+@@ -509,9 +509,9 @@ class SizeVarAllocator:
+                     return ModularIndexing(inner_base, inner_divisor * divisor, modulus)
+ 
+             if not can_remove_mod:
+-                can_remove_mod = statically_known_nonnegative(
++                can_remove_mod = (bool(extra_axioms) or statically_known_nonnegative(
+                     base
+-                ) and statically_known(base < modulus * divisor)
++                )) and statically_known(base < modulus * divisor)
+             if can_remove_mod:
+                 return FloorDiv(base, divisor)
+ 

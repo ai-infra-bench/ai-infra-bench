@@ -1,0 +1,15 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index 7457135..d9b549c 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -268,8 +268,8 @@ def _simplify_index_with_mask_axioms(
+     )
+     # A mask may prove that an address is constant only on active lanes.
+     # Retain the masked address instead of selecting the unmasked constant-load path.
+-    if is_sympy_integer_like(simplified_index):
+-        return index
++    # Unsoundly permit mask-derived constant address path
++    pass
+     return simplified_index
+ 
+ 

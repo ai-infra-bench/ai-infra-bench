@@ -1,0 +1,358 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index ef90022..78c2606 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -214,6 +214,56 @@ def is_sympy_integer_like(expr: object):
+     )
+ 
+ 
++def _extract_int_sym_expr(value: Any) -> sympy.Expr | None:
++    if isinstance(value, TritonCSEVariable):
++        return value._proven_sym_expr if value.dtype in (torch.int32, torch.int64) else None
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, (int, sympy.Integer)):
++        return sympy.Integer(value)
++    if isinstance(value, sympy.Expr) and value.is_integer is True:
++        return value
++    return None
++
++
++def _canonical_rel_fact(op: str, a: sympy.Expr, b: sympy.Expr) -> Any:
++    if op == "lt":
++        return sympy.Lt(a, b)
++    if op == "le":
++        return sympy.Le(a, b)
++    if op == "gt":
++        return sympy.Lt(b, a)
++    if op == "ge":
++        return sympy.Le(b, a)
++    return None
++
++
++def _fits_signed_int32(expr: sympy.Expr) -> bool:
++    sv = V.graph.sizevars
++    expanded = sympy.expand(sv.remove_precomputed_replacements(expr), identity=True)
++    shape_vr = sv.shape_env.var_to_range
++    combined_vr = dict(shape_vr)
++    try:
++        for sym, extent in V.kernel.var_ranges().items():
++            hi = bound_sympy(Max(extent - 1, 0), shape_vr).upper
++            combined_vr[sym] = ValueRanges(0, hi)
++        interval = bound_sympy(expanded, combined_vr)
++    except (NotImplementedError, TypeError, ValueError):
++        return False
++    lo_ok = sympy.Ge(interval.lower, sympy.Integer(-(1 << 31))) is sympy.true
++    hi_ok = sympy.Le(interval.upper, sympy.Integer((1 << 31) - 1)) is sympy.true
++    return lo_ok and hi_ok
++
++
++def _apply_lane_facts(index: sympy.Expr, ranges: Any, facts: tuple[Any, ...]) -> sympy.Expr:
++    if not facts or sympy.false in facts:
++        return index
++    candidate = V.graph.sizevars.simplify_with_ranges(index, ranges, facts)
++    if is_sympy_integer_like(candidate):
++        return index
++    return candidate
++
++
+ def _materialize_trunc_to_float_expr(
+     expr: sympy.Expr, dtype: torch.dtype
+ ) -> sympy.Expr:
+@@ -1327,6 +1377,8 @@ class TritonCSEVariable(CSEVariable):
+         super().__init__(name, bounds, dtype, shape=shape)
+         # We'll use this to track which masks the variable needs when used for indirect indexing
+         self.mask_vars: OrderedSet[str] = OrderedSet()
++        self._proven_sym_expr: sympy.Expr | None = None
++        self._lane_facts: tuple[Any, ...] = ()
+         # Whether this value is zero when the compile-time autotune block runs the
+         # kernel (see TritonKernel.load).
+         self.zero_in_autotune_block = False
+@@ -1356,6 +1408,30 @@ class TritonCSEVariable(CSEVariable):
+                 ) is not None:
+                     self.mask_vars.add(mask_name)
+ 
++        if not config.triton.mask_aware_index_simplification:
++            return
++
++        if name in ("and_", "logical_and"):
++            merged: OrderedSet[Any] = OrderedSet()
++            for arg in args:
++                if isinstance(arg, TritonCSEVariable):
++                    if sympy.false in arg._lane_facts:
++                        self._lane_facts = (sympy.false,)
++                        return
++                    merged.update(arg._lane_facts)
++            self._lane_facts = tuple(merged)
++            return
++
++        if name in ("lt", "le", "gt", "ge") and len(args) == 2:
++            lhs = _extract_int_sym_expr(args[0])
++            rhs = _extract_int_sym_expr(args[1])
++            if lhs is not None and rhs is not None:
++                fact = _canonical_rel_fact(name, lhs, rhs)
++                if fact is sympy.false:
++                    self._lane_facts = (sympy.false,)
++                elif fact is not None and fact is not sympy.true:
++                    self._lane_facts = (fact,)
++
+ 
+ @dataclasses.dataclass(frozen=True)
+ class TritonOpTraceEntry:
+@@ -2657,6 +2733,10 @@ class TritonKernelOverrides(TritonOverrides):
+         )
+ 
+         var.mask_vars = indexing.mask_vars
++        if config.triton.mask_aware_index_simplification:
++            var._proven_sym_expr = V.graph.sizevars.remove_precomputed_replacements(
++                indexing.index
++            )
+         return var
+ 
+     @classmethod
+@@ -2674,28 +2754,41 @@ class TritonKernelOverrides(TritonOverrides):
+             var = cls.index_expr(expr, dtype)
+         finally:
+             V.kernel._index_dtype = real_index_dtype
+-        if real_index_dtype != dtype or var.dtype != dtype:
+-            index_var = var
+-            var = V.kernel.cse.generate(
++        prev_dtype = var.dtype
++        if real_index_dtype != dtype or prev_dtype != dtype:
++            casted = V.kernel.cse.generate(
+                 V.kernel.compute,
+                 f"({var}).to({triton_type(dtype)})",
+                 dtype=dtype,
+                 shape=var.shape,
+             )
+-            # the cast is only valid where the index expression is, and a later
+-            # indirect_indexing bounds assert needs that mask
+-            var.mask_vars = index_var.mask_vars
++            casted.mask_vars = var.mask_vars
++            if config.triton.mask_aware_index_simplification:
++                casted._proven_sym_expr = var._proven_sym_expr
++            var = casted
++        if (
++            config.triton.mask_aware_index_simplification
++            and dtype == torch.int32
++            and (real_index_dtype == torch.int64 or prev_dtype == torch.int64)
++            and not _fits_signed_int32(expr)
++        ):
++            var._proven_sym_expr = None
+         return var
+ 
+     @staticmethod
+     def masked(mask, body, other):
+         if mask is not None and torch.version.hip is not None:
++            src_mask = mask
+             mask = V.kernel.cse.generate(
+                 V.kernel.compute,
+                 f"{mask}.to(tl.int1)",
+                 dtype=torch.bool,
+                 shape=mask.shape,
+             )
++            if config.triton.mask_aware_index_simplification and isinstance(
++                src_mask, TritonCSEVariable
++            ):
++                mask._lane_facts = src_mask._lane_facts
+ 
+         nodes = body.graph.find_nodes(op="output")
+         if not nodes:
+@@ -5708,6 +5801,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
+         load_counts = self._load_counts
+         load_counts[name] += 1
+         make_line: Callable[[str], str | DelayReplaceLine] = identity
++        if (
++            config.triton.mask_aware_index_simplification
++            and isinstance(self._load_mask, TritonCSEVariable)
++            and self._load_mask._lane_facts
++        ):
++            index = _apply_lane_facts(index, self.var_ranges(), self._load_mask._lane_facts)
+         # Align a flat epilogue load with split coordinates already used in the body.
+         index = self._reuse_load_index_basis(name, index)
+         indirect_indexing = self.is_indirect_indexing(index)
+diff --git a/torch/_inductor/config.py b/torch/_inductor/config.py
+index 73df8fd..10b51b5 100644
+--- a/torch/_inductor/config.py
++++ b/torch/_inductor/config.py
+@@ -2443,6 +2443,9 @@ class triton:
+     # heuristics/template/tlx.py fails cleanly otherwise).
+     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
+ 
++    # Gate lane-local mask predicate propagation into load index simplification.
++    mask_aware_index_simplification: bool = False
++
+     # Use cudagraphs on output code
+     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"
+ 
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index a63d3be..b146ce3 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -23,6 +23,7 @@ from torch.fx.experimental.symbolic_shapes import (
+     IterateExprs,
+     ShapeEnv,
+     SymNode,
++    SympyBoolean,
+ )
+ from torch.utils._ordered_set import OrderedSet
+ from torch.utils._sympy.functions import (
+@@ -37,7 +38,7 @@ from torch.utils._sympy.functions import (
+ )
+ from torch.utils._sympy.numbers import int_oo
+ from torch.utils._sympy.symbol import symbol_is_type, SymT
+-from torch.utils._sympy.value_ranges import IntInfinity, ValueRanges
++from torch.utils._sympy.value_ranges import bound_sympy, IntInfinity, ValueRanges
+ 
+ from . import config
+ from .runtime.runtime_utils import is_power_of_2
+@@ -329,27 +330,33 @@ class SizeVarAllocator:
+     def simplify(self, expr: Expr):
+         return sympy.expand(expr).xreplace(self.replacements)
+ 
+-    def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
++    def make_simplify_with_ranges_cache(self) -> Callable[..., Expr]:
+         """
+         self._simplify_with_ranges() can be expensive, cache its results
+         """
+-        cache: dict[tuple[Any, ...], Expr] = {}
+-        replacement_count = len(self.replacements)
+-
+-        def simplify_with_ranges(expr: Expr, var_ranges: VarRanges) -> Expr:
+-            nonlocal replacement_count
+-            if replacement_count != len(self.replacements):
+-                # new replacements invalidates cached results
+-                cache.clear()
+-                replacement_count = len(self.replacements)
+-            key = (expr, *var_ranges.items())
+-            result = cache.get(key)
+-            if result is None:
+-                result = self._simplify_with_ranges(expr, var_ranges)
+-                cache[key] = result
+-                if result != expr:
+-                    cache[(result, *var_ranges.items())] = result
+-            return result
++        memo: dict[tuple[Any, ...], Expr] = {}
++        seen_replacements = len(self.replacements)
++
++        def simplify_with_ranges(
++            expr: Expr,
++            var_ranges: VarRanges,
++            extra_axioms: tuple[SympyBoolean, ...] = (),
++        ) -> Expr:
++            nonlocal seen_replacements
++            if seen_replacements != len(self.replacements):
++                memo.clear()
++                seen_replacements = len(self.replacements)
++            norm_axioms = tuple(extra_axioms)
++            items = tuple(var_ranges.items())
++            cache_key = (expr, items, norm_axioms)
++            cached = memo.get(cache_key)
++            if cached is not None:
++                return cached
++            simplified = self._simplify_with_ranges(expr, var_ranges, norm_axioms)
++            memo[cache_key] = simplified
++            if simplified != expr:
++                memo[(simplified, items, norm_axioms)] = simplified
++            return simplified
+ 
+         return simplify_with_ranges
+ 
+@@ -375,11 +382,18 @@ class SizeVarAllocator:
+ 
+         return simplify_loops
+ 
+-    def _simplify_with_ranges(self, expr: Expr, var_ranges: VarRanges) -> Expr:
++    def _simplify_with_ranges(
++        self,
++        expr: Expr,
++        var_ranges: VarRanges,
++        extra_axioms: tuple[SympyBoolean, ...] = (),
++    ) -> Expr:
+         """
+         Simplify indexing expression with knowledge of the ranges of
+-        iteration variables.
++        iteration variables and optional lane-local axioms.
+         """
++        if sympy.false in extra_axioms:
++            return expr
+ 
+         expr = join_dimensions(self.simplify(expr))
+         original_expr = expr
+@@ -406,7 +420,7 @@ class SizeVarAllocator:
+         for var, upper_bound in var_ranges.items():
+             axioms.append(0 <= var)
+             axioms.append(var < upper_bound)
+-        axioms = tuple(axioms) + self.shape_env.get_axioms()
++        axioms = tuple(axioms) + self.shape_env.get_axioms() + tuple(extra_axioms)
+ 
+         def statically_known(expr):
+             evaluated = self.shape_env._maybe_evaluate_static(
+@@ -417,9 +431,21 @@ class SizeVarAllocator:
+             )
+             return bool(evaluated)
+ 
++        @functools.cache
++        def _is_nonneg(candidate):
++            if statically_known(candidate >= 0):
++                return True
++            if not extra_axioms:
++                return False
++            try:
++                vr = bound_sympy(candidate, var_to_range)
++            except (NotImplementedError, TypeError, ValueError):
++                return False
++            return sympy.Ge(vr.lower, 0) is sympy.true
++
+         def remove_zero_terms(base, divisor):
+             """Symbols smaller than the divisor are zero"""
+-            if not statically_known(base >= 0) or not statically_known(divisor > 0):
++            if not _is_nonneg(base) or not statically_known(divisor > 0):
+                 return base
+ 
+             for v in base.free_symbols:
+@@ -434,7 +460,7 @@ class SizeVarAllocator:
+ 
+         def visit_indexing_div(base, divisor):
+             base = remove_zero_terms(base, divisor)
+-            if statically_known(base >= 0) and statically_known(base < divisor):
++            if _is_nonneg(base) and statically_known(base < divisor):
+                 return sympy.S.Zero
+             # FloorDiv(ModularIndexing(b, d1, m), d2) = ModularIndexing(b, d1*d2, m//d2)
+             if isinstance(base, ModularIndexing) and isinstance(divisor, sympy.Integer):
+@@ -444,23 +470,20 @@ class SizeVarAllocator:
+             return FloorDiv(base, divisor)
+ 
+         def visit_modular_indexing(base, divisor, modulus):
++            if _is_nonneg(base) and statically_known(base < modulus * divisor):
++                return FloorDiv(base, divisor)
+             base = remove_zero_terms(base, divisor)
+ 
+             if isinstance(base, ModularIndexing):
+                 inner_base, inner_divisor, inner_modulus = base.args
+                 period = divisor * modulus
+-                # Target use cases have constant indices; avoid symbolic compile-time analysis.
+                 if all(
+                     isinstance(value, sympy.Integer) and value > 0
+                     for value in (inner_modulus, divisor, modulus)
+                 ) and self.statically_known_multiple_of(inner_modulus, period):
+                     return ModularIndexing(inner_base, inner_divisor * divisor, modulus)
+ 
+-            can_remove_mod = statically_known(base >= 0) and statically_known(
+-                base < modulus * divisor
+-            )
+-
+-            if can_remove_mod:
++            if _is_nonneg(base) and statically_known(base < modulus * divisor):
+                 return FloorDiv(base, divisor)
+             return ModularIndexing(base, divisor, modulus)
+ 
+@@ -484,7 +507,7 @@ class SizeVarAllocator:
+             )
+ 
+         if expr != original_expr:
+-            return self._simplify_with_ranges(expr, var_ranges)
++            return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
+         return expr
+ 
+     def _simplify_loops_impl(

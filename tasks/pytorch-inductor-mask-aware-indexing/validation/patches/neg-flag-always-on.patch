@@ -1,0 +1,33 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index 7457135..08e86f9 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -1419,9 +1419,6 @@ class TritonCSEVariable(CSEVariable):
+                 ) is not None:
+                     self.mask_vars.add(mask_name)
+ 
+-        if not config.triton.mask_aware_index_simplification:
+-            return
+-
+         if name in ("and_", "logical_and"):
+             self.mask_axioms = tuple(
+                 axiom
+@@ -2743,7 +2740,7 @@ class TritonKernelOverrides(TritonOverrides):
+         )
+ 
+         var.mask_vars = indexing.mask_vars
+-        if config.triton.mask_aware_index_simplification:
++        if True:
+             # Loads simplify indices before precomputed sizes are substituted.
+             var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
+                 indexing.index
+@@ -5817,8 +5814,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
+         load_counts[name] += 1
+         make_line: Callable[[str], str | DelayReplaceLine] = identity
+         if (
+-            config.triton.mask_aware_index_simplification
+-            and isinstance(self._load_mask, TritonCSEVariable)
++            isinstance(self._load_mask, TritonCSEVariable)
+             and self._load_mask.mask_axioms
+         ):
+             index = _simplify_index_with_mask_axioms(

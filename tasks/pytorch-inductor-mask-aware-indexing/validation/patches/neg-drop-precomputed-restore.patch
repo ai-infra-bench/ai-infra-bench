@@ -1,0 +1,15 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index 7457135..f567f7c 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -2745,9 +2745,7 @@ class TritonKernelOverrides(TritonOverrides):
+         var.mask_vars = indexing.mask_vars
+         if config.triton.mask_aware_index_simplification:
+             # Loads simplify indices before precomputed sizes are substituted.
+-            var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
+-                indexing.index
+-            )
++            var.index_expr = indexing.index
+         return var
+ 
+     @classmethod

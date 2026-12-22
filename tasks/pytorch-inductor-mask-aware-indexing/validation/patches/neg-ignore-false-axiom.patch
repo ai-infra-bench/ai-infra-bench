@@ -1,0 +1,27 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index 7457135..9c9fd74 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -261,7 +261,7 @@ def _simplify_index_with_mask_axioms(
+     var_ranges: VarRanges,
+     mask_axioms: tuple[SympyBoolean, ...],
+ ) -> sympy.Expr:
+-    if not mask_axioms or sympy.false in mask_axioms:
++    if not mask_axioms:
+         return index
+     simplified_index = V.graph.sizevars.simplify_with_ranges(
+         index, var_ranges, mask_axioms
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index 82a220c..656897f 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -407,9 +407,6 @@ class SizeVarAllocator:
+         unchanged.
+         """
+ 
+-        if sympy.false in extra_axioms:
+-            return expr
+-
+         expr = join_dimensions(self.simplify(expr))
+         original_expr = expr
+ 

@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index 7457135..5eefbe2 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -225,7 +225,7 @@ _MASK_RELATIONS: dict[str, Callable[..., SympyBoolean]] = {
+ 
+ def _mask_index_expr(arg: Any) -> sympy.Expr | None:
+     if isinstance(arg, TritonCSEVariable):
+-        if arg.dtype not in (torch.int32, torch.int64):
++        if arg.dtype not in (torch.int32, torch.int64, torch.float32):
+             return None
+         return arg.index_expr
+     if isinstance(arg, bool):
