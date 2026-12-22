@@ -1,0 +1,21 @@
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 31bc0c9..e730df7 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1090,15 +1090,7 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
+         int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
+ 
+         if (donor_exact) {
+-            // the task needs at least 1 token of its own to evaluate [TAG_PROMPT_LOGITS]
+-            if (n_cur > 0 && n_cur == (int32_t) task.tokens.size()) {
+-                n_cur--;
+-
+-                // the split would be inside a media chunk
+-                if (task.tokens[n_cur] == LLAMA_TOKEN_NULL) {
+-                    n_cur = 0;
+-                }
+-            }
++            // exact-match 1-token guard intentionally omitted
+ 
+             // the slot is already past the shared tokens
+             if (slot.n_task_done > n_cur) {

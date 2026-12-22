@@ -1,0 +1,27 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c7ce06a..12330cd 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2039,7 +2039,7 @@ private:
+             if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
+                 // the nearest split first, the donor goes on to the next one after the copy
+                 if (share_prompt_exact && (donor.n_tokens_split == -1 || donor.n_tokens_split > slot.n_tokens_donor)) {
+-                    donor.n_tokens_split = slot.n_tokens_donor;
++                    // batch split omitted
+                 }
+                 continue;
+             }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 31bc0c9..2463efc 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1071,8 +1071,7 @@ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool ex
+         return n;
+     }
+ 
+-    // the live state is past the split, only a checkpoint can be shared
+-    return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
++    return 0;
+ }
+ 
+ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {

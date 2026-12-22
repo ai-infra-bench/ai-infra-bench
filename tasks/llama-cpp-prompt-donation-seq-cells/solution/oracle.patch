@@ -1,0 +1,595 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 44c1c88bb41e..ec6e84e5a643 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -772,6 +772,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+     if (cparams.auto_fkvr) {
+         cparams.fused_kv_rows = cparams.flash_attn;
+         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
++        if (cparams.fused_kv_rows && cparams.kv_unified) {
++            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
++                if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
++                    kv_rows_active = false;
++                    break;
++                }
++                if (node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
++                    kv_rows_active = true;
++                }
++            }
++        }
+         cparams.auto_fkvr = false;
+     }
+ 
+@@ -5022,6 +5033,10 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
+     return ctx->get_cparams().n_rs_seq;
+ }
+ 
++bool llama_uses_kv_rows(const llama_context * ctx) {
++    return ctx->uses_kv_rows();
++}
++
+ const llama_model * llama_get_model(const llama_context * ctx) {
+     return &ctx->get_model();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 18d0c0059c73..7d6d32688de7 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -63,6 +63,8 @@ struct llama_context {
+     const llama_model   & get_model()   const;
+     const llama_cparams & get_cparams() const;
+ 
++    bool uses_kv_rows() const { return kv_rows_active; }
++
+     ggml_backend_sched_t get_sched() const;
+ 
+     uint32_t n_ctx()     const;
+@@ -357,6 +359,7 @@ struct llama_context {
+     const llama_model & model;
+ 
+     llama_cparams cparams;
++    bool kv_rows_active = false;
+ 
+     llama_adapter_cvec_ptr  cvec;
+     llama_adapter_loras_ptr loras;
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 8c8583eef762..72fd4fdb4539 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -35,6 +35,8 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
+ // FIXME temporary function for better error messages
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+ 
++LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
++
+ // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+ // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 1187cc736441..488c6cbef3da 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -452,7 +452,7 @@ class llama_kv_cells {
+         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+     }
+ 
+-    // get the lists of the cells that contain any of the sequences of each slice, in cell order
++    // list cells in position order for a single sequence, in cell order for a union of sequences
+     // one list of max `n_per_seq` for each slice, padded with -1
+     // the cells of slice s at a position below slices[s].p_min are skipped
+     LLAMA_ATTRIBUTE_NOINLINE
+@@ -469,6 +469,41 @@ class llama_kv_cells {
+             int32_t * dst = data + s*n_per_seq;
+             int32_t * end = dst + n_per_seq;
+ 
++            // reusing a freed cell must not change the order of the attention sum
++            if (slices[s].seq_ids.size() == 1) {
++                const llama_seq_id seq_id = slices[s].seq_ids.front();
++                const auto & sp = seq_pos[seq_id];
++
++                std::fill(dst, end, -1);
++                if (sp.empty()) {
++                    continue;
++                }
++
++                const llama_pos base = sp.begin()->first;
++                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
++                if (dense) {
++                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
++                    const auto & bits = seq_bits[seq_id];
++                    for (uint32_t w = 0; w < n_words; ++w) {
++                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
++                            const int32_t i = 64*w + ctz64(b);
++                            const int32_t j = pos[i] - base;
++                            dense &= dst[j] < 0;
++                            dst[j] = i;
++                        }
++                    }
++                }
++
++                // gaps and repeated positions can cancel out in the range check above
++                if (!dense) {
++                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
++                        GGML_ASSERT(dst < end);
++                        *dst++ = it->second;
++                    }
++                }
++                continue;
++            }
++
+             for (uint32_t w = 0; w < n_words; ++w) {
+                 uint64_t word = 0;
+                 for (const llama_seq_id seq_id : slices[s].seq_ids) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 224986edb177..c7ce06aeeaee 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -141,7 +141,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
+ // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
+ enum slot_state {
+     SLOT_STATE_IDLE,
+-    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for parent slot to process prompt
++    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for the parent or donor slot to process prompt
+     SLOT_STATE_STARTED,    // after assigning a task and about to process prompt
+     SLOT_STATE_PROCESSING_PROMPT,
+     SLOT_STATE_DONE_PROMPT,
+@@ -352,6 +352,18 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
++    // the slot waits for the task of another slot to process the start of the prompt, then copies it
++    int     id_slot_donor  = -1;
++    int     id_task_donor  = -1;
++    int32_t n_tokens_donor = 0;
++
++    // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
++    int32_t n_tokens_split = -1;
++
++    // some cells of the sequence may belong to another slot too, they must not be shifted
++    // set on both slots by copy_prefix_to(), stays until the sequence is removed
++    bool shares_cells = false;
++
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+             return false;
+@@ -400,6 +412,8 @@ struct server_slot {
+         mem.seq_rm(id, -1, -1);
+ 
+         prompt.clear();
++
++        shares_cells = false;
+     }
+ 
+     std::vector<common_adapter_lora_info> lora;
+@@ -451,6 +465,11 @@ struct server_slot {
+         stopping_word  = "";
+         n_sent_text    = 0;
+ 
++        id_slot_donor  = -1;
++        id_task_donor  = -1;
++        n_tokens_donor = 0;
++        n_tokens_split = -1;
++
+         if (can_speculate()) {
+             spec_draft.clear();
+             spec_i_batch.clear();
+@@ -883,6 +902,26 @@ struct server_slot {
+         other.prompt = prompt.clone();
+     }
+ 
++    // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
++    // only for a unified KV cache, see can_share_prompt
++    void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
++        mem.seq_rm(other.id, -1, -1);
++
++        other.prompt.tokens = prompt.tokens.clone();
++        other.prompt.checkpoints = prompt.checkpoints;
++
++        if (exact || n_tokens == prompt.n_tokens()) {
++            // the receiving slot restores the checkpoint before trimming the KV
++            mem.seq_cp(id, other.id, -1, -1);
++        } else {
++            other.prompt.tokens.keep_first(n_tokens);
++            mem.seq_cp(id, other.id, 0, other.prompt.tokens.pos_next());
++        }
++
++        shares_cells       = true;
++        other.shares_cells = true;
++    }
++
+     void copy_state_to(server_slot & other) const {
+         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
+ 
+@@ -1128,6 +1167,12 @@ struct server_context_impl {
+ 
+     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+ 
++    // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
++    bool can_share_prompt = false;
++
++    // the memory has no partial copy: the donor splits its prompt at the end of the shared tokens, see n_tokens_split
++    bool share_prompt_exact = false;
++
+     common_speculative_ptr spec;
+ 
+     bool add_bos_token = true;
+@@ -1584,6 +1629,51 @@ struct server_context_impl {
+             return false;
+         }
+ 
++        // the copy shares the KV cells between 2 slots, and shifting a shared cell would move it for both
++        {
++            // a part of a sequence can be copied only if all of its cells are kept
++            const auto is_exact = [](common_context_seq_rm_type type) {
++                return type != COMMON_CONTEXT_SEQ_RM_TYPE_PART;
++            };
++            share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
++
++            // TODO: test the memory with a bounded rollback (RS), then enable it
++            const auto is_supported = [](common_context_seq_rm_type type) {
++                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++            };
++
++            const char * reason = nullptr;
++            if (params_base.n_parallel < 2) {
++                reason = "single slot";
++            } else if (!params_base.kv_unified) {
++                reason = "it needs --kv-unified";
++            } else if (params_base.ctx_shift) {
++                reason = "not compatible with --context-shift";
++            } else if (params_base.n_cache_reuse > 0) {
++                reason = "not compatible with --cache-reuse";
++            } else if (n_swa > 0) {
++                // TODO: the SWA cache reuses a cell only if it has 1 sequence, so the shared cells fill it up
++                reason = "not supported with a sliding window, it needs --swa-full";
++            } else if (!is_supported(ctx_tgt_seq_rm_type)) {
++                reason = "not supported by the memory of this model";
++            } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
++                reason = "not supported by the memory of the draft model";
++            } else if (!llama_uses_kv_rows(ctx_tgt)) {
++                reason = "the model does not use KV rows";
++            } else if (ctx_dft && !llama_uses_kv_rows(ctx_dft)) {
++                reason = "the draft model does not use KV rows";
++            }
++
++            can_share_prompt = reason == nullptr;
++            slot_sched.donor_exact = share_prompt_exact;
++
++            if (can_share_prompt) {
++                SRV_INF("prompt sharing between slots is enabled%s\n", share_prompt_exact ? " (copy at the end of the shared tokens only)" : "");
++            } else {
++                SRV_INF("prompt sharing between slots is disabled: %s\n", reason);
++            }
++        }
++
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             server_slot & slot = slots[i];
+ 
+@@ -1884,6 +1974,95 @@ struct server_context_impl {
+         return res;
+     }
+ 
++    // the tasks that can give or take the start of a prompt
++    static bool can_share_task(const server_task & task) {
++        return (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)
++            && !task.is_parent()
++            && !task.is_child()
++            && !task.is_stateless()
++            && task.params.cache_prompt
++            && task.n_tokens_shared == 0;
++    }
++
++    // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
++    server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
++        if (!can_share_prompt || !can_share_task(task)) {
++            return {};
++        }
++
++        // the state is only valid for the same adapters, see launch_slot_with_task()
++        const auto task_loras = get_task_lora(task);
++        if (lora_all_alora(task_loras)) {
++            return {};
++        }
++
++        auto infos = get_slot_infos();
++        for (size_t i = 0; i < infos.size(); i++) {
++            const server_slot & other = slots[i];
++            infos[i].can_donate = other.is_processing()
++                && other.task->type == task.type
++                && can_share_task(*other.task)
++                && are_lora_equal(other.lora, task_loras);
++
++            const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
++            infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
++        }
++
++        // the cached tokens are kept only if the adapters do not change
++        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
++
++        return slot_sched.select_donor(infos, task, slot.id, n_have);
++    }
++
++    // start the slots that wait for a donor, with the start of the prompt copied from it if possible
++    // call only when no token is pending in the batch: the copy takes the cells that exist now
++    void start_waiting_slots() {
++        for (auto & slot : slots) {
++            slot.n_tokens_split = -1;
++        }
++
++        for (auto & slot : slots) {
++            if (slot.state != SLOT_STATE_WAIT_OTHER || slot.id_slot_donor == -1) {
++                continue;
++            }
++
++            server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
++
++            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
++            const bool is_pending = same_task &&
++                (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
++
++            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
++                ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
++
++            const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
++            if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
++                // the nearest split first, the donor goes on to the next one after the copy
++                if (share_prompt_exact && (donor.n_tokens_split == -1 || donor.n_tokens_split > slot.n_tokens_donor)) {
++                    donor.n_tokens_split = slot.n_tokens_donor;
++                }
++                continue;
++            }
++
++            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
++
++            if (n_donor > n_have) {
++                SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
++                SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
++
++                donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
++            } else {
++                SLT_WRN(slot, "nothing to copy from slot %d (n_donor = %d, n_have = %d, n_wait = %d)\n", donor.id, n_donor, n_have, slot.n_tokens_donor);
++            }
++
++            slot.id_slot_donor  = -1;
++            slot.id_task_donor  = -1;
++            slot.n_tokens_donor = 0;
++
++            slot.state = SLOT_STATE_STARTED;
++        }
++    }
++
+     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+     void cache_idle_slots(int32_t id_slot_keep = -1) {
+         if (!params_base.cache_idle_slots) {
+@@ -3133,6 +3312,8 @@ struct server_context_impl {
+                         update_prompt_cache(*slot, task);
+                     }
+ 
++                    const auto donor = find_donor(*slot, task);
++
+                     if (task.is_parent()) {
+                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
+                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
+@@ -3143,6 +3324,19 @@ struct server_context_impl {
+                         break; // drop the task
+                     }
+ 
++                    if (donor.id_slot != -1) {
++                        const server_slot & slot_donor = *get_slot_by_id(donor.id_slot);
++
++                        SLT_INF(*slot, "waiting for slot %d to process the first %d tokens of the prompt\n", donor.id_slot, donor.n_tokens);
++                        SLT_DBG(*slot, "%s", "__TEST_TAG_WAIT_DONOR_SLOT__\n");
++
++                        slot->id_slot_donor  = donor.id_slot;
++                        slot->id_task_donor  = slot_donor.task->id;
++                        slot->n_tokens_donor = donor.n_tokens;
++
++                        slot->state = SLOT_STATE_WAIT_OTHER;
++                    }
++
+                     cache_idle_slots();
+                 } break;
+             case SERVER_TASK_TYPE_CANCEL:
+@@ -3831,6 +4025,8 @@ struct server_context_impl {
+     }
+ 
+     void pre_decode() {
++        start_waiting_slots();
++
+         // apply context-shift if needed
+         // TODO: simplify and improve
+         iterate(slots, [&](server_slot & slot) {
+@@ -4065,10 +4261,12 @@ struct server_context_impl {
+                     return;
+                 }
+ 
+-                // check if this is a child slot
++                // check if this is a child slot, or a slot that waits for a donor
+                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
+-                    SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+-                    SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
++                    if (slot.id_slot_donor == -1) {
++                        SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
++                        SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
++                    }
+                     return;
+                 }
+ 
+@@ -4196,12 +4394,15 @@ struct server_context_impl {
+ 
+                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
+ 
++                                // a shared cell cannot be shifted, it would move for the other slot too
+                                 const bool can_cache_reuse =
+                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+-                                    !slot.prompt.tokens.has_mtmd;
++                                    !slot.prompt.tokens.has_mtmd &&
++                                    !slot.shares_cells;
+ 
+                                 if (!can_cache_reuse && n_cache_reuse > 0) {
+-                                    SLT_WRN(slot, "cache reuse is not supported - ignoring n_cache_reuse = %d\n", n_cache_reuse);
++                                    SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
++                                            slot.shares_cells ? " for a prompt shared with another slot" : "", n_cache_reuse);
+                                 }
+ 
+                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
+@@ -4407,6 +4608,10 @@ struct server_context_impl {
+ 
+                     slot.mem.seq_rm(slot.id, p0, -1);
+ 
++                    if (p0 == 0) {
++                        slot.shares_cells = false;
++                    }
++
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+                     bool wait_shared = false;
+                     if (slot.task->n_tokens_shared > 0) {
+@@ -4468,7 +4673,8 @@ struct server_context_impl {
+                         auto cur_token_idx = slot.prompt.n_tokens();
+                         if (
+                             cur_token_idx >= slot.task->n_tokens() ||
+-                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL // encountered a text token
++                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
++                            cur_token_idx == slot.n_tokens_split
+                         ) {
+                             break;
+                         }
+@@ -4524,6 +4730,11 @@ struct server_context_impl {
+                             break;
+                         }
+ 
++                        // a waiting slot copies the state from here in the next iteration
++                        if (slot.prompt.n_tokens() == slot.n_tokens_split) {
++                            break;
++                        }
++
+                         // the outputs of a decision are read from one batch, do not split them
+                         if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
+                             break;
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index e0054266d276..31bc0c9be8a1 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1063,3 +1063,63 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     return { ret->id, update_cache };
+ }
++
++int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {
++    const int32_t n = tokens.get_common_prefix(input);
++    const bool has_new_tokens = n < (int32_t) input.size();
++    if (!exact || n == 0 || (n == n_tokens() && has_new_tokens)) {
++        return n;
++    }
++
++    // the live state is past the split, only a checkpoint can be shared
++    return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
++}
++
++server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {
++    server_slot_donor ret;
++
++    int32_t n_done_best = 0;
++
++    for (const auto & slot : slots) {
++        if (!slot.can_donate || !slot.is_processing || slot.task == nullptr || slot.id == id_slot) {
++            continue;
++        }
++
++        // what the slot has now, and what it has once its prompt is processed
++        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
++        int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
++
++        if (donor_exact) {
++            // the task needs at least 1 token of its own to evaluate [TAG_PROMPT_LOGITS]
++            if (n_cur > 0 && n_cur == (int32_t) task.tokens.size()) {
++                n_cur--;
++
++                // the split would be inside a media chunk
++                if (task.tokens[n_cur] == LLAMA_TOKEN_NULL) {
++                    n_cur = 0;
++                }
++            }
++
++            // the slot is already past the shared tokens
++            if (slot.n_task_done > n_cur) {
++                n_cur = 0;
++            }
++        }
++
++        n_cur = std::max(n_cur, n_done);
++
++        SLT_TRC(slot, " - checking donor, n_tokens = %d, n_done = %d, n_have = %d\n", n_cur, n_done, n_have);
++
++        if (n_cur < n_have + n_donor_min) {
++            continue;
++        }
++
++        // the longest prefix wins, then the slot that is the furthest along
++        if (n_cur > ret.n_tokens || (n_cur == ret.n_tokens && n_done > n_done_best)) {
++            ret         = { slot.id, n_cur };
++            n_done_best = n_done;
++        }
++    }
++
++    return ret;
++}
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index ce379e06c516..bb88f274f474 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -63,6 +63,8 @@ struct server_prompt {
+     // pos_min: min position of the live state
+     // n_past == 0 without a checkpoint means that nothing can be reused
+     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
++
++    int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+ };
+ 
+ struct server_prompt_data {
+@@ -223,6 +225,12 @@ struct server_slot_info {
+     const server_prompt * prompt = nullptr;
+ 
+     int32_t n_ctx = 0;
++
++    // the slot runs a task whose prompt a new task can copy, see select_donor()
++    bool can_donate = false;
++
++    // tokens of the task that are processed, -1 if the task has not started yet
++    int32_t n_task_done = -1;
+ };
+ 
+ struct server_slot_plan {
+@@ -233,14 +241,32 @@ struct server_slot_plan {
+     bool update_cache = false;
+ };
+ 
++// a busy slot that has, or will have, the start of the prompt of a new task
++struct server_slot_donor {
++    int id_slot = -1; // -1 if there is none
++
++    // tokens shared with the new task, the task waits until the donor has them
++    int32_t n_tokens = 0;
++};
++
+ // decides only, the caller applies the plan
+ struct server_slot_sched {
+     float slot_prompt_similarity = 0.0f;
+ 
++    // a donor must give at least this many tokens more than the slot of the task already has
++    int32_t n_donor_min = 256;
++
++    // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
++    bool donor_exact = false;
++
+     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
+     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+ 
+     // lora: the lora config of the task
+     // prompt_cache: nullptr if disabled
+     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
++
++    // id_slot: the slot of the task
++    // n_have: tokens of the task that its slot already has
++    server_slot_donor select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const;
+ };
