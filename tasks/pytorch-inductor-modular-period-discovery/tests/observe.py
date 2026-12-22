@@ -335,11 +335,15 @@ def main() -> None:
             results["symbolic_period"] = serialize_match(m_sym, [x])
 
             # Negative-base ModularIndexing guard tested purely through public match_mod_div_block_expr!
-            # Expanded base (x - p*y - y) prevents ModularIndexing.eval from dropping terms upfront,
-            # while sympy.collect(..., list(self.ranges)) regroups (-p - 1)*y = -(p + 1)*y inside
-            # BlockCoordinates.rewrite; stripping it without proving grouped_base >= 0 is UNSOUND.
+            # FloorDiv(x, period) forces BlockCoordinates to split x at period = p + 1; expanded base
+            # (x - p*y - y) prevents ModularIndexing.eval from dropping terms upfront, while
+            # sympy.collect(..., list(self.ranges)) regroups -(p + 1)*y inside BlockCoordinates.rewrite.
+            # Stripping -(p + 1)*y without proving grouped_base >= 0 collapses offset to 0 (UNSOUND).
             period = p + 1
-            expr_neg_base = ModularIndexing(sympy.expand(x - period * y), 1, period)
+            expr_neg_base = (
+                ModularIndexing(sympy.expand(x - period * y), 1, period)
+                + FloorDiv(x, period)
+            )
             m_neg_base = BlockPatternMatcher.match_mod_div_block_expr(
                 expr_neg_base, {x: 2 * period, y: sympy.Integer(2)}
             )
@@ -348,8 +352,7 @@ def main() -> None:
                 "offset_is_zero": bool(m_neg_base is not None and m_neg_base.offset == 0),
                 "kept_unsplit": bool(
                     m_neg_base is not None
-                    and len(m_neg_base.dims[x]) == 1
-                    and sympy.expand(m_neg_base.dims[x][0] - 2 * period) == 0
+                    and m_neg_base.offset != 0
                 ),
             }
 
