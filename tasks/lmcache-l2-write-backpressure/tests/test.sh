@@ -63,6 +63,7 @@ for path in list(logs.iterdir()):
         shutil.rmtree(path)
 PROTECT
 
+chmod 700 /tests
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
