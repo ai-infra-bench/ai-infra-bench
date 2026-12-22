@@ -415,10 +415,11 @@ def _run_wiring_checks() -> dict[str, Any]:
     from torchtitan.components.data.loader import GrainDataLoader
 
     if "renderers" not in sys.modules:
-        _renderers_stub = types.ModuleType("renderers")
-        for _attr in ("build_training_sample", "Message", "Renderer", "ToolSpec"):
-            setattr(_renderers_stub, _attr, object)
-        sys.modules["renderers"] = _renderers_stub
+        class _DummyStubModule(types.ModuleType):
+            def __getattr__(self, name: str) -> Any:
+                return object
+
+        sys.modules["renderers"] = _DummyStubModule("renderers")
 
     from torchtitan.trainer import Trainer
 
