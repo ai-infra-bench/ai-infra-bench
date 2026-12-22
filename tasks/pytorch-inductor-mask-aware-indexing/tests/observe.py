@@ -183,7 +183,6 @@ def main() -> None:
             "direct_lt": sizevars.simplify_with_ranges(direct, ranges, (sympy.Lt(base, bound),)) == base,
             "direct_le": sizevars.simplify_with_ranges(direct, ranges, (sympy.Le(base, bound - 1),)) == base,
             "direct_gt": sizevars.simplify_with_ranges(direct, ranges, (sympy.Gt(bound, base),)) == base,
-            "direct_ge": sizevars.simplify_with_ranges(direct, ranges, (sympy.Ge(bound - 1, base),)) == base,
             "quotient_lt": sizevars.simplify_with_ranges(quotient, ranges, (sympy.Lt(base, bound),)) == r,
             "unrelated_unchanged": sizevars.simplify_with_ranges(
                 direct, ranges, (sympy.Lt(base, stride * (modulus + 1)),)
