@@ -543,7 +543,7 @@ def observe_subgraph_lowering(payload: dict) -> dict:
     kl_hint = payload["kl_hint"]
     frame = payload["frame"]
 
-    def build_gm():
+    def build_gm(div_target=operator.floordiv):
         shape_env = ShapeEnv()
         sym_ql = shape_env.create_symintnode(
             sympy.Symbol("ql", integer=True, positive=True), hint=ql_hint
@@ -565,7 +565,7 @@ def observe_subgraph_lowering(payload: dict) -> dict:
 
         n_min = g.call_function(torch.sym_min, (n_ql, n_kl))
         n_min.meta["val"] = sym_min_val
-        n_limit = g.call_function(operator.floordiv, (n_min, n_frame))
+        n_limit = g.call_function(div_target, (n_min, n_frame))
         n_limit.meta["val"] = sym_min_val // frame
 
         n_diff = g.call_function(operator.sub, (n_ql, n_kl))
@@ -583,8 +583,8 @@ def observe_subgraph_lowering(payload: dict) -> dict:
     dummy_gm = torch.fx.symbolic_trace(lambda x: x)
     root_gl = GraphLowering(dummy_gm)
 
-    # Case 1: default subgraph lowering (no additional_lowerings override)
-    gm1, shape_env1, ql_expr1, kl_expr1 = build_gm()
+    # Case 1: default subgraph lowering with magic methods (no additional_lowerings override)
+    gm1, shape_env1, ql_expr1, kl_expr1 = build_gm(operator.floordiv)
     floordiv_calls = []
     rshift_calls = []
     orig_floordiv = lowerings[operator.floordiv]
@@ -599,30 +599,62 @@ def observe_subgraph_lowering(payload: dict) -> dict:
     ):
         pw1.run(ql_expr1, kl_expr1, frame)
     out1 = pw1.graph_outputs
-    # Check symbolic correctness against concrete substitution
     subs1 = {ql_expr1: ql_hint, kl_expr1: kl_hint}
     expected_limit = min(ql_hint, kl_hint) // frame
     expected_lo = max(ql_hint - kl_hint, 0) >> 1
     out1_vals = [int(v.subs(subs1)) for v in out1]
 
-    # Case 2: additional_lowerings overrides operator.floordiv -> MUST receive sympy.Expr, NOT SymInt
-    gm2, shape_env2, ql_expr2, kl_expr2 = build_gm()
-    additional_calls = []
+    # Case 2: OpOverload registered with symint_args=True overridden via additional_lowerings.
+    # PointwiseSubgraphLowering requires additional_lowerings keys to be OpOverload.
+    @torch.library.custom_op("symint_obs::sub_div", mutates_args={})
+    def sub_div(a: int, b: int) -> int:
+        return a // b
 
-    def custom_floordiv(a, b):
+    @sub_div.register_fake
+    def _(a, b):
+        return a // b
+
+    sub_div_op = torch.ops.symint_obs.sub_div.default
+    sub_default_calls = []
+    additional_calls = []
+    rshift_calls_2 = []
+
+    def sub_div_default_impl(a, b):
+        sub_default_calls.append((_type_tag(a), _type_tag(b)))
+        return a // b
+
+    def custom_sub_div(a, b):
         additional_calls.append((_type_tag(a), _type_tag(b)))
         return sympy.floor(a / b)
 
-    pw2 = PointwiseSubgraphLowering(
-        gm2,
-        root_graph_lowering=root_gl,
-        additional_lowerings={operator.floordiv: custom_floordiv},
-    )
-    with V.set_graph_handler(pw2):
-        pw2.run(ql_expr2, kl_expr2, frame)
-    out2 = pw2.graph_outputs
-    subs2 = {ql_expr2: ql_hint, kl_expr2: kl_hint}
-    out2_vals = [int(v.subs(subs2)) for v in out2]
+    try:
+        register_lowering(sub_div_op, type_promotion_kind=None, symint_args=True)(
+            sub_div_default_impl
+        )
+
+        # Without additional_lowerings -> sub_div_op receives SymInt
+        gm2a, _, ql_expr2a, kl_expr2a = build_gm(sub_div_op)
+        pw2a = PointwiseSubgraphLowering(gm2a, root_graph_lowering=root_gl)
+        with V.set_graph_handler(pw2a):
+            pw2a.run(ql_expr2a, kl_expr2a, frame)
+        out2a_vals = [int(v.subs({ql_expr2a: ql_hint, kl_expr2a: kl_hint})) for v in pw2a.graph_outputs]
+
+        # With additional_lowerings={sub_div_op: ...} -> override receives sympy.Expr,
+        # while non-overridden magic method (rshift) still receives SymInt.
+        gm2b, _, ql_expr2b, kl_expr2b = build_gm(sub_div_op)
+        pw2b = PointwiseSubgraphLowering(
+            gm2b,
+            root_graph_lowering=root_gl,
+            additional_lowerings={sub_div_op: custom_sub_div},
+        )
+        with V.set_graph_handler(pw2b), mock.patch.dict(
+            lowerings, {operator.rshift: _wrap_recording(orig_rshift, rshift_calls_2)}
+        ):
+            pw2b.run(ql_expr2b, kl_expr2b, frame)
+        out2b = pw2b.graph_outputs
+        out2b_vals = [int(v.subs({ql_expr2b: ql_hint, kl_expr2b: kl_hint})) for v in out2b]
+    finally:
+        lowerings.pop(sub_div_op, None)
 
     return {
         "default_floordiv_types": [[_type_tag(a) for a in args] for args, _ in floordiv_calls],
@@ -632,8 +664,11 @@ def observe_subgraph_lowering(payload: dict) -> dict:
         ),
         "default_out_vals": out1_vals,
         "expected_vals": [expected_limit, expected_lo],
-        "additional_floordiv_types": additional_calls,
-        "additional_out_vals": out2_vals,
+        "sub_div_default_types": sub_default_calls,
+        "sub_div_default_vals": out2a_vals,
+        "additional_sub_div_types": additional_calls,
+        "additional_rshift_types": [[_type_tag(a) for a in args] for args, _ in rshift_calls_2],
+        "additional_out_vals": out2b_vals,
     }
 
 

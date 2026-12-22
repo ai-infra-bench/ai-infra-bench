@@ -185,8 +185,16 @@ def main() -> None:
         ), sg
         assert sg["default_out_is_sympy_not_symtype"] is True, sg
         assert sg["default_out_vals"] == sg["expected_vals"], sg
-        assert sg["additional_floordiv_types"] and all(
-            t in sympy_tags for call in sg["additional_floordiv_types"] for t in call
+        assert sg["sub_div_default_types"] and any(
+            t in sym_tags for call in sg["sub_div_default_types"] for t in call
+        ), sg
+        assert sg["sub_div_default_vals"] == sg["expected_vals"], sg
+        assert sg["additional_sub_div_types"] and all(
+            call[0] in sympy_tags and all(t not in sym_tags for t in call)
+            for call in sg["additional_sub_div_types"]
+        ), sg
+        assert sg["additional_rshift_types"] and any(
+            t in sym_tags for call in sg["additional_rshift_types"] for t in call
         ), sg
         assert sg["additional_out_vals"] == sg["expected_vals"], sg
 
