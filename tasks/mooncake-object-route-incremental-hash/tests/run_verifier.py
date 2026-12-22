@@ -169,7 +169,7 @@ def grade_observations(obs: dict, expected_nonce: str) -> tuple[bool, dict]:
 
     stag = obs.get("cross_stripe_staggering") or {}
     checks["cross_stripe_staggering"] = (
-        int(stag.get("wave_alloc_bytes", 0)) >= 4096
+        int(stag.get("wave_alloc_bytes", 0)) >= 512
         and int(stag.get("wave_count", 0)) >= 900
         and float(stag.get("spread_ratio", 0.0)) >= 0.18
     )

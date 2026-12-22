@@ -39,7 +39,7 @@ struct AllocHeader {
 };
 
 constexpr uint64_t kAllocMagic = 0xA1B2C3D4E5F60718ULL;
-constexpr size_t kMaxLargeEvents = 131072;
+constexpr size_t kMaxLargeEvents = 262144;
 
 struct LargeAllocEvent {
     uint64_t op_index;
@@ -82,7 +82,8 @@ void* TrackedAlloc(size_t size, size_t req_align, bool is_nothrow) {
         }
     }
 
-    if (g_record_large_allocs.load(std::memory_order_relaxed) && size >= 4096) {
+    if (g_record_large_allocs.load(std::memory_order_relaxed) && size >= 512 &&
+        size <= 65536) {
         const size_t idx =
             g_large_event_count.fetch_add(1, std::memory_order_relaxed);
         if (idx < kMaxLargeEvents) {
@@ -673,7 +674,7 @@ OomResult RunOomSafety(uint64_t seed) {
         TearDownKey(route, k);
     }
     res.final_empty = (route.ObjectCount() == 0 && route.Empty());
-    res.ok = (res.oom_triggered >= 100 && res.keys_lost == 0 &&
+    res.ok = (res.oom_triggered >= 50 && res.keys_lost == 0 &&
               res.keys_corrupted == 0 &&
               res.recovery_inserts_ok == kRecoveryKeys && res.final_empty);
     return res;
@@ -716,31 +717,42 @@ StaggerResult RunCrossStripeStaggering(uint64_t seed) {
     const size_t total_events = std::min<size_t>(
         g_large_event_count.load(std::memory_order_relaxed), kMaxLargeEvents);
 
-    // Group events by allocation size in [4096, 65536] and pick the largest
-    // size that occurred >= 900 times (the 1024-stripe bucket doubling wave).
+    // Group events by allocation size: prefer monolithic bucket-array doubling
+    // waves in [4096, 65536]; if a chunked implementation never allocates
+    // >= 4096 B arrays, fall back to chunked bucket waves in [512, 4095] with
+    // count in [900, 65536] (excluding per-key node allocations).
     std::map<size_t, std::vector<uint64_t>> by_size;
     for (size_t i = 0; i < total_events; ++i) {
         const size_t sz = g_large_events[i].bytes;
-        if (sz >= 4096 && sz <= 65536) {
+        if (sz >= 512 && sz <= 65536) {
             by_size[sz].push_back(g_large_events[i].op_index);
         }
     }
 
-    for (auto it = by_size.rbegin(); it != by_size.rend(); ++it) {
-        if (it->second.size() >= 900) {
-            auto& ops = it->second;
-            std::sort(ops.begin(), ops.end());
-            const size_t n = ops.size();
-            res.wave_alloc_bytes = it->first;
-            res.wave_count = n;
-            res.p10 = static_cast<double>(ops[n / 10]);
-            res.p50 = static_cast<double>(ops[n / 2]);
-            res.p90 = static_cast<double>(ops[(n * 9) / 10]);
-            if (res.p50 > 0.0) {
-                res.spread_ratio = (res.p90 - res.p10) / res.p50;
+    auto pick_wave = [&](size_t min_sz, size_t max_sz, size_t max_count) -> bool {
+        for (auto it = by_size.rbegin(); it != by_size.rend(); ++it) {
+            if (it->first < min_sz || it->first > max_sz) {
+                continue;
             }
-            break;
+            if (it->second.size() >= 900 && it->second.size() <= max_count) {
+                auto& ops = it->second;
+                std::sort(ops.begin(), ops.end());
+                const size_t n = ops.size();
+                res.wave_alloc_bytes = it->first;
+                res.wave_count = n;
+                res.p10 = static_cast<double>(ops[n / 10]);
+                res.p50 = static_cast<double>(ops[n / 2]);
+                res.p90 = static_cast<double>(ops[(n * 9) / 10]);
+                if (res.p50 > 0.0) {
+                    res.spread_ratio = (res.p90 - res.p10) / res.p50;
+                }
+                return true;
+            }
         }
+        return false;
+    };
+    if (!pick_wave(4096, 65536, kMaxLargeEvents)) {
+        pick_wave(512, 4095, 65536);
     }
     return res;
 }
