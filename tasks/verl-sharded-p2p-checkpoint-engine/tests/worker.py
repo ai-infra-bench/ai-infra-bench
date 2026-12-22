@@ -801,8 +801,13 @@ SCENARIO_RUNNERS = {
 
 
 def main() -> int:
-    challenge_path = sys.argv[1]
-    output_path = sys.argv[2]
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+    challenge_path = args.input
+    output_path = args.output
 
     with open(challenge_path, "r", encoding="utf-8") as fh:
         challenge = json.load(fh)
