@@ -367,6 +367,10 @@ def _gloo_rank_main(rank: int, world_size: int, spec: dict[str, Any], master_por
     os.environ["DS_BUILD_OPS"] = "0"
 
     import deepspeed.comm as dist
+    import deepspeed.ops
+    for _k in list(deepspeed.ops.__compatible_ops__):
+        if "shm" in _k.lower():
+            deepspeed.ops.__compatible_ops__[_k] = False
     from deepspeed.checkpoint.affine import (
         ParamAffineMap,
         contiguous_split_map,
