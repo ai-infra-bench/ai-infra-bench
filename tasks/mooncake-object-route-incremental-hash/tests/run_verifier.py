@@ -223,7 +223,7 @@ def main() -> int:
         )
         shutil.copy2(
             BASE_DIR / "include" / "common" / "shrink_buckets.h",
-            staged_tests / "baseline_shrink_buckets.h",
+            cand_include / "common" / "shrink_buckets.h",
         )
         shutil.copy2(
             TESTS_DIR / "verifier_object_route.cpp",
@@ -251,7 +251,7 @@ def main() -> int:
                 *common_inc,
                 f"-I{staged_tests}",
                 "-include",
-                str(staged_tests / "baseline_shrink_buckets.h"),
+                str(cand_include / "common" / "shrink_buckets.h"),
                 str(staged_tests / "object_route_test.cpp"),
                 str(DEPS_DIR / "lib" / "libmooncake_route_deps.a"),
                 "-lgtest",
