@@ -158,6 +158,10 @@ def _load_sharded_nixl_engine_mod():
 
     import verl.checkpoint_engine as ce_pkg
 
+    mod_name = "_verl_sharded_nixl_ce_verify"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+
     stub_name = "verl.checkpoint_engine.nixl_checkpoint_engine"
     stub = ModuleType(stub_name)
 
@@ -174,13 +178,17 @@ def _load_sharded_nixl_engine_mod():
     stub.NixlAgentMetadata = NixlAgentMetadata
     stub.NixlAgent = NixlAgent
     path = Path(ce_pkg.__file__).resolve().parent / "sharded_nixl_checkpoint_engine.py"
-    spec = importlib.util.spec_from_file_location("_verl_sharded_nixl_ce_verify", path)
+    spec = importlib.util.spec_from_file_location(mod_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     prev = sys.modules.get(stub_name)
     sys.modules[stub_name] = stub
+    sys.modules[mod_name] = mod
     try:
         spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
     finally:
         if prev is None:
             sys.modules.pop(stub_name, None)
@@ -799,7 +807,7 @@ def run_p4(ch: dict[str, Any]) -> dict[str, Any]:
         expected_slot0 = (key0, (4, R, C) if grouped else (R, C))
         expected_slot1 = (key1, (4, R, C) if grouped else (R, C))
 
-        owners_by_param: dict[str, list[int]] = {key0: [], key1: []}
+        owners_by_param: dict[int, list[int]] = {2: [], 3: []}
         all_ok = True
         delta_collective_called = False
         shard_collective_called = 0
@@ -914,7 +922,7 @@ def run_p4(ch: dict[str, Any]) -> dict[str, Any]:
                             all_ok = False
                         if cnts.tolist() == [w_full.numel()]:
                             if indexed:
-                                owners_by_param[key].append(etp_rank)
+                                owners_by_param[expert_id].append(etp_rank)
                             start = expert_id * w_full.numel() if grouped else 0
                             if not torch.equal(vals, w_full.flatten()):
                                 all_ok = False
@@ -936,9 +944,9 @@ def run_p4(ch: dict[str, Any]) -> dict[str, Any]:
 
         # Round-robin: each param owned by exactly 1 ETP rank, and the 2 params use different owners!
         rr_ok = (
-            len(owners_by_param[key0]) == 1
-            and len(owners_by_param[key1]) == 1
-            and owners_by_param[key0][0] != owners_by_param[key1][0]
+            len(owners_by_param[2]) == 1
+            and len(owners_by_param[3]) == 1
+            and owners_by_param[2][0] != owners_by_param[3][0]
         )
         results["grouped" if grouped else "non_grouped"] = {
             "all_ok": bool(all_ok),
