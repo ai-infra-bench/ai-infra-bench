@@ -84,8 +84,7 @@ RUN set -eux; \
     rm -rf /tmp/route-deps-build
 
 # Install a clean offline test runner for the agent and snapshot trusted baseline for the verifier.
-RUN set -eux; \
-    cat > /opt/mooncake-deps/bin/run-object-route-test.sh <<'EOF'
+COPY <<'EOF' /opt/mooncake-deps/bin/run-object-route-test.sh
 #!/usr/bin/env bash
 set -euo pipefail
 OUT_BIN="${TMPDIR:-/tmp}/object_route_test.$$"
@@ -104,6 +103,8 @@ g++ -std=c++20 -O2 -pthread \
   -o "$OUT_BIN"
 exec "$OUT_BIN" "$@"
 EOF
+
+RUN set -eux; \
     chmod 0755 /opt/mooncake-deps/bin/run-object-route-test.sh; \
     chmod -R a+rX,go-w /opt/mooncake-deps; \
     mkdir -p /opt/mooncake-baseline/tests; \
