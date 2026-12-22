@@ -1,0 +1,15 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 8da499e..6a00756 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -1042,9 +1042,7 @@ def _block_of(piece, logical_shape):
+             size <= 1 or stride == expected
+             for size, stride, expected in zip(piece.shape, piece.source_strides, strides)):
+         origin = coordinate(piece.source_offset, strides, logical_shape)
+-    # A row-major run longer than what is left of its row wraps into the next row, so it is not a block.
+-    if origin is not None and any(low + size > bound for low, size, bound in zip(origin, piece.shape, logical_shape)):
+-        origin = None
++    # Broken: row-wrapping check removed.
+     if origin is None:
+         from .affine_transfer import UnsupportedLayoutError  # imported here, as in _union_of_two
+         raise UnsupportedLayoutError(f'Piece {piece} is not an axis-aligned block of a parameter of shape '

@@ -1,0 +1,38 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 8da499e..4c1ca6f 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -994,9 +994,30 @@ def _union_of_two(first, second):
+ 
+ 
+ def _disjoint_blocks(*maps):
+-    # Every block the maps hold, cut wherever two of them meet, so the parts are disjoint and each lists every
+-    # location that holds it. Replicas within one map may cut the same region at different edges, so its own
+-    # blocks are cut against each other too. Sorted, so the parts do not depend on the order the maps list them.
++    # Broken: skips intra-layout overlap cutting by returning first map's blocks unrefined against each other.
++    if len(maps) == 2:
++        first, second = maps
++        first_blocks = []
++        for pieces in first.pieces_by_rank.values():
++            for piece in pieces:
++                if piece.numel:
++                    first_blocks.append((_block_of(piece, first.logical_shape), piece.locations))
++        second_blocks = []
++        for pieces in second.pieces_by_rank.values():
++            for piece in pieces:
++                if piece.numel:
++                    second_blocks.append((_block_of(piece, second.logical_shape), piece.locations))
++        out = []
++        for b1, h1 in first_blocks:
++            rem = [b1]
++            for b2, h2 in second_blocks:
++                ov = b1.intersection(b2)
++                if not ov.is_empty:
++                    out.append((ov, h1 | h2))
++                    rem = [x for r in rem for x in subtract(r, ov)]
++            for r in rem:
++                out.append((r, h1))
++        return sorted(out, key=lambda item: (item[0].origin, item[0].extent))
+     holders = {}
+     for affine_map in maps:
+         for pieces in affine_map.pieces_by_rank.values():

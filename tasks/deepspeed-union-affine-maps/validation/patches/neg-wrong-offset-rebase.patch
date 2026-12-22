@@ -1,0 +1,10 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 8da499e..3b5a1f2 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -1072,4 +1072,4 @@ def _part_of(piece, origin, box, locations):
+     # The part of ``piece`` over ``box``: the same strides, with both offsets moved to the box's corner.
+     shift = tuple(low - start for low, start in zip(box.origin, origin))
+     return AffinePiece(box.extent, piece.source_offset + _dot(shift, piece.source_strides), piece.source_strides,
+-                       piece.dest_offset + _dot(shift, piece.dest_strides), piece.dest_strides, locations, piece.scale)
++                       piece.dest_offset, piece.dest_strides, locations, piece.scale)

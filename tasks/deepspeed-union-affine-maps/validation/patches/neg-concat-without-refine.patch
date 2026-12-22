@@ -1,0 +1,38 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 0d424de..53ed150 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -26,7 +26,8 @@ from .affine_geometry import (dot as _dot, product as _product, row_major_range_
+ 
+ __all__ = [
+     'AffinePiece', 'ParamAffineMap', 'AFFINE_MAP_FORMAT_VERSION', 'SCALE_POWER_BY_STATE', 'replicated_map',
+-    'contiguous_split_map', 'sub_param_map', 'segmented_map', 'block_gather_map', 'nest_affine_maps'
++    'contiguous_split_map', 'sub_param_map', 'segmented_map', 'block_gather_map', 'nest_affine_maps',
++    'union_affine_maps'
+ ]
+ 
+ # Encoding version of the stored map, independent of the universal checkpoint version so
+@@ -932,3 +933,23 @@ def _first_index_at_or_after(piece, address):
+                 index *= later_size
+             return index
+     return index
++
++
++
++def union_affine_maps(maps):
++    """Broken implementation: concatenates shards and pieces without refining overlaps or merging holders."""
++    from .affine_transfer import InvalidMapError
++    if not maps:
++        raise ValueError('A union needs at least one map.')
++    shape = maps[0].logical_shape
++    shard_shapes = {}
++    pieces_by_rank = {}
++    for m in maps:
++        if m.logical_shape != shape:
++            raise InvalidMapError('shape mismatch')
++        if set(shard_shapes) & set(m.shard_shapes):
++            raise InvalidMapError('duplicate locations')
++        shard_shapes.update(m.shard_shapes)
++        for r, ps in m.pieces_by_rank.items():
++            pieces_by_rank[r] = list(ps)
++    return ParamAffineMap(shape, shard_shapes, pieces_by_rank)

@@ -1,0 +1,175 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 0d424de..d24e4b6 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -18,6 +18,9 @@ both directions.
+ See ``deepspeed/checkpoint/affine_ir_spec.md`` for the full specification.
+ """
+ 
++from bisect import bisect_left
++from itertools import product as _cartesian
++
+ import torch
+ 
+ from .affine_geometry import LogicalBox, address_range, boxes_disjoint, coordinate, overlaps_itself
+@@ -26,7 +29,8 @@ from .affine_geometry import (dot as _dot, product as _product, row_major_range_
+ 
+ __all__ = [
+     'AffinePiece', 'ParamAffineMap', 'AFFINE_MAP_FORMAT_VERSION', 'SCALE_POWER_BY_STATE', 'replicated_map',
+-    'contiguous_split_map', 'sub_param_map', 'segmented_map', 'block_gather_map', 'nest_affine_maps'
++    'contiguous_split_map', 'sub_param_map', 'segmented_map', 'block_gather_map', 'nest_affine_maps',
++    'union_affine_maps'
+ ]
+ 
+ # Encoding version of the stored map, independent of the universal checkpoint version so
+@@ -932,3 +936,150 @@ def _first_index_at_or_after(piece, address):
+                 index *= later_size
+             return index
+     return index
++
++
++
++def _extract_aligned_box(piece, logical_shape):
++    """Validate that a piece is an axis-aligned hyperrectangle and return its (origin, upper) bounds."""
++    from .affine_transfer import UnsupportedLayoutError
++    row_strides = _row_major_strides(logical_shape)
++    if len(piece.shape) != len(logical_shape) or any(
++            dim > 1 and got != want for dim, got, want in zip(piece.shape, piece.source_strides, row_strides)):
++        raise UnsupportedLayoutError(f'Piece {piece} is not axis-aligned for shape {logical_shape}.')
++    origin = coordinate(piece.source_offset, row_strides, logical_shape)
++    if origin is None:
++        raise UnsupportedLayoutError(f'Piece {piece} source_offset {piece.source_offset} out of bounds for {logical_shape}.')
++    upper = tuple(lo + dim for lo, dim in zip(origin, piece.shape))
++    if any(hi > bound for hi, bound in zip(upper, logical_shape)):
++        raise UnsupportedLayoutError(f'Piece {piece} wraps across row boundaries of {logical_shape}.')
++    return origin, upper
++
++
++def _rebase_piece(piece, orig_origin, cell_origin, cell_extent, holder_set):
++    """Slice an affine piece to a sub-cell, keeping strides and scale while shifting offsets."""
++    delta = tuple(c - o for c, o in zip(cell_origin, orig_origin))
++    return AffinePiece(
++        cell_extent,
++        piece.source_offset + _dot(delta, piece.source_strides),
++        piece.source_strides,
++        piece.dest_offset + _dot(delta, piece.dest_strides),
++        piece.dest_strides,
++        holder_set,
++        piece.scale,
++    )
++
++
++def union_affine_maps(maps):
++    """Merge one or more ParamAffineMap layouts via per-axis coordinate compression."""
++    from .affine_transfer import InvalidMapError
++    if not maps:
++        raise ValueError('union_affine_maps requires at least one map.')
++    maps = list(maps)
++    logical_shape = maps[0].logical_shape
++    ndim = len(logical_shape)
++
++    seen_locations = set()
++    merged_shard_shapes = {}
++    for layout in maps:
++        if layout.logical_shape != logical_shape:
++            raise InvalidMapError(
++                f'Logical shape mismatch: {layout.logical_shape} != {logical_shape}.'
++            )
++        overlap = seen_locations.intersection(layout.shard_shapes)
++        if overlap:
++            raise InvalidMapError(
++                f'Duplicate location IDs across input layouts: {sorted(overlap)}.'
++            )
++        seen_locations.update(layout.shard_shapes)
++        merged_shard_shapes.update(layout.shard_shapes)
++
++    if len(maps) == 1:
++        # Still validate axis-alignment and intra-layout refinement.
++        pass
++
++    # 0-D scalar fast path: every non-empty piece covers the single scalar element.
++    if ndim == 0:
++        all_holders = set()
++        for layout in maps:
++            for pieces in layout.pieces_by_rank.values():
++                for piece in pieces:
++                    if piece.numel:
++                        _extract_aligned_box(piece, logical_shape)
++                        all_holders.update(piece.locations)
++        out_pieces = {}
++        frozen_holders = frozenset(all_holders)
++        for layout in maps:
++            for rank, pieces in layout.pieces_by_rank.items():
++                out_pieces[rank] = [
++                    AffinePiece((), piece.source_offset, (), piece.dest_offset, (), frozen_holders, piece.scale)
++                    if piece.numel else piece
++                    for piece in pieces
++                ]
++        merged = ParamAffineMap(logical_shape, merged_shard_shapes, out_pieces)
++        try:
++            merged.validate()
++        except ValueError as exc:
++            raise InvalidMapError(f'Merged scalar map is invalid: {exc}') from exc
++        return merged
++
++    # General N-D coordinate compression: collect unique cut coordinates per axis.
++    axis_sets = [set() for _ in range(ndim)]
++    piece_bounds = {}
++    for m_idx, layout in enumerate(maps):
++        for rank, pieces in layout.pieces_by_rank.items():
++            for p_idx, piece in enumerate(pieces):
++                if not piece.numel:
++                    continue
++                origin, upper = _extract_aligned_box(piece, logical_shape)
++                piece_bounds[(m_idx, rank, p_idx)] = (origin, upper)
++                for axis in range(ndim):
++                    axis_sets[axis].add(origin[axis])
++                    axis_sets[axis].add(upper[axis])
++
++    axis_coords = [sorted(s) for s in axis_sets]
++
++    # Accumulate holder sets for every elementary grid cell covered by any piece.
++    cell_holders = {}
++    piece_grid_ranges = {}
++    for key, (origin, upper) in piece_bounds.items():
++        m_idx, rank, p_idx = key
++        piece = maps[m_idx].pieces_by_rank[rank][p_idx]
++        idx_ranges = []
++        for axis in range(ndim):
++            lo_i = bisect_left(axis_coords[axis], origin[axis])
++            hi_i = bisect_left(axis_coords[axis], upper[axis])
++            idx_ranges.append(range(lo_i, hi_i))
++        piece_grid_ranges[key] = idx_ranges
++        locs = piece.locations
++        for cell in _cartesian(*idx_ranges):
++            prev = cell_holders.get(cell)
++            if prev is None:
++                cell_holders[cell] = set(locs)
++            else:
++                prev.update(locs)
++
++    frozen_cell_holders = {cell: frozenset(h) for cell, h in cell_holders.items()}
++
++    # Emit refined pieces per rank.
++    out_pieces = {}
++    for m_idx, layout in enumerate(maps):
++        for rank, pieces in layout.pieces_by_rank.items():
++            refined = []
++            for p_idx, piece in enumerate(pieces):
++                if not piece.numel:
++                    refined.append(piece)
++                    continue
++                key = (m_idx, rank, p_idx)
++                origin, _ = piece_bounds[key]
++                for cell in _cartesian(*piece_grid_ranges[key]):
++                    c_origin = tuple(axis_coords[a][cell[a]] for a in range(ndim))
++                    c_extent = tuple(axis_coords[a][cell[a] + 1] - axis_coords[a][cell[a]] for a in range(ndim))
++                    refined.append(_rebase_piece(piece, origin, c_origin, c_extent, frozen_cell_holders[cell]))
++            out_pieces[rank] = refined
++
++    merged = ParamAffineMap(logical_shape, merged_shard_shapes, out_pieces)
++    try:
++        merged.validate()
++    except ValueError as exc:
++        raise InvalidMapError(f'Merged map failed validation: {exc}') from exc
++    return merged

@@ -1,0 +1,22 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 8da499e..d2a0cc1 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -1012,7 +1012,7 @@ def _disjoint_blocks(*maps):
+         first_row = _rows(block)[0]
+         reached = []
+         for part, part_holders in open_parts:
+-            (final if _rows(part)[1] <= first_row else reached).append((part, part_holders))
++            reached.append((part, part_holders))
+         open_parts = []
+         rest = [block]
+         for part, part_holders in reached:
+@@ -1061,7 +1061,7 @@ def _cut(piece, logical_shape, blocks, first_rows):
+     block = _block_of(piece, logical_shape)
+     low, high = _rows(block)
+     parts = []
+-    for other, holders in blocks[bisect_left(first_rows, low):bisect_left(first_rows, high)]:
++    for other, holders in blocks:
+         overlap = block.intersection(other)
+         if not overlap.is_empty:
+             parts.append((overlap, holders))

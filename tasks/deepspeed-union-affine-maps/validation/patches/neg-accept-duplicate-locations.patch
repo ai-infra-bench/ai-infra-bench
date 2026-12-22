@@ -1,0 +1,16 @@
+diff --git a/deepspeed/checkpoint/affine.py b/deepspeed/checkpoint/affine.py
+index 8da499e..69479dc 100644
+--- a/deepspeed/checkpoint/affine.py
++++ b/deepspeed/checkpoint/affine.py
+@@ -968,10 +968,7 @@ def _union_of_two(first, second):
+     if first.logical_shape != second.logical_shape:
+         raise InvalidMapError(f'The layouts describe parameters of shape {first.logical_shape} and '
+                               f'{second.logical_shape}, so they cannot describe the same parameter.')
+-    shared = sorted(set(first.shard_shapes) & set(second.shard_shapes))
+-    if shared:
+-        raise InvalidMapError(f'Locations {shared} appear in both layouts; give each layout its own locations, '
+-                              'one per buffer.')
++    # Broken: duplicate location check removed.
+     blocks = _disjoint_blocks(first, second)
+     first_rows = [_rows(box)[0] for box, _ in blocks]
+     pieces_by_rank = {}
