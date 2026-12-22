@@ -40,11 +40,14 @@ RUN set -eux; \
       "https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz"; \
     echo "${YLT_SHA256}  /tmp/deps/ylt.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/deps/ylt.tar.gz -C /opt/mooncake-deps/include --strip-components=2 --wildcards '*/include/*'; \
-    if [ -d /opt/mooncake-deps/include/ylt/standalone ]; then \
-      cp -a /opt/mooncake-deps/include/ylt/standalone/* /opt/mooncake-deps/include/; \
-    fi; \
+    for sub in standalone thirdparty; do \
+      if [ -d "/opt/mooncake-deps/include/ylt/${sub}" ]; then \
+        cp -a "/opt/mooncake-deps/include/ylt/${sub}/"* /opt/mooncake-deps/include/; \
+      fi; \
+    done; \
     test -f /opt/mooncake-deps/include/ylt/metric/counter.hpp; \
     test -f /opt/mooncake-deps/include/iguana/json_reader.hpp; \
+    test -f /opt/mooncake-deps/include/frozen/string.h; \
     rm -rf /tmp/deps
 
 WORKDIR /workspace/Mooncake
