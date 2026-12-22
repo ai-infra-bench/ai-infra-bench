@@ -545,7 +545,7 @@ OomResult RunOomSafety(uint64_t seed) {
     OomResult res;
     ObjectRoute route;
     constexpr size_t kInitialKeys = 16000;
-    constexpr size_t kBucketOomKeys = 32000;
+    constexpr size_t kBucketOomKeys = 80000;
     constexpr size_t kNodeOomKeys = 200;
     constexpr size_t kRecoveryKeys = 4000;
 
@@ -592,8 +592,8 @@ OomResult RunOomSafety(uint64_t seed) {
     // while allowing individual slot/node allocations to succeed, forcing
     // stripes to hit bucket-growth OOM paths.
     g_oom_triggered.store(0, std::memory_order_relaxed);
-    g_oom_min_bytes.store(512, std::memory_order_relaxed);
-    g_oom_remaining_fails.store(200, std::memory_order_relaxed);
+    g_oom_min_bytes.store(256, std::memory_order_relaxed);
+    g_oom_remaining_fails.store(500, std::memory_order_relaxed);
     g_oom_active.store(true, std::memory_order_release);
 
     for (size_t i = 0; i < kBucketOomKeys; ++i) {
