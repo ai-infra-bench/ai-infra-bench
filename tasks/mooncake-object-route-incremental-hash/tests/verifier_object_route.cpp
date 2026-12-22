@@ -582,6 +582,12 @@ OomResult RunOomSafety(uint64_t seed) {
         truth.emplace(init_keys[i], g);
     }
 
+    // Pre-reserve result vectors BEFORE enabling OOM injection!
+    std::vector<std::pair<size_t, Generation>> bucket_oom_succeeded;
+    bucket_oom_succeeded.reserve(kBucketOomKeys);
+    std::vector<std::pair<size_t, Generation>> node_oom_succeeded;
+    node_oom_succeeded.reserve(kNodeOomKeys);
+
     // Phase A: Inject OOM specifically on bucket-array allocations (>= 512 B)
     // while allowing individual slot/node allocations to succeed, forcing
     // stripes to hit bucket-growth OOM paths.
@@ -590,8 +596,6 @@ OomResult RunOomSafety(uint64_t seed) {
     g_oom_remaining_fails.store(200, std::memory_order_relaxed);
     g_oom_active.store(true, std::memory_order_release);
 
-    std::vector<std::pair<size_t, Generation>> bucket_oom_succeeded;
-    bucket_oom_succeeded.reserve(kBucketOomKeys);
     for (size_t i = 0; i < kBucketOomKeys; ++i) {
         try {
             const Generation g =
@@ -609,8 +613,6 @@ OomResult RunOomSafety(uint64_t seed) {
     g_oom_min_bytes.store(64, std::memory_order_relaxed);
     g_oom_remaining_fails.store(50, std::memory_order_relaxed);
 
-    std::vector<std::pair<size_t, Generation>> node_oom_succeeded;
-    node_oom_succeeded.reserve(kNodeOomKeys);
     for (size_t i = 0; i < kNodeOomKeys; ++i) {
         try {
             const Generation g = PublishMinimal(
