@@ -59,26 +59,32 @@ def main() -> int:
     run_nonce = payload["run_nonce"]
     cfg = payload["params"]
 
-    # Pure-CPU container has no GPU triton wheel; stub triton before importing sglang.
+    # Pure-CPU container has no GPU triton or heavy multimodal transformers extras;
+    # stub triton and sglang.srt.server_args (only imported for ServerArgs type hints in base/conn.py).
     import sys as _sys
+    import types as _types
+
+    class _StubMod(_types.ModuleType):
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return lambda *a, **kw: (a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn))
+
     if "triton" not in _sys.modules:
-        import types
-
-        class _TritonStub(types.ModuleType):
-            def __getattr__(self, name: str) -> Any:
-                if name.startswith("__") and name.endswith("__"):
-                    raise AttributeError(name)
-                return lambda *a, **kw: (a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn))
-
-        _triton = _TritonStub("triton")
+        _triton = _StubMod("triton")
         _triton.__version__ = "3.0.0"  # type: ignore[attr-defined]
         _triton.__path__ = []  # type: ignore[attr-defined]
         _triton.cdiv = lambda a, b: (a + b - 1) // b  # type: ignore[attr-defined]
         _triton.next_power_of_2 = lambda n: 1 << (max(1, int(n)) - 1).bit_length()  # type: ignore[attr-defined]
-        _tl = _TritonStub("triton.language")
+        _tl = _StubMod("triton.language")
         _triton.language = _tl  # type: ignore[attr-defined]
         _sys.modules["triton"] = _triton
         _sys.modules["triton.language"] = _tl
+    if "sglang.srt.server_args" not in _sys.modules:
+        _sa = _StubMod("sglang.srt.server_args")
+        _sa.ServerArgs = object  # type: ignore[attr-defined]
+        _sa.PortArgs = object  # type: ignore[attr-defined]
+        _sys.modules["sglang.srt.server_args"] = _sa
 
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
