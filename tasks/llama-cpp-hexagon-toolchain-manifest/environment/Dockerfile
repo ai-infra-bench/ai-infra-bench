@@ -1,7 +1,13 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 cmake ninja-build build-essential openssh-client && rm -rf /var/lib/apt/lists/*
-RUN git clone https://github.com/ggml-org/llama.cpp.git /workspace/llama.cpp && cd /workspace/llama.cpp && git checkout 26c4f74c721af944961d61e71f27a9ad41021027 && git config --global --add safe.directory /workspace/llama.cpp
+RUN git init /workspace/llama.cpp \
+    && git -C /workspace/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
+    && git -C /workspace/llama.cpp fetch --depth=1 origin 26c4f74c721af944961d61e71f27a9ad41021027 \
+    && git -C /workspace/llama.cpp checkout --detach FETCH_HEAD \
+    && git -C /workspace/llama.cpp remote remove origin \
+    && git -C /workspace/llama.cpp reflog expire --expire=now --all \
+    && git -C /workspace/llama.cpp gc --prune=now
 RUN useradd --create-home --uid 1000 agent && chown -R agent:agent /workspace
 WORKDIR /workspace/llama.cpp
 USER agent
