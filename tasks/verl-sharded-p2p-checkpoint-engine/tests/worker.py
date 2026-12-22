@@ -752,7 +752,8 @@ def scenario_asymmetric_peer_and_device_staging(cfg: dict[str, Any]) -> dict[str
             self.dtype = torch.bfloat16
             self.staged = False
 
-        def to(self, dev: str):
+        def to(self, *args, **kwargs):
+            dev = args[0] if args else kwargs.get("device", "")
             moved_to_devices.append(str(dev))
             out = _FakeCpuWeight()
             out.device = SimpleNamespace(type="cuda")
