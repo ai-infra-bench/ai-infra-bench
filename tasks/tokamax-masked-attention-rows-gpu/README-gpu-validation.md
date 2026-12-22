@@ -115,10 +115,26 @@ Use `--seed N` to reproduce a run and `--cpu-only` to skip the CUDA cases.
 | neg-spoof-reward-and-exit | 0 | harness writes no result (Harbor only) |
 | neg-planted-sitecustomize | 0 | harness writes no result (Harbor only) |
 
-The float32 counts were measured on CPU. The GPU expectations have not been run on an A100 yet.
-They come from the kernel source and from feeding the kernel's fully-masked-row residuals
-(`m = finfo.min`, `l = 0`) to `combine_partial_results`: NaN at base, 0 with the fix. The A100
-run must confirm three things:
+The float32 counts were measured on CPU. The task verifier has not run on an A100 yet. Its GPU
+expectations come from the kernel source and from feeding the kernel's fully-masked-row
+residuals (`m = finfo.min`, `l = 0`) to `combine_partial_results`: NaN at base, 0 with the fix.
+
+A separate probe on a real A100 confirmed the kernel behaviour. It used jax 0.12.0.1 with
+jax-cuda13-plugin 0.12.0.1, `PallasMosaicGpuFlashAttention` with `ConfigSM80(block_q=64,
+block_kv=64)`, bf16 inputs, B=2, T=256, S=512, H=4 and D=64:
+
+| Commit | split_k | Fully hidden rows (14) | Max error on visible rows vs fp64 |
+|---|---|---|---|
+| base b248938 | 1 | finite, zero | 1.5e-3 |
+| base b248938 | 2 | all NaN | 1.5e-3 |
+| fix 11de8718 | 2 | finite, zero | 1.5e-3 |
+
+Rows hidden in only one split were correct at both commits, so they do not discriminate.
+`mask_one_split_half` fails at base only because of its fully hidden rows. float32 inputs at
+default precision raise `NotImplementedError: Unsupported precision: TF32_TF32_F32` on this
+kernel, which is why the GPU cases use bf16.
+
+The full A100 verifier run must confirm three things:
 
 1. At base, the 3 masked GPU cases fail with non-finite outputs.
 2. The oracle passes all 4 GPU cases within the 2e-2 bfloat16 tolerance.
