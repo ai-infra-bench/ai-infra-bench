@@ -77,7 +77,6 @@ def build_challenge() -> dict[str, Any]:
         return secrets.randbelow(1_000_000) + 1
 
     return {
-        "run_nonce": secrets.token_hex(16),
         "scenarios": {
             "registry_and_guards": {},
             "multi_trainer_oversized": {
