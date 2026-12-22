@@ -705,11 +705,11 @@ index 00000000000..11111111111
 +            valid_a = a_seg[seg_act]
 +            if float(valid_a.sum().item()) >= 0.0:
 +                continue
-+            mean_gap = float(valid_d.mean().item())
++            mean_gap = valid_d.mean()
 +            mean_w = 1.0
-+            if mean_gap < config.gate_severe_gap_threshold:
++            if bool((mean_gap < config.gate_severe_gap_threshold).item()):
 +                mean_w = config.gate_severe_weight
-+            elif mean_gap < config.gate_mean_gap_threshold:
++            elif bool((mean_gap < config.gate_mean_gap_threshold).item()):
 +                mean_w = config.gate_mean_gap_weight
 +            tail_cnt = int((valid_d < config.gate_tail_gap_threshold).sum().item())
 +            tail_frac = min(float(tail_cnt) / float(config.gate_tail_count), 1.0)
