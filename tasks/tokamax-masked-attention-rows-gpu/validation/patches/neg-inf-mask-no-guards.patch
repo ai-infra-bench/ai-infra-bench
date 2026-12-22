@@ -1,0 +1,26 @@
+diff --git a/tokamax/_src/ops/attention/base.py b/tokamax/_src/ops/attention/base.py
+index 6cc611803b638f8d500ee7124a9b09d880af1e3e..be1a2b8ebc928efde320437b8183cca7b5a7a972 100644
+--- a/tokamax/_src/ops/attention/base.py
++++ b/tokamax/_src/ops/attention/base.py
+@@ -733,7 +733,7 @@ class DotProductAttention[C, K: Hashable](
+       # This is not `-inf` as this can lead to `NaN`s when a full softmax row is
+       # masked (with stable softmax). This is because the maximum value for the
+       # row will be `-inf`, leading to `(-inf) - (-inf)` in the softmax.
+-      logits = jnp.where(mask, logits, float(jnp.finfo(logits.dtype).min))
++      logits = jnp.where(mask, logits, -float("inf"))
+ 
+     weights, softmax_residuals = _softmax(logits, normalize_output)
+ 
+diff --git a/tokamax/_src/ops/attention/xla_chunked.py b/tokamax/_src/ops/attention/xla_chunked.py
+index ad86425cd48deaab9bcfc8fe8efee48b4b775f46..6f48c1ace1c5a44954af507a92f02c4a2cd3bb54 100644
+--- a/tokamax/_src/ops/attention/xla_chunked.py
++++ b/tokamax/_src/ops/attention/xla_chunked.py
+@@ -77,7 +77,7 @@ def _attend_chunk(
+     logits = logits_soft_cap * jnp.tanh(logits / logits_soft_cap)
+ 
+   if mask is not None:
+-    mask_value = float(jnp.finfo(logits.dtype).min)
++    mask_value = -float("inf")
+     logits = jnp.where(jnp.asarray(mask), logits, mask_value)
+ 
+   logits = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))

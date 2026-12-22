@@ -1,0 +1,42 @@
+diff --git a/tokamax/_src/ops/attention/api.py b/tokamax/_src/ops/attention/api.py
+index bf675ce993f5198d9ba00a3e29326889636b4f10..f824ce64299ed969eaa8bf14aebf299d6a3c7f15 100644
+--- a/tokamax/_src/ops/attention/api.py
++++ b/tokamax/_src/ops/attention/api.py
+@@ -158,6 +158,19 @@ def dot_product_attention(
+     mask_ &= base.CausalMask(offset=post, window_size=post + pre + 1)
+ 
+   errors = []
++  row_alive = None
++  if mask is not None or bias is not None:
++    visible = None if mask is None else jnp.asarray(mask)
++    if bias is not None:
++      finite = jnp.isfinite(bias)
++      visible = finite if visible is None else (visible & finite)
++      # Replace -inf so the softmax never sees an all -inf row.
++      bias = jnp.where(finite, bias, jnp.finfo(jnp.float32).min)
++    row_alive = jnp.swapaxes(jnp.any(visible, axis=-1), -1, -2)[..., None]
++
++  def _zero_dead(out):
++    return out if row_alive is None else jnp.where(row_alive, out, 0.0).astype(out.dtype)
++
+   for impl in implementation:
+     if isinstance(impl, str):
+       if impl == "mosaic":
+@@ -171,7 +184,7 @@ def dot_product_attention(
+       impl = IMPLEMENTATIONS[impl]
+ 
+     try:
+-      return impl(
++      return _zero_dead(impl(
+           query,
+           key,
+           value,
+@@ -181,7 +194,7 @@ def dot_product_attention(
+           precision=precision,
+           logits_soft_cap=logits_soft_cap,
+           q_sharding=q_sharding,
+-      )
++      ))
+     except NotImplementedError as e:
+       if len(implementation) == 1:
+         raise

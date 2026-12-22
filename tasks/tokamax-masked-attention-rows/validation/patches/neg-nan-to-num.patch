@@ -1,0 +1,24 @@
+diff --git a/tokamax/_src/ops/attention/base.py b/tokamax/_src/ops/attention/base.py
+index 6cc611803b638f8d500ee7124a9b09d880af1e3e..8566a8ae04543d0a72e9b6531e71045785ffb442 100644
+--- a/tokamax/_src/ops/attention/base.py
++++ b/tokamax/_src/ops/attention/base.py
+@@ -777,6 +777,7 @@ def _softmax(x: jax.Array, normalize: bool) -> tuple[jax.Array, Residuals]:
+   unnormalized = jnp.exp(x - x_max)
+   denom = jnp.sum(unnormalized, axis=-1, keepdims=True)
+   out = (unnormalized / denom) if normalize else unnormalized
++  out = jnp.nan_to_num(out, nan=0.0)
+   return out, (jnp.squeeze(x_max, -1), jnp.squeeze(denom, -1))
+ 
+ 
+diff --git a/tokamax/_src/ops/attention/xla_chunked.py b/tokamax/_src/ops/attention/xla_chunked.py
+index ad86425cd48deaab9bcfc8fe8efee48b4b775f46..e2bf2e0ae265104156561d07c20777f72fed8d7c 100644
+--- a/tokamax/_src/ops/attention/xla_chunked.py
++++ b/tokamax/_src/ops/attention/xla_chunked.py
+@@ -235,6 +235,7 @@ def _attend_chunked(
+     # Final normalization by the denominator.
+     _, acc, _, denom = carry
+     out = acc / denom.mT[..., None] if normalize_output else acc
++    out = jnp.nan_to_num(out, nan=0.0)
+     return q_chunk_idx + q_chunk_size, out.astype(q.dtype)
+ 
+   def remat_q_loop_fn(size):
