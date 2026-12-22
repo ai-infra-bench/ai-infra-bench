@@ -1086,7 +1086,17 @@ def _verify_split_code(
             failures.append(
                 f"{label}: expected combine form in {sorted(expected_combine_forms)}, got `{combine['form']}`"
             )
-        if combine["casts"] not in expected_cast_chains:
+        # Strip redundant leading identity casts (e.g., torch.sum(fp32_ws, -1).to(torch.float32)).
+        effective_casts = list(combine["casts"])
+        reduce_out_dtype = (
+            "torch.int64"
+            if combine["op"] == "sum"
+            and ws["dtype"] in {"torch.bool", "torch.int8", "torch.int16", "torch.int32", "torch.uint8"}
+            else ws["dtype"]
+        )
+        while effective_casts and effective_casts[0] == reduce_out_dtype:
+            effective_casts.pop(0)
+        if effective_casts not in expected_cast_chains:
             failures.append(
                 f"{label}: expected cast chain in {expected_cast_chains}, got {combine['casts']}"
             )
