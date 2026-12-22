@@ -243,6 +243,7 @@ def scenario_registry_and_guards(_cfg: dict[str, Any]) -> dict[str, Any]:
                     "actor": {
                         "_target_": "verl.workers.config.FSDPActorConfig",
                         "strategy": "fsdp2",
+                        "rollout_n": 1,
                         "ppo_mini_batch_size": 8,
                         "ppo_micro_batch_size_per_gpu": 1,
                         "use_dynamic_bsz": True,
