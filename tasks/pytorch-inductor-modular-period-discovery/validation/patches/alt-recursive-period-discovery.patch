@@ -1,5 +1,5 @@
 diff --git a/torch/_inductor/codegen/block_analysis.py b/torch/_inductor/codegen/block_analysis.py
-index 220db16..6ca880f 100644
+index 220db16..383a553 100644
 --- a/torch/_inductor/codegen/block_analysis.py
 +++ b/torch/_inductor/codegen/block_analysis.py
 @@ -1,7 +1,6 @@
@@ -10,7 +10,7 @@ index 220db16..6ca880f 100644
  from collections.abc import Mapping
  
  import sympy
-@@ -20,411 +19,260 @@ from ..virtualized import V
+@@ -20,110 +19,106 @@ from ..virtualized import V
  
  
  @dataclasses.dataclass
@@ -182,29 +182,28 @@ index 220db16..6ca880f 100644
  
      @staticmethod
      def factor_index_expr(expr: sympy.Expr, index_var: Symbol) -> sympy.Expr:
-         """
-         Given an index expression, factor the expression around
-         - FloorDiv(index_var, ...)
-         - ModularIndexing(index_var, ...)
-         - xindex
- 
-         e.g. FloorDiv(index_var, d0)*s0 + FloorDiv(index_var, d0)*s1 ->
-         FloorDiv(index_var, d0) * (s0 + s1)
-         """
+-        """
+-        Given an index expression, factor the expression around
+-        - FloorDiv(index_var, ...)
+-        - ModularIndexing(index_var, ...)
+-        - xindex
+-
+-        e.g. FloorDiv(index_var, d0)*s0 + FloorDiv(index_var, d0)*s1 ->
+-        FloorDiv(index_var, d0) * (s0 + s1)
+-        """
          centres = OrderedSet()
          for sub in sympy.preorder_traversal(expr):
              if isinstance(sub, FloorDiv) and sub.args[0] == index_var:
-                 centres.add(sub)
+@@ -131,300 +126,143 @@ class BlockPatternMatcher:
              elif isinstance(sub, ModularIndexing) and sub.args[0] == index_var:
                  centres.add(sub)
          centres.add(index_var)
- 
+-
          expr_out = expr
          for c in centres:
              expr_out = sympy.collect(expr_out, c)
          return expr_out
  
-
 -    @staticmethod
 -    def get_slice_numels(dims: list[Expr]) -> list[Expr]:
 -        """
@@ -238,13 +237,13 @@ index 220db16..6ca880f 100644
 -        ranges: Mapping[Symbol, Expr],
 -    ) -> BlockIndex | None:
 -        """Decompose mod/div indexing into affine block coordinates plus a residual.
-+    def _preprocess(cls, expr: Expr) -> Expr:
-+        from torch.utils._sympy.functions import Identity
- 
+-
 -        Return dimensions and integer strides for each axis in ranges, with
 -        residual terms on unsplit axes in offset, or None if no valid layout fits.
 -        Each axis's dimensions multiply to its extent.
--
++    def _preprocess(cls, expr: Expr) -> Expr:
++        from torch.utils._sympy.functions import Identity
+ 
 -        Inputs must not contain precomputed replacements; see
 -        [Note: Precomputed replacements with BlockPatternMatch].
 -        """
