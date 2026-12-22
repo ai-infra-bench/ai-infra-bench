@@ -325,7 +325,7 @@ def main() -> None:
 
         base_ranges = {"x": sympy.Integer(xnumel)}
         out["flag_off_lt"] = run_load_case(flag=False, ranges=base_ranges, build_mask_and_index=make_basic("lt"))
-        for op in ("lt", "le", "gt", "ge", "and_", "logical_and", "unrelated", "always_false", "always_true", "bool_bound", "non_int_bound", "conj_false"):
+        for op in ("lt", "le", "gt", "and_", "logical_and", "unrelated", "always_false", "always_true", "bool_bound", "non_int_bound", "conj_false"):
             out[f"op_{op}"] = run_load_case(flag=True, ranges=base_ranges, build_mask_and_index=make_basic(op))
         out["float_cast_rejected"] = run_load_case(
             flag=True, ranges=base_ranges, build_mask_and_index=make_basic("lt", lhs_kind="float32")

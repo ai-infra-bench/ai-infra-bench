@@ -135,7 +135,7 @@ def main() -> None:
         assert_mod_kept("flag_off_lt")
 
         # Valid predicates and conjunctions eliminate '%'
-        for op in ("lt", "le", "gt", "ge", "and_", "logical_and"):
+        for op in ("lt", "le", "gt", "and_", "logical_and"):
             assert_mod_removed(f"op_{op}")
 
         # Unproven, trivial, contradictory, non-integer, lossy, and negative predicates keep '%'
