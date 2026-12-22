@@ -84,10 +84,15 @@ RUN set -eux; \
     g++ -std=c++20 -O2 -c mooncake-store/src/master_metric_manager.cpp ${COMMON_INCLUDES} -o /tmp/route-deps-build/master_metric_manager.o; \
     g++ -std=c++20 -O2 -c mooncake-store/src/types.cpp ${COMMON_INCLUDES} -o /tmp/route-deps-build/types.o; \
     g++ -std=c++20 -O2 -c mooncake-store/src/allocator_metric.cpp ${COMMON_INCLUDES} -o /tmp/route-deps-build/allocator_metric.o; \
+    g++ -std=c++20 -O2 -c mooncake-store/src/metadata/lease_eviction_index.cpp ${COMMON_INCLUDES} -o /tmp/route-deps-build/lease_eviction_index.o; \
+    printf '#include "allocator.h"\nnamespace mooncake {\nAllocatedBuffer::~AllocatedBuffer() {\n  auto alloc = allocator_.lock();\n  if (alloc) { alloc->deallocate(this); }\n}\n}\n' > /tmp/route-deps-build/allocated_buffer_dtor.cpp; \
+    g++ -std=c++20 -O2 -c /tmp/route-deps-build/allocated_buffer_dtor.cpp ${COMMON_INCLUDES} -o /tmp/route-deps-build/allocated_buffer_dtor.o; \
     ar rcs /opt/mooncake-deps/lib/libmooncake_route_deps.a \
       /tmp/route-deps-build/master_metric_manager.o \
       /tmp/route-deps-build/types.o \
-      /tmp/route-deps-build/allocator_metric.o; \
+      /tmp/route-deps-build/allocator_metric.o \
+      /tmp/route-deps-build/lease_eviction_index.o \
+      /tmp/route-deps-build/allocated_buffer_dtor.o; \
     rm -rf /tmp/route-deps-build
 
 # Install a clean offline test runner for the agent and snapshot trusted baseline for the verifier.
