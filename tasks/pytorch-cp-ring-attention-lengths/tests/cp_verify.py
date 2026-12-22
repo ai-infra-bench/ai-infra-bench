@@ -45,8 +45,11 @@ def lengths_for(world: int, rng: random.Random):
 
 def draw_case(cid, world, length, rng, device, **extra):
     if device == "cuda":
-        backend = rng.choice(["flash", "efficient"])
-        dtype = "bfloat16" if backend == "flash" else "float32"
+        # CUDA memory-efficient SDPA pads logsumexp to a multiple of 32 along the
+        # sequence, which upstream ring attention cannot merge for short shards, so the
+        # GPU checks use the FlashAttention backend only.
+        backend = "flash"
+        dtype = "bfloat16"
         head_dim = rng.choice([16, 32, 64])
     else:
         backend = "cpu"

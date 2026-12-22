@@ -8,8 +8,11 @@ verifier (`tests/cp_verify.py`, `tests/cp_worker.py`), the same Oracle and the
 same control patches. It has been validated through Harbor on CPU with gloo.
 This GPU variant differs in four ways. It installs the `torch==2.12.0+cu126`
 wheels. It runs the upstream CUDA SDPA path with no CPU helper. It launches
-`torchrun` with NCCL on 2 and 4 GPUs. It draws each case from the FlashAttention
-backend with bfloat16 or the memory-efficient backend with float32.
+`torchrun` with NCCL on 2 and 4 GPUs. It runs every case on the FlashAttention
+backend with bfloat16. The memory-efficient backend is excluded: on CUDA it pads
+logsumexp to a multiple of 32 along the sequence, and upstream ring attention
+cannot merge that for short shards, at Base or Oracle. A 4xA100 run confirmed
+the crash.
 
 ## Host requirements
 
@@ -127,8 +130,7 @@ python3 tools/local_task_validation.py --ci-parity pytorch-cp-ring-attention-len
   `"NCCL_P2P_DISABLE": "1"` to `WORKER_ENV` in `tests/cp_verify.py`, then rerun.
 - The numerical tolerances on GPU. The relative error is
   `max|cp - ref| / max(1, max|ref|)`, measured against a float64 reference.
-  The limit is `6e-2` for bfloat16 FlashAttention and `1e-3` for float32
-  memory-efficient attention. Every incorrect control seen on CPU produced
+  The limit is `6e-2` for bfloat16 FlashAttention. Every incorrect control seen on CPU produced
   errors of order 1, or raised. If the Oracle fails only by a small margin above
   these limits on A100, compare the error with that of plain single-device SDPA
   on the same inputs before widening the limit.

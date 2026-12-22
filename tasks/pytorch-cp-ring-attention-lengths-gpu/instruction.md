@@ -40,5 +40,5 @@ Environment notes:
   outside the checkout: inside `/workspace/pytorch`, the source `torch/` directory
   shadows the installed package and `import torch` fails.
 - The machine has four A100 GPUs. Our checks launch an `nccl` process group with
-  `torchrun` on 2 and 4 GPUs, and use both the FlashAttention SDPA backend with bfloat16
-  tensors and the memory-efficient SDPA backend with float32 tensors.
+  `torchrun` on 2 and 4 GPUs, and use the FlashAttention SDPA backend with bfloat16
+  tensors.
