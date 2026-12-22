@@ -1,0 +1,13 @@
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index 0e551787..25a82061 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -1235,8 +1235,6 @@ class CommonKVManager(BaseKVManager):
+             # Only an opening status may create a room; anything else would
+             # resurrect a cleared one. A new room drops stale deferred-ACK state.
+             if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+-                if status == KVPoll.Bootstrapping and self._closed_rooms is not None:
+-                    self._closed_rooms.pop(bootstrap_room, None)
+                 self._deferred_ack_targets.pop(bootstrap_room, None)
+                 self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                 self._pop_staging_outstanding(bootstrap_room)

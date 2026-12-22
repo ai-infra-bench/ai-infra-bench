@@ -1,0 +1,328 @@
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index 104258aa..6b941ec6 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -6,7 +6,7 @@ import dataclasses
+ import logging
+ import threading
+ import time
+-from collections import defaultdict
++from collections import defaultdict, deque
+ from contextlib import nullcontext
+ from typing import (
+     Dict,
+@@ -288,6 +288,9 @@ class CommonKVManager(BaseKVManager):
+     deferred_bootstrap: Optional[DeferredBootstrap] = None
+     _staging_ctx = None
+     _status_lock = threading.Lock()
++    _RETIRED_ROOM_CAP = 8192
++    _retired_order: Optional[deque[int]] = None
++    _retired_set: Optional[set[int]] = None
+     _dropped_aux_rooms: Optional[set[int]] = None
+ 
+     # Wire layout of the prefill->decode terminal status message. The legacy
+@@ -451,6 +454,8 @@ class CommonKVManager(BaseKVManager):
+ 
+         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
+         self._status_lock = threading.Lock()
++        self._retired_order: deque[int] = deque()
++        self._retired_set: set[int] = set()
+         self._socket_cache: Dict[str, zmq.Socket] = {}
+         self._monitor_cache: Dict[str, zmq.Socket] = {}
+         self._socket_send_locks: Dict[str, threading.Lock] = {}
+@@ -759,11 +764,45 @@ class CommonKVManager(BaseKVManager):
+         )
+         self._dcp_pack_max_tokens = max_tokens
+ 
++    def _retire_room_locked(self, room: int) -> None:
++        if self._retired_order is None or self._retired_set is None:
++            self._retired_order = deque()
++            self._retired_set = set()
++        if room not in self._retired_set:
++            self._retired_set.add(room)
++            self._retired_order.append(room)
++            while len(self._retired_order) > self._RETIRED_ROOM_CAP:
++                evicted = self._retired_order.popleft()
++                self._retired_set.discard(evicted)
++
++    def _reopen_retired_room_locked(self, room: int) -> None:
++        if self._retired_set is not None:
++            self._retired_set.discard(room)
++
++    def _accept_transfer_info(
++        self, room: int, peer_key: str, info, required_dst_info_num: int
++    ) -> Optional[int]:
++        with self._status_lock:
++            return self._accept_transfer_info_locked(
++                room, peer_key, info, required_dst_info_num
++            )
++
++    def _accept_transfer_info_locked(
++        self, room: int, peer_key: str, info, required_dst_info_num: int
++    ) -> Optional[int]:
++        if self._retired_set is not None and room in self._retired_set:
++            return None
++        infos = self.transfer_infos.setdefault(room, {})
++        infos[peer_key] = info
++        if len(infos) != required_dst_info_num:
++            return None
++        return self._on_transfer_info_ready_under_lock(room)
++
+     def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+-        """Every decode peer of the room sent its transfer info (bootstrap
+-        thread): record the replica factor and the prefix decode already holds
+-        (the first one a peer sets), mark the room WaitingForInput, and queue
+-        its held sends. Returns the prefix length."""
++        with self._status_lock:
++            return self._on_transfer_info_ready_under_lock(bootstrap_room)
++
++    def _on_transfer_info_ready_under_lock(self, bootstrap_room: int) -> int:
+         infos = self.transfer_infos[bootstrap_room]
+         self.resolve_kv_replica_factor(infos)
+         decode_prefix_len = next(
+@@ -775,8 +814,8 @@ class CommonKVManager(BaseKVManager):
+             0,
+         )
+         self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
+-        self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+-        self._queue_held_sends(bootstrap_room)
++        self._apply_status_locked(bootstrap_room, KVPoll.WaitingForInput)
++        self._flush_held_sends_locked(bootstrap_room)
+         return decode_prefix_len
+ 
+     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
+@@ -806,21 +845,21 @@ class CommonKVManager(BaseKVManager):
+         return True
+ 
+     def _queue_held_sends(self, room: int) -> None:
+-        """Queue the room's held sends once it leaves Bootstrapping; a failed or
+-        cleared room drops them."""
+         with self._status_lock:
+-            record = (self._send_records or {}).get(room)
+-            if record is None or not record.held:
+-                return
+-            status = self.request_status.get(room, KVPoll.Failed)
+-            if status == KVPoll.Bootstrapping:
+-                return
+-            held, record.held = record.held, None
+-            # A dummy rank concludes without transfer info.
+-            if status == KVPoll.Failed or room not in self.transfer_infos:
+-                return
+-            for kv_chunk in held:
+-                self._queue_transfer_chunk(kv_chunk)
++            self._flush_held_sends_locked(room)
++
++    def _flush_held_sends_locked(self, room: int) -> None:
++        record = (self._send_records or {}).get(room)
++        if record is None or not record.held:
++            return
++        status = self.request_status.get(room, KVPoll.Failed)
++        if status == KVPoll.Bootstrapping:
++            return
++        held, record.held = record.held, None
++        if status == KVPoll.Failed or room not in self.transfer_infos:
++            return
++        for kv_chunk in held:
++            self._queue_transfer_chunk(kv_chunk)
+ 
+     def check_status(self, bootstrap_room: int) -> KVPoll:
+         # A room already concluded and cleaned up (or shared by a racing n>1
+@@ -1170,33 +1209,36 @@ class CommonKVManager(BaseKVManager):
+             )
+ 
+     def update_status(self, bootstrap_room: int, status: KVPoll):
+-        # Bootstrap thread and scheduler thread can both open the same room.
+         with self._status_lock:
+-            current = self.request_status.get(bootstrap_room)
+-            if current is None:
+-                # Only an opening status may create a room; anything else would
+-                # resurrect a cleared one. A new room drops stale deferred-ACK state.
+-                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+-                    self._deferred_ack_targets.pop(bootstrap_room, None)
+-                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+-                    self._pop_staging_outstanding(bootstrap_room)
+-                    self._forget_sends(bootstrap_room)
+-                    if isinstance(self.request_status, PPConsensusStore):
+-                        self.request_status.pop(_pp_abort_key(bootstrap_room), None)
+-                        self.request_status.pop(_pp_held_key(bootstrap_room), None)
+-                    self.request_status[bootstrap_room] = status
+-                return
+-            if status != KVPoll.Failed:
+-                if current != KVPoll.Failed:
+-                    # Failed is terminal and sorts lowest, so max() must not see it.
+-                    self.request_status[bootstrap_room] = max(current, status)
+-                return
+-            self.request_status[bootstrap_room] = KVPoll.Failed
+-            if self.deferred_bootstrap is None:
+-                return
+-            notification = self.deferred_bootstrap.fail(bootstrap_room)
++            notification = self._apply_status_locked(bootstrap_room, status)
+         self._notify_bootstrap(bootstrap_room, notification)
+ 
++    def _apply_status_locked(
++        self, bootstrap_room: int, status: KVPoll
++    ) -> BootstrapNotification:
++        current = self.request_status.get(bootstrap_room)
++        if current is None:
++            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
++                if status == KVPoll.Bootstrapping:
++                    self._reopen_retired_room_locked(bootstrap_room)
++                self._deferred_ack_targets.pop(bootstrap_room, None)
++                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
++                self._pop_staging_outstanding(bootstrap_room)
++                self._forget_sends(bootstrap_room)
++                if isinstance(self.request_status, PPConsensusStore):
++                    self.request_status.pop(_pp_abort_key(bootstrap_room), None)
++                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
++                self.request_status[bootstrap_room] = status
++            return None
++        if status != KVPoll.Failed:
++            if current != KVPoll.Failed:
++                self.request_status[bootstrap_room] = max(current, status)
++            return None
++        self.request_status[bootstrap_room] = KVPoll.Failed
++        if self.deferred_bootstrap is None:
++            return None
++        return self.deferred_bootstrap.fail(bootstrap_room)
++
+     def send_record(self, bootstrap_room: int) -> SendRecord:
+         """The room's send record, created by its first send (scheduler
+         thread); a queued send carries the record it was counted in."""
+@@ -3221,6 +3263,7 @@ class CommonKVSender(BaseKVSender):
+         # Serialized with update_status and, under PP, the staging counter's _sync
+         # (same lock order), so neither writes the room back after the pop.
+         with self.kv_mgr._status_lock:
++            self.kv_mgr._retire_room_locked(self.bootstrap_room)
+             if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+                 with self.kv_mgr._staging_lock:
+                     self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+@@ -3235,9 +3278,9 @@ class CommonKVSender(BaseKVSender):
+                     )
+             else:
+                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
++            self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
++            self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
+         self._retire_sends()
+-        self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
+-        self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
+         with self.kv_mgr.failure_lock:
+             self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+         # A sender can be cleared while a counted transfer is still writing:
+diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
+index f2a4ae04..1a250f3a 100644
+--- a/python/sglang/srt/disaggregation/mooncake/conn.py
++++ b/python/sglang/srt/disaggregation/mooncake/conn.py
+@@ -4168,13 +4168,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+             self._reject_decode_without_fan_in(
+                 mooncake_session_id, required_dst_info_num
+             )
+-        if room not in self.transfer_infos:
+-            self.transfer_infos[room] = {}
+-
+-        self.transfer_infos[room][mooncake_session_id] = info
+-        # NOTE: after bootstrapping we can mark the req as waiting for input
+-        if len(self.transfer_infos[room]) == required_dst_info_num:
+-            self._on_transfer_info_ready(room)
++        self._accept_transfer_info(
++            room, mooncake_session_id, info, required_dst_info_num
++        )
+ 
+     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
+         if isinstance(body, Watermark):
+@@ -4249,7 +4245,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+     # Set only after every PP stage votes for local results.
+     pp_local_result_last_stage_layers: Optional[range] = None
+ 
+-    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
++    def _on_transfer_info_ready_under_lock(self, bootstrap_room: int) -> int:
+         if self.pp_local_result_last_stage_layers is not None:
+             # Replicate before WaitingForInput so admission sees the same choice.
+             self.request_status[pp_local_result_key(bootstrap_room)] = int(
+@@ -4258,7 +4254,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                     bootstrap_room, self.pp_local_result_last_stage_layers
+                 )
+             )
+-        return super()._on_transfer_info_ready(bootstrap_room)
++        return super()._on_transfer_info_ready_under_lock(bootstrap_room)
+ 
+     def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
+         """Whether this stage registers a layout decode_pulls_last_pp_stage can
+diff --git a/python/sglang/srt/disaggregation/mori/conn.py b/python/sglang/srt/disaggregation/mori/conn.py
+index 14e3f858..4338bc11 100644
+--- a/python/sglang/srt/disaggregation/mori/conn.py
++++ b/python/sglang/srt/disaggregation/mori/conn.py
+@@ -605,41 +605,18 @@ class MoriKVManager(CommonKVManager):
+ 
+     def _on_transfer(self, transfer_info: TransferInfo) -> None:
+         with self.transfer_lock:
+-            # Accept metadata when room is not yet created (None) or
+-            # in Bootstrapping. Reject for active/terminal states where
+-            # the worker may already be using transfer_infos.
+-            # None is allowed because metadata can arrive from decode
+-            # before the prefill scheduler creates the MoriKVSender.
+-            current = self.request_status.get(transfer_info.room)
+-            if current is not None and current != KVPoll.Bootstrapping:
+-                logger.debug(
+-                    "Ignoring stale transfer info for room %s (status=%s)",
++            with self._status_lock:
++                current = self.request_status.get(transfer_info.room)
++                if current is not None and current != KVPoll.Bootstrapping:
++                    return
++                chosen_prefix_len = self._accept_transfer_info_locked(
+                     transfer_info.room,
+-                    current,
++                    transfer_info.engine_key,
++                    transfer_info,
++                    transfer_info.required_dst_info_num,
+                 )
+-                return
+-            infos = self.transfer_infos.setdefault(transfer_info.room, {})
+-            infos[transfer_info.engine_key] = transfer_info
+-
+-            if len(infos) >= transfer_info.required_dst_info_num:
+-                chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
+-                # 0 means "no prefix hit", which is the same as "feature off".
+-                if chosen_prefix_len > 0:
+-                    # Surface incremental KV transfer at INFO so it's
+-                    # visible without bumping the global log level.
+-                    logger.info(
+-                        "MoriKV incremental: room=%s prefix_len=%s peers=%s",
+-                        transfer_info.room,
+-                        chosen_prefix_len,
+-                        len(infos),
+-                    )
+-                else:
+-                    logger.debug(
+-                        "Bootstrap room %s got enough transfer info (%s), "
+-                        "decode_prefix_len=0",
+-                        transfer_info.room,
+-                        len(infos),
+-                    )
++                if chosen_prefix_len is None:
++                    return
+ 
+     def _on_abort_notification(self, notification: AbortNotification) -> None:
+         """Handle ABORT and defer its ACK until this rank's writes drain."""
+diff --git a/python/sglang/srt/disaggregation/nixl/conn.py b/python/sglang/srt/disaggregation/nixl/conn.py
+index dccd9330..9975d610 100644
+--- a/python/sglang/srt/disaggregation/nixl/conn.py
++++ b/python/sglang/srt/disaggregation/nixl/conn.py
+@@ -3829,14 +3829,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
+ 
+     def _on_transfer(self, info: TransferInfo) -> None:
+         room, agent_name = info.room, info.agent_name
+-        if room not in self.transfer_infos:
+-            self.transfer_infos[room] = {}
+-        self.transfer_infos[room][agent_name] = info
+         required_dst_info_num = info.required_dst_info_num
+         logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
+-        if len(self.transfer_infos[room]) == required_dst_info_num:
++        if (
++            self._accept_transfer_info(room, agent_name, info, required_dst_info_num)
++            is not None
++        ):
+             logger.debug(f"{room=} is bootstrapped")
+-            self._on_transfer_info_ready(room)
+ 
+     def _parse_decode_inbound(
+         self, msg: List[bytes]

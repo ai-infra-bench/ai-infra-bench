@@ -1,0 +1,15 @@
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index 0e551787..327b9dec 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -824,8 +824,8 @@ class CommonKVManager(BaseKVManager):
+             0,
+         )
+         self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
+-        self._update_status_locked(bootstrap_room, KVPoll.WaitingForInput)
+-        self._queue_held_sends_locked(bootstrap_room)
++        self.update_status(bootstrap_room, KVPoll.WaitingForInput)
++        self._queue_held_sends(bootstrap_room)
+         return decode_prefix_len
+ 
+     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
