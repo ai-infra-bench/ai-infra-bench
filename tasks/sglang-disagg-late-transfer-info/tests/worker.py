@@ -59,6 +59,26 @@ def main() -> int:
     run_nonce = payload["run_nonce"]
     cfg = payload["params"]
 
+    # Pure-CPU container has no GPU triton wheel; stub triton before importing sglang.
+    if "triton" not in sys.modules:
+        import types
+
+        class _TritonStub(types.ModuleType):
+            def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
+                return lambda *a, **kw: (a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn))
+
+        _triton = _TritonStub("triton")
+        _triton.__version__ = "3.0.0"  # type: ignore[attr-defined]
+        _triton.__path__ = []  # type: ignore[attr-defined]
+        _triton.cdiv = lambda a, b: (a + b - 1) // b  # type: ignore[attr-defined]
+        _triton.next_power_of_2 = lambda n: 1 << (max(1, int(n)) - 1).bit_length()  # type: ignore[attr-defined]
+        _tl = _TritonStub("triton.language")
+        _triton.language = _tl  # type: ignore[attr-defined]
+        sys.modules["triton"] = _triton
+        sys.modules["triton.language"] = _tl
+
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
     from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
