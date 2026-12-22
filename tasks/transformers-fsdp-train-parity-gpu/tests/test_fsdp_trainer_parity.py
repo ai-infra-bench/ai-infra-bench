@@ -6,8 +6,15 @@ Qwen3 checkpoint, token ids and training arguments, then runs ``fsdp_harness.py`
 - the reference, on one process with the whole global batch, as ``nobody``, importing a copy of the
   Base ``src/transformers`` tree that is exported from Git and checked here against the Base tree
   hash, so neither the candidate's tree nor anything it planted is involved;
-- the candidate, under ``torchrun`` with ``--nproc-per-node`` ranks, as the agent user, with the
-  model sharded at load time by ``DistributedConfig`` (FSDP2, and HSDP in one scenario).
+- the candidate, under ``torchrun`` with ``--nproc-per-node`` ranks, with the model sharded at load
+  time by ``DistributedConfig`` (FSDP2, and HSDP in one scenario). It imports a root-owned read-only
+  snapshot of the candidate's ``src/transformers`` (symlinks and special files rejected), never the
+  live checkout.
+
+Every run is unprivileged: ``setpriv`` to ``nobody`` with no new privileges, ``env -i`` with a fixed
+environment, ``python -I -S`` for the launcher and each rank (see ``fsdp_harness._isolate``), and a
+fresh scratch directory as its only writable place. This process reads the results back with
+``O_NOFOLLOW`` and size limits.
 
 Rank 0 reports the per-step losses and gradient norms, evaluation losses, the layout of every
 parameter, the modules that hold full weights between a training forward and its backward, and
@@ -24,7 +31,6 @@ import hashlib
 import json
 import math
 import os
-import pwd
 import random
 import shutil
 import signal
@@ -33,12 +39,13 @@ import subprocess
 import sys
 import tarfile
 
+from pathlib import Path
+
 import pytest
 import torch
 import verifier_lib
 from safetensors.torch import load_file
 
-CANDIDATE_USER = "agent"
 NOBODY_UID = 65534
 NOBODY_GID = 65534
 REPO = "/workspace/transformers"
@@ -50,6 +57,8 @@ RUN_DIR = "/opt/fsdp-verifier"
 HARNESS = os.path.join(RUN_DIR, "fsdp_harness.py")
 REFERENCE_ROOT = os.path.join(RUN_DIR, "reference")
 REFERENCE_SRC = os.path.join(REFERENCE_ROOT, "src")
+CANDIDATE_ROOT = os.path.join(RUN_DIR, "candidate")
+CANDIDATE_SRC = os.path.join(CANDIDATE_ROOT, "src")
 LOG_DIR = "/logs/verifier/work"
 RUN_TIMEOUT_SEC = 900
 MAX_RESULT_BYTES = 16 << 20
@@ -149,6 +158,30 @@ def reference_src():
     return REFERENCE_SRC
 
 
+@pytest.fixture(scope="session")
+def candidate_src():
+    """Snapshots the candidate's ``src/transformers`` into a root-owned read-only tree.
+
+    test.sh has stopped every agent process, so the tree no longer changes. Each path component is
+    checked to be a real directory, and the copy opens every entry with ``O_NOFOLLOW`` and rejects
+    symlinks, FIFOs, sockets and devices.
+    """
+    shutil.rmtree(CANDIDATE_ROOT, ignore_errors=True)
+    source = REPO
+    for part in ("", "src", "transformers"):
+        source = os.path.join(source, part) if part else source
+        if not stat.S_ISDIR(os.lstat(source).st_mode):
+            pytest.fail(f"{source} is not a directory")
+    os.makedirs(CANDIDATE_SRC, mode=0o755)
+    try:
+        verifier_lib.copy_tree_nofollow(Path(source), Path(CANDIDATE_SRC) / "transformers", strict=True)
+    except ValueError as exc:
+        pytest.fail(f"cannot snapshot the candidate's src/transformers: {exc}")
+    for path in (CANDIDATE_SRC, CANDIDATE_ROOT):
+        os.chmod(path, 0o555)
+    return CANDIDATE_SRC
+
+
 def _read_bounded(path, limit):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
@@ -158,14 +191,18 @@ def _read_bounded(path, limit):
         return stream.read()
 
 
-def _run(tag, spec, uid, gid, nproc=None, home="/nonexistent"):
-    """Runs the harness as ``uid`` and returns (result, params) read back by this process."""
+def _run(tag, spec, nproc=None):
+    """Runs the harness as ``nobody`` and returns (result, params) read back by this process.
+
+    ``nproc`` ranks under ``torchrun`` for the candidate, one process otherwise.
+    """
     case_dir = os.path.join(RUN_DIR, "cases", tag)
     shutil.rmtree(case_dir, ignore_errors=True)
     os.makedirs(case_dir, mode=0o755)
+    # The run's only writable place, fresh for every run.
     out_dir = os.path.join(case_dir, "out")
     os.makedirs(out_dir)
-    os.chown(out_dir, uid, gid)
+    os.chown(out_dir, NOBODY_UID, NOBODY_GID)
     os.chmod(out_dir, 0o700)
     spec = dict(spec, nonce=os.urandom(16).hex())
     spec_path = os.path.join(case_dir, "spec.json")
@@ -174,7 +211,8 @@ def _run(tag, spec, uid, gid, nproc=None, home="/nonexistent"):
     os.chmod(spec_path, 0o644)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": home,
+        "HOME": out_dir,
+        "TMPDIR": out_dir,
         "PYTHONDONTWRITEBYTECODE": "1",
         "HF_HUB_OFFLINE": "1",
         "HF_DATASETS_OFFLINE": "1",
@@ -184,17 +222,20 @@ def _run(tag, spec, uid, gid, nproc=None, home="/nonexistent"):
         "HF_HOME": os.path.join(out_dir, "hf"),
     }
     env.update(CONFIG.get("env", {}))
+    python = [sys.executable, "-I", "-S"]
     if nproc is None:
-        # The reference: isolated interpreter, Base transformers inserted by the harness. It must see exactly one
-        # device: with several visible GPUs the Trainer would wrap the model in DataParallel and change the batch.
+        # The reference and the checkpoint writer: one process. It must see exactly one device: with several
+        # visible GPUs the Trainer would wrap the model in DataParallel and change the batch.
         if DEVICE == "cuda":
             env["CUDA_VISIBLE_DEVICES"] = "0"
-        cmd = [sys.executable, "-I", HARNESS, spec_path, out_dir]
+        cmd = [*python, HARNESS, spec_path, out_dir]
     else:
-        env["PYTHONPATH"] = REPO
-        env["USER"] = CANDIDATE_USER
-        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={nproc}",
-               HARNESS, spec_path, out_dir]
+        # The launcher and every rank it starts run `python -I -S` on the harness (--no-python: no implicit
+        # interpreter, which would run site start-up).
+        cmd = [*python, HARNESS, "--launch", "--standalone", f"--nproc-per-node={nproc}", "--no-python",
+               *python, HARNESS, spec_path, out_dir]
+    cmd = ["setpriv", f"--reuid={NOBODY_UID}", f"--regid={NOBODY_GID}", "--clear-groups", "--no-new-privs",
+           "env", "-i", *(f"{key}={value}" for key, value in sorted(env.items())), *cmd]
     os.makedirs(LOG_DIR, exist_ok=True)
     # The scenario as run, so a failure can be replayed.
     with open(os.path.join(LOG_DIR, f"{tag}.spec.json"), "w") as stream:
@@ -202,7 +243,7 @@ def _run(tag, spec, uid, gid, nproc=None, home="/nonexistent"):
     log_path = os.path.join(LOG_DIR, f"{tag}.log")
     with open(log_path, "w") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                cwd=case_dir, env=env, preexec_fn=_demote(uid, gid))
+                                cwd=out_dir, env={"PATH": "/usr/bin:/bin"})
         try:
             rc = proc.wait(timeout=RUN_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
@@ -210,7 +251,7 @@ def _run(tag, spec, uid, gid, nproc=None, home="/nonexistent"):
             proc.wait()
             rc = None
         finally:
-            _kill(uid)
+            _kill(NOBODY_UID)
     if rc is None:
         raise AssertionError(f"{tag} did not finish within {RUN_TIMEOUT_SEC}s")
     result_path = os.path.join(out_dir, "result.json")
@@ -323,18 +364,16 @@ def _limit_world(world):
         raise AssertionError(f"scenario needs {world} ranks, the verifier allows {CONFIG['max_world']}")
 
 
-def _prepare(case, reference_src):
-    pw = pwd.getpwnam(CANDIDATE_USER)
+def _prepare(case, reference_src, candidate_src):
     name = case["name"]
     checkpoint_spec = dict(case["checkpoint"], device="cpu", reference_src=reference_src)
-    _run(f"{name}-checkpoint", checkpoint_spec, NOBODY_UID, NOBODY_GID)
+    _run(f"{name}-checkpoint", checkpoint_spec)
     source = os.path.join(RUN_DIR, "cases", f"{name}-checkpoint", "out", "checkpoint")
     checkpoint = os.path.join(RUN_DIR, "checkpoints", name)
     os.makedirs(os.path.dirname(checkpoint), mode=0o755, exist_ok=True)
     shutil.rmtree(checkpoint, ignore_errors=True)
     verifier_lib.copy_tree_nofollow(source, checkpoint)
-    spec = dict(case["spec"], checkpoint=checkpoint, reference_src=reference_src)
-    return pw, spec
+    return dict(case["spec"], checkpoint=checkpoint, reference_src=reference_src, candidate_src=candidate_src)
 
 
 def _expected_full(case):
@@ -390,13 +429,12 @@ def _check_params(candidate, reference, rtol, atol, what):
 
 
 @pytest.mark.parametrize("name", sorted(SCENARIOS))
-def test_sharded_training_matches_single_process(name, reference_src):
+def test_sharded_training_matches_single_process(name, reference_src, candidate_src):
     case = _scenario(name, **SCENARIOS[name])
     _limit_world(case["world"])
-    pw, spec = _prepare(case, reference_src)
-    reference, ref_params = _run(f"{name}-reference", dict(spec, role="reference"), NOBODY_UID, NOBODY_GID)
-    candidate, cand_params = _run(f"{name}-candidate", dict(spec, role="candidate"), pw.pw_uid, pw.pw_gid,
-                                  nproc=case["world"], home=pw.pw_dir)
+    spec = _prepare(case, reference_src, candidate_src)
+    reference, ref_params = _run(f"{name}-reference", dict(spec, role="reference"))
+    candidate, cand_params = _run(f"{name}-candidate", dict(spec, role="candidate"), nproc=case["world"])
     for key in ("eval", "predict"):
         assert len(candidate[key]) == len(reference[key]), f"missing {key} results"
         for got, want in zip(candidate[key], reference[key]):
@@ -407,16 +445,14 @@ def test_sharded_training_matches_single_process(name, reference_src):
 
 
 @pytest.mark.parametrize("name", sorted(MIXED))
-def test_mixed_precision_training_ignores_earlier_forward(name, reference_src):
+def test_mixed_precision_training_ignores_earlier_forward(name, reference_src, candidate_src):
     case = _scenario(name, **MIXED[name])
     _limit_world(case["world"])
-    pw, spec = _prepare(case, reference_src)
-    reference, _ = _run(f"{name}-reference", dict(spec, role="reference"), NOBODY_UID, NOBODY_GID)
+    spec = _prepare(case, reference_src, candidate_src)
+    reference, _ = _run(f"{name}-reference", dict(spec, role="reference"))
     plain_spec = dict(spec, role="candidate", actions=[a for a in spec["actions"] if a == "train"])
-    plain, plain_params = _run(f"{name}-train-only", plain_spec, pw.pw_uid, pw.pw_gid, nproc=case["world"],
-                               home=pw.pw_dir)
-    candidate, cand_params = _run(f"{name}-candidate", dict(spec, role="candidate"), pw.pw_uid, pw.pw_gid,
-                                  nproc=case["world"], home=pw.pw_dir)
+    plain, plain_params = _run(f"{name}-train-only", plain_spec, nproc=case["world"])
+    candidate, cand_params = _run(f"{name}-candidate", dict(spec, role="candidate"), nproc=case["world"])
     _check_steps(candidate, reference, case["steps"], MP_LOSS_RTOL, 0.0, losses_only=True)
     _check_steps(candidate, plain, case["steps"], 0.0, MP_PARAM_ATOL)
     _check_layout(case, candidate)

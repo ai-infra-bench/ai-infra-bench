@@ -151,7 +151,7 @@ for path in logs.iterdir():
         shutil.rmtree(path)
 PROTECT
 umask 022
-# The harness runs as the agent user and as nobody, so it gets its own readable copy; /tests stays root-only.
+# The harness runs as nobody, so it gets its own readable copy; /tests stays root-only.
 rm -rf /opt/fsdp-verifier
 install -d -o root -g root -m 755 /opt/fsdp-verifier
 install -o root -g root -m 644 /tests/fsdp_harness.py /opt/fsdp-verifier/
@@ -167,7 +167,7 @@ integrity_rc=0
 cleanup_rc=0
 stop_agent || cleanup_rc=$?
 if [ "$cleanup_rc" -eq 0 ]; then
-  # Trusted Python runs isolated (-I) and never imports Transformers: candidate code runs only in the harness, as agent.
+  # Trusted Python runs isolated (-I) and never imports Transformers: candidate code runs only in the harness, as nobody, from a read-only snapshot.
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 6000 \
     /usr/local/bin/python -I -m pytest --noconftest -c /dev/null --rootdir=/tests \
       -p no:cacheprovider -v --junitxml=/logs/verifier/junit.xml \

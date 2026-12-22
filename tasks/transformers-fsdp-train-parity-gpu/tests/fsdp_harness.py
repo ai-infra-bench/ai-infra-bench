@@ -7,11 +7,41 @@ candidate role runs it under ``torchrun`` with the model sharded at load time by
 ``DistributedConfig``. Rank 0 writes the per-step losses and gradient norms, the evaluation
 losses, how each parameter is laid out, and the final full parameters. All comparisons happen in
 the verifier.
+
+Every process (the reference, the checkpoint writer, the ``torchrun`` launcher and each rank) runs
+as ``nobody`` under ``python -I -S``: no ``site`` start-up, so no ``sitecustomize`` or ``.pth``
+code from the candidate's checkout runs. ``_isolate`` then adds only the root-owned site-packages
+and drops every path inside the live checkout (the editable install points there), and the harness
+imports Transformers from the root-owned read-only copy named in the spec.
 """
 
 import json
 import os
 import sys
+
+REPO = "/workspace/transformers"
+
+
+def _isolate():
+    """Root-owned site-packages only; nothing from the candidate's live checkout."""
+    import site
+    import sysconfig
+
+    for key in ("purelib", "platlib"):
+        site.addsitedir(sysconfig.get_paths()[key])
+
+    def foreign(entry):
+        path = os.path.realpath(entry) if entry else ""
+        return not entry or path == REPO or path.startswith(REPO + os.sep)
+
+    def editable(hook):
+        module = hook.__module__ if isinstance(hook, type) else getattr(hook, "__module__", None) or type(hook).__module__
+        return str(module).startswith("__editable__")
+
+    sys.path[:] = [entry for entry in sys.path if not foreign(entry)]
+    sys.meta_path[:] = [finder for finder in sys.meta_path if not editable(finder)]
+    sys.path_hooks[:] = [hook for hook in sys.path_hooks if not editable(hook)]
+    sys.path_importer_cache.clear()
 
 
 def _batches(rows, size):
@@ -24,9 +54,10 @@ def main():
         spec = json.load(stream)
     role = spec["role"]
     device = spec.get("device", "cpu")
-    if role in ("reference", "checkpoint"):
-        # The reference imports the verified Base copy of Transformers, never the candidate's tree.
-        sys.path.insert(0, spec["reference_src"])
+    # The reference imports the verified Base copy of Transformers, the candidate the root-owned
+    # snapshot of its src/transformers; neither ever imports the live checkout.
+    src = spec["candidate_src"] if role == "candidate" else spec["reference_src"]
+    sys.path.insert(0, src)
 
     import torch
     import torch.distributed as dist
@@ -53,10 +84,8 @@ def main():
     from safetensors.torch import save_file
     from transformers import AutoModelForCausalLM, Trainer, TrainingArguments
 
-    if role == "reference" and not os.path.realpath(transformers.__file__).startswith(
-        os.path.realpath(spec["reference_src"]) + os.sep
-    ):
-        raise RuntimeError(f"reference imported transformers from {transformers.__file__}")
+    if not os.path.realpath(transformers.__file__).startswith(os.path.realpath(src) + os.sep):
+        raise RuntimeError(f"{role} imported transformers from {transformers.__file__}, expected {src}")
 
     if role == "checkpoint":
         from transformers import AutoConfig
@@ -190,4 +219,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _isolate()
+    if sys.argv[1:2] == ["--launch"]:
+        # The torchrun launcher, isolated the same way; it starts every rank as `python -I -S` this file.
+        import runpy
+
+        sys.argv = ["torchrun", *sys.argv[2:]]
+        runpy.run_module("torch.distributed.run", run_name="__main__", alter_sys=True)
+    else:
+        main()
