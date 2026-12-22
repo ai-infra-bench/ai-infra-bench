@@ -60,7 +60,8 @@ def main() -> int:
     cfg = payload["params"]
 
     # Pure-CPU container has no GPU triton wheel; stub triton before importing sglang.
-    if "triton" not in sys.modules:
+    import sys as _sys
+    if "triton" not in _sys.modules:
         import types
 
         class _TritonStub(types.ModuleType):
@@ -76,8 +77,8 @@ def main() -> int:
         _triton.next_power_of_2 = lambda n: 1 << (max(1, int(n)) - 1).bit_length()  # type: ignore[attr-defined]
         _tl = _TritonStub("triton.language")
         _triton.language = _tl  # type: ignore[attr-defined]
-        sys.modules["triton"] = _triton
-        sys.modules["triton.language"] = _tl
+        _sys.modules["triton"] = _triton
+        _sys.modules["triton.language"] = _tl
 
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
