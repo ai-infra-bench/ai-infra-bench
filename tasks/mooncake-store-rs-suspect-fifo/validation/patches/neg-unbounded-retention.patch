@@ -1,0 +1,13 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+index 1ccb90a..60671ac 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -330,7 +330,7 @@ impl LocalRouteTable {
+                 },
+             );
+             self.suspect_bytes = self.suspect_bytes.saturating_add(accounted_bytes);
+-            while self.suspect_bytes > self.suspect_budget.unwrap_or(DEFAULT_SUSPECT_BUDGET_BYTES) {
++            while self.suspect_bytes > self.suspect_budget.unwrap_or(DEFAULT_SUSPECT_BUDGET_BYTES.saturating_mul(1024)) {
+                 let Some((old_key, marker)) = self.suspects.pop_front() else {
+                     break;
+                 };
