@@ -14,7 +14,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261218T083923Z bookworm-security main' \
     > /etc/apt/sources.list \
  && apt-get -o Acquire::Check-Valid-Until=false update \
- && apt-get install -y --no-install-recommends bash ca-certificates git protobuf-compiler python3 procps ripgrep \
+ && apt-get install -y --no-install-recommends bash ca-certificates git libnuma-dev protobuf-compiler python3 procps ripgrep \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -s /bin/bash -u 1000 agent
 
