@@ -5,13 +5,13 @@ COPY lock/requirements.txt /opt/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /opt/requirements.txt && pip check && chmod -R go-w /usr/local/lib/python3.12/site-packages
 WORKDIR /workspace/pytorch
 RUN git init -q && git remote add origin https://github.com/pytorch/pytorch.git && \
-    git sparse-checkout set --no-cone '/torch/_inductor/' '/torch/utils/_sympy/' '/torch/utils/_config_module.py' '/test/inductor/' '/.gitignore' '/LICENSE' '/CONTRIBUTING.md' && \
+    git sparse-checkout set --no-cone '/torch/_inductor/' '/torch/utils/' '/test/inductor/' '/.gitignore' '/LICENSE' '/CONTRIBUTING.md' && \
     git fetch --no-tags --depth=1 origin a8c2571b657d2450e47c7292348ab579f1cbb5dc && \
     git checkout --detach FETCH_HEAD && git remote remove origin && rm -rf .git/logs .git/FETCH_HEAD && \
     chown -R agent:agent . && \
     site=/usr/local/lib/python3.12/site-packages/torch/_inductor && rm -rf "$site" && ln -s "$PWD/torch/_inductor" "$site" && \
     sympy_site=/usr/local/lib/python3.12/site-packages/torch/utils/_sympy && rm -rf "$sympy_site" && ln -s "$PWD/torch/utils/_sympy" "$sympy_site" && \
-    cfg_site=/usr/local/lib/python3.12/site-packages/torch/utils/_config_module.py && rm -f "$cfg_site" && ln -s "$PWD/torch/utils/_config_module.py" "$cfg_site" && \
+    for f in "$PWD"/torch/utils/*.py; do ln -sf "$f" "/usr/local/lib/python3.12/site-packages/torch/utils/$(basename "$f")"; done && \
     python -c 'import torch._inductor.codegen.block_analysis as m; import torch._inductor.codegen.simd; import torch._inductor.codegen.triton; import torch._inductor.sizevars; from torch.utils._sympy.functions import _is_integer, safe_gcd; print(m.__file__)'
 USER agent
 CMD ["sleep", "infinity"]
