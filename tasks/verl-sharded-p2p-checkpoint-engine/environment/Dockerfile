@@ -49,7 +49,7 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:6feedbdc192b665ff408efff34547df53d35dc88e182aa071570a78febaff9d0) is embedded inline so this
+# Exact task dependency lock (sha256:218275e1dba5b6f656b232d9835839a280ce05f2b1b37e6e0109d4271d529db1) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
@@ -66,12 +66,16 @@ aiohttp-cors==0.8.1
     # via ray
 aiosignal==1.4.0
     # via aiohttp
+annotated-doc==0.0.7
+    # via typer
 annotated-types==0.8.0
     # via pydantic
 antlr4-python3-runtime==4.9.3
     # via
     #   hydra-core
     #   omegaconf
+anyio==4.16.0
+    # via httpx2
 attrs==26.1.0
     # via
     #   aiohttp
@@ -84,7 +88,9 @@ cffi==2.1.1
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
-    # via ray
+    # via
+    #   huggingface-hub
+    #   ray
 cloudpickle==3.1.3
     # via tensordict
 codetiming==1.4.0
@@ -99,6 +105,7 @@ distlib==0.4.5
     # via virtualenv
 filelock==4.6.2
     # via
+    #   huggingface-hub
     #   python-discovery
     #   ray
     #   torch
@@ -108,7 +115,9 @@ frozenlist==1.8.0
     #   aiohttp
     #   aiosignal
 fsspec==2026.9.0
-    # via torch
+    # via
+    #   huggingface-hub
+    #   torch
 google-api-core==2.46.2
     # via opencensus
 google-auth==2.63.7
@@ -117,10 +126,24 @@ googleapis-common-protos==1.76.0
     # via google-api-core
 grpcio==1.86.1
     # via ray
+h11==0.16.0
+    # via httpcore2
+hf-xet==1.8.2
+    # via huggingface-hub
+httpcore2==2.18.1
+    # via httpx2
+httpx2==2.18.1
+    # via huggingface-hub
+huggingface-hub==2.8.0
+    # via
+    #   tokenizers
+    #   transformers
 hydra-core==1.3.8
     # via -r environment/lock/extras.in
 idna==3.22
     # via
+    #   anyio
+    #   httpx2
     #   requests
     #   yarl
 importlib-metadata==10.2.0
@@ -135,8 +158,12 @@ jsonschema-specifications==2025.9.1
     # via jsonschema
 lazy-importer==0.1.0
     # via importlib-metadata
+markdown-it-py==4.4.0
+    # via rich
 markupsafe==3.0.4
     # via jinja2
+mdurl==0.1.2
+    # via markdown-it-py
 mpmath==1.3.0
     # via sympy
 msgpack==1.2.4
@@ -151,7 +178,9 @@ numpy==2.5.5
     # via
     #   -r environment/lock/extras.in
     #   pandas
+    #   scipy
     #   tensordict
+    #   transformers
 omegaconf==2.3.1
     # via
     #   -r environment/lock/extras.in
@@ -183,10 +212,12 @@ orjson==3.13.0
 packaging==26.4
     # via
     #   -r environment/lock/extras.in
+    #   huggingface-hub
     #   hydra-core
     #   pytest
     #   ray
     #   tensordict
+    #   transformers
     #   virtualenv
     #   wheel
 pandas==3.1.2
@@ -224,10 +255,13 @@ pydantic==2.14.4
     # via
     #   -r environment/lock/extras.in
     #   ray
+    #   typer
 pydantic-core==2.50.5
     # via pydantic
 pygments==2.21.0
-    # via pytest
+    # via
+    #   pytest
+    #   rich
 pytest==9.2.0
     # via
     #   -r environment/lock/extras.in
@@ -242,8 +276,10 @@ pyvers==0.2.3
     # via tensordict
 pyyaml==6.0.5
     # via
+    #   huggingface-hub
     #   omegaconf
     #   ray
+    #   transformers
 pyzmq==27.3.0
     # via -r environment/lock/extras.in
 ray==2.61.0
@@ -252,18 +288,28 @@ referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
+regex==2026.12.10
+    # via transformers
 requests==2.34.2
     # via
     #   google-api-core
     #   ray
+rich==15.0.0
+    # via typer
 rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
+safetensors==0.8.0
+    # via transformers
+scipy==1.18.1
+    # via -r environment/lock/extras.in
 setuptools==84.2.1
     # via
     #   -r environment/lock/extras.in
     #   torch
+shellingham==1.5.4
+    # via typer
 six==1.17.0
     # via opencensus
 smart-open==10.0.5
@@ -272,15 +318,32 @@ sympy==1.14.0
     # via torch
 tensordict==0.14.3
     # via -r environment/lock/extras.in
+tokenizers==0.23.3
+    # via transformers
 torch==2.16.0+cpu
     # via
     #   -r environment/lock/extras.in
     #   tensordict
+tqdm==4.70.2
+    # via
+    #   huggingface-hub
+    #   transformers
+transformers==5.18.0
+    # via -r environment/lock/extras.in
+truststore==0.10.5
+    # via
+    #   httpcore2
+    #   httpx2
+typer==0.29.4
+    # via transformers
 typing-extensions==4.16.0
     # via
     #   aiohttp
     #   aiosignal
+    #   anyio
     #   grpcio
+    #   httpx2
+    #   huggingface-hub
     #   opentelemetry-api
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
@@ -329,7 +392,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=verl-project/verl \
       ai.infra.bench.base-commit=524c8199c483cf69c209c79a58f999a84abb52d2 \
       ai.infra.bench.dependency-cutoff=2026-12-18T04:18:38Z \
-      ai.infra.bench.requirements-sha256=6feedbdc192b665ff408efff34547df53d35dc88e182aa071570a78febaff9d0
+      ai.infra.bench.requirements-sha256=218275e1dba5b6f656b232d9835839a280ce05f2b1b37e6e0109d4271d529db1
 
 USER agent
 ENTRYPOINT []
