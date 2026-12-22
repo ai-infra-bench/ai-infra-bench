@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/python:3.12.13-slim-bookworm@sha256:6e13e65c55e33adf203d77ee371cf8bf5d81bd4902ef07565721f46bf44917af
+FROM public.ecr.aws/docker/library/python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
  && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260519T000000Z bookworm main\n' > /etc/apt/sources.list \
  && apt-get update \
@@ -49,6 +49,6 @@ RUN set -eux; \
     site=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \
     rm -rf "$site/torch/distributed/tensor/experimental"; \
     ln -s /workspace/pytorch/torch/distributed/tensor/experimental "$site/torch/distributed/tensor/experimental"; \
-    python -c 'import torch.distributed.tensor.experimental._context_parallel._attention as a; print(a.__file__)'
+    cd / && python -c 'import torch.distributed.tensor.experimental._context_parallel._attention as a; print(a.__file__)'
 ENV PYTHONDONTWRITEBYTECODE=1
 CMD ["/bin/bash"]

@@ -36,10 +36,15 @@ Environment notes:
 - The PyTorch checkout is at `/workspace/pytorch`. The installed PyTorch 2.12.0 binary
   loads the `torch.distributed.tensor.experimental` package from
   `/workspace/pytorch/torch/distributed/tensor/experimental`. Python changes elsewhere
-  in the checkout are not picked up, and nothing needs to be rebuilt.
+  in the checkout are not picked up, and nothing needs to be rebuilt. Run Python from
+  outside the checkout: inside `/workspace/pytorch`, the source `torch/` directory
+  shadows the installed package and `import torch` fails.
 - This machine has no GPU. Upstream SDPA context parallelism only intercepts the CUDA
   attention kernels, so we route the CPU kernel through the same ring-attention code with
   a small helper. To use it, run `sys.path.insert(0, "/opt/cp-cpu")`, then
   `import cp_cpu_ring` and `cp_cpu_ring.enable()`, after initializing the process group
-  and before entering `context_parallel`. Our checks use float32 tensors, a `gloo`
-  process group launched with `torchrun`, and this helper.
+  and before entering `context_parallel`. The helper calls `_templated_ring_attention`
+  and `_templated_ring_attention_backward` and registers itself in the `custom_ops`
+  table of `_context_parallel/_attention.py`, so those entry points must keep working.
+  Our checks use float32 tensors, a `gloo` process group launched with `torchrun`, and
+  this helper.
