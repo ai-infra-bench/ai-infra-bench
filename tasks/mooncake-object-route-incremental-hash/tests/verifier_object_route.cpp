@@ -39,7 +39,8 @@ struct AllocHeader {
 };
 
 constexpr uint64_t kAllocMagic = 0xA1B2C3D4E5F60718ULL;
-constexpr size_t kMaxLargeEvents = 262144;
+constexpr size_t kMaxLargeEvents = 131072;
+constexpr size_t kMaxChunkEvents = 65536;
 
 struct LargeAllocEvent {
     uint64_t op_index;
@@ -58,6 +59,8 @@ std::atomic<bool> g_record_large_allocs{false};
 std::atomic<uint64_t> g_current_op_index{0};
 std::atomic<size_t> g_large_event_count{0};
 LargeAllocEvent g_large_events[kMaxLargeEvents];
+std::atomic<size_t> g_chunk_event_count{0};
+LargeAllocEvent g_chunk_events[kMaxChunkEvents];
 
 constexpr size_t AlignUp(size_t val, size_t align) noexcept {
     return (val + align - 1) & ~(align - 1);
@@ -82,14 +85,23 @@ void* TrackedAlloc(size_t size, size_t req_align, bool is_nothrow) {
         }
     }
 
-    if (g_record_large_allocs.load(std::memory_order_relaxed) && size >= 512 &&
-        size <= 65536) {
-        const size_t idx =
-            g_large_event_count.fetch_add(1, std::memory_order_relaxed);
-        if (idx < kMaxLargeEvents) {
-            g_large_events[idx].op_index =
-                g_current_op_index.load(std::memory_order_relaxed);
-            g_large_events[idx].bytes = size;
+    if (g_record_large_allocs.load(std::memory_order_relaxed)) {
+        if (size >= 4096 && size <= 65536) {
+            const size_t idx =
+                g_large_event_count.fetch_add(1, std::memory_order_relaxed);
+            if (idx < kMaxLargeEvents) {
+                g_large_events[idx].op_index =
+                    g_current_op_index.load(std::memory_order_relaxed);
+                g_large_events[idx].bytes = size;
+            }
+        } else if (size >= 512 && size < 4096 && (size & (size - 1)) == 0) {
+            const size_t idx =
+                g_chunk_event_count.fetch_add(1, std::memory_order_relaxed);
+            if (idx < kMaxChunkEvents) {
+                g_chunk_events[idx].op_index =
+                    g_current_op_index.load(std::memory_order_relaxed);
+                g_chunk_events[idx].bytes = size;
+            }
         }
     }
 
@@ -704,6 +716,7 @@ StaggerResult RunCrossStripeStaggering(uint64_t seed) {
 
     ObjectRoute route;
     g_large_event_count.store(0, std::memory_order_relaxed);
+    g_chunk_event_count.store(0, std::memory_order_relaxed);
     g_current_op_index.store(0, std::memory_order_relaxed);
     g_record_large_allocs.store(true, std::memory_order_release);
 
@@ -716,17 +729,19 @@ StaggerResult RunCrossStripeStaggering(uint64_t seed) {
 
     const size_t total_events = std::min<size_t>(
         g_large_event_count.load(std::memory_order_relaxed), kMaxLargeEvents);
+    const size_t total_chunks = std::min<size_t>(
+        g_chunk_event_count.load(std::memory_order_relaxed), kMaxChunkEvents);
 
     // Group events by allocation size: prefer monolithic bucket-array doubling
-    // waves in [4096, 65536]; if a chunked implementation never allocates
-    // >= 4096 B arrays, fall back to chunked bucket waves in [512, 4095] with
-    // count in [900, 65536] (excluding per-key node allocations).
+    // waves in [4096, 65536] (tracked in dedicated g_large_events with zero
+    // small-alloc noise); if a chunked implementation never allocates >= 4096 B
+    // arrays, fall back to power-of-two chunk waves in [512, 4095].
     std::map<size_t, std::vector<uint64_t>> by_size;
     for (size_t i = 0; i < total_events; ++i) {
-        const size_t sz = g_large_events[i].bytes;
-        if (sz >= 512 && sz <= 65536) {
-            by_size[sz].push_back(g_large_events[i].op_index);
-        }
+        by_size[g_large_events[i].bytes].push_back(g_large_events[i].op_index);
+    }
+    for (size_t i = 0; i < total_chunks; ++i) {
+        by_size[g_chunk_events[i].bytes].push_back(g_chunk_events[i].op_index);
     }
 
     auto pick_wave = [&](size_t min_sz, size_t max_sz, size_t max_count) -> bool {
