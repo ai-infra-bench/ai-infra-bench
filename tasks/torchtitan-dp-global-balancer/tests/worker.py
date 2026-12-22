@@ -416,8 +416,11 @@ def _run_wiring_checks() -> dict[str, Any]:
 
     if "torchtitan.components.validator" not in sys.modules:
         _val_stub = types.ModuleType("torchtitan.components.validator")
-        _val_stub.BaseValidator = object  # type: ignore[attr-defined]
-        _val_stub.Validator = object  # type: ignore[attr-defined]
+        class _ValidatorStub:
+            class Config:
+                pass
+        _val_stub.BaseValidator = _ValidatorStub  # type: ignore[attr-defined]
+        _val_stub.Validator = _ValidatorStub  # type: ignore[attr-defined]
         sys.modules["torchtitan.components.validator"] = _val_stub
 
     from torchtitan.trainer import Trainer
