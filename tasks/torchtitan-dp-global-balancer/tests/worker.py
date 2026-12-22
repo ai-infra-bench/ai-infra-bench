@@ -414,14 +414,11 @@ def _run_wiring_checks() -> dict[str, Any]:
     from torchtitan.components.data.collators import Collator
     from torchtitan.components.data.loader import GrainDataLoader
 
-    if "renderers" not in sys.modules:
-        class _DummyStubModule(types.ModuleType):
-            def __getattr__(self, name: str) -> Any:
-                if name.startswith("__") and name.endswith("__"):
-                    raise AttributeError(name)
-                return object
-
-        sys.modules["renderers"] = _DummyStubModule("renderers")
+    if "torchtitan.components.validator" not in sys.modules:
+        _val_stub = types.ModuleType("torchtitan.components.validator")
+        _val_stub.BaseValidator = object  # type: ignore[attr-defined]
+        _val_stub.Validator = object  # type: ignore[attr-defined]
+        sys.modules["torchtitan.components.validator"] = _val_stub
 
     from torchtitan.trainer import Trainer
 
