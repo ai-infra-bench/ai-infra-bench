@@ -1,0 +1,13 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h b/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
+index 0f99ffc..6655de8 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
++++ b/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
+@@ -133,7 +133,7 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
+   // Batch tuple transfers and handle predicated stores directly. A single
+   // unpredicated operand starts at the allocation base and can use the
+   // backend's preferred convert_layout instructions.
+-  if (!forceWarpShuffle && (storePred || elemTypes.size() > 1)) {
++  if (!forceWarpShuffle && storePred) {
+     auto scratch = getLayoutConversionScratchConfig(
+         srcLayout, dstLayout, elemTypes,
+         [&](const LinearLayout &src, const LinearLayout &dst,
