@@ -176,6 +176,7 @@ def main() -> None:
             "PATH": "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME": "/tmp",
             "CARGO_HOME": "/opt/cargo",
+            "RUSTUP_HOME": "/usr/local/rustup",
             "CARGO_TARGET_DIR": str(target_dir),
             "MOONCAKE_SKIP_NATIVE_BUILD": "1",
             "CARGO_PROFILE_DEV_DEBUG": "0",
