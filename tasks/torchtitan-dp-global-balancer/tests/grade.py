@@ -248,9 +248,15 @@ def main() -> int:
             )
             os.chmod(candidate_root, 0o555)
 
-            if snap["rejected_entries"]:
+            # Upstream torchtitan tracks 5 non-Python doc/requirements symlinks under torchtitan/;
+            # still reject any Python symlink or non-symlink unsafe entry (hardlink, FIFO, device).
+            unsafe_entries = [
+                e for e in snap["rejected_entries"]
+                if e.get("reason") != "symlink" or str(e.get("path", "")).endswith(".py")
+            ]
+            if unsafe_entries:
                 errors.append(
-                    f"unsafe candidate entries rejected during snapshot: {snap['rejected_entries'][:5]}"
+                    f"unsafe candidate entries rejected during snapshot: {unsafe_entries[:5]}"
                 )
             else:
                 rng = secrets.SystemRandom()
