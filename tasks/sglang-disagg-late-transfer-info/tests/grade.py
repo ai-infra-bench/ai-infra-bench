@@ -254,6 +254,7 @@ def main() -> int:
     }
 
     tmp_root = Path(tempfile.mkdtemp(prefix="sglang-verify-"))
+    os.chmod(tmp_root, 0o755)
     try:
         # Snapshot only the candidate python/ package tree safely with O_NOFOLLOW
         snapshot_dir = tmp_root / "candidate_python"
