@@ -310,9 +310,6 @@ def run_p1(ch: dict[str, Any]) -> dict[str, Any]:
     gathered_indices = []
     gathered_values = []
     gather_groups = []
-    class _ColBase(DummyMapping):
-        pass
-
     for etp_rank in (0, 1):
         base_cls = _install_megatron_stubs(
             pp_world=1,
@@ -1433,7 +1430,7 @@ def main() -> int:
 
     payload = json.loads(args.input.read_text(encoding="utf-8"))
     run_nonce = payload["run_nonce"]
-    challenge = payload["challenge"]
+    challenge = payload
 
     import time
 
