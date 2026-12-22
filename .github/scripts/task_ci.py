@@ -59,10 +59,6 @@ FIXED_CONFIG = {
 # Legacy tasks on main still running [agent].user = "root" (tracked in #144).
 # New tasks must use a non-root [agent].user (#140, #141, #145).
 LEGACY_ROOT_AGENT_TASKS: frozenset[str] = frozenset({
-    "vllm-anthropic-inline-system-template",
-    "vllm-asr-chunk-spacing",
-    "vllm-async-kv-token-accounting",
-    "vllm-async-spec-placeholder-discard",
     "vllm-concurrent-config-refresh",
     "vllm-cpu-offload-reset-inflight",
     "vllm-implement-anthropic-rust-serving",
