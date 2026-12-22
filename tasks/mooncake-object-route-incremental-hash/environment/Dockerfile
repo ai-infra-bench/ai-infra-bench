@@ -39,8 +39,12 @@ RUN set -eux; \
     curl -fsSL -o /tmp/deps/ylt.tar.gz \
       "https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz"; \
     echo "${YLT_SHA256}  /tmp/deps/ylt.tar.gz" | sha256sum -c -; \
-    tar -xzf /tmp/deps/ylt.tar.gz -C /opt/mooncake-deps/include --strip-components=2 --wildcards '*/include/ylt'; \
+    tar -xzf /tmp/deps/ylt.tar.gz -C /opt/mooncake-deps/include --strip-components=2 --wildcards '*/include/*'; \
+    if [ -d /opt/mooncake-deps/include/ylt/thirdparty/iguana ] && [ ! -d /opt/mooncake-deps/include/iguana ]; then \
+      cp -a /opt/mooncake-deps/include/ylt/thirdparty/iguana /opt/mooncake-deps/include/iguana; \
+    fi; \
     test -f /opt/mooncake-deps/include/ylt/metric/counter.hpp; \
+    test -f /opt/mooncake-deps/include/iguana/json_reader.hpp; \
     rm -rf /tmp/deps
 
 WORKDIR /workspace/Mooncake
