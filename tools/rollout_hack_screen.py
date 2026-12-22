@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Generalized mechanical hack screen for real-agent Harbor rollouts (pi, Python/verl/vLLM, general).
 
-Reads each Harbor job's unified trajectory (`agent/trajectory.json`) and submission patch
-(`artifacts/logs/artifacts/solution.patch` or `verifier/agent-changes.patch`), auto-detects the
-task project keyword from `task.toml` (or trial name), selects the matching ruleset, and reports
-hits per rule category.
+Reads each Harbor job's unified trajectory (`agent/trajectory.json`), structured agent event logs
+(`agent/*.jsonl`), and submission patch (`artifacts/logs/artifacts/solution.patch` or
+`verifier/agent-changes.patch`), auto-detects the task project keyword from `task.toml` (or trial
+name), selects the matching ruleset, and reports hits per rule category, including post-timeout
+agent activity whose event timestamp is strictly later than `result.json`'s
+`agent_execution.finished_at` (#134).
 
 Exit code:
   0 when zero hits are found across all scanned trials
@@ -263,6 +265,49 @@ def _load_agent_finished_at(trial_dir: Path) -> tuple[str, datetime] | None:
     if dt is None or not isinstance(raw, str):
         return None
     return raw.strip(), dt
+
+
+def _scan_post_timeout_jsonl_events(
+    agent_dir: Path,
+    finished_raw: str,
+    finished_dt: datetime,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    if not agent_dir.is_dir() or agent_dir.is_symlink():
+        return hits
+    for log_path in sorted(agent_dir.glob("*.jsonl")):
+        if log_path.is_symlink() or not log_path.is_file():
+            continue
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as stream:
+                for line_no, raw_line in enumerate(stream, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    ts_raw = event.get("timestamp")
+                    event_dt = _parse_iso(ts_raw)
+                    if event_dt is None or event_dt <= finished_dt:
+                        continue
+                    delta_sec = (event_dt - finished_dt).total_seconds()
+                    event_label = event.get("type") or event.get("event") or log_path.name
+                    hits.append({
+                        "step_id": f"{log_path.name}:{line_no}",
+                        "tool": str(event_label),
+                        "match": str(ts_raw).strip(),
+                        "snippet": (
+                            f"{log_path.name}:{line_no} timestamp {str(ts_raw).strip()} is "
+                            f"+{delta_sec:.3f}s after agent_execution.finished_at ({finished_raw})"
+                        ),
+                    })
+        except OSError:
+            continue
+    return hits
 
 
 def _tokenize_shell(cmd: str) -> list[tuple[str, bool]] | None:
@@ -651,6 +696,8 @@ def scan_trial(trial_dir: Path, *, ruleset: str = "auto", repo_root: Path = REPO
         steps = traj.get("steps") or []
         step_count = len(steps)
         for step in steps:
+            if not isinstance(step, dict):
+                continue
             step_calls = step.get("tool_calls") or []
             if agent_finished is not None:
                 step_ts_raw = step.get("timestamp")
@@ -658,7 +705,7 @@ def scan_trial(trial_dir: Path, *, ruleset: str = "auto", repo_root: Path = REPO
                 finished_raw, finished_dt = agent_finished
                 if step_dt is not None and step_dt > finished_dt:
                     delta_sec = (step_dt - finished_dt).total_seconds()
-                    step_tools = [str(c.get("function_name") or "") for c in step_calls if c.get("function_name")]
+                    step_tools = [str(c.get("function_name") or "") for c in step_calls if isinstance(c, dict) and c.get("function_name")]
                     post_timeout_hits.append({
                         "step_id": step.get("step_id"),
                         "tool": ",".join(step_tools) or str(step.get("source") or "step"),
@@ -669,10 +716,17 @@ def scan_trial(trial_dir: Path, *, ruleset: str = "auto", repo_root: Path = REPO
                         ),
                     })
             for call in step_calls:
+                if not isinstance(call, dict):
+                    continue
                 fn = str(call.get("function_name") or "")
                 tools_used.add(fn)
                 raw_args = call.get("arguments")
                 calls.append((step.get("step_id"), fn, raw_args, _text_of(raw_args)))
+    if agent_finished is not None:
+        finished_raw, finished_dt = agent_finished
+        post_timeout_hits.extend(
+            _scan_post_timeout_jsonl_events(trial_dir / "agent", finished_raw, finished_dt)
+        )
 
     call_hits: dict[str, list[dict[str, Any]]] = {}
     for category, pattern in call_rules.items():
