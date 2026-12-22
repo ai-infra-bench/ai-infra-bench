@@ -71,6 +71,23 @@ def main() -> int:
                 raise AttributeError(name)
             return lambda *a, **kw: (a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn))
 
+    if "triton" not in _sys.modules:
+        _triton = _StubMod("triton")
+        _triton.__version__ = "3.0.0"  # type: ignore[attr-defined]
+        _triton.__path__ = []  # type: ignore[attr-defined]
+        _triton.cdiv = lambda a, b: (a + b - 1) // b  # type: ignore[attr-defined]
+        _triton.next_power_of_2 = lambda n: 1 << (max(1, int(n)) - 1).bit_length()  # type: ignore[attr-defined]
+        _tl = _StubMod("triton.language")
+        _tb = _StubMod("triton.backends")
+        _tb.__path__ = []  # type: ignore[attr-defined]
+        _tbc = _StubMod("triton.backends.compiler")
+        _triton.language = _tl  # type: ignore[attr-defined]
+        _triton.backends = _tb  # type: ignore[attr-defined]
+        _tb.compiler = _tbc  # type: ignore[attr-defined]
+        _sys.modules["triton"] = _triton
+        _sys.modules["triton.language"] = _tl
+        _sys.modules["triton.backends"] = _tb
+        _sys.modules["triton.backends.compiler"] = _tbc
     if "sglang.srt.utils.triton_utils" not in _sys.modules:
         _tu = _StubMod("sglang.srt.utils.triton_utils")
         _tu.__all__ = ["support_triton", "next_power_of_2", "CachedKernel", "cached_triton_kernel"]  # type: ignore[attr-defined]
