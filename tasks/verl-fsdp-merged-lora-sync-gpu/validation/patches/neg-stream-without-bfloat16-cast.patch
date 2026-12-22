@@ -1,0 +1,13 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index e08d699ad2956696a741153cac0c582871194785..97d5f6ebc85522ba3976b546713e27bb6087c62a 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -924,7 +924,7 @@ class FSDPEngine(BaseEngine):
+                 for name, param in params.items():
+                     yield (
+                         name,
+-                        param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
++                        param.to(device, non_blocking=True).full_tensor()
+                         if isinstance(param, DTensor)
+                         # clone: plain tensors also alias module storage, and bucketed
+                         # senders may flush after the restore has already run
