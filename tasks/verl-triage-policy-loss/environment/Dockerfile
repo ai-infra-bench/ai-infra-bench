@@ -49,7 +49,7 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:b286319ccac2ea1ecc1205cd403e7702ef3c44587d1af594f21a581fc461dd8b) is embedded inline so this
+# Exact task dependency lock (sha256:8b0bfacb99dcfa405ad0531ea496fa035156f99e95f563f7770030b6f4a49128) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
@@ -71,7 +71,9 @@ aiohttp-cors==0.8.1
 aiosignal==1.4.0
     # via aiohttp
 annotated-doc==0.0.7
-    # via typer
+    # via
+    #   fastapi
+    #   typer
 annotated-types==0.8.0
     # via pydantic
 antlr4-python3-runtime==4.9.3
@@ -79,7 +81,10 @@ antlr4-python3-runtime==4.9.3
     #   hydra-core
     #   omegaconf
 anyio==4.16.0
-    # via httpx2
+    # via
+    #   fastapi
+    #   httpx2
+    #   starlette
 attrs==26.1.0
     # via
     #   aiohttp
@@ -97,6 +102,7 @@ click==8.5.1
     # via
     #   huggingface-hub
     #   ray
+    #   uvicorn
 cloudpickle==3.1.3
     # via tensordict
 codetiming==1.4.0
@@ -115,6 +121,8 @@ dill==0.4.1
 distlib==0.4.5
     # via virtualenv
 einops==0.8.2
+    # via -r environment/lock/extras.in
+fastapi==0.168.1
     # via -r environment/lock/extras.in
 filelock==4.6.1
     # via
@@ -142,7 +150,9 @@ googleapis-common-protos==1.76.0
 grpcio==1.86.1
     # via ray
 h11==0.16.0
-    # via httpcore2
+    # via
+    #   httpcore2
+    #   uvicorn
 hf-xet==1.8.2
     # via huggingface-hub
 httpcore2==2.18.1
@@ -214,6 +224,7 @@ opencensus-context==0.1.3
     # via opencensus
 opentelemetry-api==1.46.1
     # via
+    #   fastapi
     #   google-api-core
     #   opentelemetry-exporter-prometheus
     #   opentelemetry-sdk
@@ -251,6 +262,8 @@ pandas==3.1.2
     #   -r environment/lock/extras.in
     #   datasets
 peft==0.22.0
+    # via -r environment/lock/extras.in
+pillow==13.0.0
     # via -r environment/lock/extras.in
 platformdirs==4.15.1
     # via virtualenv
@@ -290,6 +303,7 @@ pycparser==3.12
 pydantic==2.14.4
     # via
     #   -r environment/lock/extras.in
+    #   fastapi
     #   ray
     #   typer
 pydantic-core==2.50.5
@@ -357,6 +371,8 @@ six==1.17.0
     # via opencensus
 smart-open==10.0.4
     # via ray
+starlette==1.10.0
+    # via fastapi
 sympy==1.14.0
     # via torch
 tensordict==0.14.3
@@ -393,6 +409,7 @@ typing-extensions==4.16.0
     #   aiohttp
     #   aiosignal
     #   anyio
+    #   fastapi
     #   grpcio
     #   httpx2
     #   huggingface-hub
@@ -403,16 +420,21 @@ typing-extensions==4.16.0
     #   pydantic-core
     #   pytest-asyncio
     #   referencing
+    #   starlette
     #   torch
     #   typing-inspection
 typing-inspection==0.4.5
-    # via pydantic
+    # via
+    #   fastapi
+    #   pydantic
 tzdata==2026.6
     # via python-dateutil
 urllib3==2.8.1
     # via
     #   requests
     #   torchdata
+uvicorn==0.57.0
+    # via -r environment/lock/extras.in
 virtualenv==21.18.1
     # via ray
 wheel==0.48.0
@@ -448,7 +470,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=verl-project/verl \
       ai.infra.bench.base-commit=91b5caeb49f31fb8812c570b172879af8a19a403 \
       ai.infra.bench.dependency-cutoff=2026-12-15T13:19:06Z \
-      ai.infra.bench.requirements-sha256=b286319ccac2ea1ecc1205cd403e7702ef3c44587d1af594f21a581fc461dd8b
+      ai.infra.bench.requirements-sha256=8b0bfacb99dcfa405ad0531ea496fa035156f99e95f563f7770030b6f4a49128
 
 USER agent
 ENTRYPOINT []

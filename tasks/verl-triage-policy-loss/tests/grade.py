@@ -388,7 +388,8 @@ def check_registry_and_config_bounds(obs: dict[str, Any], cfg: dict[str, Any]) -
         errs.append(f"expected triage extra_tensor_fields=['rollout_log_probs'], got {obs.get('triage_spec_extra_fields')}")
     if not obs.get("triage_spec_has_prepare"):
         errs.append("triage PolicyLossSpec must define prepare_mini_batch")
-    if obs.get("defaults") != DEFAULT_TRIAGE:
+    actual_defaults = {k: v for k, v in (obs.get("defaults") or {}).items() if k != "_target_"}
+    if actual_defaults != DEFAULT_TRIAGE:
         errs.append(f"TriageConfig defaults mismatch: expected {DEFAULT_TRIAGE}, got {obs.get('defaults')}")
     for res in obs.get("invalid_triage_results", []):
         if res.get("exc") != "ValueError":
