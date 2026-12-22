@@ -398,8 +398,8 @@ def check_convert_broadcast_lane(triton_opt: Path) -> None:
     m = SHARED_ATTR_RE.search(lowered)
     assert m is not None, "@convert_ldmatrix_broadcast_lane missing ttg.shared attribute"
     shared_bytes = int(m.group(1))
-    assert shared_bytes <= 512, (
-        f"@convert_ldmatrix_broadcast_lane shared memory bloated: expected <= 512 bytes, got {shared_bytes}"
+    assert shared_bytes <= 1024, (
+        f"@convert_ldmatrix_broadcast_lane shared memory bloated: expected <= 1024 bytes (512xf16), got {shared_bytes}"
     )
     funcs = _extract_functions(lowered)
     ev = _require_func(funcs, "convert_ldmatrix_broadcast_lane")
