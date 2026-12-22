@@ -1,0 +1,23 @@
+diff --git a/torch/distributed/pipelining/schedules.py b/torch/distributed/pipelining/schedules.py
+index f97a1cbe2f36a5c7676e10aacf8e9d6efed2e6a7..d604911837bab6bdd4e730c67da222e9bbc79d29 100644
+--- a/torch/distributed/pipelining/schedules.py
++++ b/torch/distributed/pipelining/schedules.py
+@@ -2302,6 +2302,18 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
+                                 f"should not be present when format='compute_only'."
+                             )
+ 
++            # Split input/weight backward miscounts reused weights: run each split backward as one
++            # full backward at the position of its input-gradient action.
++            actions = {
++                rank: [
++                    _Action(a.stage_index, FULL_BACKWARD, a.microbatch_index)
++                    if a is not None and a.computation_type == BACKWARD_INPUT
++                    else a
++                    for a in action_list
++                    if a is None or a.computation_type != BACKWARD_WEIGHT
++                ]
++                for rank, action_list in actions.items()
++            }
+             # Perform schedule lowering
+             for rank in actions:
+                 self.pipeline_order_with_comms[rank] = _add_unshard_reshard(

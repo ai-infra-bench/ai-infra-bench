@@ -1,0 +1,22 @@
+diff --git a/torch/distributed/pipelining/_backward.py b/torch/distributed/pipelining/_backward.py
+index 7e8f418a02d4a6d9a5bd8ee328cb9eb9ee43a0ba..0d2b21d6019b94dfd7fae190dd924d962a235b67 100644
+--- a/torch/distributed/pipelining/_backward.py
++++ b/torch/distributed/pipelining/_backward.py
+@@ -286,6 +286,7 @@ def stage_backward_weight(
+         # `hook` -> cell -> param_group -> intermediates -> `hook`
+         # because we install the hook function onto each of the intermediate autograd nodes.
+         # We need to keep intermediates alive up until backward_weight, but we can free it now.
++        num_sites = len(param_group["intermediates"])
+         del param_group["intermediates"]
+ 
+         if valid_edges:  # Only call autograd.grad if we have valid gradients
+@@ -301,6 +302,9 @@ def stage_backward_weight(
+             # release grad memory early after use
+             del param_group["grads"]
+ 
++            if num_sites > 1:
++                # Each use of a shared weight was seeded with the full upstream gradient.
++                dweights = tuple(dw / num_sites for dw in dweights)
+             for grad_acc, dw in zip(param_group["params"], dweights):
+                 weight, index = grad_acc_to_weight[grad_acc]
+                 if weight.grad is None:
