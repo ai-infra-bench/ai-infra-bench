@@ -74,10 +74,6 @@ FIXED_CONFIG = {
 # Legacy tasks on main still running [agent].user = "root" (tracked in #144).
 # New tasks must use a non-root [agent].user (#140, #141, #145).
 LEGACY_ROOT_AGENT_TASKS: frozenset[str] = frozenset({
-    "vllm-ray-zero-copy-logprobs",
-    "vllm-responses-compound-tool-deltas",
-    "vllm-rust-tool-entity-preservation",
-    "vllm-tokenizer-pickle-threadpool",
 })
 FORBIDDEN_ARTIFACT_DIR_PARTS: frozenset[str] = frozenset({"runs", "trajectories"})
 
