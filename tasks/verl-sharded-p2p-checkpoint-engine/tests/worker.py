@@ -250,6 +250,7 @@ def scenario_registry_and_guards(_cfg: dict[str, Any]) -> dict[str, Any]:
                         "use_kl_loss": False,
                         "kl_loss_coef": 0.0,
                         "ulysses_sequence_parallel_size": 1,
+                        "policy_loss": {"loss_mode": "vanilla"},
                     },
                     "rollout": {
                         "name": "sglang",
