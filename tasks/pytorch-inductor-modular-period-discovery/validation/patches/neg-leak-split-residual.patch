@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/codegen/block_analysis.py b/torch/_inductor/codegen/block_analysis.py
+index 220db16..af93bd1 100644
+--- a/torch/_inductor/codegen/block_analysis.py
++++ b/torch/_inductor/codegen/block_analysis.py
+@@ -266,7 +266,7 @@ class BlockPatternMatcher:
+         """Validate the merged layout, retaining only affine splits around residuals."""
+         coordinates = cls._build_nd_coordinates(ranges, summary.periods)
+         rewritten = coordinates.rewrite(index)
+-        invalid_axes = cls._find_invalid_split_axes(rewritten, coordinates)
++        invalid_axes = OrderedSet()
+         if invalid_axes:
+             periods = {
+                 var: value
