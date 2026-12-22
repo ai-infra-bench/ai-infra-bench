@@ -19,6 +19,9 @@ import threading
 import time
 from typing import Any
 
+if "/tests" not in sys.path:
+    sys.path.insert(0, "/tests")
+
 from gguf_synth import write_tiny_jamba, write_tiny_llama
 from verifier_lib import (
     copy_tree_nofollow,
