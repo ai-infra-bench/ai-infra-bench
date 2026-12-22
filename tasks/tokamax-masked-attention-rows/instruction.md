@@ -1,0 +1,13 @@
+We train with variable-length and packed batches, and we use tokamax's attention (`tokamax.dot_product_attention`) with a boolean `mask` and/or an additive `bias` that uses `-inf` to hide keys. Some query rows end up with no key they are allowed to see: padding queries, segments that are masked out in some heads, or rows that the mask and the bias hide between them. Since we started doing this, training has been unstable. We see NaN losses and gradients, and even without NaNs, padded positions produce outputs that look like an average over all values and leak gradient into the value projections. We also hit NaNs in the chunked implementation for rows that do have visible keys, when a whole run of their keys at the start is hidden by `-inf` bias.
+
+This happens on CPU with the XLA implementations, which is what runs in this environment: `implementation="xla"` and `implementation="xla_chunked"` of `tokamax.dot_product_attention`, and the ops behind them, `DotProductAttention` in `tokamax/_src/ops/attention/base.py` and `XlaChunkedDotProductAttention` in `tokamax/_src/ops/attention/xla_chunked.py`, which we also call directly with our own `chunk_size`.
+
+Please fix it so that masked attention behaves as follows, in the forward pass and in the gradients:
+
+- A key is visible to a query row when the boolean mask allows it and the bias for it is finite. A row with at least one visible key must get ordinary softmax attention over its visible keys only. This must hold whatever positions its hidden keys are at, including when every key in one or more chunks of the chunked implementation is hidden.
+- A row with no visible key must produce an output of zero and must contribute nothing to any gradient.
+- The output and the gradients with respect to the query, key, value and bias must be finite, and must match exact mathematics element by element: `|computed - exact| <= 1e-4 + 1e-4 * |exact|`, in float32.
+
+This must hold for both implementations and both ops, through the public function and the op classes, for any `chunk_size` (including sequence lengths that are not multiples of it), for query and key sequences of different lengths, for masks and biases that are shared across heads or given per head (and broadcast over the batch), and for grouped-query attention (fewer key/value heads than query heads, where query head `n` uses key/value head `n // (num_query_heads // num_kv_heads)`, as tokamax does now). Attention without fully hidden rows must stay as accurate as it is now. Keep the public interfaces unchanged.
+
+The repository is at `/workspace/tokamax`, with JAX (CPU) and tokamax's dependencies installed. There is no network access and no GPU.
