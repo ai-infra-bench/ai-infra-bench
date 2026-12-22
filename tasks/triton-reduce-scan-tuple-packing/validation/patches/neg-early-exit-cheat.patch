@@ -1,0 +1,21 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+index 6059bbf..4bfeaee 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+@@ -601,6 +601,16 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
+     ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
+     ArrayRef<unsigned> offsets, Operation *sourceOp,
+     const TargetInfoBase &targetInfo, Value storePred) {
++  if (elemTypes.size() > 1) {
++    auto kReg = StringAttr::get(rewriter.getContext(), "register");
++    unsigned dstRegs = dstLayout.getInDimSize(kReg);
++    SmallVector<SmallVector<Value>> bogus(elemTypes.size());
++    for (auto [i, ty] : llvm::enumerate(elemTypes)) {
++      Value undef = LLVM::UndefOp::create(rewriter, loc, ty);
++      bogus[i].assign(dstRegs, undef);
++    }
++    return bogus;
++  }
+   auto *ctx = rewriter.getContext();
+   auto b = TritonLLVMOpBuilder(loc, rewriter);
+   if (!storePred)

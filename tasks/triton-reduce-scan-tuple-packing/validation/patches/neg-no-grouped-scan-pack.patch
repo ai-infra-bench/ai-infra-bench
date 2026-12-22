@@ -1,0 +1,13 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+index cfcaae3..9d391c6 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+@@ -363,7 +363,7 @@ private:
+     });
+     // Load one total at a time, so the full vector width is available to
+     // its fields regardless of how many independent scans a thread owns.
+-    auto packs = getSharedMemoryPacks(b, smem, types, scratch.offsets);
++    auto packs = getSharedMemoryPacks(b, smem, types, scratch.offsets, /*maxPackBits=*/8);
+     auto src = source.transposeOuts(dims);
+     auto dst = scan.transposeOuts(dims);
+ 
