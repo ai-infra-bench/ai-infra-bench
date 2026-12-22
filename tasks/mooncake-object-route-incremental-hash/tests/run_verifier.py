@@ -333,6 +333,10 @@ def main() -> int:
         )
         if rc != 0 or not obs_path.is_file():
             summary["status"] = f"verifier_exec_failed_rc_{rc}"
+            vlog = private / "verifier_run.log"
+            if vlog.is_file():
+                tail = vlog.read_text(encoding="utf-8", errors="replace").replace(nonce, "<NONCE>").splitlines()[-30:]
+                summary["verifier_tail"] = "\n".join(tail)
             return 0
 
         try:
