@@ -155,7 +155,10 @@ def main() -> None:
         for crate, test_src in HIDDEN_TESTS.items():
             tests_dir = ws / "crates" / crate / "tests"
             tests_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(test_src, tests_dir / "verifier_suspect_fifo.rs")
+            dst_test = tests_dir / "verifier_suspect_fifo.rs"
+            shutil.copyfile(test_src, dst_test)
+            dst_test.chmod(0o644)
+        subprocess.run(["chmod", "-R", "a+rX", str(ws)], check=True)
 
         # Seed writable target directory from pre-warmed image artifacts.
         target_dir = scratch / "target"
@@ -221,6 +224,8 @@ def main() -> None:
 
         if rc_hidden != 0 or missing:
             outcome["status"] = "hidden_tests_failed"
+            tail_lines = hidden_text.replace(nonce, "<NONCE>").splitlines()[-35:]
+            outcome["hidden_tail"] = "\n".join(tail_lines)
             return
 
         # Run existing authority + route unit suites to catch regressions.
