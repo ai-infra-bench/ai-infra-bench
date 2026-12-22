@@ -12,6 +12,13 @@ import time
 
 UID = pwd.getpwnam("agent").pw_uid
 KEEPALIVE = {("sleep", "infinity"), ("/bin/sleep", "infinity"), ("/usr/bin/sleep", "infinity")}
+ROSETTA = "/run/rosetta/rosetta"  # Apple Silicon amd64 emulation wraps PID 1 and its keepalive
+ROSETTA_KEEPALIVE = {
+    (ROSETTA, "/bin/sleep", "sleep", "infinity"),
+    (ROSETTA, "/usr/bin/sleep", "sleep", "infinity"),
+    (ROSETTA, "/bin/sleep", "/bin/sleep", "infinity"),
+    (ROSETTA, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
+}
 
 
 def stat_of(path):
@@ -56,7 +63,15 @@ def keepalive(pid, pid1_start):
             argv = tuple(arg.decode("utf-8", "replace") for arg in stream.read().split(b"\0") if arg)
     except OSError:
         return False
-    return argv in KEEPALIVE
+    if argv in KEEPALIVE:
+        return True
+    if argv in ROSETTA_KEEPALIVE:
+        try:
+            with open("/proc/1/cmdline", "rb") as stream:
+                return stream.read().split(b"\0")[0].decode("utf-8", "replace") == ROSETTA
+        except OSError:
+            return False
+    return False
 
 
 pid1_start = (stat_of("/proc/1/stat") or (None, None, None))[2]
