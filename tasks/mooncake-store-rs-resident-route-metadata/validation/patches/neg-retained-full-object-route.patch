@@ -1,0 +1,20 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+@@ -220,6 +220,8 @@
+     identity: Option<Box<StoredIdentity>>,
+     reuse_fingerprint: Option<u128>,
+     storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
++    #[allow(dead_code)]
++    retained_full: Box<ObjectRoute>,
+ }
+ 
+ impl StoredRoute {
+@@ -309,6 +311,7 @@
+                 .ok()
+                 .map(|reuse| reuse_fingerprint(&reuse)),
+             storage_policy: route.storage_policy.clone(),
++            retained_full: Box::new(route.clone()),
+         }
+     }
+ 

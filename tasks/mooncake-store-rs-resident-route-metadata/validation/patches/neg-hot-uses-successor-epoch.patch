@@ -1,0 +1,12 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+@@ -365,7 +365,7 @@
+     pub(super) fn has_readable_owner(&self, intern: &Interner, readable: &ReadableOwners) -> bool {
+         self.replica_slice()
+             .iter()
+-            .any(|replica| readable.contains(intern.get(replica.owner_id), replica.epoch))
++            .any(|replica| readable.contains_at_or_after(intern.get(replica.owner_id), replica.epoch))
+     }
+ 
+     pub(super) fn has_readable_replica(

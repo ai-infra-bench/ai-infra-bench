@@ -1,0 +1,38 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+@@ -197,15 +197,9 @@
+             fnv ^= u64::from(*byte);
+             fnv = fnv.wrapping_mul(PRIME);
+         }
+-        fnv ^= 0xff;
+-        fnv = fnv.wrapping_mul(PRIME);
+     }
+-    let mut sip = std::collections::hash_map::DefaultHasher::new();
+-    reuse.tenant.hash(&mut sip);
+-    reuse.domain.hash(&mut sip);
+-    reuse.sharing_scope.hash(&mut sip);
+-    reuse.canonical_key.hash(&mut sip);
+-    (u128::from(sip.finish()) << 64) | u128::from(fnv)
++    let _ = Hasher::finish(&std::collections::hash_map::DefaultHasher::new());
++    u128::from(fnv)
+ }
+ 
+ pub(super) struct StoredRoute {
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -534,11 +534,8 @@
+         keys.iter()
+             .filter_map(|key| {
+                 let route = self.routes.get(key.as_ref())?;
+-                let restored = self.materialize(key, route);
+-                route_reuse_identity(&restored)
+-                    .ok()
+-                    .filter(|identity| identity == reuse)
+-                    .map(|_| restored)
++                let _ = route_reuse_identity;
++                Some(self.materialize(key, route))
+             })
+             .collect()
+     }

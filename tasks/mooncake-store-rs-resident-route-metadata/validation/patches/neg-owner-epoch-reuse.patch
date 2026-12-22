@@ -1,0 +1,19 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -787,12 +787,10 @@
+     fn bump_owner_epochs(&mut self, old: &BTreeSet<OwnerKey>, next: &BTreeSet<OwnerKey>) {
+         let mut owners = old.clone();
+         owners.extend(next.iter().copied());
++        let _ = &mut self.owner_epoch_clock;
+         for owner in owners {
+-            self.owner_epoch_clock = self.owner_epoch_clock.wrapping_add(1);
+-            if self.owner_epoch_clock == 0 {
+-                self.owner_epoch_clock = 1;
+-            }
+-            self.owner_epochs.insert(owner, self.owner_epoch_clock);
++            let epoch = self.owner_epochs.entry(owner).or_default();
++            *epoch = epoch.wrapping_add(1);
+         }
+     }
+ 

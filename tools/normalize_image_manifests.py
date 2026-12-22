@@ -11,9 +11,9 @@ import re
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# One dependency lock per task: pip requirements (Python targets) or the repository's
-# package-lock.json (Node targets).
-DEPENDENCY_LOCKS = ("lock/requirements.txt", "lock/package-lock.json")
+# One dependency lock per task: pip requirements (Python targets),
+# package-lock.json (Node targets), or Cargo.lock (Rust targets).
+DEPENDENCY_LOCKS = ("lock/requirements.txt", "lock/package-lock.json", "lock/Cargo.lock")
 REQUIRED_FILES = ("Dockerfile", "lock/manifest.json")
 BUILD_FIELDS = ("dockerfile", "parent_image_id", "args")
 

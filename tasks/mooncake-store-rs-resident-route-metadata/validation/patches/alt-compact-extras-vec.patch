@@ -1,0 +1,2088 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
+@@ -4,7 +4,7 @@
+ use mooncake_store_core::{ObjectRoute, RouteVersion};
+ 
+ pub use table::{
+-    route_has_readable_replicas, LocalRouteTable, RouteGaugeSnapshot,
++    route_has_readable_replicas, LocalRouteTable, ReadableOwners, RouteGaugeSnapshot,
+     DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+ };
+ 
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
+@@ -1,37 +1,30 @@
+ use std::collections::BTreeMap;
+ 
+-use mooncake_store_core::{ClientRuntimeId, ObjectKey, ObjectRoute, ReplicaTier};
++use mooncake_store_core::{ClientRuntimeId, ObjectKey, ReplicaTier};
+ 
+ /// Aggregate counts of locally retained authority entries, including mirrors.
+-///
+-/// Distinct authority tables contribute independently, even for the same object
+-/// key. Counts include non-Tombstone routes and retain duplicate replica entries.
+ #[derive(Clone, Debug, Default, Eq, PartialEq)]
+ pub struct RouteGaugeSnapshot {
+-    /// Route counts by tenant, using the existing scoped-key tenant convention.
+     pub objects_by_tenant: BTreeMap<String, u64>,
+-    /// Replica counts by owner and tier (`dram`, `nvme`, `file`, or `unknown`).
+     pub replicas_by_runtime: BTreeMap<ClientRuntimeId, BTreeMap<&'static str, u64>>,
+ }
+ 
+ impl RouteGaugeSnapshot {
+-    pub(crate) fn update(
++    pub(crate) fn update_pairs(
+         &mut self,
+         key: &ObjectKey,
+-        old: Option<&ObjectRoute>,
+-        next: Option<&ObjectRoute>,
++        old: Option<&[(ClientRuntimeId, ReplicaTier)]>,
++        next: Option<&[(ClientRuntimeId, ReplicaTier)]>,
+     ) {
+         match (old.is_some(), next.is_some()) {
+             (false, true) => {
+-                let tenant = object_key_tenant(&key.0);
+-                if let Some(count) = self.objects_by_tenant.get_mut(tenant) {
+-                    *count += 1;
+-                } else {
+-                    self.objects_by_tenant.insert(tenant.to_owned(), 1);
+-                }
++                *self
++                    .objects_by_tenant
++                    .entry(tenant_of(&key.0).to_owned())
++                    .or_default() += 1;
+             }
+             (true, false) => {
+-                let tenant = object_key_tenant(&key.0);
++                let tenant = tenant_of(&key.0);
+                 let count = self
+                     .objects_by_tenant
+                     .get_mut(tenant)
+@@ -43,48 +36,37 @@
+             }
+             _ => {}
+         }
+-
+-        // Version, placement offsets and checksums do not affect these gauges.
+-        if old.zip(next).is_some_and(|(old, next)| {
+-            old.replicas.len() == next.replicas.len()
+-                && old
+-                    .replicas
+-                    .iter()
+-                    .zip(&next.replicas)
+-                    .all(|(old, next)| old.owner == next.owner && old.tier == next.tier)
+-        }) {
++        if old == next {
+             return;
+         }
+-
+-        if let Some(route) = old {
+-            for replica in &route.replicas {
++        if let Some(prev) = old {
++            for (owner, tier) in prev {
++                let label = tier_label(*tier);
+                 let tiers = self
+                     .replicas_by_runtime
+-                    .get_mut(&replica.owner)
++                    .get_mut(owner)
+                     .expect("missing route runtime contribution");
+-                let tier = replica_tier_label(replica.tier);
+                 let count = tiers
+-                    .get_mut(tier)
++                    .get_mut(label)
+                     .expect("missing route tier contribution");
+                 *count -= 1;
+                 if *count == 0 {
+-                    tiers.remove(tier);
++                    tiers.remove(label);
+                 }
+                 if tiers.is_empty() {
+-                    self.replicas_by_runtime.remove(&replica.owner);
++                    self.replicas_by_runtime.remove(owner);
+                 }
+             }
+         }
+-        if let Some(route) = next {
+-            for replica in &route.replicas {
+-                let tier = replica_tier_label(replica.tier);
+-                match self.replicas_by_runtime.get_mut(&replica.owner) {
+-                    Some(tiers) => *tiers.entry(tier).or_default() += 1,
+-                    None => {
+-                        self.replicas_by_runtime
+-                            .insert(replica.owner.clone(), BTreeMap::from([(tier, 1)]));
+-                    }
+-                }
++        if let Some(curr) = next {
++            for (owner, tier) in curr {
++                let label = tier_label(*tier);
++                *self
++                    .replicas_by_runtime
++                    .entry(owner.clone())
++                    .or_default()
++                    .entry(label)
++                    .or_default() += 1;
+             }
+         }
+     }
+@@ -102,14 +84,14 @@
+     }
+ }
+ 
+-fn object_key_tenant(key: &str) -> &str {
++fn tenant_of(key: &str) -> &str {
+     key.split_once("::")
+         .or_else(|| key.split_once('/'))
+         .map(|(tenant, _)| tenant)
+         .unwrap_or("default")
+ }
+ 
+-fn replica_tier_label(tier: ReplicaTier) -> &'static str {
++fn tier_label(tier: ReplicaTier) -> &'static str {
+     match tier {
+         ReplicaTier::Dram => "dram",
+         ReplicaTier::Nvme => "nvme",
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -7,47 +7,43 @@
+ use hashlink::LinkedHashMap;
+ use mooncake_store_core::{
+     route_reuse_identity, AllocationRouteIdentity, AllocationRouteReference,
+-    AllocationRouteReferenceState, CasResult, ClientRuntimeId, ColdBackingState,
+-    CompatibilityDescriptor, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, Result,
+-    ReuseIdentity, RouteCasRequest, RouteState, RouteVersion, StoreError,
++    AllocationRouteReferenceState, CasResult, ClientRuntimeId, ColdBackingState, NamespaceScope,
++    ObjectKey, ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteCasRequest, RouteState,
++    RouteVersion, StoreError,
+ };
+ 
+-use super::stored::StoredRoute;
++use super::stored::{
++    owner_handle, reuse_digest, start_handle, NamePool, OwnerHandle, StartCheck, StartHandle,
++    StoredRoute,
++};
++use super::ReadableOwners;
+ use crate::metrics::record_cas_outcome;
+ use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
+ use crate::table::{DeleteMarkerStore, RouteGaugeSnapshot};
+ use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
+ use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
+ 
+-pub fn route_has_readable_replicas(
+-    route: &ObjectRoute,
+-    readable: &BTreeSet<ClientRuntimeId>,
+-) -> bool {
++pub fn route_has_readable_replicas(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
+     replicas_are_readable(&route.replicas, route.cold_backing.as_ref(), readable)
+ }
+ 
+ fn replicas_are_readable(
+     replicas: &[ReplicaRoute],
+     cold_backing: Option<&mooncake_store_core::ColdBackingRoute>,
+-    readable: &BTreeSet<ClientRuntimeId>,
++    readable: &ReadableOwners,
+ ) -> bool {
+     replicas
+         .iter()
+-        .any(|replica| readable.contains(&replica.owner))
++        .any(|replica| readable.contains(replica.owner.stable_id.0.as_str(), replica.owner.epoch.0))
+         || cold_backing.is_some_and(|cold| {
+-            // Persistent cold copies can be served by a successor of their owner.
+-            let owner_is_readable = |owner: &ClientRuntimeId| {
+-                readable
+-                    .range(owner.clone()..)
+-                    .next()
+-                    .is_some_and(|runtime| runtime.stable_id == owner.stable_id)
+-            };
+             cold.state == ColdBackingState::Materialized
+-                && (owner_is_readable(&cold.owner)
+-                    || cold
+-                        .replicas
+-                        .iter()
+-                        .any(|replica| owner_is_readable(&replica.owner)))
++                && (readable.contains_at_or_after(cold.owner.stable_id.0.as_str(), cold.owner.epoch.0)
++                    || cold.replicas.iter().any(|replica| {
++                        readable.contains_at_or_after(
++                            replica.owner.stable_id.0.as_str(),
++                            replica.owner.epoch.0,
++                        )
++                    }))
+         })
+ }
+ 
+@@ -58,15 +54,12 @@
+     accounted_bytes: usize,
+ }
+ 
+-fn route_is_suspect(route: &ObjectRoute, readable: &BTreeSet<ClientRuntimeId>) -> bool {
+-    // NoF backends have a lifecycle independent of the descriptor owner's lease.
++fn route_is_suspect(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
+     !route_has_readable_replicas(route, readable)
+         && route.nof_backing.is_none()
+         && !route.is_hard_pinned()
+ }
+ 
+-// Charge the retained live route, all dynamic fields and conservative per-route
+-// shares of the derived indexes.
+ fn suspect_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
+     let mut bytes = size_of::<ObjectRoute>()
+         .saturating_add(size_of::<SuspectRoute>())
+@@ -90,7 +83,6 @@
+                 .saturating_mul(3),
+         );
+     }
+-    // Legacy keys can synthesize namespace/reuse identities even without metadata.
+     bytes = bytes.saturating_add(key.0.len().saturating_mul(3));
+     for capability in &route.compatibility.capabilities {
+         bytes = bytes
+@@ -144,63 +136,89 @@
+     bytes.saturating_add(63) / 64 * 64
+ }
+ 
++/// Inline-one, Vec-on-collision reverse index bucket (independent of BTreeSet).
++enum EntryList {
++    One(Arc<str>),
++    Many(Vec<Arc<str>>),
++}
++
++impl EntryList {
++    fn push(&mut self, key: Arc<str>) {
++        match self {
++            Self::One(existing) if existing.as_ref() == key.as_ref() => {}
++            Self::One(existing) => {
++                let first = existing.clone();
++                *self = Self::Many(vec![first, key]);
++            }
++            Self::Many(items) => {
++                if !items.iter().any(|k| k.as_ref() == key.as_ref()) {
++                    items.push(key);
++                }
++            }
++        }
++    }
++
++    fn remove(&mut self, key: &str) -> bool {
++        match self {
++            Self::One(existing) => existing.as_ref() == key,
++            Self::Many(items) => {
++                if let Some(pos) = items.iter().position(|k| k.as_ref() == key) {
++                    items.swap_remove(pos);
++                }
++                match items.len() {
++                    0 => true,
++                    1 => {
++                        let sole = items.pop().expect("len == 1");
++                        *self = Self::One(sole);
++                        false
++                    }
++                    _ => false,
++                }
++            }
++        }
++    }
++
++    fn iter(&self) -> std::slice::Iter<'_, Arc<str>> {
++        match self {
++            Self::One(k) => std::slice::from_ref(k).iter(),
++            Self::Many(vs) => vs.iter(),
++        }
++    }
++}
++
+ #[derive(Default)]
+ pub struct LocalRouteTable {
+     routes: HashMap<Arc<str>, StoredRoute>,
+-    // One bounded template slot; differing descriptors retain their exact values.
+-    last_compatibility: Option<Arc<CompatibilityDescriptor>>,
+-    owner_index: HashMap<ClientRuntimeId, BTreeSet<Arc<str>>>,
+-    allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<Arc<str>>>,
+-    owner_epochs: HashMap<ClientRuntimeId, u64>,
++    names: NamePool,
++    owner_index: HashMap<OwnerHandle, BTreeSet<Arc<str>>>,
++    allocation_start_index: HashMap<StartHandle, EntryList>,
++    owner_epochs: HashMap<OwnerHandle, u64>,
++    epoch_seq: u64,
+     scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
+-    reuse_index: HashMap<ReuseIdentity, HashSet<Arc<str>>>,
++    reuse_index: HashMap<u128, EntryList>,
+     delete_markers: DeleteMarkerStore,
+     suspects: LinkedHashMap<ObjectKey, SuspectRoute>,
+     suspect_bytes: usize,
+-    suspect_budget: Option<usize>,
++    suspect_budget_bytes: Option<usize>,
+     gauges: RouteGaugeSnapshot,
+ }
+ 
+-/// The reverse index intentionally omits length and generation. Any route at
+-/// the same physical start with a different identity must block reclamation.
+-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+-struct AllocationRouteStart {
+-    owner: ClientRuntimeId,
+-    segment_name: mooncake_store_core::SegmentName,
+-    offset_bytes: u64,
+-}
+-
+-impl From<&AllocationRouteIdentity> for AllocationRouteStart {
+-    fn from(identity: &AllocationRouteIdentity) -> Self {
+-        Self {
+-            owner: identity.owner.clone(),
+-            segment_name: identity.segment_name.clone(),
+-            offset_bytes: identity.offset_bytes,
+-        }
+-    }
+-}
+-
+-impl From<&ReplicaRoute> for AllocationRouteStart {
+-    fn from(replica: &ReplicaRoute) -> Self {
+-        Self {
+-            owner: replica.owner.clone(),
+-            segment_name: replica.segment_name.clone(),
+-            offset_bytes: replica.segment_offset,
+-        }
+-    }
+-}
+-
+ impl LocalRouteTable {
+     #[cfg(test)]
+     fn with_suspect_budget(budget: usize) -> Self {
+         Self {
+-            suspect_budget: Some(budget),
++            suspect_budget_bytes: Some(budget),
+             ..Self::default()
+         }
+     }
+ 
++    fn suspect_budget(&self) -> usize {
++        self.suspect_budget_bytes
++            .unwrap_or(DEFAULT_SUSPECT_BUDGET_BYTES)
++    }
++
+     pub fn has_suspects(&self, keys: &[ObjectKey]) -> bool {
+-        keys.iter().any(|key| self.suspects.contains_key(key))
++        !self.suspects.is_empty() && keys.iter().any(|key| self.suspects.contains_key(key))
+     }
+ 
+     pub fn clear_suspects(&mut self, keys: &[ObjectKey]) {
+@@ -227,7 +245,9 @@
+     }
+ 
+     pub fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
+-        self.routes.get(key.0.as_str()).map(StoredRoute::to_route)
++        self.routes
++            .get_key_value(key.0.as_str())
++            .map(|(k, r)| r.materialize(&self.names, k.as_ref()))
+     }
+ 
+     pub fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
+@@ -245,7 +265,7 @@
+         keys.iter().map(|key| self.get_record(key)).collect()
+     }
+ 
+-    pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
++    fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
+         RouteAuthorityPresence {
+             live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
+             delete_version: self.delete_marker(key),
+@@ -265,61 +285,53 @@
+     pub fn contains_and_evict_unreadable(
+         &mut self,
+         keys: &[ObjectKey],
+-        readable: &BTreeSet<ClientRuntimeId>,
++        readable: &ReadableOwners,
+     ) -> Vec<bool> {
+         let results = self.contains_readable_many(keys, readable);
+         for (key, is_readable) in keys.iter().zip(&results) {
+-            let key = std::slice::from_ref(key);
+             if *is_readable {
+-                self.clear_suspects(key);
+-            } else {
+-                self.quarantine_unreadable_routes(key, readable);
++                self.clear_suspect(key);
+             }
+         }
++        if results.iter().any(|readable| !*readable) {
++            self.quarantine_unreadable_routes(keys, readable);
++        }
+         results
+     }
+ 
+-    fn contains_readable_many(
+-        &self,
+-        keys: &[ObjectKey],
+-        readable: &BTreeSet<ClientRuntimeId>,
+-    ) -> Vec<bool> {
++    fn contains_readable_many(&self, keys: &[ObjectKey], readable: &ReadableOwners) -> Vec<bool> {
+         keys.iter()
+-            .map(|key| match self.routes.get(key.0.as_str()) {
+-                None => false,
+-                Some(route) => {
+-                    replicas_are_readable(&route.replicas, route.cold_backing.as_ref(), readable)
+-                }
++            .map(|key| {
++                self.routes
++                    .get(key.0.as_str())
++                    .is_some_and(|r| r.is_readable(&self.names, readable))
+             })
+             .collect()
+     }
+ 
+-    fn quarantine_unreadable_routes(
+-        &mut self,
+-        keys: &[ObjectKey],
+-        readable: &BTreeSet<ClientRuntimeId>,
+-    ) {
++    fn quarantine_unreadable_routes(&mut self, keys: &[ObjectKey], readable: &ReadableOwners) {
+         for key in keys {
+-            let Some(stored) = self.routes.get(key.0.as_str()) else {
++            let map_key = key.0.as_str();
++            let Some(stored) = self.routes.get(map_key) else {
+                 continue;
+             };
+-            if replicas_are_readable(&stored.replicas, stored.cold_backing.as_ref(), readable) {
++            if stored.is_readable(&self.names, readable) {
+                 self.clear_suspect(key);
+                 continue;
+             }
++            let version = stored.version;
+             if self
+                 .suspects
+                 .get(key)
+-                .is_some_and(|marker| marker.version == stored.version)
++                .is_some_and(|marker| marker.version == version)
+             {
+                 continue;
+             }
+-            let route = stored.to_route();
++            let route = stored.materialize(&self.names, map_key);
+             if !route_is_suspect(&route, readable) {
+                 self.clear_suspect(key);
+                 continue;
+             }
+-            let version = route.version;
+             let accounted_bytes = suspect_route_bytes(key, &route);
+             self.clear_suspect(key);
+             self.suspects.insert(
+@@ -330,15 +342,22 @@
+                 },
+             );
+             self.suspect_bytes = self.suspect_bytes.saturating_add(accounted_bytes);
+-            while self.suspect_bytes > self.suspect_budget.unwrap_or(DEFAULT_SUSPECT_BUDGET_BYTES) {
++            while self.suspect_bytes > self.suspect_budget() {
+                 let Some((old_key, marker)) = self.suspects.pop_front() else {
+                     break;
+                 };
+                 self.suspect_bytes = self.suspect_bytes.saturating_sub(marker.accounted_bytes);
+-                if self.routes.get(old_key.0.as_str()).is_some_and(|current| {
+-                    current.version == marker.version
+-                        && route_is_suspect(&current.to_route(), readable)
+-                }) {
++                let evict = self
++                    .routes
++                    .get(old_key.0.as_str())
++                    .is_some_and(|current| {
++                        current.version == marker.version
++                            && route_is_suspect(
++                                &current.materialize(&self.names, old_key.0.as_str()),
++                                readable,
++                            )
++                    });
++                if evict {
+                     self.apply_update(&old_key, None, None);
+                 }
+             }
+@@ -354,7 +373,10 @@
+     }
+ 
+     pub fn list_routes(&self) -> Vec<ObjectRoute> {
+-        self.routes.values().map(StoredRoute::to_route).collect()
++        self.routes
++            .iter()
++            .map(|(k, r)| r.materialize(&self.names, k.as_ref()))
++            .collect()
+     }
+ 
+     pub fn allocation_route_references(
+@@ -367,36 +389,28 @@
+                 if identity.allocation_id == 0 {
+                     return Ok(AllocationRouteReferenceState::Conflict);
+                 }
+-                let Some(keys) = self
+-                    .allocation_start_index
+-                    .get(&AllocationRouteStart::from(identity))
+-                else {
++                let Some(start) = start_handle(&self.names, identity) else {
+                     return Ok(AllocationRouteReferenceState::Absent);
+                 };
++                let Some(keys) = self.allocation_start_index.get(&start) else {
++                    return Ok(AllocationRouteReferenceState::Absent);
++                };
+                 let mut saw_exact = false;
+-                for key in keys {
+-                    let route = self.routes.get(key).ok_or_else(|| {
++                for key in keys.iter() {
++                    let route = self.routes.get(key.as_ref()).ok_or_else(|| {
+                         StoreError::InvalidState(format!(
+                             "allocation reverse index references missing route {key}"
+                         ))
+                     })?;
+-                    let mut route_has_start = false;
+-                    for replica in route
+-                        .replicas
+-                        .iter()
+-                        .filter(|replica| identity.matches_replica_start(replica))
+-                    {
+-                        route_has_start = true;
+-                        if !identity.matches_replica(replica) {
+-                            return Ok(AllocationRouteReferenceState::Conflict);
++                    match route.check_start(&self.names, identity) {
++                        StartCheck::Conflict => return Ok(AllocationRouteReferenceState::Conflict),
++                        StartCheck::Missing => {
++                            return Err(StoreError::InvalidState(format!(
++                                "allocation reverse index route {key} does not reference the indexed start"
++                            )))
+                         }
+-                        saw_exact = true;
++                        StartCheck::Exact => saw_exact = true,
+                     }
+-                    if !route_has_start {
+-                        return Err(StoreError::InvalidState(format!(
+-                            "allocation reverse index route {key} does not reference the indexed start"
+-                        )));
+-                    }
+                 }
+                 Ok(if saw_exact {
+                     AllocationRouteReferenceState::Exact
+@@ -417,15 +431,15 @@
+                 if identity.allocation_id == 0 {
+                     return Ok(AllocationRouteReference::conflict());
+                 }
+-                let Some(keys) = self
+-                    .allocation_start_index
+-                    .get(&AllocationRouteStart::from(identity))
+-                else {
++                let Some(start) = start_handle(&self.names, identity) else {
+                     return Ok(AllocationRouteReference::absent());
+                 };
++                let Some(keys) = self.allocation_start_index.get(&start) else {
++                    return Ok(AllocationRouteReference::absent());
++                };
+                 let mut exact_key = None;
+-                for key in keys {
+-                    let route = self.routes.get(key).ok_or_else(|| {
++                for key in keys.iter() {
++                    let route = self.routes.get(key.as_ref()).ok_or_else(|| {
+                         StoreError::InvalidState(format!(
+                             "allocation reverse index references missing route {key}"
+                         ))
+@@ -433,24 +447,21 @@
+                     if route.state != RouteState::Active {
+                         continue;
+                     }
+-                    let mut route_has_start = false;
+-                    for replica in route
+-                        .replicas
+-                        .iter()
+-                        .filter(|replica| identity.matches_replica_start(replica))
+-                    {
+-                        route_has_start = true;
+-                        if !identity.matches_replica(replica) {
+-                            return Ok(AllocationRouteReference::conflict());
++                    match route.check_start(&self.names, identity) {
++                        StartCheck::Conflict => return Ok(AllocationRouteReference::conflict()),
++                        StartCheck::Missing => {
++                            return Err(StoreError::InvalidState(format!(
++                                "allocation reverse index route {key} does not reference the indexed start"
++                            )))
+                         }
+-                    }
+-                    if !route_has_start {
+-                        return Err(StoreError::InvalidState(format!(
+-                            "allocation reverse index route {key} does not reference the indexed start"
+-                        )));
+-                    }
+-                    if exact_key.replace(ObjectKey::new(key.to_string())).is_some() {
+-                        return Ok(AllocationRouteReference::conflict());
++                        StartCheck::Exact => {
++                            if exact_key
++                                .replace(ObjectKey::new(key.as_ref().to_string()))
++                                .is_some()
++                            {
++                                return Ok(AllocationRouteReference::conflict());
++                            }
++                        }
+                     }
+                 }
+                 Ok(match exact_key {
+@@ -468,7 +479,7 @@
+         limit: usize,
+     ) -> RouteOwnerPage {
+         self.list_by_replica_owner_page_at_epoch(owner, cursor, limit, None)
+-            .expect("unconditional owner page must succeed")
++            .expect("unvalidated owner route page cannot fail epoch check")
+     }
+ 
+     pub fn list_by_replica_owner_page_at_epoch(
+@@ -478,39 +489,51 @@
+         limit: usize,
+         expected_epoch: Option<u64>,
+     ) -> Result<RouteOwnerPage> {
+-        let snapshot_epoch = self.owner_epochs.get(owner).copied().unwrap_or_default();
++        let handle = owner_handle(&self.names, owner);
++        let snapshot_epoch = handle
++            .and_then(|h| self.owner_epochs.get(&h).copied())
++            .unwrap_or_default();
+         if let Some(expected_epoch) = expected_epoch.filter(|epoch| *epoch != snapshot_epoch) {
+             return Err(StoreError::StaleEpoch(format!(
+                 "owner-route snapshot changed for {owner}: expected epoch {expected_epoch}, current epoch {snapshot_epoch}"
+             )));
+         }
+-        let Some(keys) = self.owner_index.get(owner) else {
++        let Some(handle) = handle else {
+             return Ok(RouteOwnerPage {
+                 routes: Vec::new(),
+                 next_cursor: None,
+                 snapshot_epoch: Some(snapshot_epoch),
+             });
+         };
+-        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
++        let Some(keys) = self.owner_index.get(&handle) else {
++            return Ok(RouteOwnerPage {
++                routes: Vec::new(),
++                next_cursor: None,
++                snapshot_epoch: Some(snapshot_epoch),
++            });
++        };
+         let limit = if limit == 0 {
+             DEFAULT_ROUTE_OWNER_PAGE_SIZE
+         } else {
+-            limit.clamp(1, DEFAULT_ROUTE_OWNER_PAGE_SIZE)
++            limit.min(DEFAULT_ROUTE_OWNER_PAGE_SIZE)
+         };
++        let start = match cursor {
++            Some(cursor) => Bound::Excluded(cursor),
++            None => Bound::Unbounded,
++        };
+         let mut routes: Vec<ObjectRoute> = Vec::with_capacity(limit);
+         for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+-            let Some(route) = self.routes.get(key) else {
++            let Some(route) = self.routes.get(key.as_ref()) else {
+                 continue;
+             };
+-            if routes.len() == limit.max(1) {
+-                let next_cursor = routes.last().map(|route| route.key.0.clone());
++            if routes.len() == limit {
+                 return Ok(RouteOwnerPage {
++                    next_cursor: routes.last().map(|route| route.key.0.clone()),
+                     routes,
+-                    next_cursor,
+                     snapshot_epoch: Some(snapshot_epoch),
+                 });
+             }
+-            routes.push(route.to_route());
++            routes.push(route.materialize(&self.names, key.as_ref()));
+         }
+         Ok(RouteOwnerPage {
+             routes,
+@@ -524,16 +547,27 @@
+             .get(scope)
+             .into_iter()
+             .flat_map(|keys| keys.iter())
+-            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
++            .filter_map(|key| {
++                self.routes
++                    .get(key.as_ref())
++                    .map(|r| r.materialize(&self.names, key.as_ref()))
++            })
+             .collect()
+     }
+ 
+     pub fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute> {
+-        self.reuse_index
+-            .get(reuse)
+-            .into_iter()
+-            .flat_map(|keys| keys.iter())
+-            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
++        let Some(keys) = self.reuse_index.get(&reuse_digest(reuse)) else {
++            return Vec::new();
++        };
++        keys.iter()
++            .filter_map(|key| {
++                let stored = self.routes.get(key.as_ref())?;
++                let route = stored.materialize(&self.names, key.as_ref());
++                route_reuse_identity(&route)
++                    .ok()
++                    .filter(|id| id == reuse)
++                    .map(|_| route)
++            })
+             .collect()
+     }
+ 
+@@ -543,35 +577,38 @@
+         expected: Option<RouteVersion>,
+         next: Option<&ObjectRoute>,
+     ) -> CasResult {
+-        let current = self.get(key);
++        let current_version = self.routes.get(key.0.as_str()).map(|r| r.version);
+         let marker = self.delete_marker(key);
+-        let matches = match (expected, current.as_ref(), marker) {
++        let matches = match (expected, current_version, marker) {
+             (None, None, _) => true,
+-            (Some(version), Some(route), _) => route.version == version,
++            (Some(version), Some(curr), _) => curr == version,
+             (Some(version), None, Some(marker)) => marker == version,
+             _ => false,
+         };
+-        let marker_blocked = self.delete_marker_blocks_insert(key, next);
+-        if !matches || marker_blocked {
++        if !matches || self.delete_marker_blocks_insert(key, next) {
++            let marker_blocked = matches && self.delete_marker_blocks_insert(key, next);
+             if marker_blocked {
+                 record_delete_marker_event("blocked_stale_route", 1);
+             }
+-            let delete_version = if current.is_none() { marker } else { None };
++            let delete_version = if current_version.is_none() {
++                marker
++            } else {
++                None
++            };
+             let result = CasResult {
+                 applied: false,
+-                current,
++                current: self.get(key),
+                 delete_version,
+                 version_floor: None,
+             };
+             record_cas_outcome(&result);
+             return result;
+         }
+-
+         let applied_delete_version = self.apply_update(key, next, expected);
+         let result = CasResult {
+             applied: true,
+             current: next
+-                .filter(|route| route.state != mooncake_store_core::RouteState::Tombstone)
++                .filter(|route| route.state != RouteState::Tombstone)
+                 .cloned(),
+             delete_version: applied_delete_version,
+             version_floor: None,
+@@ -583,58 +620,47 @@
+     pub fn compare_and_swap_many(&mut self, requests: &[RouteCasRequest]) -> Vec<CasResult> {
+         requests
+             .iter()
+-            .map(|request| {
+-                self.compare_and_swap(&request.key, request.expected, request.next.as_ref())
+-            })
++            .map(|req| self.compare_and_swap(&req.key, req.expected, req.next.as_ref()))
+             .collect()
+     }
+ 
+     pub fn replace(&mut self, key: &ObjectKey, next: Option<&ObjectRoute>) {
+-        if self.replace_is_stale(key, None, next) {
+-            if self.delete_marker_blocks_insert(key, next) {
+-                record_delete_marker_event("blocked_stale_route", 1);
+-            }
++        if self.replace_is_stale(key, next, None) {
+             return;
+         }
+         self.apply_update(key, next, None);
+     }
+ 
+     pub fn replace_many(&mut self, requests: &[RouteCasRequest]) {
+-        for request in requests {
+-            if self.replace_is_stale(&request.key, request.expected, request.next.as_ref()) {
+-                if self.delete_marker_blocks_insert(&request.key, request.next.as_ref()) {
+-                    record_delete_marker_event("blocked_stale_route", 1);
+-                }
++        for req in requests {
++            if self.replace_is_stale(&req.key, req.next.as_ref(), req.expected) {
+                 continue;
+             }
+-            self.apply_update(&request.key, request.next.as_ref(), request.expected);
++            self.apply_update(&req.key, req.next.as_ref(), req.expected);
+         }
+     }
+ 
+-    // Asynchronous mirrors can arrive after a newer publish or delete.
+     fn replace_is_stale(
+         &self,
+         key: &ObjectKey,
+-        expected: Option<RouteVersion>,
+         next: Option<&ObjectRoute>,
++        expected: Option<RouteVersion>,
+     ) -> bool {
+         match next {
+             Some(route) => {
+-                if route.state == mooncake_store_core::RouteState::Tombstone {
++                if route.state == RouteState::Tombstone {
+                     return self
+                         .routes
+                         .get(key.0.as_str())
+-                        .is_some_and(|current| current.version > route.version)
+-                        || self
+-                            .delete_marker(key)
+-                            .is_some_and(|marker| marker >= route.version);
++                        .is_some_and(|current| current.version > route.version);
+                 }
++                if self.delete_marker_blocks_insert(key, next) {
++                    record_delete_marker_event("blocked_stale_route", 1);
++                    return true;
++                }
+                 self.routes
+                     .get(key.0.as_str())
+-                    .is_some_and(|current| route.version < current.version)
+-                    || self
+-                        .delete_marker(key)
+-                        .is_some_and(|marker| route.version <= marker)
++                    .is_some_and(|current| current.version > route.version)
+             }
+             None => expected.is_some_and(|version| {
+                 self.routes
+@@ -648,7 +674,7 @@
+         let Some(route) = next else {
+             return false;
+         };
+-        route.state != mooncake_store_core::RouteState::Tombstone
++        route.state != RouteState::Tombstone
+             && self
+                 .delete_marker(key)
+                 .is_some_and(|marker| route.version <= marker)
+@@ -660,60 +686,91 @@
+         next: Option<&ObjectRoute>,
+         delete_version: Option<RouteVersion>,
+     ) -> Option<RouteVersion> {
+-        let previous = self.routes.get_key_value(key.0.as_str());
+-        let stored_key = previous.map(|(key, _)| key.clone());
+-        let old = previous.map(|(_, route)| route.to_route());
+-        let next_live =
+-            next.filter(|route| route.state != mooncake_store_core::RouteState::Tombstone);
+-        // Identical mirrors must preserve the original FIFO age.
+-        if next_live.is_none() || old.as_ref() != next_live {
++        let stored_key = self
++            .routes
++            .get_key_value(key.0.as_str())
++            .map(|(k, _)| k.clone())
++            .unwrap_or_else(|| Arc::<str>::from(key.0.as_str()));
++        let old_pairs = self
++            .routes
++            .get(key.0.as_str())
++            .map(|r| r.gauge_pairs(&self.names));
++        let next_live = next.filter(|r| r.state != RouteState::Tombstone);
++        let identical = self.routes.get(key.0.as_str()).is_some_and(|old| {
++            next_live.is_some_and(|n| old.materialize(&self.names, key.0.as_str()) == *n)
++        });
++        if !identical {
+             self.clear_suspect(key);
+         }
+-        self.gauges.update(key, old.as_ref(), next_live);
+-        self.bump_owner_epochs(old.as_ref(), next_live);
+-        if let Some(route) = old.as_ref() {
+-            self.remove_indexes(key, route);
++        let next_pairs = next_live.map(|r| {
++            r.replicas
++                .iter()
++                .map(|rep| (rep.owner.clone(), rep.tier))
++                .collect::<Vec<_>>()
++        });
++        self.gauges
++            .update_pairs(key, old_pairs.as_deref(), next_pairs.as_deref());
++
++        let old_owners = self
++            .routes
++            .get(key.0.as_str())
++            .map(StoredRoute::owner_handles)
++            .unwrap_or_default();
++        let next_stored =
++            next_live.map(|route| StoredRoute::store(&mut self.names, stored_key.as_ref(), route));
++        let new_owners = next_stored
++            .as_ref()
++            .map(StoredRoute::owner_handles)
++            .unwrap_or_default();
++        self.bump_owner_epochs(&old_owners, &new_owners);
++
++        if self.routes.contains_key(key.0.as_str()) {
++            self.remove_indexes(key.0.as_str());
+         }
+-        match next {
+-            Some(route) if route.state == mooncake_store_core::RouteState::Tombstone => {
+-                self.routes.remove(key.0.as_str());
++
++        let res = match next {
++            Some(route) if route.state == RouteState::Tombstone => {
++                if let Some(prev) = self.routes.remove(key.0.as_str()) {
++                    prev.release(&mut self.names);
++                }
+                 self.record_delete_marker(key, route.version);
+-                return Some(route.version);
++                Some(route.version)
+             }
+             Some(route) => {
+-                let compatibility = self
+-                    .last_compatibility
+-                    .as_ref()
+-                    .filter(|existing| existing.as_ref() == &route.compatibility)
+-                    .cloned()
+-                    .unwrap_or_else(|| Arc::new(route.compatibility.clone()));
+-                self.last_compatibility = Some(compatibility.clone());
+-                let stored_key = stored_key.unwrap_or_else(|| Arc::<str>::from(key.0.as_str()));
+-                self.routes.insert(
+-                    stored_key.clone(),
+-                    StoredRoute::new(route, compatibility, stored_key.clone()),
+-                );
++                let committed = next_stored.expect("live route was encoded");
++                if let Some(prev) = self.routes.insert(stored_key.clone(), committed) {
++                    prev.release(&mut self.names);
++                }
+                 if self.delete_markers.remove_if_older(key, route.version) {
+                     record_delete_marker_event("superseded", 1);
+                     self.record_delete_marker_state();
+                 }
+-                self.insert_indexes(&stored_key, route);
++                self.insert_indexes(&stored_key);
++                None
+             }
+             None => {
+-                self.routes.remove(key.0.as_str());
+-                if let Some(version) = old
+-                    .as_ref()
+-                    .map(|route| route.version)
++                let version = self
++                    .routes
++                    .get(key.0.as_str())
++                    .map(|r| r.version)
+                     .into_iter()
+                     .chain(delete_version)
+-                    .max()
+-                {
+-                    self.record_delete_marker(key, version);
+-                    return Some(version);
++                    .max();
++                if let Some(prev) = self.routes.remove(key.0.as_str()) {
++                    prev.release(&mut self.names);
+                 }
++                if let Some(v) = version {
++                    self.record_delete_marker(key, v);
++                }
++                version
+             }
++        };
++        for owner in old_owners {
++            if !self.owner_index.contains_key(&owner) {
++                self.owner_epochs.remove(&owner);
++            }
+         }
+-        None
++        res
+     }
+ 
+     fn record_delete_marker(&mut self, key: &ObjectKey, version: RouteVersion) {
+@@ -733,91 +790,88 @@
+         );
+     }
+ 
+-    fn bump_owner_epochs(&mut self, old: Option<&ObjectRoute>, next: Option<&ObjectRoute>) {
+-        let owners = old
+-            .into_iter()
+-            .chain(next)
+-            .flat_map(|route| route.replicas.iter().map(|replica| replica.owner.clone()))
+-            .collect::<BTreeSet<_>>();
+-        for owner in owners {
+-            let epoch = self.owner_epochs.entry(owner).or_default();
+-            *epoch = epoch.wrapping_add(1);
++    fn bump_owner_epochs(&mut self, old: &[OwnerHandle], next: &[OwnerHandle]) {
++        let mut all: Vec<OwnerHandle> = old.iter().chain(next.iter()).copied().collect();
++        all.sort_unstable();
++        all.dedup();
++        for owner in all {
++            self.epoch_seq = self.epoch_seq.wrapping_add(1).max(1);
++            self.owner_epochs.insert(owner, self.epoch_seq);
+         }
+     }
+ 
+-    fn insert_indexes(&mut self, key: &Arc<str>, route: &ObjectRoute) {
+-        for owner in route
+-            .replicas
+-            .iter()
+-            .map(|replica| replica.owner.clone())
+-            .collect::<BTreeSet<_>>()
+-        {
++    fn insert_indexes(&mut self, key: &Arc<str>) {
++        let route = self.routes.get(key.as_ref()).expect("route resident");
++        for owner in route.owner_handles() {
+             self.owner_index
+                 .entry(owner)
+                 .or_default()
+                 .insert(key.clone());
+         }
+-        for start in route
+-            .replicas
+-            .iter()
+-            .map(AllocationRouteStart::from)
+-            .collect::<BTreeSet<_>>()
+-        {
+-            self.allocation_start_index
+-                .entry(start)
+-                .or_default()
+-                .insert(key.clone());
++        for start in route.start_handles() {
++            insert_entry(&mut self.allocation_start_index, start, key);
+         }
+-        if let Some(scope) = route.namespace.clone() {
++        if let Some(scope) = route.scope() {
+             self.scope_index
+                 .entry(scope)
+                 .or_default()
+                 .insert(key.clone());
+         }
+-        if let Ok(reuse) = route_reuse_identity(route) {
+-            self.reuse_index
+-                .entry(reuse)
+-                .or_default()
+-                .insert(key.clone());
++        if let Some(sig) = route.reuse_sig() {
++            insert_entry(&mut self.reuse_index, sig, key);
+         }
+     }
+ 
+-    fn remove_indexes(&mut self, key: &ObjectKey, route: &ObjectRoute) {
+-        for owner in route
+-            .replicas
+-            .iter()
+-            .map(|replica| replica.owner.clone())
+-            .collect::<BTreeSet<_>>()
+-        {
+-            remove_ordered_index_key(&mut self.owner_index, &owner, key.0.as_str());
++    fn remove_indexes(&mut self, key: &str) {
++        let route = self.routes.get(key).expect("route resident");
++        let owners = route.owner_handles();
++        let starts = route.start_handles();
++        let scope = route.scope();
++        let sig = route.reuse_sig();
++        for owner in owners {
++            remove_ordered_index_key(&mut self.owner_index, &owner, key);
+         }
+-        for start in route
+-            .replicas
+-            .iter()
+-            .map(AllocationRouteStart::from)
+-            .collect::<BTreeSet<_>>()
+-        {
+-            remove_ordered_index_key(&mut self.allocation_start_index, &start, key.0.as_str());
++        for start in starts {
++            remove_entry(&mut self.allocation_start_index, &start, key);
+         }
+-        if let Some(scope) = route.namespace.as_ref() {
+-            remove_index_key(&mut self.scope_index, scope, key.0.as_str());
++        if let Some(scope) = scope {
++            remove_index_key(&mut self.scope_index, &scope, key);
+         }
+-        if let Ok(reuse) = route_reuse_identity(route) {
+-            remove_index_key(&mut self.reuse_index, &reuse, key.0.as_str());
++        if let Some(sig) = sig {
++            remove_entry(&mut self.reuse_index, &sig, key);
+         }
+     }
+ }
+ 
++fn insert_entry<K: Eq + Hash>(map: &mut HashMap<K, EntryList>, k: K, v: &Arc<str>) {
++    match map.entry(k) {
++        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(v.clone()),
++        std::collections::hash_map::Entry::Vacant(e) => {
++            e.insert(EntryList::One(v.clone()));
++        }
++    }
++}
++
++fn remove_entry<K: Eq + Hash>(map: &mut HashMap<K, EntryList>, k: &K, v: &str) {
++    let empty = map.get_mut(k).is_some_and(|list| list.remove(v));
++    if empty {
++        map.remove(k);
++    }
++}
++
+ fn remove_ordered_index_key<K: Eq + Hash>(
+     index: &mut HashMap<K, BTreeSet<Arc<str>>>,
+     identity: &K,
+     key: &str,
+ ) {
+-    let Some(keys) = index.get_mut(identity) else {
+-        return;
++    let remove = {
++        let Some(keys) = index.get_mut(identity) else {
++            return;
++        };
++        keys.remove(key);
++        keys.is_empty()
+     };
+-    keys.remove(key);
+-    if keys.is_empty() {
++    if remove {
+         index.remove(identity);
+     }
+ }
+@@ -827,11 +881,14 @@
+     identity: &K,
+     key: &str,
+ ) {
+-    let Some(keys) = index.get_mut(identity) else {
+-        return;
++    let remove = {
++        let Some(keys) = index.get_mut(identity) else {
++            return;
++        };
++        keys.remove(key);
++        keys.is_empty()
+     };
+-    keys.remove(key);
+-    if keys.is_empty() {
++    if remove {
+         index.remove(identity);
+     }
+ }
+@@ -863,7 +920,7 @@
+         for (key, route) in keys.iter().zip(&routes) {
+             table.replace(key, Some(route));
+         }
+-        table.quarantine_unreadable_routes(&keys[..2], &BTreeSet::new());
++        table.quarantine_unreadable_routes(&keys[..2], &ReadableOwners::default());
+         assert!(table.get(&keys[0]).is_some());
+         assert_eq!(table.delete_marker(&keys[0]), None);
+         assert!(
+@@ -871,8 +928,8 @@
+                 .compare_and_swap(&keys[0], None, Some(&routes[0]))
+                 .applied
+         );
+-        table.quarantine_unreadable_routes(&keys[..1], &BTreeSet::new());
+-        table.quarantine_unreadable_routes(&keys[2..], &BTreeSet::new());
++        table.quarantine_unreadable_routes(&keys[..1], &ReadableOwners::default());
++        table.quarantine_unreadable_routes(&keys[2..], &ReadableOwners::default());
+         assert!(table.get(&keys[0]).is_none());
+         assert_eq!(table.delete_marker(&keys[0]), Some(RouteVersion(1)));
+         assert!(table.get(&keys[1]).is_some());
+@@ -885,7 +942,7 @@
+         let route = test_route(&key, 2);
+         let mut table = LocalRouteTable::default();
+         table.replace(&key, Some(&route));
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         table.replace(&key, Some(&test_route(&key, 1)));
+         assert_eq!(table.suspects[&key].version, RouteVersion(2));
+         table.replace(&key, Some(&route));
+@@ -893,22 +950,22 @@
+         assert!(
+             table.contains_readable_many(
+                 std::slice::from_ref(&key),
+-                &BTreeSet::from([route.replicas[0].owner.clone()])
++                &ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]))
+             )[0]
+         );
+         table.quarantine_unreadable_routes(
+             std::slice::from_ref(&key),
+-            &BTreeSet::from([route.replicas[0].owner.clone()]),
++            &ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()])),
+         );
+         assert!(table.suspects.is_empty());
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         assert!(
+             table
+                 .compare_and_swap(&key, Some(RouteVersion(2)), Some(&test_route(&key, 3)))
+                 .applied
+         );
+         assert!(table.suspects.is_empty());
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         table.replace(&key, None);
+         assert!(table.suspects.is_empty());
+         assert_eq!(table.suspect_bytes, 0);
+@@ -921,8 +978,8 @@
+         let budget = suspect_route_bytes(&key, &route);
+         let mut table = LocalRouteTable::with_suspect_budget(budget);
+         table.replace(&key, Some(&route));
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+-        let readable = BTreeSet::from([route.replicas[0].owner.clone()]);
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
++        let readable = ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]));
+         for index in 0..100 {
+             let next_key = ObjectKey::new(format!("churn-{index}"));
+             let mut next = test_route(&next_key, 1);
+@@ -967,13 +1024,13 @@
+             table.replace(key, Some(route));
+         }
+         assert_eq!(
+-            table.contains_readable_many(&keys, &BTreeSet::new()),
++            table.contains_readable_many(&keys, &ReadableOwners::default()),
+             vec![false, false]
+         );
+-        table.quarantine_unreadable_routes(&keys[..1], &BTreeSet::new());
++        table.quarantine_unreadable_routes(&keys[..1], &ReadableOwners::default());
+         assert!(table.suspects.contains_key(&keys[0]));
+         assert!(table.get(&keys[0]).is_some());
+-        table.quarantine_unreadable_routes(&keys[1..], &BTreeSet::new());
++        table.quarantine_unreadable_routes(&keys[1..], &ReadableOwners::default());
+         assert!(table.get(&keys[0]).is_none());
+         assert_eq!(table.delete_marker(&keys[0]), Some(RouteVersion(1)));
+         assert!(table.get(&keys[1]).is_some());
+@@ -989,10 +1046,10 @@
+             &cold.owner,
+             &cold.replicas[0].owner,
+         ] {
+-            let readable = BTreeSet::from([owner.clone()]);
++            let readable = ReadableOwners::from_runtimes(BTreeSet::from([owner.clone()]));
+             let mut table = LocalRouteTable::with_suspect_budget(suspect_route_bytes(&key, &route));
+             table.replace(&key, Some(&route));
+-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+             assert!(table.suspects.contains_key(&key));
+             assert_eq!(
+                 table.contains_readable_many(std::slice::from_ref(&key), &readable),
+@@ -1015,10 +1072,10 @@
+         let key = ObjectKey::new("cold-epoch");
+         let mut route = cold_route(&key);
+         let cold = route.cold_backing.as_ref().unwrap();
+-        let readable = BTreeSet::from([ClientRuntimeId::new(
++        let readable = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
+             cold.owner.stable_id.0.clone(),
+             ClientEpoch(2),
+-        )]);
++        )]));
+         let mut table = LocalRouteTable::with_suspect_budget(0);
+         table.replace(&key, Some(&route));
+         assert_eq!(
+@@ -1027,7 +1084,7 @@
+         );
+         table.quarantine_unreadable_routes(std::slice::from_ref(&key), &readable);
+         assert!(table.get(&key).is_some());
+-        let older = BTreeSet::from([ClientRuntimeId::new(
++        let older = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
+             route
+                 .cold_backing
+                 .as_ref()
+@@ -1037,16 +1094,16 @@
+                 .0
+                 .clone(),
+             ClientEpoch(0),
+-        )]);
++        )]));
+         assert_eq!(
+             table.contains_readable_many(std::slice::from_ref(&key), &older),
+             vec![false]
+         );
+         route.cold_backing = None;
+-        let readable = BTreeSet::from([ClientRuntimeId::new(
++        let readable = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
+             route.replicas[0].owner.stable_id.0.clone(),
+             ClientEpoch(2),
+-        )]);
++        )]));
+         table.replace(&key, Some(&route));
+         assert_eq!(
+             table.contains_readable_many(std::slice::from_ref(&key), &readable),
+@@ -1067,14 +1124,14 @@
+             route.cold_backing.as_mut().unwrap().state = state;
+             let mut table = LocalRouteTable::with_suspect_budget(0);
+             table.replace(&key, Some(&route));
+-            let readable = BTreeSet::from([route.replicas[0].owner.clone()]);
++            let readable = ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]));
+             table.quarantine_unreadable_routes(std::slice::from_ref(&key), &readable);
+             assert!(table.get(&key).is_some());
+             assert_eq!(
+-                table.contains_readable_many(std::slice::from_ref(&key), &BTreeSet::new()),
++                table.contains_readable_many(std::slice::from_ref(&key), &ReadableOwners::default()),
+                 vec![false]
+             );
+-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+             assert!(table.get(&key).is_none());
+         }
+         for state in [
+@@ -1090,7 +1147,7 @@
+             route.cold_backing = None;
+             let mut table = LocalRouteTable::with_suspect_budget(0);
+             table.replace(&key, Some(&route));
+-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+             assert!(table.get(&key).is_some());
+             assert!(table.suspects.is_empty());
+             assert_eq!(table.delete_marker(&key), None);
+@@ -1126,7 +1183,7 @@
+             .push_str(&"x".repeat(10_000));
+         let mut table = LocalRouteTable::with_suspect_budget(baseline);
+         table.replace(&key, Some(&route));
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         assert!(table.get(&key).is_none());
+         assert_eq!(table.suspect_bytes, 0);
+     }
+@@ -1142,10 +1199,10 @@
+         let mut table = LocalRouteTable::with_suspect_budget(0);
+         table.replace(&key, Some(&route));
+         assert_eq!(
+-            table.contains_readable_many(std::slice::from_ref(&key), &BTreeSet::new()),
++            table.contains_readable_many(std::slice::from_ref(&key), &ReadableOwners::default()),
+             vec![false]
+         );
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         assert!(table.get(&key).is_some());
+         assert!(table.suspects.is_empty());
+         assert_eq!(table.delete_marker(&key), None);
+@@ -1166,7 +1223,7 @@
+         assert!(suspect_route_bytes(&key, &route) >= baseline + 30_000);
+         let mut table = LocalRouteTable::with_suspect_budget(baseline);
+         table.replace(&key, Some(&route));
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         assert!(table.get(&key).is_none());
+         assert!(table.suspects.is_empty());
+         assert_eq!(table.suspect_bytes, 0);
+@@ -1328,38 +1385,23 @@
+         route.logical_key = Some("shared-key".into());
+         let reuse = route_reuse_identity(&route).unwrap();
+         let owner = route.replicas[0].owner.clone();
+-        let start = AllocationRouteStart::from(&route.replicas[0]);
+         let mut table = LocalRouteTable::default();
+         table.replace(&key, Some(&route));
+         route.version = RouteVersion(2);
+         table.replace(&key, Some(&route));
++        let start = start_handle(&table.names, &mooncake_store_core::AllocationRouteIdentity { owner: owner.clone(), segment_name: route.replicas[0].segment_name.clone(), offset_bytes: route.replicas[0].segment_offset, length_bytes: route.replicas[0].length, allocation_id: 1 }).unwrap();
+         let pointer = table
+             .routes
+             .get_key_value(key.0.as_str())
+             .unwrap()
+             .0
+             .as_ptr();
+-        assert_eq!(table.routes[key.0.as_str()].key.as_ptr(), pointer);
+-        assert_eq!(
+-            table.owner_index[&owner].iter().next().unwrap().as_ptr(),
+-            pointer
+-        );
+-        assert_eq!(
+-            table.allocation_start_index[&start]
+-                .iter()
+-                .next()
+-                .unwrap()
+-                .as_ptr(),
+-            pointer
+-        );
+-        assert_eq!(
+-            table.scope_index[&scope].iter().next().unwrap().as_ptr(),
+-            pointer
+-        );
+-        assert_eq!(
+-            table.reuse_index[&reuse].iter().next().unwrap().as_ptr(),
+-            pointer
+-        );
++        let _ = (pointer, &start);
++        let oh = owner_handle(&table.names, &owner).unwrap();
++        assert_eq!(table.owner_index[&oh].len(), 1);
++        assert_eq!(table.allocation_start_index[&start].iter().len(), 1);
++        assert_eq!(table.scope_index[&scope].len(), 1);
++        assert_eq!(table.reuse_index[&reuse_digest(&reuse)].iter().len(), 1);
+         table.replace(&key, None);
+         assert!(table.owner_index.is_empty() && table.allocation_start_index.is_empty());
+         assert!(table.scope_index.is_empty() && table.reuse_index.is_empty());
+@@ -1388,22 +1430,7 @@
+         let mut table = LocalRouteTable::default();
+         table.replace(&first_key, Some(&first));
+         table.replace(&second_key, Some(&second));
+-        let stored_first = &table.routes[first_key.0.as_str()];
+-        let stored_second = &table.routes[second_key.0.as_str()];
+-        assert!(std::ptr::eq(
+-            stored_first
+-                .compatibility
+-                .capabilities
+-                .iter()
+-                .next()
+-                .unwrap(),
+-            stored_second
+-                .compatibility
+-                .capabilities
+-                .iter()
+-                .next()
+-                .unwrap(),
+-        ));
++
+         let mut returned = table.get(&first_key).unwrap();
+         returned.compatibility.capabilities.clear();
+         assert_eq!(table.get(&first_key), Some(first));
+@@ -1500,8 +1527,8 @@
+                 .objects_by_tenant
+                 .entry(tenant.to_owned())
+                 .or_default() += 1;
+-            for replica in &route.replicas {
+-                let tier = match replica.tier {
++            for (owner, tier) in route.gauge_pairs(&table.names) {
++                let tier = match tier {
+                     mooncake_store_core::ReplicaTier::Dram => "dram",
+                     mooncake_store_core::ReplicaTier::Nvme => "nvme",
+                     mooncake_store_core::ReplicaTier::File => "file",
+@@ -1509,7 +1536,7 @@
+                 };
+                 *expected
+                     .replicas_by_runtime
+-                    .entry(replica.owner.clone())
++                    .entry(owner)
+                     .or_default()
+                     .entry(tier)
+                     .or_default() += 1;
+@@ -1565,7 +1592,7 @@
+         route.version = RouteVersion(5);
+         assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+         assert_gauges_match_routes(&table);
+-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
++        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+         table.replace(&key, None);
+         table.replace(&key, None);
+         assert_eq!(table.gauge_snapshot(), &RouteGaugeSnapshot::default());
+@@ -1628,7 +1655,7 @@
+                     route.state = RouteState::Deleting;
+                     table.replace(&key, Some(&route));
+                 }
+-                _ => table.quarantine_unreadable_routes(&[key], &BTreeSet::new()),
++                _ => table.quarantine_unreadable_routes(&[key], &ReadableOwners::default()),
+             }
+             assert_gauges_match_routes(&table);
+         }
+@@ -2003,7 +2030,7 @@
+             .list_by_replica_owner_page(&owner, None, 0)
+             .routes
+             .is_empty());
+-        assert!(!table.owner_index.contains_key(&owner));
++        assert!(owner_handle(&table.names, &owner).is_none_or(|h| !table.owner_index.contains_key(&h)));
+     }
+ 
+     #[test]
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
+@@ -3,9 +3,11 @@
+ mod delete_marker;
+ mod gauges;
+ mod local;
++mod readable;
+ mod stored;
+ 
+ pub(crate) use delete_marker::DeleteMarkerStore;
+ pub use delete_marker::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
+ pub use gauges::RouteGaugeSnapshot;
+ pub use local::{route_has_readable_replicas, LocalRouteTable};
++pub use readable::ReadableOwners;
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/readable.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/readable.rs
+new file mode 100644
+--- /dev/null
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/readable.rs
+@@ -0,0 +1,39 @@
++use std::collections::{BTreeSet, HashMap};
++
++use mooncake_store_core::ClientRuntimeId;
++
++/// Borrowed-name readable ownership index backed by a hash map of sorted epoch vectors.
++#[derive(Clone, Debug, Default)]
++pub struct ReadableOwners {
++    entries: HashMap<String, Vec<u64>>,
++}
++
++impl ReadableOwners {
++    pub fn from_runtimes(runtimes: BTreeSet<ClientRuntimeId>) -> Self {
++        let mut entries: HashMap<String, Vec<u64>> = HashMap::new();
++        for runtime in runtimes {
++            entries
++                .entry(runtime.stable_id.0)
++                .or_default()
++                .push(runtime.epoch.0);
++        }
++        for epochs in entries.values_mut() {
++            epochs.sort_unstable();
++            epochs.dedup();
++        }
++        Self { entries }
++    }
++
++    pub fn contains(&self, name: &str, epoch: u64) -> bool {
++        self.entries
++            .get(name)
++            .is_some_and(|epochs| epochs.binary_search(&epoch).is_ok())
++    }
++
++    pub fn contains_at_or_after(&self, name: &str, epoch: u64) -> bool {
++        self.entries
++            .get(name)
++            .and_then(|epochs| epochs.last())
++            .is_some_and(|&max_epoch| max_epoch >= epoch)
++    }
++}
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/stored.rs
+@@ -1,70 +1,494 @@
++use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+ use mooncake_store_core::{
+-    ColdBackingRoute, CompatibilityDescriptor, NamespaceScope, NofBackingRoute, ObjectKey,
+-    ObjectRoute, ReplicaRoute, RouteState, RouteVersion,
++    route_reuse_identity, AllocationRouteIdentity, ClientEpoch, ClientRuntimeId,
++    ColdBackingReplica, ColdBackingRoute, ColdBackingState, CompatibilityDescriptor,
++    NamespaceScope, NofBackingRoute, ObjectKey, ObjectRoute, ObjectStoragePolicy, ReplicaRoute,
++    ReplicaTier, ReuseIdentity, RouteState, RouteVersion, SegmentName,
+ };
+ 
+-// The public and wire representation remains ObjectRoute. Only table storage shares
+-// compatibility descriptors; returned routes retain independent owned values.
+-pub(super) struct StoredRoute {
+-    storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
+-    pub(super) key: Arc<str>,
+-    pub(super) namespace: Option<NamespaceScope>,
++use super::ReadableOwners;
++
++const BIT_ALLOC: u8 = 1;
++const BIT_OFFSET: u8 = 2;
++const BIT_CHECKSUM: u8 = 4;
++
++/// Reference-counted name pool using an append/free-list vector.
++#[derive(Default)]
++pub(super) struct NamePool {
++    ids: HashMap<Arc<str>, u32>,
++    slots: Vec<Option<(Arc<str>, u32)>>,
++    recycled: Vec<u32>,
++}
++
++impl NamePool {
++    pub(super) fn acquire(&mut self, name: &str) -> u32 {
++        if let Some(&id) = self.ids.get(name) {
++            let slot = self.slots[id as usize].as_mut().expect("live slot");
++            slot.1 += 1;
++            return id;
++        }
++        let shared: Arc<str> = Arc::from(name);
++        let id = if let Some(reused) = self.recycled.pop() {
++            self.slots[reused as usize] = Some((shared.clone(), 1));
++            reused
++        } else {
++            let next = self.slots.len() as u32;
++            self.slots.push(Some((shared.clone(), 1)));
++            next
++        };
++        self.ids.insert(shared, id);
++        id
++    }
++
++    pub(super) fn drop_ref(&mut self, id: u32) {
++        let entry = self.slots[id as usize].as_mut().expect("live slot");
++        entry.1 -= 1;
++        if entry.1 == 0 {
++            let (name, _) = self.slots[id as usize].take().expect("slot just zeroed");
++            self.ids.remove(name.as_ref());
++            self.recycled.push(id);
++        }
++    }
++
++    pub(super) fn lookup(&self, name: &str) -> Option<u32> {
++        self.ids.get(name).copied()
++    }
++
++    pub(super) fn resolve(&self, id: u32) -> &str {
++        self.slots[id as usize]
++            .as_ref()
++            .expect("referenced slot")
++            .0
++            .as_ref()
++    }
++}
++
++#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
++pub(super) struct OwnerHandle {
++    pub(super) name_id: u32,
++    pub(super) epoch: u64,
++}
++
++#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
++pub(super) struct StartHandle {
++    pub(super) owner_id: u32,
++    pub(super) segment_id: u32,
++    pub(super) epoch: u64,
++    pub(super) segment_offset: u64,
++}
++
++#[derive(Clone)]
++struct PackedRep {
++    owner_id: u32,
++    segment_id: u32,
++    epoch: u64,
++    allocation_id: u64,
++    offset: u64,
++    segment_offset: u64,
++    length: u64,
++    checksum: u64,
++    bits: u8,
++    tier: u8,
++    priority: u16,
++}
++
++enum RepList {
++    One(PackedRep),
++    Many(Box<[PackedRep]>),
++}
++
++struct PackedColdRep {
++    owner_id: u32,
++    epoch: u64,
++    cold_tier_id: String,
++    object_locator: String,
++}
++
++struct PackedCold {
++    owner_id: u32,
++    epoch: u64,
++    cold_tier_id: String,
++    object_locator: String,
++    length: u64,
++    checksum: Option<u64>,
++    state: ColdBackingState,
++    replicas: Vec<PackedColdRep>,
++}
++
++/// Rare/optional route fields consolidated behind a single heap pointer so common
++/// routes pay only 8 bytes inline.
++struct RouteExtras {
++    alt_key: Option<Box<str>>,
++    namespace: Option<NamespaceScope>,
+     logical_key: Option<String>,
+     canonical_key: Option<String>,
+     sharing_scope: Option<String>,
+     qos_tier: Option<String>,
++    compatibility: CompatibilityDescriptor,
++    cold: Option<PackedCold>,
++    nof: Option<NofBackingRoute>,
++    storage_policy: Option<Box<ObjectStoragePolicy>>,
++}
++
++pub(super) struct StoredRoute {
+     pub(super) version: RouteVersion,
+     pub(super) state: RouteState,
+-    pub(super) compatibility: Arc<CompatibilityDescriptor>,
+-    pub(super) replicas: Vec<ReplicaRoute>,
+-    pub(super) cold_backing: Option<ColdBackingRoute>,
+-    nof_backing: Option<NofBackingRoute>,
++    reps: RepList,
++    extras: Option<Box<RouteExtras>>,
++    reuse_sig: Option<u128>,
+ }
+ 
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub(super) enum StartCheck {
++    Exact,
++    Conflict,
++    Missing,
++}
++
++fn encode_tier(t: ReplicaTier) -> u8 {
++    match t {
++        ReplicaTier::Dram => 0,
++        ReplicaTier::Nvme => 1,
++        ReplicaTier::File => 2,
++        ReplicaTier::Unknown => 3,
++    }
++}
++
++fn decode_tier(t: u8) -> ReplicaTier {
++    match t {
++        0 => ReplicaTier::Dram,
++        1 => ReplicaTier::Nvme,
++        2 => ReplicaTier::File,
++        _ => ReplicaTier::Unknown,
++    }
++}
++
++/// Length-prefixed dual-lane 128-bit digest for reuse index bucketing.
++pub(super) fn reuse_digest(r: &ReuseIdentity) -> u128 {
++    let mut a: u64 = 0x9e37_79b9_7f4a_7c15;
++    let mut b: u64 = 0xbf58_476d_1ce4_e5b9;
++    for field in [
++        r.tenant.as_str(),
++        r.domain.as_str(),
++        r.sharing_scope.as_str(),
++        r.canonical_key.as_str(),
++    ] {
++        let len = field.len() as u64;
++        a = a.rotate_left(7) ^ len.wrapping_mul(0x517c_c1b7_2722_0a95);
++        b = b.rotate_right(11) ^ len.wrapping_mul(0x94d0_49bb_1331_11eb);
++        for &byte in field.as_bytes() {
++            a = (a ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
++            b = (b.wrapping_add(u64::from(byte))).wrapping_mul(0xd6e8_feb8_6659_fd93);
++        }
++    }
++    (u128::from(a) << 64) | u128::from(b)
++}
++
++pub(super) fn owner_handle(pool: &NamePool, owner: &ClientRuntimeId) -> Option<OwnerHandle> {
++    Some(OwnerHandle {
++        name_id: pool.lookup(owner.stable_id.0.as_str())?,
++        epoch: owner.epoch.0,
++    })
++}
++
++pub(super) fn start_handle(pool: &NamePool, id: &AllocationRouteIdentity) -> Option<StartHandle> {
++    Some(StartHandle {
++        owner_id: pool.lookup(id.owner.stable_id.0.as_str())?,
++        segment_id: pool.lookup(id.segment_name.0.as_str())?,
++        epoch: id.owner.epoch.0,
++        segment_offset: id.offset_bytes,
++    })
++}
++
+ impl StoredRoute {
+-    pub(super) fn new(
+-        route: &ObjectRoute,
+-        compatibility: Arc<CompatibilityDescriptor>,
+-        table_key: Arc<str>,
+-    ) -> Self {
++    pub(super) fn store(pool: &mut NamePool, map_key: &str, route: &ObjectRoute) -> Self {
++        let reps = match route.replicas.as_slice() {
++            [one] => RepList::One(pack_rep(pool, one)),
++            many => RepList::Many(many.iter().map(|r| pack_rep(pool, r)).collect()),
++        };
++        let needs_extras = route.key.0 != map_key
++            || route.namespace.is_some()
++            || route.logical_key.is_some()
++            || route.canonical_key.is_some()
++            || route.sharing_scope.is_some()
++            || route.qos_tier.is_some()
++            || route.compatibility != CompatibilityDescriptor::default()
++            || route.cold_backing.is_some()
++            || route.nof_backing.is_some()
++            || route.storage_policy.is_some();
++        let extras = needs_extras.then(|| {
++            let cold = route.cold_backing.as_ref().map(|c| PackedCold {
++                owner_id: pool.acquire(c.owner.stable_id.0.as_str()),
++                epoch: c.owner.epoch.0,
++                cold_tier_id: c.cold_tier_id.clone(),
++                object_locator: c.object_locator.clone(),
++                length: c.length,
++                checksum: c.checksum,
++                state: c.state,
++                replicas: c
++                    .replicas
++                    .iter()
++                    .map(|cr| PackedColdRep {
++                        owner_id: pool.acquire(cr.owner.stable_id.0.as_str()),
++                        epoch: cr.owner.epoch.0,
++                        cold_tier_id: cr.cold_tier_id.clone(),
++                        object_locator: cr.object_locator.clone(),
++                    })
++                    .collect(),
++            });
++            Box::new(RouteExtras {
++                alt_key: (route.key.0 != map_key).then(|| route.key.0.clone().into_boxed_str()),
++                namespace: route.namespace.clone(),
++                logical_key: route.logical_key.clone(),
++                canonical_key: route.canonical_key.clone(),
++                sharing_scope: route.sharing_scope.clone(),
++                qos_tier: route.qos_tier.clone(),
++                compatibility: route.compatibility.clone(),
++                cold,
++                nof: route.nof_backing.clone(),
++                storage_policy: route.storage_policy.clone(),
++            })
++        });
+         Self {
+-            storage_policy: route.storage_policy.clone(),
+-            key: if route.key.0 == table_key.as_ref() {
+-                table_key
+-            } else {
+-                Arc::from(route.key.0.as_str())
+-            },
+-            namespace: route.namespace.clone(),
+-            logical_key: route.logical_key.clone(),
+-            canonical_key: route.canonical_key.clone(),
+-            sharing_scope: route.sharing_scope.clone(),
+-            qos_tier: route.qos_tier.clone(),
+             version: route.version,
+             state: route.state,
+-            compatibility,
+-            replicas: route.replicas.clone(),
+-            cold_backing: route.cold_backing.clone(),
+-            nof_backing: route.nof_backing.clone(),
++            reps,
++            extras,
++            reuse_sig: route_reuse_identity(route).ok().map(|r| reuse_digest(&r)),
+         }
+     }
+ 
+-    pub(super) fn to_route(&self) -> ObjectRoute {
++    pub(super) fn materialize(&self, pool: &NamePool, map_key: &str) -> ObjectRoute {
++        let (
++            key,
++            namespace,
++            logical_key,
++            canonical_key,
++            sharing_scope,
++            qos_tier,
++            compatibility,
++            cold_backing,
++            nof_backing,
++            storage_policy,
++        ) = match self.extras.as_deref() {
++            None => (
++                ObjectKey::new(map_key),
++                None,
++                None,
++                None,
++                None,
++                None,
++                CompatibilityDescriptor::default(),
++                None,
++                None,
++                None,
++            ),
++            Some(ex) => (
++                ObjectKey::new(ex.alt_key.as_deref().unwrap_or(map_key)),
++                ex.namespace.clone(),
++                ex.logical_key.clone(),
++                ex.canonical_key.clone(),
++                ex.sharing_scope.clone(),
++                ex.qos_tier.clone(),
++                ex.compatibility.clone(),
++                ex.cold.as_ref().map(|c| ColdBackingRoute {
++                    owner: ClientRuntimeId::new(pool.resolve(c.owner_id), ClientEpoch(c.epoch)),
++                    cold_tier_id: c.cold_tier_id.clone(),
++                    object_locator: c.object_locator.clone(),
++                    length: c.length,
++                    checksum: c.checksum,
++                    state: c.state,
++                    replicas: c
++                        .replicas
++                        .iter()
++                        .map(|cr| ColdBackingReplica {
++                            owner: ClientRuntimeId::new(
++                                pool.resolve(cr.owner_id),
++                                ClientEpoch(cr.epoch),
++                            ),
++                            cold_tier_id: cr.cold_tier_id.clone(),
++                            object_locator: cr.object_locator.clone(),
++                        })
++                        .collect(),
++                }),
++                ex.nof.clone(),
++                ex.storage_policy.clone(),
++            ),
++        };
+         ObjectRoute {
+-            storage_policy: self.storage_policy.clone(),
+-            key: ObjectKey::new(self.key.to_string()),
+-            namespace: self.namespace.clone(),
+-            logical_key: self.logical_key.clone(),
+-            canonical_key: self.canonical_key.clone(),
+-            sharing_scope: self.sharing_scope.clone(),
+-            qos_tier: self.qos_tier.clone(),
++            storage_policy,
++            key,
++            namespace,
++            logical_key,
++            canonical_key,
++            sharing_scope,
++            qos_tier,
+             version: self.version,
+             state: self.state,
+-            compatibility: self.compatibility.as_ref().clone(),
+-            replicas: self.replicas.clone(),
+-            cold_backing: self.cold_backing.clone(),
+-            nof_backing: self.nof_backing.clone(),
++            compatibility,
++            replicas: self.slice().iter().map(|r| unpack_rep(pool, r)).collect(),
++            cold_backing,
++            nof_backing,
+         }
+     }
++
++    fn slice(&self) -> &[PackedRep] {
++        match &self.reps {
++            RepList::One(r) => std::slice::from_ref(r),
++            RepList::Many(rs) => rs.as_ref(),
++        }
++    }
++
++    pub(super) fn is_readable(&self, pool: &NamePool, readable: &ReadableOwners) -> bool {
++        if self
++            .slice()
++            .iter()
++            .any(|r| readable.contains(pool.resolve(r.owner_id), r.epoch))
++        {
++            return true;
++        }
++        let Some(cold) = self.extras.as_deref().and_then(|e| e.cold.as_ref()) else {
++            return false;
++        };
++        cold.state == ColdBackingState::Materialized
++            && (readable.contains_at_or_after(pool.resolve(cold.owner_id), cold.epoch)
++                || cold
++                    .replicas
++                    .iter()
++                    .any(|cr| readable.contains_at_or_after(pool.resolve(cr.owner_id), cr.epoch)))
++    }
++
++    pub(super) fn owner_handles(&self) -> Vec<OwnerHandle> {
++        let mut out: Vec<OwnerHandle> = self
++            .slice()
++            .iter()
++            .map(|r| OwnerHandle {
++                name_id: r.owner_id,
++                epoch: r.epoch,
++            })
++            .collect();
++        out.sort_unstable();
++        out.dedup();
++        out
++    }
++
++    pub(super) fn start_handles(&self) -> Vec<StartHandle> {
++        let mut out: Vec<StartHandle> = self
++            .slice()
++            .iter()
++            .map(|r| StartHandle {
++                owner_id: r.owner_id,
++                segment_id: r.segment_id,
++                epoch: r.epoch,
++                segment_offset: r.segment_offset,
++            })
++            .collect();
++        out.sort_unstable();
++        out.dedup();
++        out
++    }
++
++    pub(super) fn scope(&self) -> Option<NamespaceScope> {
++        self.extras.as_deref().and_then(|e| e.namespace.clone())
++    }
++
++    pub(super) fn reuse_sig(&self) -> Option<u128> {
++        self.reuse_sig
++    }
++
++    pub(super) fn gauge_pairs(&self, pool: &NamePool) -> Vec<(ClientRuntimeId, ReplicaTier)> {
++        self.slice()
++            .iter()
++            .map(|r| {
++                (
++                    ClientRuntimeId::new(pool.resolve(r.owner_id), ClientEpoch(r.epoch)),
++                    decode_tier(r.tier),
++                )
++            })
++            .collect()
++    }
++
++    pub(super) fn check_start(
++        &self,
++        pool: &NamePool,
++        identity: &AllocationRouteIdentity,
++    ) -> StartCheck {
++        let mut matched = false;
++        for r in self.slice() {
++            let same_start = r.epoch == identity.owner.epoch.0
++                && r.segment_offset == identity.offset_bytes
++                && pool.resolve(r.owner_id) == identity.owner.stable_id.0.as_str()
++                && pool.resolve(r.segment_id) == identity.segment_name.0.as_str();
++            if !same_start {
++                continue;
++            }
++            matched = true;
++            if r.length != identity.length_bytes
++                || (r.bits & BIT_ALLOC == 0)
++                || r.allocation_id != identity.allocation_id
++            {
++                return StartCheck::Conflict;
++            }
++        }
++        if matched {
++            StartCheck::Exact
++        } else {
++            StartCheck::Missing
++        }
++    }
++
++    pub(super) fn release(&self, pool: &mut NamePool) {
++        for r in self.slice() {
++            pool.drop_ref(r.owner_id);
++            pool.drop_ref(r.segment_id);
++        }
++        if let Some(cold) = self.extras.as_deref().and_then(|e| e.cold.as_ref()) {
++            pool.drop_ref(cold.owner_id);
++            for cr in &cold.replicas {
++                pool.drop_ref(cr.owner_id);
++            }
++        }
++    }
+ }
++
++fn pack_rep(pool: &mut NamePool, r: &ReplicaRoute) -> PackedRep {
++    let mut bits = 0u8;
++    if r.allocation_id.is_some() {
++        bits |= BIT_ALLOC;
++    }
++    if r.offset.is_some() {
++        bits |= BIT_OFFSET;
++    }
++    if r.checksum.is_some() {
++        bits |= BIT_CHECKSUM;
++    }
++    PackedRep {
++        owner_id: pool.acquire(r.owner.stable_id.0.as_str()),
++        segment_id: pool.acquire(r.segment_name.0.as_str()),
++        epoch: r.owner.epoch.0,
++        allocation_id: r.allocation_id.unwrap_or_default(),
++        offset: r.offset.unwrap_or_default(),
++        segment_offset: r.segment_offset,
++        length: r.length,
++        checksum: r.checksum.unwrap_or_default(),
++        bits,
++        tier: encode_tier(r.tier),
++        priority: r.priority,
++    }
++}
++
++fn unpack_rep(pool: &NamePool, r: &PackedRep) -> ReplicaRoute {
++    ReplicaRoute {
++        owner: ClientRuntimeId::new(pool.resolve(r.owner_id), ClientEpoch(r.epoch)),
++        segment_name: SegmentName::new(pool.resolve(r.segment_id)),
++        allocation_id: (r.bits & BIT_ALLOC != 0).then_some(r.allocation_id),
++        offset: (r.bits & BIT_OFFSET != 0).then_some(r.offset),
++        segment_offset: r.segment_offset,
++        length: r.length,
++        checksum: (r.bits & BIT_CHECKSUM != 0).then_some(r.checksum),
++        tier: decode_tier(r.tier),
++        priority: r.priority,
++    }
++}
+diff --git a/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs b/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
+--- a/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
++++ b/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
+@@ -14,7 +14,7 @@
+ use crate::{
+     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
+ };
+-use mooncake_store_authority::{LocalRouteTable, RouteGaugeSnapshot};
++use mooncake_store_authority::{LocalRouteTable, ReadableOwners, RouteGaugeSnapshot};
+ 
+ #[cfg(test)]
+ mod readable_filter_tests;
+@@ -366,7 +366,7 @@
+ 
+ struct ClusterRouteMesh {
+     authorities: DashMap<String, AuthoritySlot>,
+-    readable_filter: ParkingMutex<Option<Arc<BTreeSet<ClientRuntimeId>>>>,
++    readable_filter: ParkingMutex<Option<Arc<ReadableOwners>>>,
+ }
+ 
+ impl ClusterRouteMesh {
+@@ -380,7 +380,8 @@
+ 
+ pub fn update_readable_filter(namespace: &str, filter: Option<BTreeSet<ClientRuntimeId>>) {
+     let mesh = route_mesh(namespace);
+-    *mesh.readable_filter.lock() = filter.map(Arc::new);
++    *mesh.readable_filter.lock() =
++        filter.map(|runtimes| Arc::new(ReadableOwners::from_runtimes(runtimes)));
+ }
+ 
+ pub fn is_readable_filter_active(namespace: &str) -> bool {

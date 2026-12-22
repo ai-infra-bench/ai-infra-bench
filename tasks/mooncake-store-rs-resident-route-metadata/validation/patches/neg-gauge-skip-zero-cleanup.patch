@@ -1,0 +1,17 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/gauges.rs
+@@ -66,12 +66,7 @@
+                     .get_mut(tier)
+                     .expect("missing route tier contribution");
+                 *count -= 1;
+-                if *count == 0 {
+-                    tiers.remove(tier);
+-                }
+-                if tiers.is_empty() {
+-                    self.replicas_by_runtime.remove(owner);
+-                }
++                let _ = (*count == 0, tiers.is_empty());
+             }
+         }
+         if let Some(replicas) = next {

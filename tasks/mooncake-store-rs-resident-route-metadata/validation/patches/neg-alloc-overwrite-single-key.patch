@@ -1,0 +1,30 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -851,6 +851,7 @@
+ /// allocation start or reuse fingerprint upgrades the slot, and removing back
+ /// down to one route restores the inline form.
+ #[derive(Clone)]
++#[allow(dead_code)]
+ enum AllocSlot {
+     One(Arc<str>),
+     #[allow(clippy::box_collection)]
+@@ -868,16 +869,8 @@
+                 keys.insert(key);
+             }
+             Self::One(existing) if existing.as_ref() == key.as_ref() => {}
+-            Self::One(_) => {
+-                let previous = std::mem::replace(self, Self::Many(Box::default()));
+-                let Self::One(existing) = previous else {
+-                    unreachable!("unique slot was inline");
+-                };
+-                let Self::Many(keys) = self else {
+-                    unreachable!("unique slot placeholder holds many routes");
+-                };
+-                keys.insert(existing);
+-                keys.insert(key);
++            Self::One(existing) => {
++                *existing = key;
+             }
+         }
+     }

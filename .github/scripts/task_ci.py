@@ -41,8 +41,13 @@ REQUIRED_FILES = (
     "environment/lock/manifest.json", "tests/test.sh", "validation/ci-cases.json",
 )
 # The dependency lock is the target ecosystem's own: pip requirements for Python
-# targets (vLLM and NeMo Gym), the repository's package-lock.json for Node targets (pi).
-DEPENDENCY_LOCKS = ("environment/lock/requirements.txt", "environment/lock/package-lock.json")
+# targets (vLLM and NeMo Gym), package-lock.json for Node targets (pi, MCP),
+# or Cargo.lock for Rust targets (Mooncake).
+DEPENDENCY_LOCKS = (
+    "environment/lock/requirements.txt",
+    "environment/lock/package-lock.json",
+    "environment/lock/Cargo.lock",
+)
 INLINE_REQUIREMENTS_RE = re.compile(
     r"cat\s*>\s*\S+\s*<<'([A-Z0-9_]*REQUIREMENTS[A-Z0-9_]*)'\n(.*?)\n\1(?:\n|$)",
     re.DOTALL,
