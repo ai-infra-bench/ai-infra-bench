@@ -417,6 +417,8 @@ def _run_wiring_checks() -> dict[str, Any]:
     if "renderers" not in sys.modules:
         class _DummyStubModule(types.ModuleType):
             def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
                 return object
 
         sys.modules["renderers"] = _DummyStubModule("renderers")
