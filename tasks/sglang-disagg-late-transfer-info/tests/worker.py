@@ -85,6 +85,11 @@ def main() -> int:
         _sa.ServerArgs = object  # type: ignore[attr-defined]
         _sa.PortArgs = object  # type: ignore[attr-defined]
         _sys.modules["sglang.srt.server_args"] = _sa
+    if "sglang.srt.hf_transformers" not in _sys.modules:
+        _hf = _StubMod("sglang.srt.hf_transformers")
+        _hf.__path__ = []  # type: ignore[attr-defined]
+        _sys.modules["sglang.srt.hf_transformers"] = _hf
+        _sys.modules["sglang.srt.hf_transformers.tokenizer"] = _StubMod("sglang.srt.hf_transformers.tokenizer")
 
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
