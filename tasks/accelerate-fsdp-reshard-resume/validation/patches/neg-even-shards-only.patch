@@ -1,0 +1,79 @@
+diff --git a/src/accelerate/utils/fsdp_utils.py b/src/accelerate/utils/fsdp_utils.py
+index e6eb429..d678a11 100644
+--- a/src/accelerate/utils/fsdp_utils.py
++++ b/src/accelerate/utils/fsdp_utils.py
+@@ -311,6 +311,10 @@ def load_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, input_dir, o
+                 else input_dir
+             )
+             logger.info(f"Loading Optimizer from {ckpt_dir}")
++            if fsdp_plugin.fsdp_version == 2:
++                _fsdp2_load_optimizer_resharded(model, optimizer, ckpt_dir)
++                logger.info(f"Optimizer loaded from {ckpt_dir}")
++                return
+             optim_state = {"optimizer": optimizer.state_dict()}
+             dist_cp.load(
+                 optim_state,
+@@ -329,6 +333,63 @@ def load_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, input_dir, o
+             set_optimizer_state_dict(model, optimizer, optim_state, options=sd_options)
+ 
+ 
++def _fsdp2_load_optimizer_resharded(model, optimizer, ckpt_dir):
++    """Load an FSDP2 optimizer checkpoint written on any number of ranks into the current sharding."""
++    import torch.distributed.checkpoint as dist_cp
++    from torch.distributed.tensor import DTensor, distribute_tensor
++
++    names = {param: name for name, param in model.named_parameters()}
++    metadata = dist_cp.FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
++    # Prime empty state so every state tensor exists with the right sharding.
++    for group in optimizer.param_groups:
++        for param in group["params"]:
++            if param.requires_grad and param.grad is None:
++                param.grad = torch.zeros_like(param)
++    if any(not optimizer.state.get(p) for g in optimizer.param_groups for p in g["params"]):
++        lrs = [g["lr"] for g in optimizer.param_groups]
++        for g in optimizer.param_groups:
++            g["lr"] = 0.0
++        optimizer.step()
++        for g, lr in zip(optimizer.param_groups, lrs):
++            g["lr"] = lr
++    optimizer.zero_grad(set_to_none=True)
++    full = {}
++    for group in optimizer.param_groups:
++        for param in group["params"]:
++            for key, value in optimizer.state[param].items():
++                ckey = f"optimizer.state.{names[param]}.{key}"
++                if ckey not in metadata:
++                    raise RuntimeError(f"missing {ckey} in optimizer checkpoint")
++                full[ckey] = torch.empty(tuple(value.shape), dtype=value.dtype, device="cpu")
++    groups = {}
++    for key in metadata:
++        if key.startswith("optimizer.param_groups."):
++            groups[key] = None
++    dist_cp.load(full, checkpoint_id=ckpt_dir, storage_reader=dist_cp.FileSystemReader(ckpt_dir))
++    # Non-tensor param-group entries come back as Python objects.
++    pg = {"optimizer": {"param_groups": [dict(g) for g in optimizer.state_dict()["param_groups"]]}}
++    for gi, g in enumerate(pg["optimizer"]["param_groups"]):
++        g["params"] = [names[p] for p in optimizer.param_groups[gi]["params"]]
++    dist_cp.load(pg, checkpoint_id=ckpt_dir, storage_reader=dist_cp.FileSystemReader(ckpt_dir))
++    for group, saved in zip(optimizer.param_groups, pg["optimizer"]["param_groups"]):
++        for hk, hv in saved.items():
++            if hk != "params":
++                group[hk] = hv
++    for group in optimizer.param_groups:
++        for param in group["params"]:
++            for key, value in list(optimizer.state[param].items()):
++                loaded = full[f"optimizer.state.{names[param]}.{key}"]
++                if isinstance(value, DTensor):
++                    mesh = value.device_mesh
++                    pieces = torch.tensor_split(loaded, mesh.size(), dim=0)
++                    local = pieces[mesh.get_local_rank()].to(value.to_local().device).contiguous()
++                    optimizer.state[param][key] = DTensor.from_local(
++                        local, mesh, value.placements, shape=value.shape, stride=value.stride()
++                    )
++                else:
++                    optimizer.state[param][key] = loaded.to(value.device).clone()
++
++
+ def _distributed_checkpoint_to_merged_weights(checkpoint_dir: str, save_path: str, safe_serialization: bool = True):
+     """
+     Passthrough to `torch.distributed.checkpoint.format_utils.dcp_to_torch_save`

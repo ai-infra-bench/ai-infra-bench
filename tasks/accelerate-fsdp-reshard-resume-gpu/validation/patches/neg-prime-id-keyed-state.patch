@@ -1,0 +1,15 @@
+diff --git a/src/accelerate/utils/fsdp_utils.py b/src/accelerate/utils/fsdp_utils.py
+index e6eb429..dc5101e 100644
+--- a/src/accelerate/utils/fsdp_utils.py
++++ b/src/accelerate/utils/fsdp_utils.py
+@@ -311,6 +311,10 @@ def load_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, input_dir, o
+                 else input_dir
+             )
+             logger.info(f"Loading Optimizer from {ckpt_dir}")
++            if fsdp_plugin.fsdp_version == 2 and not optimizer.state:
++                from torch.distributed.checkpoint.state_dict import _init_optim_state
++
++                _init_optim_state(optimizer)
+             optim_state = {"optimizer": optimizer.state_dict()}
+             dist_cp.load(
+                 optim_state,
