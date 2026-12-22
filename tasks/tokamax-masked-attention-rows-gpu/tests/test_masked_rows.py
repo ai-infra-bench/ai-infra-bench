@@ -5,7 +5,7 @@ sends them to ``attention_harness.py``, which runs as the unprivileged agent use
 candidate's tokamax, and reads back the output and the gradients as raw float32. Expected values
 are computed here, in float64 NumPy, from the definition of masked softmax attention:
 
-- a key is visible to a query row when the boolean mask allows it and the bias is finite;
+- a key is visible to a query row when the boolean mask allows it and its bias is not -inf;
 - a row with at least one visible key gets softmax attention over its visible keys only;
 - a row with no visible key contributes nothing: its output is zero and it contributes zero to
   every gradient.
@@ -217,8 +217,9 @@ def _reference(case):
         visible &= np.broadcast_to(a["mask"], shape)
     if "bias" in a:
         bias = np.broadcast_to(a["bias"].astype(np.float64), shape)
-        visible &= np.isfinite(bias)
-        logits = logits + np.where(np.isfinite(bias), bias, 0.0)
+        hidden = np.isneginf(bias)
+        visible &= ~hidden
+        logits = logits + np.where(hidden, 0.0, bias)
     logits = np.where(visible, logits, -np.inf)
     row_max = logits.max(axis=-1, keepdims=True)
     row_max = np.where(np.isfinite(row_max), row_max, 0.0)
