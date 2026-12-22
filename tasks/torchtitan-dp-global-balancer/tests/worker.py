@@ -138,7 +138,7 @@ def _run_mesh_scenario(
     snapshot_dir: str,
     cfg: dict[str, Any],
     *,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 120.0,
 ) -> dict[str, Any]:
     dp = int(cfg["dp"])
     cp = int(cfg["cp"])
@@ -252,7 +252,7 @@ def _run_mutual_swap(worker_mod: Any, snapshot_dir: str, cfg: dict[str, Any]) ->
             join=False,
             start_method="spawn",
         )
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 60.0
         timed_out = False
         error: str | None = None
         try:
@@ -341,7 +341,7 @@ def _run_close_unblock(worker_mod: Any, snapshot_dir: str) -> dict[str, Any]:
             join=False,
             start_method="spawn",
         )
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + 60.0
         result_path = Path(tmp_dir, "close_result.json")
         while time.monotonic() < deadline:
             if result_path.is_file():

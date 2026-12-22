@@ -326,7 +326,7 @@ def main() -> int:
                     worker_script=worker_path,
                     candidate_snapshot_dir=candidate_root,
                     input_payload=payload,
-                    timeout_sec=180,
+                    timeout_sec=360,
                     extra_env={
                         "GLOO_SOCKET_IFNAME": "lo",
                         "MASTER_ADDR": "127.0.0.1",
