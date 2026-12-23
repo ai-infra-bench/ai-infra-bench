@@ -139,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         print("preflight: refusing to run a matrix on an unreliable docker VM clock", file=sys.stderr)
         return 3
     cases = json.loads(ci("cases", "--task", task))
+    case_meta = {c["name"]: c for c in cases}
     expected = {c["name"]: c["expected_reward"] for c in cases}
     names = wanted or [c["name"] for c in cases]
     parallel = max(1, int(os.environ.get("AI_INFRA_MATRIX_JOBS", "1")))
@@ -180,16 +181,21 @@ def main(argv: list[str] | None = None) -> int:
                 check=False,
             )
         elapsed = int(time.time() - start)
+        check_cmd = [
+            PY,
+            str(CI),
+            "check-result",
+            "--result",
+            str(jobs / job / "result.json"),
+            "--expected-reward",
+            str(expected[name]),
+        ]
+        if case_meta[name].get("reward_type") == "float":
+            check_cmd += ["--reward-type", "float"]
+            if "reward_tolerance" in case_meta[name]:
+                check_cmd += ["--reward-tolerance", str(case_meta[name]["reward_tolerance"])]
         check = subprocess.run(
-            [
-                PY,
-                str(CI),
-                "check-result",
-                "--result",
-                str(jobs / job / "result.json"),
-                "--expected-reward",
-                str(expected[name]),
-            ],
+            check_cmd,
             cwd=REPO,
             text=True,
             capture_output=True,
