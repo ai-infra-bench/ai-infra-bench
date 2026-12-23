@@ -104,6 +104,23 @@ def _measure_numel(fn, *args) -> int:
     return int(metrics.num_bytes_accessed // 4)
 
 
+def _count_post_grad_scatters(graphs: str) -> int:
+    # Restrict to sections after "AFTER POST GRAD" and ignore comment/traceback lines
+    # (FX print_readable includes `# File: ..., code: ...` lines containing source text).
+    import re
+
+    pat = re.compile(r"=\s*(?:torch\.ops\.)?aten\.slice_scatter\b")
+    count = 0
+    for section in graphs.split("AFTER POST GRAD")[1:]:
+        for line in section.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if pat.search(stripped):
+                count += 1
+    return count
+
+
 def _compile_and_capture(fn, *args, enable_af_v2: bool = False, dynamic: bool = False):
     expected = fn(*[a.clone() if isinstance(a, Tensor) else a for a in args])
     log_stream, ctx = logs_to_string(
@@ -120,7 +137,7 @@ def _compile_and_capture(fn, *args, enable_af_v2: bool = False, dynamic: bool = 
         "numel_expected": int(expected.numel()),
         "max_abs_diff": diff,
         "has_after_post_grad": "AFTER POST GRAD" in graphs,
-        "scatter_count": graphs.count("aten.slice_scatter"),
+        "scatter_count": _count_post_grad_scatters(graphs),
         "actual": actual,
         "expected": expected,
     }
@@ -316,7 +333,7 @@ def _run_noop_soundness(p: dict) -> dict:
         },
         "symbolic_tail": {
             "has_after_post_grad": "AFTER POST GRAD" in sym_graphs,
-            "scatter_count": sym_graphs.count("aten.slice_scatter"),
+            "scatter_count": _count_post_grad_scatters(sym_graphs),
             "diff1": sym_diff1,
             "diff2": sym_diff2,
         },
@@ -452,7 +469,7 @@ def _run_mutated_base_compile(p: dict) -> dict:
                 act.untyped_storage().data_ptr() == x_comp.untyped_storage().data_ptr()
             ),
             "has_after_post_grad": "AFTER POST GRAD" in g_txt,
-            "scatter_count": g_txt.count("aten.slice_scatter"),
+            "scatter_count": _count_post_grad_scatters(g_txt),
         }
 
     return {
@@ -474,7 +491,7 @@ def _run_mutated_base_compile(p: dict) -> dict:
         "autograd_bwd": {
             "grad_diff": grad_diff,
             "has_after_post_grad": "AFTER POST GRAD" in bwd_graphs,
-            "scatter_count": bwd_graphs.count("aten.slice_scatter"),
+            "scatter_count": _count_post_grad_scatters(bwd_graphs),
         },
         "mutated_graph_input": inp_results,
     }
