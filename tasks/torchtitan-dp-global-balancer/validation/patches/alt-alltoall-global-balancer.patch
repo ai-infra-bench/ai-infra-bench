@@ -170,7 +170,7 @@ index 816c0db..d33e72f 100644
 +                else torch.empty(0, dtype=torch.uint8)
 +            )
 +            recv_tensor = torch.empty(total_recv, dtype=torch.uint8)
-+            if total_send > 0 or total_recv > 0:
++            if any(src != dst for step in schedule for dst, (src, _) in enumerate(step)):
 +                dist.all_to_all_single(
 +                    recv_tensor,
 +                    send_tensor,
