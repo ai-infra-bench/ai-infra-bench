@@ -14,7 +14,8 @@ RUN apt-get -o Acquire::Retries=5 update \
       bash ca-certificates git jq pkg-config procps protobuf-compiler python3 ripgrep util-linux \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -s /bin/bash -u 1000 agent \
- && install -d -o agent -g agent /workspace /workspace/sglang /home/agent/sgl-router-target
+ && install -d -o agent -g agent /home/agent/sgl-router-target \
+ && mkdir -p /workspace/sglang
 
 WORKDIR /workspace/sglang
 
