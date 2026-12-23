@@ -719,9 +719,19 @@ LABEL ai.infra.bench.runtime-file-source="https://media.w3.org/2010/05/sintel/tr
       ai.infra.bench.runtime-file-sha256=b670602fa00934ca27c4351bb0efe7ea7a07fae57284e44226025eeed7c51254 \
       ai.infra.bench.runtime-file-license="CC-BY-3.0"
 
+RUN if ! id -u agent >/dev/null 2>&1; then \
+      useradd --create-home --shell /bin/bash agent; \
+    fi \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages /opt/video \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chmod -R a+rX,go-w /opt/video \
+ && chown -R agent:agent /workspace/vllm \
+ && rm -f /home/agent/.bash_history
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]
