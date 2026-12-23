@@ -1,0 +1,66 @@
+diff --git a/torch/distributed/tensor/experimental/_context_parallel/_attention.py b/torch/distributed/tensor/experimental/_context_parallel/_attention.py
+index 8db9d07..34b07b5 100644
+--- a/torch/distributed/tensor/experimental/_context_parallel/_attention.py
++++ b/torch/distributed/tensor/experimental/_context_parallel/_attention.py
+@@ -1578,6 +1578,11 @@ def context_parallel(
+     # sharding. Otherwise, we don't do any load-balance rearrange by passing
+     # `None` to `_context_parallel_shard()`.
+     load_balancer = _create_default_load_balancer(seq_length, cp_world_size, device)
++    user_enable_load_balance = _cp_options.enable_load_balance
++    if load_balancer is None and user_enable_load_balance:
++        # These buffers are sharded contiguously; the ring attention schedule
++        # must match that layout while the context is active.
++        _cp_options.enable_load_balance = False
+     shards = _context_parallel_buffers(
+         mesh,
+         cast(list[torch.Tensor | BlockMask], buffers),
+@@ -1592,13 +1597,17 @@ def context_parallel(
+         buffer.copy_(shard)
+ 
+     _enable_context_parallel_dispatcher_impl(seq_dim=2, mesh=mesh)
+-    yield
+-    _disable_context_parallel_dispatcher_impl()
+-
+-    for buffer, original_buffer in zip(buffers, original_buffers):
+-        if original_buffer is not None:
+-            buffer.resize_(original_buffer.shape)
+-            buffer.copy_(original_buffer)
++    try:
++        yield
++    finally:
++        try:
++            _disable_context_parallel_dispatcher_impl()
++        finally:
++            _cp_options.enable_load_balance = user_enable_load_balance
++            for buffer, original_buffer in zip(buffers, original_buffers):
++                if original_buffer is not None:
++                    buffer.resize_(original_buffer.shape)
++                    buffer.copy_(original_buffer)
+ 
+ 
+ @torch.no_grad()
+diff --git a/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py b/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
+index f5d982d..d924b09 100644
+--- a/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
++++ b/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
+@@ -467,12 +467,19 @@ class _PTRRLoadBalancer(_LoadBalancer):
+         return indices
+ 
+ 
++def _head_tail_supported(seq_length: int, world_size: int) -> bool:
++    """Head-tail balancing needs 2 * world_size equally sized chunks."""
++    return seq_length > 0 and seq_length % (2 * world_size) == 0
++
++
+ def _create_default_load_balancer(
+     seq_length: int, world_size: int, device: str | torch.device
+ ) -> _LoadBalancer | None:
+     from ._attention import _cp_options
+ 
+-    if _cp_options.enable_load_balance:
++    if _cp_options.enable_load_balance and _head_tail_supported(
++        seq_length, world_size
++    ):
+         return _HeadTailLoadBalancer(seq_length, world_size, device)
+     else:
+         return None
