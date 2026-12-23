@@ -1,5 +1,5 @@
 diff --git a/docs/backend/snapdragon/README.md b/docs/backend/snapdragon/README.md
-index 8b3c785ab655..3076ad6ef638 100644
+index 8b3c785ab655..046cd320f029 100644
 --- a/docs/backend/snapdragon/README.md
 +++ b/docs/backend/snapdragon/README.md
 @@ -6,12 +6,13 @@ The cross-compilation toolchain images are provided by the
@@ -7,16 +7,26 @@ index 8b3c785ab655..3076ad6ef638 100644
  These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and the necessary cross-compilers:
  
 -* **Android toolchain**: `ghcr.io/snapdragon-toolchain/arm64-android:v0.8`
+-* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
 +* **Android toolchain**: selected by `ggml/src/ggml-hexagon/toolchain.json` in this source tree, including its image digest.
- * **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
++* **Linux toolchain**: selected by the same manifest, including its image digest. `linux`, `lnx`, and `ubuntu` select this profile.
  
  The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
  and orchestrates these containers to perform target compilation.
  You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
-+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; the container must still pass validation. `--hex-only` disables OpenCL for a Hexagon-only build.
++The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android/Linux container selection; Hexagon builds must still pass validation. Linux builds validate the SDK and Tools without requiring an Android NDK. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android/Linux OpenCL-only builds use their v0.8 container tags by default. Stub builds also bypass Hexagon SDK and manifest validation.
  Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
  * [Linux on Snapdragon guide](linux.md)
  * [Windows on Snapdragon guide](windows.md)
+@@ -29,7 +30,7 @@ Build and deploy for Android target (accepts `android` or `adb` alias):
+ $ ./scripts/snapdragon/build.py --target adb --push
+ ```
+ 
+-Build and deploy for Linux target (accepts `linux` or `lnx` alias):
++Build and deploy for Linux target (accepts `linux`, `lnx`, or `ubuntu` alias):
+ ```
+ $ ./scripts/snapdragon/build.py --target linux:user@host --push
+ ```
 @@ -40,7 +41,7 @@ Alternatively, you can build llama.cpp manually by entering the cross-compilatio
  
  ```bash
@@ -35,8 +45,51 @@ index 8b3c785ab655..3076ad6ef638 100644
    GGML_HEXAGON="ON"
    GGML_OPENCL="ON"
    GGML_OPENMP="OFF"
+diff --git a/docs/backend/snapdragon/linux.md b/docs/backend/snapdragon/linux.md
+index 20cc4817a465..18daba14e805 100644
+--- a/docs/backend/snapdragon/linux.md
++++ b/docs/backend/snapdragon/linux.md
+@@ -3,7 +3,14 @@
+ The cross-compilation is performed using the Snapdragon Linux Docker toolchain image (see
+ [github.com/snapdragon-toolchain](https://github.com/snapdragon-toolchain)):
+ 
+-* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
++* **Linux toolchain**: the digest-pinned `targets.linux.image` in `ggml/src/ggml-hexagon/toolchain.json`.
++
++`linux`, `lnx`, and `ubuntu` select the same ARM64 Linux build profile. The manifest selects Hexagon SDK and Tools versions shared with the other platforms; Linux does not require an Android NDK. Inspect the image or validate an installed SDK with:
++
++```bash
++python3 ggml/src/ggml-hexagon/toolchain.py image --target linux
++python3 ggml/src/ggml-hexagon/toolchain.py validate --target linux
++```
+ 
+ The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
+ and orchestrates this container to perform target compilation. You only need to
+@@ -18,18 +25,20 @@ The easiest way to build llama.cpp is by using the `scripts/snapdragon/build.py`
+ launches the correct compilation Docker container, builds the libraries and tools,
+ installs them, and optionally pushes them to your target device.
+ 
+-Build and deploy for a Linux target (using SSH deployment alias `lnx` or `linux`):
++Build and deploy for a Linux target (using SSH deployment alias `lnx`, `linux`, or `ubuntu`):
+ ```
+ $ ./scripts/snapdragon/build.py --target lnx:user@host --push
+ ```
+ 
++`--toolchain-version` and `--toolchain-url` override container selection. The Linux preset enables Hexagon and disables OpenCL; add `--hex-only` to build only the Hexagon backend and skeletons. For both backends, configure the Linux preset with `-DGGML_OPENCL=ON`, then build and install all targets. `--opencl-only` enables OpenCL and disables Hexagon without validating the Hexagon manifest. `--stub` also skips Hexagon SDK validation. Native builds with `--no-docker` require a configured ARM64 Linux compiler environment and the selected SDK/Tools.
++
+ ### Manual CMake Build
+ 
+ Alternatively, you can build llama.cpp manually by entering the cross-compilation Docker container and running the CMake commands:
+ 
+ ```bash
+ # Start the cross-compilation container manually:
+-~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 ghcr.io/snapdragon-toolchain/arm64-linux:v0.8
++~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 "$(python3 ggml/src/ggml-hexagon/toolchain.py image --target linux)"
+ 
+ # Inside the container, build the project using presets:
+ [d]/workspace> cp docs/backend/snapdragon/CMakeUserPresets.json .
 diff --git a/docs/backend/snapdragon/windows.md b/docs/backend/snapdragon/windows.md
-index 8e768491a5d4..c5b2c8b0b51b 100644
+index 8e768491a5d4..be1ba2a09239 100644
 --- a/docs/backend/snapdragon/windows.md
 +++ b/docs/backend/snapdragon/windows.md
 @@ -8,7 +8,7 @@ Native Windows 11 arm64 builds have the following tool dependencies:
@@ -48,7 +101,7 @@ index 8e768491a5d4..c5b2c8b0b51b 100644
  - OpenCL SDK 2.3 or later (see below)
  
  Note: The rest of the **Windows** build process assumes that you're running natively in Powershell.
-@@ -34,8 +34,14 @@ The recommended method is `setup-sdk.py`:
+@@ -34,8 +34,18 @@ The recommended method is `setup-sdk.py`:
  ```
  
  It installs the selected SDKs under `C:\Qualcomm` and sets their corresponding environment variables for the current user. Start a new terminal after it completes; native Windows builds check all SDK paths before CMake runs.
@@ -61,14 +114,18 @@ index 8e768491a5d4..c5b2c8b0b51b 100644
 +```
 +
 +Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare a dual-backend build. An explicit Hexagon version must remain compatible with the local ggml manifest. SDK versions install side by side, so you can switch versions without deleting an existing installation. Use `--force` to reinstall the selected SDKs. Use a new CMake build directory after each switch because CMake caches the SDK paths. `build.py --target windows --hex-only` validates only the Hexagon SDK and disables OpenCL.
++
++The standard Snapdragon preset enables both backends. For a full Hexagon-only application build, configure that preset with `-DGGML_OPENCL=OFF`, then build all targets before installing. `--hex-only` builds only the backend and skeleton targets. For an OpenCL-only application build, use `build.py --target windows --opencl-only`, or configure with `-DGGML_HEXAGON=OFF -DGGML_OPENCL=ON`. OpenCL-only builds validate only the OpenCL SDK and do not consume the Hexagon manifest. Use separate build directories for each configuration.
++
++`--stub` builds the Hexagon host backend without the Hexagon SDK or manifest validation. OpenCL SDK validation still applies when OpenCL is selected. Combine `--stub --hex-only` to build only the stub backend without either SDK.
  
  Either use the trimmed down version (optimized for CI) from
  
 diff --git a/ggml/src/ggml-hexagon/CMakeLists.txt b/ggml/src/ggml-hexagon/CMakeLists.txt
-index 6fd4dfdda0b5..1dadf7271cde 100644
+index 6fd4dfdda0b5..a38bde545330 100644
 --- a/ggml/src/ggml-hexagon/CMakeLists.txt
 +++ b/ggml/src/ggml-hexagon/CMakeLists.txt
-@@ -30,30 +30,38 @@ if (GGML_HEXAGON_STUB)
+@@ -30,30 +30,40 @@ if (GGML_HEXAGON_STUB)
      return()
  endif()
  
@@ -100,6 +157,8 @@ index 6fd4dfdda0b5..1dadf7271cde 100644
 +    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target android "--ndk-root=${CMAKE_ANDROID_NDK}")
 +elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
 +    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target windows)
++elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target linux)
 +endif()
 +set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 +    "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py")
@@ -126,10 +185,10 @@ index 6fd4dfdda0b5..1dadf7271cde 100644
  set(GGML_HEXAGON_HTP_BUILD_TYPE "Release" CACHE STRING "ggml-hexagon: HTP skel build type (Release, RelWithDebInfo, Debug)")
 diff --git a/ggml/src/ggml-hexagon/toolchain.json b/ggml/src/ggml-hexagon/toolchain.json
 new file mode 100644
-index 000000000000..23f358f72f05
+index 000000000000..3c15090d5c26
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/toolchain.json
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,21 @@
 +{
 +    "schema_version": 1,
 +    "hexagon": {
@@ -143,6 +202,9 @@ index 000000000000..23f358f72f05
 +            "image": "ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf",
 +            "ndk_major": 29
 +        },
++        "linux": {
++            "image": "ghcr.io/snapdragon-toolchain/arm64-linux:v0.8@sha256:1cd251b4a1b1b62bafd52857b948daf3d41064934adbd01ab9fa6f0760d69456"
++        },
 +        "windows": {
 +            "native": true
 +        }
@@ -150,10 +212,10 @@ index 000000000000..23f358f72f05
 +}
 diff --git a/ggml/src/ggml-hexagon/toolchain.py b/ggml/src/ggml-hexagon/toolchain.py
 new file mode 100755
-index 000000000000..1b0d7b673fe6
+index 000000000000..d34c8a6aa138
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/toolchain.py
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,167 @@
 +#!/usr/bin/env python3
 +"""Resolve the Hexagon toolchain belonging to this ggml source tree."""
 +
@@ -164,6 +226,7 @@ index 000000000000..1b0d7b673fe6
 +import re
 +import shlex
 +import subprocess
++import sys
 +
 +
 +def read_json(path):
@@ -195,9 +258,11 @@ index 000000000000..1b0d7b673fe6
 +        builds = hexagon["sdk_builds"]
 +        if not isinstance(builds, list) or not builds or any(not isinstance(v, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", v) for v in builds):
 +            raise ValueError("invalid hexagon.sdk_builds")
++        for target in ("android", "linux"):
++            image = data["targets"][target]["image"]
++            if not isinstance(image, str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", image):
++                raise ValueError(f"{target}.image must include a SHA-256 digest")
 +        android = data["targets"]["android"]
-+        if not isinstance(android["image"], str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", android["image"]):
-+            raise ValueError("android.image must include a SHA-256 digest")
 +        if type(android["ndk_major"]) is not int or android["ndk_major"] <= 0:
 +            raise ValueError("invalid android.ndk_major")
 +        if data["targets"]["windows"]["native"] is not True:
@@ -207,7 +272,10 @@ index 000000000000..1b0d7b673fe6
 +    return data
 +
 +
-+def container_image(manifest, version=None, registry=None, image=None):
++def container_image(manifest, version=None, registry=None, image=None, target="android"):
++    target = "linux" if target == "ubuntu" else target
++    if target not in ("android", "linux"):
++        raise RuntimeError(f"No container image for Hexagon toolchain target: {target}")
 +    for value in (version, registry, image):
 +        if value is not None and not value.strip():
 +            raise RuntimeError("Container overrides cannot be empty")
@@ -216,7 +284,7 @@ index 000000000000..1b0d7b673fe6
 +            raise RuntimeError("An image override cannot be combined with a version or registry override")
 +        selected = image
 +    else:
-+        selected = manifest["targets"]["android"]["image"]
++        selected = manifest["targets"][target]["image"]
 +        base, digest = selected.split("@", 1)
 +        if registry:
 +            base = registry.rstrip("/") + "/" + base.rsplit("/", 1)[-1]
@@ -232,7 +300,8 @@ index 000000000000..1b0d7b673fe6
 +
 +
 +def validate_toolchain(manifest, target=None, sdk_root=None, tools_root=None, ndk_root=None):
-+    if target not in (None, "android", "windows"):
++    target = "linux" if target == "ubuntu" else target
++    if target not in (None, "android", "linux", "windows"):
 +        raise RuntimeError(f"Unsupported Hexagon toolchain target: {target}")
 +    sdk_root = sdk_root if sdk_root is not None else os.environ.get("HEXAGON_SDK_ROOT")
 +    if not sdk_root:
@@ -286,7 +355,7 @@ index 000000000000..1b0d7b673fe6
 +    parser = argparse.ArgumentParser(description=__doc__)
 +    parser.add_argument("command", choices=("show", "image", "validate"))
 +    parser.add_argument("--manifest", type=Path, help="Explicit manifest override")
-+    parser.add_argument("--target", choices=("android", "windows"))
++    parser.add_argument("--target", choices=("android", "linux", "ubuntu", "windows"))
 +    parser.add_argument("--version", help="Container tag override")
 +    parser.add_argument("--registry", help="Container registry/namespace override")
 +    parser.add_argument("--image", help="Full container image override")
@@ -298,18 +367,16 @@ index 000000000000..1b0d7b673fe6
 +    try:
 +        manifest = load_manifest(args.manifest)
 +        if args.command == "show":
-+            print(json.dumps(manifest, indent=2))
++            sys.stdout.write(json.dumps(manifest, indent=2) + "\n")
 +        elif args.command == "image":
-+            if args.target != "android":
-+                raise RuntimeError("Only the Android profile defines a container image")
-+            print(container_image(manifest, args.version, args.registry, args.image))
++            sys.stdout.write(container_image(manifest, args.version, args.registry, args.image, args.target) + "\n")
 +        else:
 +            paths = validate_toolchain(manifest, args.target, args.sdk_root, args.tools_root, args.ndk_root)
 +            if args.format == "shell":
 +                for key, value in paths.items():
-+                    print(f"export {key}={shlex.quote(value)}")
++                    sys.stdout.write(f"export {key}={shlex.quote(value)}\n")
 +            else:
-+                print(json.dumps(paths))
++                sys.stdout.write(json.dumps(paths) + "\n")
 +    except RuntimeError as err:
 +        parser.error(str(err))
 +
@@ -317,7 +384,7 @@ index 000000000000..1b0d7b673fe6
 +if __name__ == "__main__":
 +    main()
 diff --git a/scripts/snapdragon/build.py b/scripts/snapdragon/build.py
-index d1720b8fd0a1..53999a8e9d30 100755
+index d1720b8fd0a1..62c521662246 100755
 --- a/scripts/snapdragon/build.py
 +++ b/scripts/snapdragon/build.py
 @@ -15,7 +15,7 @@
@@ -329,39 +396,52 @@ index d1720b8fd0a1..53999a8e9d30 100755
  
  logger = logging.getLogger("build")
  
-@@ -117,8 +117,8 @@ def main():
+@@ -108,7 +108,9 @@ def main():
+     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
+     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
+     parser.add_argument("--stub", "--hex-stub", action="store_true", help="Build Hexagon backend in stub mode (sets GGML_HEXAGON_STUB=ON)")
+-    parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
++    backend_options = parser.add_mutually_exclusive_group()
++    backend_options.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
++    backend_options.add_argument("--opencl-only", action="store_true", help="Build applications with OpenCL enabled and Hexagon disabled")
+     parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
+ 
+     # Push options
+@@ -117,8 +119,8 @@ def main():
      parser.add_argument("--home-dir", help="Home directory for Linux targets when deriving the default target directory")
  
      # Toolchain options
 -    parser.add_argument("--toolchain-version", default="v0.8", help="Docker toolchain image version/tag (default: v0.8)")
 -    parser.add_argument("--toolchain-url", default="ghcr.io/snapdragon-toolchain", help="Docker toolchain registry URL/namespace (default: ghcr.io/snapdragon-toolchain)")
-+    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android defaults to the local ggml manifest)")
++    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android/Linux defaults to the local ggml manifest)")
 +    parser.add_argument("--toolchain-url", help="Override the Docker toolchain registry URL/namespace")
  
      args = parser.parse_args()
  
-@@ -132,7 +132,10 @@ def main():
+@@ -132,7 +134,10 @@ def main():
          args.no_docker = True
          if platform.system() != "Windows":
              logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
 -        validate_windows_sdks()
-+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only))
-+    elif target_type == "android" and args.no_docker:
++        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
++    elif target_type in ("android", "linux") and args.no_docker and not args.opencl_only and not args.stub:
 +        toolchain = load_hexagon_toolchain()
-+        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
++        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target=target_type))
  
      # Determine preset and check if it's debug
      preset = args.preset
-@@ -203,6 +206,8 @@ def main():
+@@ -203,6 +208,10 @@ def main():
  
      hex_debug_arg = f"-DGGML_HEXAGON_HTP_DEBUG={'ON' if args.hex_debug else 'OFF'}"
      hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
 +    if args.hex_only:
 +        hex_debug_arg += " -DGGML_OPENCL=OFF"
++    elif args.opencl_only:
++        hex_debug_arg += " -DGGML_HEXAGON=OFF -DGGML_OPENCL=ON"
  
      if args.no_docker:
          # Native/local host build
-@@ -210,7 +215,7 @@ def main():
+@@ -210,7 +219,7 @@ def main():
          install_prefix = os.path.join(repo_root, install_dir, "llama.cpp")
  
          # Configure
@@ -370,22 +450,23 @@ index d1720b8fd0a1..53999a8e9d30 100755
          logger.info(f"+ {' '.join(configure_cmd)}")
          res = subprocess.run(configure_cmd, cwd=repo_root)
          if res.returncode != 0:
-@@ -238,8 +243,11 @@ def main():
+@@ -238,8 +247,12 @@ def main():
      else:
          # Docker-based build
          logger.info("Running Docker-based cross-compilation build...")
 -        image_name = "arm64-linux" if target_type == "linux" else "arm64-android"
 -        image = f"{args.toolchain_url}/{image_name}:{args.toolchain_version}"
-+        if target_type == "android":
++        if target_type in ("android", "linux") and not args.opencl_only and not args.stub:
 +            toolchain = load_hexagon_toolchain()
-+            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
++            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url, target=target_type)
 +        else:
-+            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/arm64-linux:{args.toolchain_version or 'v0.8'}"
++            image_name = "arm64-android" if target_type == "android" else "arm64-linux"
++            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
  
          install_prefix_container = f"/workspace/{install_dir}/llama.cpp"
  
 diff --git a/scripts/snapdragon/sdk.py b/scripts/snapdragon/sdk.py
-index 72b019346ebe..e1b63f109504 100644
+index 72b019346ebe..ad56304ba5c1 100644
 --- a/scripts/snapdragon/sdk.py
 +++ b/scripts/snapdragon/sdk.py
 @@ -1,12 +1,24 @@
@@ -415,7 +496,7 @@ index 72b019346ebe..e1b63f109504 100644
          "parent_dir": "Hexagon_SDK",
          "archive_prefix": "hexagon-sdk-v",
          "markers": ("hexagon_sdk.json",),
-@@ -27,36 +39,23 @@ def is_valid_sdk(config, target_dir):
+@@ -27,36 +39,25 @@ def is_valid_sdk(config, target_dir):
  
  
  def get_hexagon_tools_dir(hexagon_dir):
@@ -437,7 +518,7 @@ index 72b019346ebe..e1b63f109504 100644
 +    return Path(paths["HEXAGON_TOOLS_ROOT"])
 +
 +
-+def validate_windows_sdks(hex_only=False):
++def validate_windows_sdks(hex_only=False, opencl_only=False, hex_stub=False):
 +    opencl_config = SDK_CONFIGS[1]
      opencl_dir = os.environ.get("OPENCL_SDK_ROOT")
      missing = []
@@ -453,8 +534,10 @@ index 72b019346ebe..e1b63f109504 100644
 -    if not tools_dir or not expected_tools_dir or Path(tools_dir) != expected_tools_dir:
 -        missing.append("HEXAGON_TOOLS_ROOT")
 -    if not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir)):
-+    toolchain = load_hexagon_toolchain()
-+    paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
++    paths = {}
++    if not opencl_only and not hex_stub:
++        toolchain = load_hexagon_toolchain()
++        paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
 +    if not hex_only and (not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir))):
          missing.append("OPENCL_SDK_ROOT")
      if missing:
@@ -502,427 +585,3 @@ index ad828c079a6a..c5d0dea59d95 100644
      parser.add_argument("--opencl", nargs="?", const=SDK_CONFIGS[1]["default_version"], metavar="VERSION", help="Install the OpenCL SDK, optionally selecting a version")
      parser.add_argument("--force", action="store_true", help="Reinstall selected SDKs even when they already exist")
      args = parser.parse_args()
-
-From e9d71e73a813d41438b753df86a655cadacaba96 Mon Sep 17 00:00:00 2001
-From: Kristopher Urquhart <kurquhar@qti.qualcomm.com>
-Date: Wed, 9 Dec 2026 08:49:51 -0800
-Subject: [PATCH 2/4] fix(snapdragon): keep OpenCL-only builds independent of
- Hexagon
-
-Assisted-by: OpenCode (gpt-6.1-sol)
----
- docs/backend/snapdragon/README.md  |  2 +-
- docs/backend/snapdragon/windows.md |  2 ++
- scripts/snapdragon/build.py        | 15 ++++++++++-----
- scripts/snapdragon/sdk.py          |  8 +++++---
- 4 files changed, 18 insertions(+), 9 deletions(-)
-
-diff --git a/docs/backend/snapdragon/README.md b/docs/backend/snapdragon/README.md
-index 3076ad6ef638..7638cf9683c4 100644
---- a/docs/backend/snapdragon/README.md
-+++ b/docs/backend/snapdragon/README.md
-@@ -12,7 +12,7 @@ These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and
- The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
- and orchestrates these containers to perform target compilation.
- You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
--The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; the container must still pass validation. `--hex-only` disables OpenCL for a Hexagon-only build.
-+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; Hexagon builds must still pass validation. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android OpenCL-only builds use the v0.8 container tag by default.
- Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
- * [Linux on Snapdragon guide](linux.md)
- * [Windows on Snapdragon guide](windows.md)
-diff --git a/docs/backend/snapdragon/windows.md b/docs/backend/snapdragon/windows.md
-index c5b2c8b0b51b..1037311cfd20 100644
---- a/docs/backend/snapdragon/windows.md
-+++ b/docs/backend/snapdragon/windows.md
-@@ -43,6 +43,8 @@ python ggml\src\ggml-hexagon\toolchain.py validate --target windows
- 
- Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare a dual-backend build. An explicit Hexagon version must remain compatible with the local ggml manifest. SDK versions install side by side, so you can switch versions without deleting an existing installation. Use `--force` to reinstall the selected SDKs. Use a new CMake build directory after each switch because CMake caches the SDK paths. `build.py --target windows --hex-only` validates only the Hexagon SDK and disables OpenCL.
- 
-+The standard Snapdragon preset enables both backends. For a full Hexagon-only application build, configure that preset with `-DGGML_OPENCL=OFF`, then build all targets before installing. `--hex-only` builds only the backend and skeleton targets. For an OpenCL-only application build, use `build.py --target windows --opencl-only`, or configure with `-DGGML_HEXAGON=OFF -DGGML_OPENCL=ON`. OpenCL-only builds validate only the OpenCL SDK and do not consume the Hexagon manifest. Use separate build directories for each configuration.
-+
- Either use the trimmed down version (optimized for CI) from
- 
-     https://github.com/snapdragon-toolchain/opencl-sdk/releases/download/v2.3.2/adreno-opencl-sdk-v2.3.2-arm64-wos.tar.xz
-diff --git a/scripts/snapdragon/build.py b/scripts/snapdragon/build.py
-index 53999a8e9d30..5c5b8df6f160 100755
---- a/scripts/snapdragon/build.py
-+++ b/scripts/snapdragon/build.py
-@@ -108,7 +108,9 @@ def main():
-     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
-     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
-     parser.add_argument("--stub", "--hex-stub", action="store_true", help="Build Hexagon backend in stub mode (sets GGML_HEXAGON_STUB=ON)")
--    parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
-+    backend_options = parser.add_mutually_exclusive_group()
-+    backend_options.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
-+    backend_options.add_argument("--opencl-only", action="store_true", help="Build applications with OpenCL enabled and Hexagon disabled")
-     parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
- 
-     # Push options
-@@ -132,8 +134,8 @@ def main():
-         args.no_docker = True
-         if platform.system() != "Windows":
-             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
--        os.environ.update(validate_windows_sdks(hex_only=args.hex_only))
--    elif target_type == "android" and args.no_docker:
-+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only))
-+    elif target_type == "android" and args.no_docker and not args.opencl_only:
-         toolchain = load_hexagon_toolchain()
-         os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
- 
-@@ -208,6 +210,8 @@ def main():
-     hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
-     if args.hex_only:
-         hex_debug_arg += " -DGGML_OPENCL=OFF"
-+    elif args.opencl_only:
-+        hex_debug_arg += " -DGGML_HEXAGON=OFF -DGGML_OPENCL=ON"
- 
-     if args.no_docker:
-         # Native/local host build
-@@ -243,11 +247,12 @@ def main():
-     else:
-         # Docker-based build
-         logger.info("Running Docker-based cross-compilation build...")
--        if target_type == "android":
-+        if target_type == "android" and not args.opencl_only:
-             toolchain = load_hexagon_toolchain()
-             image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
-         else:
--            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/arm64-linux:{args.toolchain_version or 'v0.8'}"
-+            image_name = "arm64-android" if target_type == "android" else "arm64-linux"
-+            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
- 
-         install_prefix_container = f"/workspace/{install_dir}/llama.cpp"
- 
-diff --git a/scripts/snapdragon/sdk.py b/scripts/snapdragon/sdk.py
-index e1b63f109504..a21a931cbeff 100644
---- a/scripts/snapdragon/sdk.py
-+++ b/scripts/snapdragon/sdk.py
-@@ -44,13 +44,15 @@ def get_hexagon_tools_dir(hexagon_dir):
-     return Path(paths["HEXAGON_TOOLS_ROOT"])
- 
- 
--def validate_windows_sdks(hex_only=False):
-+def validate_windows_sdks(hex_only=False, opencl_only=False):
-     opencl_config = SDK_CONFIGS[1]
-     opencl_dir = os.environ.get("OPENCL_SDK_ROOT")
-     missing = []
- 
--    toolchain = load_hexagon_toolchain()
--    paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
-+    paths = {}
-+    if not opencl_only:
-+        toolchain = load_hexagon_toolchain()
-+        paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
-     if not hex_only and (not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir))):
-         missing.append("OPENCL_SDK_ROOT")
-     if missing:
-
-From cd10a9f5b9074e5fb51c3af714b2c06d59971418 Mon Sep 17 00:00:00 2001
-From: Kristopher Urquhart <kurquhar@qti.qualcomm.com>
-Date: Wed, 16 Dec 2026 19:21:16 -0800
-Subject: [PATCH 3/4] fix(snapdragon): preserve SDK-free Hexagon stub builds
-
-Assisted-by: OpenCode (gpt-6.1-sol)
----
- docs/backend/snapdragon/windows.md | 2 ++
- scripts/snapdragon/build.py        | 6 +++---
- scripts/snapdragon/sdk.py          | 4 ++--
- 3 files changed, 7 insertions(+), 5 deletions(-)
-
-diff --git a/docs/backend/snapdragon/windows.md b/docs/backend/snapdragon/windows.md
-index 1037311cfd20..be1ba2a09239 100644
---- a/docs/backend/snapdragon/windows.md
-+++ b/docs/backend/snapdragon/windows.md
-@@ -45,6 +45,8 @@ Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare
- 
- The standard Snapdragon preset enables both backends. For a full Hexagon-only application build, configure that preset with `-DGGML_OPENCL=OFF`, then build all targets before installing. `--hex-only` builds only the backend and skeleton targets. For an OpenCL-only application build, use `build.py --target windows --opencl-only`, or configure with `-DGGML_HEXAGON=OFF -DGGML_OPENCL=ON`. OpenCL-only builds validate only the OpenCL SDK and do not consume the Hexagon manifest. Use separate build directories for each configuration.
- 
-+`--stub` builds the Hexagon host backend without the Hexagon SDK or manifest validation. OpenCL SDK validation still applies when OpenCL is selected. Combine `--stub --hex-only` to build only the stub backend without either SDK.
-+
- Either use the trimmed down version (optimized for CI) from
- 
-     https://github.com/snapdragon-toolchain/opencl-sdk/releases/download/v2.3.2/adreno-opencl-sdk-v2.3.2-arm64-wos.tar.xz
-diff --git a/scripts/snapdragon/build.py b/scripts/snapdragon/build.py
-index 5c5b8df6f160..d09eeba2d702 100755
---- a/scripts/snapdragon/build.py
-+++ b/scripts/snapdragon/build.py
-@@ -134,8 +134,8 @@ def main():
-         args.no_docker = True
-         if platform.system() != "Windows":
-             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
--        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only))
--    elif target_type == "android" and args.no_docker and not args.opencl_only:
-+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
-+    elif target_type == "android" and args.no_docker and not args.opencl_only and not args.stub:
-         toolchain = load_hexagon_toolchain()
-         os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
- 
-@@ -247,7 +247,7 @@ def main():
-     else:
-         # Docker-based build
-         logger.info("Running Docker-based cross-compilation build...")
--        if target_type == "android" and not args.opencl_only:
-+        if target_type == "android" and not args.opencl_only and not args.stub:
-             toolchain = load_hexagon_toolchain()
-             image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
-         else:
-diff --git a/scripts/snapdragon/sdk.py b/scripts/snapdragon/sdk.py
-index a21a931cbeff..ad56304ba5c1 100644
---- a/scripts/snapdragon/sdk.py
-+++ b/scripts/snapdragon/sdk.py
-@@ -44,13 +44,13 @@ def get_hexagon_tools_dir(hexagon_dir):
-     return Path(paths["HEXAGON_TOOLS_ROOT"])
- 
- 
--def validate_windows_sdks(hex_only=False, opencl_only=False):
-+def validate_windows_sdks(hex_only=False, opencl_only=False, hex_stub=False):
-     opencl_config = SDK_CONFIGS[1]
-     opencl_dir = os.environ.get("OPENCL_SDK_ROOT")
-     missing = []
- 
-     paths = {}
--    if not opencl_only:
-+    if not opencl_only and not hex_stub:
-         toolchain = load_hexagon_toolchain()
-         paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
-     if not hex_only and (not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir))):
-
-From 0606b2d66748d8ac152294d6eae5aa90afa35f40 Mon Sep 17 00:00:00 2001
-From: Kristopher Urquhart <kurquhar@qti.qualcomm.com>
-Date: Thu, 17 Dec 2026 21:12:50 -0800
-Subject: [PATCH 4/4] fix(snapdragon): validate Linux builds with the ggml
- manifest
-
----
- docs/backend/snapdragon/README.md    |  6 +++---
- docs/backend/snapdragon/linux.md     | 15 +++++++++++---
- ggml/src/ggml-hexagon/CMakeLists.txt |  2 ++
- ggml/src/ggml-hexagon/toolchain.json |  3 +++
- ggml/src/ggml-hexagon/toolchain.py   | 29 ++++++++++++++++------------
- scripts/snapdragon/build.py          | 10 +++++-----
- 6 files changed, 42 insertions(+), 23 deletions(-)
-
-diff --git a/docs/backend/snapdragon/README.md b/docs/backend/snapdragon/README.md
-index 7638cf9683c4..046cd320f029 100644
---- a/docs/backend/snapdragon/README.md
-+++ b/docs/backend/snapdragon/README.md
-@@ -7,12 +7,12 @@ The cross-compilation toolchain images are provided by the
- These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and the necessary cross-compilers:
- 
- * **Android toolchain**: selected by `ggml/src/ggml-hexagon/toolchain.json` in this source tree, including its image digest.
--* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
-+* **Linux toolchain**: selected by the same manifest, including its image digest. `linux`, `lnx`, and `ubuntu` select this profile.
- 
- The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
- and orchestrates these containers to perform target compilation.
- You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
--The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; Hexagon builds must still pass validation. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android OpenCL-only builds use the v0.8 container tag by default.
-+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android/Linux container selection; Hexagon builds must still pass validation. Linux builds validate the SDK and Tools without requiring an Android NDK. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android/Linux OpenCL-only builds use their v0.8 container tags by default. Stub builds also bypass Hexagon SDK and manifest validation.
- Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
- * [Linux on Snapdragon guide](linux.md)
- * [Windows on Snapdragon guide](windows.md)
-@@ -30,7 +30,7 @@ Build and deploy for Android target (accepts `android` or `adb` alias):
- $ ./scripts/snapdragon/build.py --target adb --push
- ```
- 
--Build and deploy for Linux target (accepts `linux` or `lnx` alias):
-+Build and deploy for Linux target (accepts `linux`, `lnx`, or `ubuntu` alias):
- ```
- $ ./scripts/snapdragon/build.py --target linux:user@host --push
- ```
-diff --git a/docs/backend/snapdragon/linux.md b/docs/backend/snapdragon/linux.md
-index 20cc4817a465..18daba14e805 100644
---- a/docs/backend/snapdragon/linux.md
-+++ b/docs/backend/snapdragon/linux.md
-@@ -3,7 +3,14 @@
- The cross-compilation is performed using the Snapdragon Linux Docker toolchain image (see
- [github.com/snapdragon-toolchain](https://github.com/snapdragon-toolchain)):
- 
--* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
-+* **Linux toolchain**: the digest-pinned `targets.linux.image` in `ggml/src/ggml-hexagon/toolchain.json`.
-+
-+`linux`, `lnx`, and `ubuntu` select the same ARM64 Linux build profile. The manifest selects Hexagon SDK and Tools versions shared with the other platforms; Linux does not require an Android NDK. Inspect the image or validate an installed SDK with:
-+
-+```bash
-+python3 ggml/src/ggml-hexagon/toolchain.py image --target linux
-+python3 ggml/src/ggml-hexagon/toolchain.py validate --target linux
-+```
- 
- The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
- and orchestrates this container to perform target compilation. You only need to
-@@ -18,18 +25,20 @@ The easiest way to build llama.cpp is by using the `scripts/snapdragon/build.py`
- launches the correct compilation Docker container, builds the libraries and tools,
- installs them, and optionally pushes them to your target device.
- 
--Build and deploy for a Linux target (using SSH deployment alias `lnx` or `linux`):
-+Build and deploy for a Linux target (using SSH deployment alias `lnx`, `linux`, or `ubuntu`):
- ```
- $ ./scripts/snapdragon/build.py --target lnx:user@host --push
- ```
- 
-+`--toolchain-version` and `--toolchain-url` override container selection. The Linux preset enables Hexagon and disables OpenCL; add `--hex-only` to build only the Hexagon backend and skeletons. For both backends, configure the Linux preset with `-DGGML_OPENCL=ON`, then build and install all targets. `--opencl-only` enables OpenCL and disables Hexagon without validating the Hexagon manifest. `--stub` also skips Hexagon SDK validation. Native builds with `--no-docker` require a configured ARM64 Linux compiler environment and the selected SDK/Tools.
-+
- ### Manual CMake Build
- 
- Alternatively, you can build llama.cpp manually by entering the cross-compilation Docker container and running the CMake commands:
- 
- ```bash
- # Start the cross-compilation container manually:
--~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 ghcr.io/snapdragon-toolchain/arm64-linux:v0.8
-+~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 "$(python3 ggml/src/ggml-hexagon/toolchain.py image --target linux)"
- 
- # Inside the container, build the project using presets:
- [d]/workspace> cp docs/backend/snapdragon/CMakeUserPresets.json .
-diff --git a/ggml/src/ggml-hexagon/CMakeLists.txt b/ggml/src/ggml-hexagon/CMakeLists.txt
-index 1dadf7271cde..a38bde545330 100644
---- a/ggml/src/ggml-hexagon/CMakeLists.txt
-+++ b/ggml/src/ggml-hexagon/CMakeLists.txt
-@@ -42,6 +42,8 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Android")
-     list(APPEND HEXAGON_TOOLCHAIN_ARGS --target android "--ndk-root=${CMAKE_ANDROID_NDK}")
- elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
-     list(APPEND HEXAGON_TOOLCHAIN_ARGS --target windows)
-+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-+    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target linux)
- endif()
- set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py")
-diff --git a/ggml/src/ggml-hexagon/toolchain.json b/ggml/src/ggml-hexagon/toolchain.json
-index 23f358f72f05..3c15090d5c26 100644
---- a/ggml/src/ggml-hexagon/toolchain.json
-+++ b/ggml/src/ggml-hexagon/toolchain.json
-@@ -11,6 +11,9 @@
-             "image": "ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf",
-             "ndk_major": 29
-         },
-+        "linux": {
-+            "image": "ghcr.io/snapdragon-toolchain/arm64-linux:v0.8@sha256:1cd251b4a1b1b62bafd52857b948daf3d41064934adbd01ab9fa6f0760d69456"
-+        },
-         "windows": {
-             "native": true
-         }
-diff --git a/ggml/src/ggml-hexagon/toolchain.py b/ggml/src/ggml-hexagon/toolchain.py
-index 1b0d7b673fe6..d34c8a6aa138 100755
---- a/ggml/src/ggml-hexagon/toolchain.py
-+++ b/ggml/src/ggml-hexagon/toolchain.py
-@@ -8,6 +8,7 @@
- import re
- import shlex
- import subprocess
-+import sys
- 
- 
- def read_json(path):
-@@ -39,9 +40,11 @@ def load_manifest(path=None):
-         builds = hexagon["sdk_builds"]
-         if not isinstance(builds, list) or not builds or any(not isinstance(v, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", v) for v in builds):
-             raise ValueError("invalid hexagon.sdk_builds")
-+        for target in ("android", "linux"):
-+            image = data["targets"][target]["image"]
-+            if not isinstance(image, str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", image):
-+                raise ValueError(f"{target}.image must include a SHA-256 digest")
-         android = data["targets"]["android"]
--        if not isinstance(android["image"], str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", android["image"]):
--            raise ValueError("android.image must include a SHA-256 digest")
-         if type(android["ndk_major"]) is not int or android["ndk_major"] <= 0:
-             raise ValueError("invalid android.ndk_major")
-         if data["targets"]["windows"]["native"] is not True:
-@@ -51,7 +54,10 @@ def load_manifest(path=None):
-     return data
- 
- 
--def container_image(manifest, version=None, registry=None, image=None):
-+def container_image(manifest, version=None, registry=None, image=None, target="android"):
-+    target = "linux" if target == "ubuntu" else target
-+    if target not in ("android", "linux"):
-+        raise RuntimeError(f"No container image for Hexagon toolchain target: {target}")
-     for value in (version, registry, image):
-         if value is not None and not value.strip():
-             raise RuntimeError("Container overrides cannot be empty")
-@@ -60,7 +66,7 @@ def container_image(manifest, version=None, registry=None, image=None):
-             raise RuntimeError("An image override cannot be combined with a version or registry override")
-         selected = image
-     else:
--        selected = manifest["targets"]["android"]["image"]
-+        selected = manifest["targets"][target]["image"]
-         base, digest = selected.split("@", 1)
-         if registry:
-             base = registry.rstrip("/") + "/" + base.rsplit("/", 1)[-1]
-@@ -76,7 +82,8 @@ def container_image(manifest, version=None, registry=None, image=None):
- 
- 
- def validate_toolchain(manifest, target=None, sdk_root=None, tools_root=None, ndk_root=None):
--    if target not in (None, "android", "windows"):
-+    target = "linux" if target == "ubuntu" else target
-+    if target not in (None, "android", "linux", "windows"):
-         raise RuntimeError(f"Unsupported Hexagon toolchain target: {target}")
-     sdk_root = sdk_root if sdk_root is not None else os.environ.get("HEXAGON_SDK_ROOT")
-     if not sdk_root:
-@@ -130,7 +137,7 @@ def main():
-     parser = argparse.ArgumentParser(description=__doc__)
-     parser.add_argument("command", choices=("show", "image", "validate"))
-     parser.add_argument("--manifest", type=Path, help="Explicit manifest override")
--    parser.add_argument("--target", choices=("android", "windows"))
-+    parser.add_argument("--target", choices=("android", "linux", "ubuntu", "windows"))
-     parser.add_argument("--version", help="Container tag override")
-     parser.add_argument("--registry", help="Container registry/namespace override")
-     parser.add_argument("--image", help="Full container image override")
-@@ -142,18 +149,16 @@ def main():
-     try:
-         manifest = load_manifest(args.manifest)
-         if args.command == "show":
--            print(json.dumps(manifest, indent=2))
-+            sys.stdout.write(json.dumps(manifest, indent=2) + "\n")
-         elif args.command == "image":
--            if args.target != "android":
--                raise RuntimeError("Only the Android profile defines a container image")
--            print(container_image(manifest, args.version, args.registry, args.image))
-+            sys.stdout.write(container_image(manifest, args.version, args.registry, args.image, args.target) + "\n")
-         else:
-             paths = validate_toolchain(manifest, args.target, args.sdk_root, args.tools_root, args.ndk_root)
-             if args.format == "shell":
-                 for key, value in paths.items():
--                    print(f"export {key}={shlex.quote(value)}")
-+                    sys.stdout.write(f"export {key}={shlex.quote(value)}\n")
-             else:
--                print(json.dumps(paths))
-+                sys.stdout.write(json.dumps(paths) + "\n")
-     except RuntimeError as err:
-         parser.error(str(err))
- 
-diff --git a/scripts/snapdragon/build.py b/scripts/snapdragon/build.py
-index d09eeba2d702..62c521662246 100755
---- a/scripts/snapdragon/build.py
-+++ b/scripts/snapdragon/build.py
-@@ -119,7 +119,7 @@ def main():
-     parser.add_argument("--home-dir", help="Home directory for Linux targets when deriving the default target directory")
- 
-     # Toolchain options
--    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android defaults to the local ggml manifest)")
-+    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android/Linux defaults to the local ggml manifest)")
-     parser.add_argument("--toolchain-url", help="Override the Docker toolchain registry URL/namespace")
- 
-     args = parser.parse_args()
-@@ -135,9 +135,9 @@ def main():
-         if platform.system() != "Windows":
-             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
-         os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
--    elif target_type == "android" and args.no_docker and not args.opencl_only and not args.stub:
-+    elif target_type in ("android", "linux") and args.no_docker and not args.opencl_only and not args.stub:
-         toolchain = load_hexagon_toolchain()
--        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
-+        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target=target_type))
- 
-     # Determine preset and check if it's debug
-     preset = args.preset
-@@ -247,9 +247,9 @@ def main():
-     else:
-         # Docker-based build
-         logger.info("Running Docker-based cross-compilation build...")
--        if target_type == "android" and not args.opencl_only and not args.stub:
-+        if target_type in ("android", "linux") and not args.opencl_only and not args.stub:
-             toolchain = load_hexagon_toolchain()
--            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
-+            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url, target=target_type)
-         else:
-             image_name = "arm64-android" if target_type == "android" else "arm64-linux"
-             image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
