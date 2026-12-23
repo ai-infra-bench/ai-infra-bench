@@ -527,9 +527,15 @@ def _run_trainer_config_checks() -> dict:
         TorchFTOptimizersContainer,
     )
     from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
+    from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.llama3 import build_model_config
 
-    model_cfg = build_model_config(name="debugmodel")
+    model_cfg = build_model_config(
+        "debugmodel",
+        seq_len=2048,
+        attn_backend="flex",
+        parallelism=ParallelismConfig(),
+    )
 
     def attempt(optim_cfg, ft_cfg):
         try:
@@ -1040,11 +1046,11 @@ def _run_train_step_checks(params: dict) -> dict:
         ),
         model_parts=[plain_model],
     )
-    for g in plain_opt.optimizers[0].param_groups:
-        g["lr"] = ckpt_lr
     plain_sched = LRSchedulersContainer.Config(warmup_steps=30).build(
         optimizers=plain_opt, training_steps=30
     )
+    for g in plain_opt.optimizers[0].param_groups:
+        g["lr"] = ckpt_lr
     plain_pc = _make_fake_pc(dp_enabled=False, dp_cp_enabled=False, dp_size=1, cp_size=1, loss_size=1)
     plain_engine = object.__new__(ft.FaultTolerantTrainingEngine)
     plain_engine.config = SimpleNamespace(training=SimpleNamespace(disable_accelerator_graphs=True))
