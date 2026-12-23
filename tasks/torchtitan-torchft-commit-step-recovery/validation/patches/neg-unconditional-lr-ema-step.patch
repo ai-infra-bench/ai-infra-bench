@@ -1,0 +1,18 @@
+diff --git a/torchtitan/experiments/torchft/optimizer.py b/torchtitan/experiments/torchft/optimizer.py
+index 68e400b..820c7c9 100644
+--- a/torchtitan/experiments/torchft/optimizer.py
++++ b/torchtitan/experiments/torchft/optimizer.py
+@@ -184,10 +184,9 @@ class TorchFTOptim(Optim):
+         # A voted-out step runs again: its LR epoch, the param groups' LRs and
+         # the EMA stay as they are, or as a recovery in should_commit() or
+         # start_quorum() loaded them.
+-        if self.optimizers.step_committed:
+-            self.lr_schedulers.step()
+-            if self.ema is not None:
+-                self.ema.step(current_step)
++        self.lr_schedulers.step()
++        if self.ema is not None:
++            self.ema.step(current_step)
+         return grad_norm
+ 
+     def _update(self, loss: torch.Tensor) -> torch.Tensor:

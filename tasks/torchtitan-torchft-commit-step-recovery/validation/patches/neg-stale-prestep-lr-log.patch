@@ -1,0 +1,17 @@
+diff --git a/torchtitan/experiments/torchft/trainer.py b/torchtitan/experiments/torchft/trainer.py
+index 1ced049..8017e6d 100644
+--- a/torchtitan/experiments/torchft/trainer.py
++++ b/torchtitan/experiments/torchft/trainer.py
+@@ -504,11 +504,8 @@ class FaultTolerantTrainer(Configurable):
+         # The LR the optimizer steps with. With a per-step quorum, a recovery in
+         # should_commit() during optim_step can replace it, so the TorchFT
+         # optimizer container records it right before the optimizer steps.
+-        optimizers = engine.optim.optimizers
+-        lr = optimizers.optimizers[0].param_groups[0]["lr"]
++        lr = engine.optim.lr_schedulers.schedulers[0].get_last_lr()[0]
+         grad_norm = engine.optim_step()
+-        if isinstance(optimizers, TorchFTOptimizersContainer):
+-            lr = optimizers.step_lr
+         self._local_num_flops_since_last_log += forward_backward_result.num_flops
+ 
+         # log metrics

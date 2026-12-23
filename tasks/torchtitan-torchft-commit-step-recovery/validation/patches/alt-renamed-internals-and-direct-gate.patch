@@ -1,0 +1,275 @@
+diff --git a/torchtitan/experiments/torchft/checkpoint.py b/torchtitan/experiments/torchft/checkpoint.py
+index 0b9d2c3..a0e9aa5 100644
+--- a/torchtitan/experiments/torchft/checkpoint.py
++++ b/torchtitan/experiments/torchft/checkpoint.py
+@@ -119,6 +119,8 @@ class TorchFTCheckpointManager(CheckpointManager):
+ 
+         if self.ft_manager:
+             assert ft_manager is not None
++            if ft_manager.use_async_quorum:
++                self.states["ft_manager_quorum_state"] = self.ft_manager
+             model_state = self.states[MODEL]
+             assert isinstance(model_state, ModelWrapper)
+             assert isinstance(optimizers, TorchFTOptimizersContainer)
+diff --git a/torchtitan/experiments/torchft/manager.py b/torchtitan/experiments/torchft/manager.py
+index b99803c..ba2cebd 100644
+--- a/torchtitan/experiments/torchft/manager.py
++++ b/torchtitan/experiments/torchft/manager.py
+@@ -82,6 +82,9 @@ class TorchFTManager(Configurable):
+         min_replica_size: int = 1
+         """The minimum number of FT replica for each step."""
+ 
++        max_retries: int | None = 10
++        """Maximum consecutive failed commit votes in per-step quorum mode."""
++
+         semi_sync_method: str | None = None
+         """
+         The algorithm to use for semi-sync training. Currently, only "local_sgd" and "diloco" from
+@@ -102,6 +105,14 @@ class TorchFTManager(Configurable):
+         requires a synchronous quorum.
+         """
+ 
++        def __post_init__(self) -> None:
++            Configurable.Config.__post_init__(self)
++            self._validate_retry_budget()
++
++        def _validate_retry_budget(self) -> None:
++            if self.max_retries is not None and self.max_retries < 0:
++                raise ValueError(f"max_retries must be None or >= 0, got {self.max_retries}")
++
+     def __init__(
+         self,
+         config: Config,
+@@ -124,9 +135,11 @@ class TorchFTManager(Configurable):
+         # If the training method is specific, then the quorum should be synchronous
+         self.use_async_quorum = config.semi_sync_method is None
+ 
++        retry_limit = config.max_retries if self.use_async_quorum else None
+         self._manager = torchft.Manager(
+             pg=pg,
+             min_replica_size=config.min_replica_size,
++            max_retries=retry_limit,
+             load_state_dict=None,
+             state_dict=None,
+             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
+diff --git a/torchtitan/experiments/torchft/optimizer.py b/torchtitan/experiments/torchft/optimizer.py
+index 5765e83..6d210f5 100644
+--- a/torchtitan/experiments/torchft/optimizer.py
++++ b/torchtitan/experiments/torchft/optimizer.py
+@@ -17,6 +17,7 @@ from torchtitan.components.optim.utils import (
+     get_flat_optim_state_dict,
+     init_optim_state,
+ )
++from torchtitan.tools.utils import device_module, device_type
+ 
+ if TYPE_CHECKING:
+     from torchtitan.distributed.parallelism_context import ParallelismContext
+@@ -63,6 +64,14 @@ class TorchFTOptimizersContainer(OptimizersContainer):
+         self.cache_state_dict: dict[str, Any] = {}
+         self._quorum_manager = None
+         self._pre_quorum_hooks: list[Callable[[], None]] = []
++        self._last_commit_ok: bool = True
++        self._effective_step_lr: float | None = None
++
++    def last_vote_committed(self) -> bool:
++        return self._last_commit_ok
++
++    def last_effective_lr(self) -> float | None:
++        return self._effective_step_lr
+ 
+     def configure_fault_tolerance(self, ft_manager: "TorchFTManager") -> None:
+         """Configure quorum handling after the optimizer is built."""
+@@ -111,12 +120,11 @@ class TorchFTOptimizersContainer(OptimizersContainer):
+ 
+     def step(self, closure: Callable[[], float] | None = None) -> float | None:
+         assert closure is None, "OptimizersContainer does not support closures"
+-        if (
+-            self._quorum_manager is not None
+-            and not self._quorum_manager.should_commit()
+-        ):
++        if self._quorum_manager is not None:
++            self._last_commit_ok = bool(self._quorum_manager.should_commit())
++        if not self._last_commit_ok:
+             return None
+-        # Call inner optimizers directly to avoid re-entering container hooks.
++        self._effective_step_lr = self.optimizers[0].param_groups[0]["lr"]
+         for optimizer in self.optimizers:
+             optimizer.step()
+         return None
+@@ -153,6 +161,24 @@ class TorchFTOptim(Optim):
+             ft_manager.manager if ft_manager.use_async_quorum else None
+         )
+ 
++    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
++        if self._quorum_manager is None:
++            return super().step(loss, current_step=current_step)
++        if self._is_first_step_call and device_type != "xpu":
++            if torch.accelerator.is_available() and (
++                not hasattr(device_module, "is_initialized")
++                or device_module.is_initialized()
++            ):
++                device_module.synchronize()
++            device_module.empty_cache()
++        self._is_first_step_call = False
++        grad_norm = self._run_update(loss)
++        if self.optimizers.last_vote_committed():
++            self.lr_schedulers.step()
++            if self.ema is not None:
++                self.ema.step(current_step)
++        return grad_norm
++
+     def _update(self, loss: torch.Tensor) -> torch.Tensor:
+         if self._quorum_manager is None:
+             return super()._update(loss)
+diff --git a/torchtitan/experiments/torchft/trainer.py b/torchtitan/experiments/torchft/trainer.py
+index c7f3236..f6b1b74 100644
+--- a/torchtitan/experiments/torchft/trainer.py
++++ b/torchtitan/experiments/torchft/trainer.py
+@@ -30,6 +30,7 @@ from torchtitan.experiments.torchft.optimizer import (
+ from torchtitan.models.base import BaseModel
+ from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+ from torchtitan.models.common.multimodal import MultimodalModel
++from torchtitan.observability import structured_logger as sl
+ from torchtitan.observability.metrics import (
+     build_device_memory_monitor,
+     ensure_pp_loss_visible,
+@@ -139,6 +140,25 @@ class FaultTolerantTrainingEngine(TrainingEngine):
+         if isinstance(self.optim.optimizers, TorchFTOptimizersContainer):
+             self.optim.optimizers.configure_fault_tolerance(self.ft_manager)
+ 
++    def _did_commit_last_step(self) -> bool:
++        opt = self.optim.optimizers
++        return (
++            not isinstance(opt, TorchFTOptimizersContainer)
++            or opt.last_vote_committed()
++        )
++
++    def optim_step(self) -> torch.Tensor:
++        if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
++            return super().optim_step()
++        assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
++        with sl.log_trace_span("optim_step"):
++            if hasattr(self, "checkpointer"):
++                self.checkpointer.maybe_wait_for_staging()
++            gn = self.optim.step(self.loss, current_step=self.num_completed_steps + 1)
++            if self._did_commit_last_step():
++                self.num_completed_steps += 1
++            return gn
++
+     def _initialize_checkpointer(
+         self,
+         *,
+@@ -166,6 +186,18 @@ class FaultTolerantTrainer(Configurable):
+         checkpointer: TorchFTCheckpointManager.Config | None = None
+         fault_tolerance: FaultTolerance = field(default_factory=FaultTolerance)
+ 
++        def __post_init__(self):
++            Trainer.Config.__post_init__(self)
++            if (
++                self.fault_tolerance.enable
++                and self.fault_tolerance.semi_sync_method is None
++                and not (
++                    isinstance(self.optim, TorchFTOptim.Config)
++                    and isinstance(self.optim.optimizer, TorchFTOptimizersContainer.Config)
++                )
++            ):
++                raise ValueError("Per-step quorum requires TorchFTOptim.Config and TorchFTOptimizersContainer.Config")
++
+     engine: FaultTolerantTrainingEngine
+ 
+     def __init__(self, config: Config):
+@@ -364,15 +396,16 @@ class FaultTolerantTrainer(Configurable):
+ 
+     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]):
+         engine = self.engine
+-        current_step = engine.num_completed_steps + 1
+-        # Save the current step learning rate for logging
+-        lr = engine.optim.lr_schedulers.schedulers[0].get_last_lr()[0]
+-        should_log = self.metrics_processor.should_log(current_step)
+-        # Start a new metrics window on the first step after loading and right
+-        # after the last log or validation, so it leaves out a checkpoint saved
+-        # or a validation run at that step. should_log() above initializes
+-        # step_last_log on the first step, so keep this check after it.
+-        if self.metrics_processor.step_last_log == engine.num_completed_steps:
++        planned_step = engine.num_completed_steps + 1
++        should_log = self.metrics_processor.should_log(planned_step)
++        committed_prev = (
++            not isinstance(engine.optim.optimizers, TorchFTOptimizersContainer)
++            or engine.optim.optimizers.last_vote_committed()
++        )
++        if (
++            self.metrics_processor.step_last_log == engine.num_completed_steps
++            and committed_prev
++        ):
+             self.metrics_processor.reset()
+             self._local_num_flops_since_last_log = 0
+ 
+@@ -440,10 +473,25 @@ class FaultTolerantTrainer(Configurable):
+             else global_loss_token_counts[0]
+         )
+ 
++        opt_container = engine.optim.optimizers
++        lr = opt_container.optimizers[0].param_groups[0]["lr"]
+         grad_norm = engine.optim_step()
++        did_commit = True
++        if isinstance(opt_container, TorchFTOptimizersContainer):
++            did_commit = opt_container.last_vote_committed()
++            lr = opt_container.last_effective_lr()
+         self._local_num_flops_since_last_log += forward_backward_result.num_flops
+ 
+-        # log metrics
++        baseline_expected = planned_step if did_commit else planned_step - 1
++        if engine.num_completed_steps != baseline_expected:
++            assert self.metrics_processor.step_last_log is not None
++            self.metrics_processor.step_last_log += (
++                engine.num_completed_steps - baseline_expected
++            )
++        if not did_commit:
++            return
++        if engine.num_completed_steps != planned_step:
++            should_log = self.metrics_processor.should_log(engine.num_completed_steps)
+         if not should_log:
+             return
+ 
+@@ -554,6 +602,7 @@ class FaultTolerantTrainer(Configurable):
+             ),
+         ):
+             data_iterator = self.microbatch_generator(self.dataloader)
++            timeout_lowered = False
+             while self.should_continue_training():
+                 try:
+                     self.train_step(data_iterator)
+@@ -561,11 +610,17 @@ class FaultTolerantTrainer(Configurable):
+                     logger.warning("Ran out of data; last step was canceled.")
+                     break
+ 
++                opt_container = engine.optim.optimizers
++                if (
++                    isinstance(opt_container, TorchFTOptimizersContainer)
++                    and not opt_container.last_vote_committed()
++                ):
++                    continue
++
+                 engine.save_checkpoint(
+                     last_step=(engine.num_completed_steps == config.training.steps),
+                 )
+ 
+-                # Run validation if validator is available
+                 if (
+                     self.config.validator is not None
+                     and self.validator.should_validate(engine.num_completed_steps)
+@@ -575,12 +630,10 @@ class FaultTolerantTrainer(Configurable):
+                         engine.model_parts, engine.num_completed_steps
+                     )
+ 
+-                # signal the profiler that the next profiling step has started
+                 profiler.step()
+ 
+-                # reduce timeout after first train step for faster signal
+-                # (assuming lazy init and compilation are finished)
+-                if engine.num_completed_steps == 1:
++                if not timeout_lowered:
++                    timeout_lowered = True
+                     dist_utils.set_pg_timeouts(
+                         timeout=timedelta(seconds=config.comm.train_timeout_seconds),
+                         parallelism_context=engine.parallelism_context,
