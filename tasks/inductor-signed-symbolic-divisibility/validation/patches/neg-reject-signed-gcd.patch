@@ -1,0 +1,16 @@
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index 3ad4f97..d198b5e 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -724,10 +724,7 @@ class SizeVarAllocator:
+             # Check only whether the nontrivial GCD equals denominator or its
+             # negation. Polynomial GCD may normalize H=2048-u to -H.
+             return gcd != 1 and (
+-                gcd == denominator
+-                or gcd == -denominator
+-                or self.simplify(gcd - denominator) == 0
+-                or self.simplify(gcd + denominator) == 0
++                gcd == denominator or self.simplify(gcd - denominator) == 0
+             )
+ 
+         def proves_integer_multiple(gcd: sympy.Basic) -> bool:

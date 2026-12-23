@@ -1,0 +1,138 @@
+diff --git a/torch/_inductor/codegen/block_analysis.py b/torch/_inductor/codegen/block_analysis.py
+index adf9f29..68af9e4 100644
+--- a/torch/_inductor/codegen/block_analysis.py
++++ b/torch/_inductor/codegen/block_analysis.py
+@@ -183,7 +183,12 @@ class BlockPatternMatcher:
+             raise AssertionError("Expected not to match the leading dimension!")
+         if not sizevars.statically_known_multiple_of(numel, slice_numels[0]):
+             return None
+-        dims[0] = numel / slice_numels[0]
++        if isinstance(numel, sympy.Add) and len(numel.args) > 20:
++            dims[0] = FloorDiv(numel, slice_numels[0])
++        elif isinstance(slice_numels[0], sympy.Add) and len(slice_numels[0].args) > 20:
++            dims[0] = FloorDiv(numel, slice_numels[0])
++        else:
++            dims[0] = sympy.cancel(numel / slice_numels[0])
+ 
+         # Sanity check that we can recover the index from the matched subexpressions.
+         matched_index = sympy_dot(strides, block_index_exprs)
+diff --git a/torch/_inductor/ir.py b/torch/_inductor/ir.py
+index ecf94bd..ab554c8 100644
+--- a/torch/_inductor/ir.py
++++ b/torch/_inductor/ir.py
+@@ -5405,24 +5405,38 @@ class Layout(OutputSpec):
+         return True
+ 
+     @staticmethod
+-    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
+-        """
+-        Returns true if left is symbolically greater than or equal to right,
+-        assuming both expressions are tensor strides.
+-        """
++    def _stride_expr_ge_with_dims(
++        left: _IntLike, right: _IntLike, dims: Sequence[_IntLike]
++    ) -> bool:
+         sizevars = V.graph.sizevars
+         if sizevars.guard_or_false(sympy.Eq(right, 0)):
+             return True
+         if sizevars.guard_or_false(sympy.Eq(left, 0)):
+             return False
+-        # Prove unbacked divisibility structurally, and keep SymPy from
+-        # introducing reciprocal powers into any backed-symbol guard.
+-        return (
+-            sizevars.guard_or_false(sympy.Ge(left, right))
+-            or sizevars.statically_known_multiple_of(left, right)
+-            or sizevars.guard_or_false(sympy.Eq(Mod(left, right), 0))
++        if sizevars.guard_or_false(sympy.Ge(left, right)):
++            return True
++        if sizevars.statically_known_multiple_of(left, right):
++            wide = (
++                (isinstance(left, sympy.Add) and len(left.args) > 20)
++                or (isinstance(right, sympy.Add) and len(right.args) > 20)
++            )
++            q = FloorDiv(left, right) if wide else sympy.cancel(left / right)
++            if sizevars.statically_known_gt(q, 0) or any(
++                sizevars.statically_known_equals(q, d) for d in dims
++            ):
++                return True
++        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
++            sympy.Eq(Mod(left, right), 0)
+         )
+ 
++    @staticmethod
++    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
++        """
++        Returns true if left is symbolically greater than or equal to right,
++        assuming both expressions are tensor strides.
++        """
++        return Layout._stride_expr_ge_with_dims(left, right, ())
++
+     def is_stride_ordered(self, order: Sequence[int]) -> bool:
+         if len(self.stride) != len(order):
+             raise AssertionError("Expected len(self.stride) == len(order)")
+@@ -5454,9 +5468,9 @@ class Layout(OutputSpec):
+             right = stride_ordered[i + 1]
+             if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
+                 continue
+-            if self._stride_expr_ge_or_false(left, right):
++            if self._stride_expr_ge_with_dims(left, right, self.size):
+                 return False
+-            if not self._stride_expr_ge_or_false(right, left):
++            if not self._stride_expr_ge_with_dims(right, left, self.size):
+                 return False
+         return True
+ 
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index 7923efc..e24a0ee 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -707,15 +707,44 @@ class SizeVarAllocator:
+         ):
+             return False
+ 
+-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
+-            return gcd != 1 and (
+-                gcd == denominator or self.simplify(gcd - denominator) == 0
++        def _has_many_terms(expr: sympy.Basic) -> bool:
++            return isinstance(expr, sympy.Add) and len(expr.args) > 20
++
++        def _strictly_integral(val: sympy.Basic) -> bool:
++            if val.is_integer is not True:
++                return False
++            return all(r.q == 1 for r in val.atoms(sympy.Rational))
++
++        ratio = numerator / denominator
++        if _strictly_integral(ratio):
++            return True
++
++        def _is_associate_gcd(g: sympy.Basic) -> bool:
++            if g == 1:
++                return False
++            if g == denominator or g == -denominator:
++                return True
++            return (
++                self.simplify(g - denominator) == 0
++                or self.simplify(g + denominator) == 0
+             )
+ 
++        def _certify_multiple(g: sympy.Basic) -> bool:
++            if not _is_associate_gcd(g):
++                return False
++            if all(
++                _strictly_integral(part / denominator)
++                for part in sympy.Add.make_args(numerator)
++            ):
++                return True
++            if _has_many_terms(numerator) or _has_many_terms(denominator):
++                return False
++            return _strictly_integral(sympy.cancel(ratio))
++
+         try:
+-            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
++            if _certify_multiple(simple_floordiv_gcd(numerator, denominator)):
+                 return True
+-            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
++            if _certify_multiple(safe_gcd(numerator, denominator)):
+                 return True
+         except sympy.PolynomialError:
+             pass
