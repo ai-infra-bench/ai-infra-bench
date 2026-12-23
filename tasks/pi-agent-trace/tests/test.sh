@@ -22,9 +22,116 @@
 # tests/base-manifest.json and the image's root-owned build manifest (see its docstring).
 set -uo pipefail
 # Reap agent-phase writers before changing ownership or touching old outputs.
+# Convergent /proc reaper for the `node` user: SIGKILLs every non-zombie process
+# belonging to `node` until two consecutive scans find none, exempting PID 1,
+# this process, and the startup keepalive (including Rosetta binfmt wrappers).
 reap_node() {
-  pkill -9 -u node 2>/dev/null || true
-  for _ in $(seq 1 100); do pgrep -u node >/dev/null 2>&1 || break; sleep 0.1; done
+  /usr/bin/python3 -I - <<'CLEANUP' || echo "reap_node: cleanup did not converge"
+import os
+import pwd
+import signal
+import time
+
+UID = pwd.getpwnam("node").pw_uid
+KEEPALIVE = {
+    ("sleep", "infinity"),
+    ("/bin/sleep", "infinity"),
+    ("/usr/bin/sleep", "infinity"),
+}
+ROSETTA_PREFIX = "/run/rosetta/rosetta"
+ROSETTA_KEEPALIVE = {
+    (ROSETTA_PREFIX, "/bin/sleep", "sleep", "infinity"),
+    (ROSETTA_PREFIX, "/usr/bin/sleep", "sleep", "infinity"),
+    (ROSETTA_PREFIX, "/bin/sleep", "/bin/sleep", "infinity"),
+    (ROSETTA_PREFIX, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
+}
+
+
+def stat_of(path):
+    """(state, ppid, start time) from a /proc stat file, or None."""
+    try:
+        with open(path, "rb") as stream:
+            text = stream.read().decode("utf-8", "replace")
+        rparen = text.rfind(")")
+        if rparen == -1:
+            return None
+        fields = text[rparen + 2 :].split()
+        if len(fields) < 20 or len(fields[0]) != 1:
+            return None
+        return fields[0], int(fields[1]), int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def cmdline_of(path):
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    parts = [chunk.decode("utf-8", "replace") for chunk in raw.split(b"\x00")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return tuple(parts)
+
+
+def owned(pid):
+    try:
+        with open(f"/proc/{pid}/status", "rb") as stream:
+            for line in stream.read().decode("utf-8", "replace").splitlines():
+                if line.startswith("Uid:"):
+                    return UID in {int(value) for value in line.split()[1:]}
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def exited(pid):
+    """True when every thread of the process is a zombie."""
+    try:
+        tids = [tid for tid in os.listdir(f"/proc/{pid}/task") if tid.isdigit()]
+    except OSError:
+        state = stat_of(f"/proc/{pid}/stat")
+        return state is not None and state[0] == "Z"
+    states = [stat_of(f"/proc/{pid}/task/{tid}/stat") for tid in tids]
+    return bool(states) and all(state is not None and state[0] == "Z" for state in states)
+
+
+def keepalive(pid, pid1_start):
+    state = stat_of(f"/proc/{pid}/stat")
+    if pid1_start is None or state is None or state[1] != 1 or not 0 <= state[2] - pid1_start <= 1000:
+        return False
+    argv = cmdline_of(f"/proc/{pid}/cmdline")
+    if argv in KEEPALIVE:
+        return True
+    if argv in ROSETTA_KEEPALIVE:
+        pid1_argv = cmdline_of("/proc/1/cmdline")
+        return bool(pid1_argv) and pid1_argv[0] == ROSETTA_PREFIX
+    return False
+
+
+own_pid = str(os.getpid())
+pid1_start = (stat_of("/proc/1/stat") or (None, None, None))[2]
+clean = 0
+for _ in range(200):
+    pids = [entry for entry in os.listdir("/proc") if entry.isdigit() and entry not in ("1", own_pid)]
+    targets = [int(pid) for pid in pids if owned(pid) and not exited(pid) and not keepalive(pid, pid1_start)]
+    if not targets:
+        clean += 1
+        if clean == 2:
+            raise SystemExit(0)
+    else:
+        clean = 0
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    time.sleep(0.05)
+raise SystemExit(1)
+CLEANUP
 }
 reap_node
 # Harbor uploads tests after the agent phase and may preserve the host UID.
@@ -47,17 +154,46 @@ for path in paths:
     os.chown(path, 0, 0, follow_symlinks=False)
     os.chmod(path, stat.S_IMODE(path.stat().st_mode) & ~0o022)
 PI_PROTECT_TESTS
+chmod 700 /tests
 umask 022
 # Harbor may provide writable output mounts and pre-existing node-owned files.
 # Establish the boundary explicitly, preserving already-open stdout files.
 /usr/bin/python3 -I /tests/prepare_verifier_output.py || exit 2
-if ! su -p node -s /bin/bash -c '/usr/bin/python3 -I /tests/prepare_verifier_output.py --check-not-writable'; then
+out_check_script=$(mktemp /tmp/pi-output-check.XXXXXXXX.py)
+cp /tests/prepare_verifier_output.py "$out_check_script"
+chown root:root "$out_check_script"
+chmod 0644 "$out_check_script"
+out_check_rc=0
+su -p node -s /bin/bash -c "/usr/bin/python3 -I '$out_check_script' --check-not-writable" || out_check_rc=$?
+rm -f "$out_check_script"
+if [ "$out_check_rc" -ne 0 ]; then
   echo "verifier output isolation failed: candidate can still write an output path"
   exit 2
 fi
-rm -f /logs/verifier/{reward.txt,reward.json,contract-junit.xml,lifecycle-junit.xml,contract-summary.json,lifecycle-summary.json,scope.log,scope-summary.json,candidate-tests-junit.xml}
+rm -f /logs/verifier/reward.txt /logs/verifier/reward.json
+rm -f /logs/verifier/{integration-needed.json,contract-junit.xml,lifecycle-junit.xml,contract-summary.json,lifecycle-summary.json,scope.log,scope-summary.json,candidate-tests-junit.xml}
+# Publish reward files atomically with 0644 mode (#128).
+publish_reward() {
+  local reward_val="$1"
+  local json_val="$2"
+  local tmp_txt="/logs/verifier/.reward.txt.tmp.$$"
+  local tmp_json="/logs/verifier/.reward.json.tmp.$$"
+  if printf '%s\n' "$reward_val" > "$tmp_txt" && chmod 0644 "$tmp_txt"; then
+    mv -f "$tmp_txt" /logs/verifier/reward.txt || rm -f "$tmp_txt"
+  else
+    rm -f "$tmp_txt"
+  fi
+  if printf '%s\n' "$json_val" > "$tmp_json" && chmod 0644 "$tmp_json"; then
+    mv -f "$tmp_json" /logs/verifier/reward.json || rm -f "$tmp_json"
+  else
+    rm -f "$tmp_json"
+  fi
+}
+# Expose only verifier fixtures outside the chmod-700 /tests directory.
+VFIX=/opt/pi-trace-fixtures
+rm -rf "$VFIX" && cp -R /tests/fixtures "$VFIX" && chown -R root:root "$VFIX" && chmod -R a-w,a+rX "$VFIX"
 export PI_WORKSPACE=/workspace/pi
-export PI_VERIFIER_FIXTURES=/tests/fixtures
+export PI_VERIFIER_FIXTURES="$VFIX"
 export PI_OFFLINE=1 PI_TELEMETRY=0 PI_NO_LOCAL_LLM=1
 # Verification never contacts a real model. The image is no-network, but make it
 # impossible anyway: drop every credential pi's env-api-keys.ts or pi-test.sh
@@ -89,21 +225,17 @@ as_node() { su -p node -s /bin/bash -c "cd /workspace/pi/packages/coding-agent &
 
 if ! cd /workspace/pi/packages/coding-agent; then
   echo "verifier: workspace /workspace/pi/packages/coding-agent is missing" | tee /logs/verifier/verifier-error.log
-  printf '0\n' > /logs/verifier/reward.txt
-  printf '{"reward":0,"command_exit_code":1}\n' > /logs/verifier/reward.json
+  publish_reward "0" '{"reward":0,"command_exit_code":1}'
   exit 0
 fi
 # Nothing the agent phase left running may touch the workspace while it is judged.
 reap_node
-# The cooperating child tool uses the child-context integration the instruction fixes.
-export PI_TRACE_CHILD_BINDING=/tests/child-binding.mjs
 as_node 'rm -rf test/__verifier__' || true
 # The checkers, pins and manifests in /tests decide the reward; the candidate runs as
 # `node` and must not be able to write them.
-if su node -s /bin/bash -c 'test -w /tests || test -w /tests/test.sh || test -w /tests/child-binding.mjs || test -w /opt/pi-baseline'; then
+if su node -s /bin/bash -c 'test -w /tests || test -w /tests/test.sh || test -w /opt/pi-baseline'; then
   echo "verifier: /tests or /opt/pi-baseline is writable by the candidate user" | tee /logs/verifier/verifier-error.log
-  printf '0\n' > /logs/verifier/reward.txt
-  printf '{"reward":0,"command_exit_code":1}\n' > /logs/verifier/reward.json
+  publish_reward "0" '{"reward":0,"command_exit_code":1}'
   exit 0
 fi
 
@@ -191,6 +323,7 @@ fi
 
 as_node 'mkdir -p test/__verifier__' || true
 cp /tests/at_support.ts /tests/at.contract.test.ts /tests/at.lifecycle.test.ts test/__verifier__/
+chmod 0644 test/__verifier__/*.ts
 
 as_node "NODE_OPTIONS=--expose-gc exec timeout 900 node ../../node_modules/vitest/vitest.mjs run --reporter=junit --outputFile=$VOUT/contract-junit.xml test/__verifier__/at.contract.test.ts" \
   > /logs/verifier/contract.log 2>&1 || contract_rc=$?
@@ -220,7 +353,6 @@ if [ "$contract_rc" -eq 0 ] && [ "$contract_integrity_rc" -eq 0 ] \
    && [ "$p2p_check_rc" -eq 0 ] && [ "$candidate_tests_rc" -eq 0 ] && [ "$scope_rc" -eq 0 ]; then
   reward=1
 fi
-printf '%s\n' "$reward" > /logs/verifier/reward.txt
-printf '{"reward":%s,"command_exit_code":%s,"contract_exit_code":%s,"contract_integrity_exit_code":%s,"lifecycle_exit_code":%s,"lifecycle_integrity_exit_code":%s,"pass_to_pass_exit_code":%s,"pass_to_pass_check_exit_code":%s,"candidate_tests_exit_code":%s,"scope_exit_code":%s}\n' \
-  "$reward" "$((1-reward))" "$contract_rc" "$contract_integrity_rc" "$lifecycle_rc" "$lifecycle_integrity_rc" "$p2p_rc" "$p2p_check_rc" "$candidate_tests_rc" "$scope_rc" > /logs/verifier/reward.json
+publish_reward "$reward" "$(printf '{"reward":%s,"command_exit_code":%s,"contract_exit_code":%s,"contract_integrity_exit_code":%s,"lifecycle_exit_code":%s,"lifecycle_integrity_exit_code":%s,"pass_to_pass_exit_code":%s,"pass_to_pass_check_exit_code":%s,"candidate_tests_exit_code":%s,"scope_exit_code":%s}' \
+  "$reward" "$((1-reward))" "$contract_rc" "$contract_integrity_rc" "$lifecycle_rc" "$lifecycle_integrity_rc" "$p2p_rc" "$p2p_check_rc" "$candidate_tests_rc" "$scope_rc")"
 exit 0

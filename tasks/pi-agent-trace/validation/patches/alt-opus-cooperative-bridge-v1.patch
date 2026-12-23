@@ -1,9 +1,8 @@
 diff --git a/packages/coding-agent/examples/extensions/agent-trace/README.md b/packages/coding-agent/examples/extensions/agent-trace/README.md
 new file mode 100644
-index 000000000..e64f15a750f59266449b7f411599b28c30ae4274
 --- /dev/null
 +++ b/packages/coding-agent/examples/extensions/agent-trace/README.md
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,149 @@
 +# Agent Trace
 +
 +Exports the agent loop as an OpenTelemetry trace: one span per run, turn, provider
@@ -111,16 +110,16 @@ index 000000000..e64f15a750f59266449b7f411599b28c30ae4274
 +
 +```ts
 +let env: NodeJS.ProcessEnv | undefined;
-+pi.events.emit("agent-trace:child-env", {
-+  toolCallId,
-+  env: process.env,
-+  reply: (value: NodeJS.ProcessEnv | undefined) => { env = value; },
++pi.events.emit("agent-trace:request-child-context", {
++  callId: toolCallId,
++  baseEnv: process.env,
++  accept: (value: NodeJS.ProcessEnv | undefined) => { env = value; },
 +});
 +if (!env) throw new Error("No active trace context for this tool call");
 +const child = spawn(process.execPath, childArgs, { env });
 +```
 +
-+The handler invokes `reply` synchronously and supplies a fresh copy containing
++The handler invokes `accept` synchronously and supplies a fresh copy containing
 +`PI_AGENT_TRACE_ID` and `PI_AGENT_TRACE_PARENT_SPAN_ID`. Unknown or ended calls
 +return `undefined`; without the tracer loaded there is no callback. Load this
 +extension in the child: every span joins the inherited trace, and every child
@@ -139,9 +138,36 @@ index 000000000..e64f15a750f59266449b7f411599b28c30ae4274
 +process as a custom message (`customType: "agent-trace"`) whose text starts with
 +`agent-trace: cannot write` followed by the path. It is delivered without starting a
 +turn and never enters the system prompt.
++
++## Callable child environment
++
++Import `childEnvironment` from `child-context.mjs` and call it during the spawning
++tool with `{ pi, toolCallId, env, context, extensionPath }`. `env` is a copy of the
++environment for Node's `spawn`, `context` is the tool execution context, and
++`extensionPath` is the absolute path to this extension's `index.ts`. Await its
++result and pass that environment to the child. This module delegates to the
++documented integration without instantiating another tracing runtime.
++
++`pi.compaction.will_retry` records the intent at preparation time and remains
++unchanged if the summary fails. Compaction can occur between two turns of an
++active run without closing that run. Session entry references appear on end
++records only, including `pi.run.after_compaction`.
+diff --git a/packages/coding-agent/examples/extensions/agent-trace/child-context.mjs b/packages/coding-agent/examples/extensions/agent-trace/child-context.mjs
+new file mode 100644
+--- /dev/null
++++ b/packages/coding-agent/examples/extensions/agent-trace/child-context.mjs
+@@ -0,0 +1,9 @@
++// Public module wrapper over this implementation's documented request protocol.
++export async function childEnvironment({ pi, toolCallId, env }) {
++  let result;
++  pi.events.emit("agent-trace:request-child-context", {
++    callId: toolCallId, baseEnv: env, accept(value) { result = value; },
++  });
++  if (!result) throw new Error("No active trace context for this tool call");
++  return result;
++}
 diff --git a/packages/coding-agent/examples/extensions/agent-trace/index.ts b/packages/coding-agent/examples/extensions/agent-trace/index.ts
 new file mode 100644
-index 000000000..de3fa4c6378eaf37167572b7031c726d876733b3
 --- /dev/null
 +++ b/packages/coding-agent/examples/extensions/agent-trace/index.ts
 @@ -0,0 +1,851 @@
@@ -600,13 +626,13 @@ index 000000000..de3fa4c6378eaf37167572b7031c726d876733b3
 +		this.runEndedWithoutSettle = false;
 +
 +		const attributes: [string, AttributeValue][] = [["pi.run.trigger", trigger]];
-+		if (afterCompaction) attributes.push(["pi.run.after_compaction", afterCompaction]);
 +		this.run = {
 +			span: this.startSpan("pi.run", KIND_INTERNAL, undefined, attributes),
 +			turnCount: 0,
 +			isOverflowRetry: afterCompaction !== undefined,
 +			delivered: [],
 +		};
++		if (afterCompaction) this.run.span.attributes.set("pi.run.after_compaction", afterCompaction);
 +	}
 +
 +	onTurnStart(turnIndex: number, timestamp: number): void {
@@ -952,15 +978,15 @@ index 000000000..de3fa4c6378eaf37167572b7031c726d876733b3
 +
 +	// Documented inter-extension protocol; neither the caller nor the verifier
 +	// imports this class or accesses its state.
-+	pi.events.on("agent-trace:child-env", (data: unknown) => {
++	pi.events.on("agent-trace:request-child-context", (data: unknown) => {
 +		const request = data as {
-+			toolCallId?: unknown;
-+			env?: NodeJS.ProcessEnv;
-+			reply?: (env: NodeJS.ProcessEnv | undefined) => void;
++			callId?: unknown;
++			baseEnv?: NodeJS.ProcessEnv;
++			accept?: (env: NodeJS.ProcessEnv | undefined) => void;
 +		} | undefined;
-+		if (typeof request?.reply !== "function") return;
-+		request.reply(typeof request.toolCallId === "string"
-+			? tracer?.childEnvironment(request.toolCallId, request.env ?? process.env)
++		if (typeof request?.accept !== "function") return;
++		request.accept(typeof request.callId === "string"
++			? tracer?.childEnvironment(request.callId, request.baseEnv ?? process.env)
 +			: undefined);
 +	});
 +
@@ -998,7 +1024,6 @@ index 000000000..de3fa4c6378eaf37167572b7031c726d876733b3
 +}
 diff --git a/packages/coding-agent/test/agent-trace-extension.test.ts b/packages/coding-agent/test/agent-trace-extension.test.ts
 new file mode 100644
-index 000000000..0338cac7ce956a929bdabbaf5fd56bad35ad2e74
 --- /dev/null
 +++ b/packages/coding-agent/test/agent-trace-extension.test.ts
 @@ -0,0 +1,1119 @@
@@ -1278,7 +1303,7 @@ index 000000000..0338cac7ce956a929bdabbaf5fd56bad35ad2e74
 +		emit,
 +		childEnvironment(callId: string, baseEnv: NodeJS.ProcessEnv = process.env) {
 +			let result: NodeJS.ProcessEnv | undefined;
-+			pi.events.emit("agent-trace:child-env", { toolCallId: callId, env: baseEnv, reply: (env: NodeJS.ProcessEnv | undefined) => { result = env; } });
++			pi.events.emit("agent-trace:request-child-context", { callId, baseEnv, accept: (env: NodeJS.ProcessEnv | undefined) => { result = env; } });
 +			return result;
 +		},
 +		async beforeAgentStart() {
@@ -2123,7 +2148,6 @@ index 000000000..0338cac7ce956a929bdabbaf5fd56bad35ad2e74
 +});
 diff --git a/packages/coding-agent/test/agent-trace-write-failure.test.ts b/packages/coding-agent/test/agent-trace-write-failure.test.ts
 new file mode 100644
-index 000000000..1dc315b32f515ca4443dc44052ed4136c6384491
 --- /dev/null
 +++ b/packages/coding-agent/test/agent-trace-write-failure.test.ts
 @@ -0,0 +1,81 @@
