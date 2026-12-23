@@ -258,6 +258,36 @@ def prefix():
         return result
 
 
+def retry():
+    # The engine initially covers the missing first chunk. Losing that
+    # coverage moves the retry's frontier before the original locked suffix.
+    with closing(Server(config())) as s:
+        end = 2 * chunk + 11
+        full, long = s.objects(2 * chunk + 8)
+        _, short = s.objects(4)
+        suffix = [full[1], long]
+        s.write(suffix + [short])
+
+        def hit(key):
+            s.module.lookup(key, tp_size=1)
+            return s.module.wait_prefetch_status(key.request_id, timeout=10)
+
+        first = replace(s.key(end, 4), start=chunk)
+        peer = replace(s.key(end, 4), start=chunk)
+        current = replace(first, start=0)
+        old, shared, new = hit(first), hit(peer), hit(current)
+        s.free(current, 0, ((chunk, old),))
+        result = {"hits": [old, shared, new], "peer": s.data(peer, suffix)}
+        result["held"] = s.sm.delete_l1_keys(suffix + [short])
+        s.free(peer, shared)
+        result["released"] = s.sm.delete_l1_keys(suffix)
+        result["current"] = s.data(current, [short])
+        s.free(current, new)
+        result["last"] = s.sm.delete_l1_keys([short])
+        result["usage"] = s.sm.get_l1_usage()
+        return result
+
+
 def until(predicate):
     deadline = time.monotonic() + 12
     while not predicate():
@@ -283,6 +313,7 @@ def eviction():
         s.write(tails[-1:])
         until(lambda: sm.get_l1_usage()[0] <= 19 * unit)
         before = s.placement(full + tails)
+        data = s.data(k, tails[:1])
         s.free(k, h)
         s.write(tails[1:2])
         until(lambda: sm.get_l1_usage()[0] <= 19 * unit)
@@ -291,7 +322,9 @@ def eviction():
             ev["eviction_ratio"],
             h,
             before,
+            data,
             s.placement(full + tails),
+            s.lookup(1)[1],
         ]
 
 
@@ -344,6 +377,7 @@ for name, probe in [
     ("configuration", configuration),
     ("admission", admission),
     ("prefix", prefix),
+    ("retry", retry),
     ("eviction", eviction),
     ("offload", lambda: offload("default")),
     ("skip", lambda: offload("skip_l1")),

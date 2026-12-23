@@ -69,7 +69,16 @@ def reference(chunk, values):
             "reader": [x],
             "short": [7, 7, 0],
         },
-        "eviction": [0.95, 0.05, 1, [full, first], [full, second]],
+        "retry": {
+            "hits": [2 * chunk + 8, 2 * chunk + 8, 4],
+            "peer": [x, y],
+            "held": [0, 3],
+            "released": [2, 0],
+            "current": [z],
+            "last": [1, 0],
+            "usage": [0, 28 * unit],
+        },
+        "eviction": [0.95, 0.05, 1, [full, first], [x], [full, second], 0],
         "offload": offload(True),
         "skip": offload(False),
     }
