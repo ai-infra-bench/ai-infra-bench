@@ -1,0 +1,15 @@
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index 64f7fdf..3c0c57a 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -513,7 +513,9 @@ def score_centering_logits_processor(
+     if receipt is None:
+         support_complete = torch.zeros(topk_ids.shape[:2], device=topk_ids.device, dtype=torch.bool)
+     if advantages is not None:
+-        weight_fn = score_centering_ppo_clip_weight_fn(*ppo_clip_ratios(config))
++        _, _, clip_c = ppo_clip_ratios(config)
++        # BUG: forces symmetric config.clip_ratio instead of asymmetric clip_ratio_low / clip_ratio_high.
++        weight_fn = score_centering_ppo_clip_weight_fn(config.clip_ratio, config.clip_ratio, clip_c)
+         advantages = advantages.squeeze(0)
+     else:
+         weight_fn = score_centering_weight_fn(
