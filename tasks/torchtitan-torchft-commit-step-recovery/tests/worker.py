@@ -399,7 +399,9 @@ def _run_checkpoint_checks(params: dict) -> dict:
         missing_state_error = None
         try:
             ckpt_r.load()
-        except Exception as exc:
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             missing_state_error = f"{type(exc).__name__}: {exc}"
         out["missing_manager_state_load"] = {
             "raised": missing_state_error is not None,
@@ -1306,7 +1308,9 @@ def main() -> int:
     for key, fn in runners.items():
         try:
             observations["checks"][key] = fn()
-        except Exception as exc:
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             observations["errors"][key] = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
 
     out_path = Path(args.output)
