@@ -396,6 +396,7 @@ def main() -> int:
             )
         except Exception as exc:
             report["error"] = f"worker failed: {exc}"
+            print(f"WORKER_FAILED: {exc}", flush=True)
             (log_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             verifier_lib.write_reward_atomic(reward_path, 0)
             return 1
@@ -417,8 +418,10 @@ def main() -> int:
 
         for k, (ok, detail) in checks.items():
             status = "PASS" if ok else "FAIL"
-            print(f"[{status}] {k}" + ("" if ok else f" :: {detail}"))
-        print(f"SUMMARY: {passed}/{total} passed (reward={1 if all_ok else 0})")
+            print(f"[{status}] {k}" + ("" if ok else f" :: {detail}"), flush=True)
+        for k, err in (obs.get("errors") or {}).items():
+            print(f"[WORKER_ERROR] {k}:\n{err[-1500:]}", flush=True)
+        print(f"SUMMARY: {passed}/{total} passed (reward={1 if all_ok else 0})", flush=True)
         verifier_lib.write_reward_atomic(reward_path, 1 if all_ok else 0)
         return 0 if all_ok else 1
     finally:
@@ -437,4 +440,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import traceback
+
+    try:
+        raise SystemExit(main())
+    except Exception as _exc:
+        print(f"GRADER_EXCEPTION: {type(_exc).__name__}: {_exc}", flush=True)
+        traceback.print_exc()
+        raise SystemExit(1)
