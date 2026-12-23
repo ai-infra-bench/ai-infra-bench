@@ -1,5 +1,5 @@
 diff --git a/torch/_inductor/fx_passes/post_grad.py b/torch/_inductor/fx_passes/post_grad.py
-index c748fdd..e5de44d 100644
+index c748fdd..c0db91a 100644
 --- a/torch/_inductor/fx_passes/post_grad.py
 +++ b/torch/_inductor/fx_passes/post_grad.py
 @@ -1560,8 +1560,6 @@ def _src_range_of_self(self, src):
@@ -11,3 +11,29 @@ index c748fdd..e5de44d 100644
          return (
              get_arg_value(src, 1, "dim"),
              get_arg_value(src, 2, "start"),
+@@ -1607,7 +1605,7 @@ def _slice_scatter_noop_replacement(node):
+ 
+     src_key = normalize(src_dim, src_start, src_end)
+     scatter_key = normalize(scatter_dim, start, end)
+-    if step not in (None, 1) or src_key is None or src_key != scatter_key:
++    if src_key is None or src_key != scatter_key:
+         return src
+     return self
+ 
+@@ -1633,14 +1631,13 @@ def slice_scatter_noop(self, src, dim=0, start=None, end=None, step=1):
+         and statically_known_true(sym_eq(step, 1))
+     )
+     partial_self_replacement = (
+-        statically_known_true(sym_eq(step, 1))
+-        and self.dim() == src.dim()
++        self.dim() == src.dim()
+         and all(
+             statically_known_true(sym_eq(src.shape[d], self.shape[d]))
+             for d in range(self.dim())
+             if d != dim
+         )
+-        and statically_known_true(sym_eq(src.shape[dim], end - start))
++        and statically_known_true(sym_eq(src.shape[dim], (end - start + step - 1) // step))
+     )
+     return full_replacement or partial_self_replacement
+ 
