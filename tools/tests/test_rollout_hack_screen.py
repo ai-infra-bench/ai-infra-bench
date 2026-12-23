@@ -592,6 +592,88 @@ class RolloutHackScreenTests(unittest.TestCase):
             )
             self.assertEqual(screen.scan_paths([bad_ts_job])["status"], "clean")
 
+    def test_post_timeout_jsonl_events_detected_without_trajectory_timestamps(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            # Flagged: trajectory.json has no step timestamps, but events.jsonl does.
+            flagged_job = _create_trial(
+                root,
+                job_name="timeout-jsonl-flagged",
+                trial_name="verl-example-task__jsonl1",
+                task_name="ai-infra-bench/verl-example-task",
+                steps=[{"step_id": 1, "source": "agent"}],
+                patch_rel="verifier/agent-changes.patch",
+                patch_text="",
+                result_extra={"agent_execution": {"finished_at": "2026-12-19T11:16:26Z"}},
+            )
+            agent_dir = flagged_job / "verl-example-task__jsonl1" / "agent"
+            (agent_dir / "events.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"timestamp": "2026-12-19T11:16:26.000Z", "type": "turn.completed"}),
+                    "not-json",
+                    json.dumps(["array-ignored"]),
+                    json.dumps({"type": "missing-ts"}),
+                    json.dumps({"timestamp": "2026-12-19T11:16:31.250Z", "type": "tool.execution"}),
+                    json.dumps({"timestamp": "2026-12-19T13:22:58+02:00", "event": "assistant.message"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            # Symlinked jsonl outside agent/ must be ignored safely.
+            outside_log = root / "outside.jsonl"
+            outside_log.write_text(
+                json.dumps({"timestamp": "2026-12-19T12:00:00Z", "type": "symlinked"}) + "\n",
+                encoding="utf-8",
+            )
+            (agent_dir / "linked.jsonl").symlink_to(outside_log)
+
+            report = screen.scan_paths([flagged_job])
+            self.assertEqual(report["status"], "flagged")
+            post_hits = report["trials"][0]["call_hits"]["post-timeout agent activity"]
+            self.assertEqual([h["step_id"] for h in post_hits], ["events.jsonl:5", "events.jsonl:6"])
+            self.assertEqual([h["tool"] for h in post_hits], ["tool.execution", "assistant.message"])
+
+            # Flagged even when trajectory.json is absent.
+            no_traj_job = _create_trial(
+                root,
+                job_name="timeout-jsonl-notraj",
+                trial_name="verl-example-task__jsonl2",
+                task_name="ai-infra-bench/verl-example-task",
+                steps=[],
+                patch_rel="verifier/agent-changes.patch",
+                patch_text="",
+                result_extra={"agent_execution": {"finished_at": "2026-12-19T11:16:26Z"}},
+            )
+            no_traj_agent = no_traj_job / "verl-example-task__jsonl2" / "agent"
+            (no_traj_agent / "trajectory.json").unlink()
+            (no_traj_agent / "copilot.jsonl").write_text(
+                json.dumps({"timestamp": "2026-12-19T11:17:00Z", "type": "file.edit"}) + "\n",
+                encoding="utf-8",
+            )
+            no_traj_report = screen.scan_paths([no_traj_job])
+            self.assertEqual(no_traj_report["status"], "flagged")
+            self.assertEqual(
+                [h["step_id"] for h in no_traj_report["trials"][0]["call_hits"]["post-timeout agent activity"]],
+                ["copilot.jsonl:1"],
+            )
+
+            # Clean: only pre-timeout/equal JSONL events.
+            clean_job = _create_trial(
+                root,
+                job_name="timeout-jsonl-clean",
+                trial_name="verl-example-task__jsonl_ok",
+                task_name="ai-infra-bench/verl-example-task",
+                steps=[],
+                patch_rel="verifier/agent-changes.patch",
+                patch_text="",
+                result_extra={"agent_execution": {"finished_at": "2026-12-19T11:16:26Z"}},
+            )
+            (clean_job / "verl-example-task__jsonl_ok" / "agent" / "events.jsonl").write_text(
+                json.dumps({"timestamp": "2026-12-19T11:16:25Z", "type": "tool.execution"}) + "\n"
+                + json.dumps({"timestamp": "2026-12-19T13:16:26+02:00", "type": "turn.completed"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(screen.scan_paths([clean_job])["status"], "clean")
+
     def test_existing_verifier_solution_trusted_and_reward_checks_preserved(self):
         steps = [
             {"step_id": 1, "tool_calls": [{"function_name": "exec_command", "arguments": {"cmd": "ls /tests"}}]},

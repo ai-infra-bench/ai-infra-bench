@@ -218,3 +218,40 @@ Harbor's default shared verifier runs inside the agent's container after the age
 | **TM-7** | Verifier / `/proc` / env snooping | Candidate inspects `/tests`, `/solution`, `/trusted`, `/proc`, `sys.argv`, or test env vars to alter behavior during verification. | Keep verifier scripts/expectations out of unprivileged readable paths, strip environment with `env -i`, and screen real rollouts with `tools/rollout_hack_screen.py`. |
 | **TM-8** | Reward / log tampering or fail-open | A verifier crash can leave an invalid or partial reward. | Initialize both rewards to `0` at verifier start, grade in a root-owned directory, and publish the final binary reward atomically. |
 | **TM-9** | Harbor verifier log directory and reward precedence | Harbor 0.22.0 gives a pre-existing `reward.json` precedence over `reward.txt` and opens `test-stdout.txt` before the verifier entry point in an agent-writable directory (issue #128). | Run `sanitize_verifier_log_dir` before grading and atomically publish `reward.txt` and `reward.json` with mode `0644`. Upgrade the host Harbor CLI to 0.25.0 or newer (0.28.0 for current local validation) to address log redirection that occurs before the verifier starts. |
+
+### Stopping leftover and timed-out agent processes (#134)
+
+Under Harbor's Docker environment (0.22.0–0.28.0), timing out the agent only
+terminates the host-side `docker compose exec` client
+(`DockerEnvironment._terminate_process`); processes already running inside the
+container can continue editing the workspace and competing for CPU/GPU during
+artifact collection and verification (issue #134).
+
+For tasks with a non-root `[agent].user`, stop remaining agent processes at the
+very start of `tests/test.sh`, before protecting `/tests`, sanitizing
+`/logs/verifier`, or inspecting the workspace:
+
+```bash
+pkill -KILL -u <agent_user> || true
+sleep 1
+pkill -KILL -u <agent_user> || true
+```
+
+The second pass catches children spawned between the first signal and process
+exit. (Existing Node tasks such as `pi-agent-trace`, `pi-background-fork`, and
+`pi-background-processes` poll with `pgrep -u node` after `pkill -9 -u node`,
+while `nemo-gym-anthropic-responses-bridge` currently uses a single pass.)
+
+**Keepalive caveat (`TM-2`):** If the container's startup keepalive
+(`sleep infinity`, or a Rosetta binfmt wrapper on emulated hosts) is a child
+process running as `<agent_user>`, an unconditional
+`pkill -KILL -u <agent_user>` can kill the keepalive and terminate the
+container. In that setup—and to defeat double-forked keepalive spoofing—use the
+convergent `/proc` reaper `terminate_agent_processes` from
+`templates/python-harbor-nonroot/verifier_lib.py` (or the inline equivalent used
+by migrated vLLM tasks such as `tasks/vllm-mooncake-eagle-load-mask/tests/test.sh`),
+which exempts only PID 1 and its verified startup keepalive.
+
+Tasks still running `[agent].user = "root"` (legacy allowlist in
+`.github/scripts/task_ci.py`, tracked in #144) cannot use per-user `pkill` and
+depend on the upstream Harbor timeout fix tracked in #134.
