@@ -37,6 +37,9 @@ benchmark runs keep the declared eight-CPU budget. Runner capacity must support 
 these limits do not reserve physical cores or enforce Docker disk quotas.
 CPU tasks set `gpus = 0` and omit `gpu_types`; GPU tasks set a positive GPU count
 and `gpu_types = ["A100"]`. The current CI pool supports 1, 2, or 4 A100 GPUs.
+Non-A100 accelerators (such as B200 or Ascend) can be validated locally with
+`AI_INFRA_RUNNER_CLASSES_OVERLAY` without modifying `.github/runner-classes.json`;
+see [Onboarding non-A100 accelerator runners](../../.github/GPU-RUNNERS.md#onboarding-non-a100-accelerator-runners-142).
 Do not add `environment_profile`, `accelerator`, or a
 top-level `topology` field; CI and the website derive hardware from the official
 resource fields.
@@ -180,6 +183,46 @@ the task. Do not recreate an evidence summary, `history/`, or Markdown reports
 inside `validation/`. Use Git history to retrieve earlier records. Reusable
 tools must write outputs to an explicit directory outside the task; some probes
 require a disposable task container or GPU and must not run directly on the host.
+
+### Continuous float-reward contract (#142)
+
+By default, tasks use strict binary rewards: omitting `reward_type` (or setting
+`"reward_type": "binary"`) in `validation/ci-cases.json` requires integer `0` or
+`1`, rejects booleans/floats/strings, and forbids `reward_tolerance`.
+
+Performance and throughput benchmarks (such as #120) may explicitly opt into
+continuous floating-point rewards by setting `"reward_type": "float"` in
+`validation/ci-cases.json`:
+
+- **Value constraints:** rewards and `expected_reward` values must be finite,
+  non-negative, non-boolean numbers (`int` or `float`, `>= 0.0`). `NaN`, `+Inf`,
+  `-Inf`, booleans, and negative numbers fail closed in manifest validation,
+  Harbor `result.json` parsing (`task_ci.py result_reward` / `check-result`),
+  and reward publishing.
+- **Built-in expectations & tolerance:** `base` defaults to `0.0` and `oracle`
+  defaults to `1.0`. Individual float cases may specify an optional finite,
+  non-negative `reward_tolerance`; matching checks
+  `abs(actual - expected) <= reward_tolerance` (`rel_tol=0.0`, exact equality
+  when omitted or `0.0`).
+- **Atomic `0644` dual reward publishing:** sanitize `/logs/verifier` at startup
+  with `sanitize_verifier_log_dir`, then publish both `reward.txt`
+  (`repr(float(score)) + "\n"`) and `reward.json`
+  (`{"reward": float(score)}\n` with `allow_nan=False`) atomically via temp
+  files created with mode `0644` and `fsync`, replacing `reward.json` last so
+  Harbor never observes a new JSON reward alongside a stale text reward. Use
+  `templates/harbor-task/float_reward.py` (`write_float_reward_atomic`) for
+  float-reward tasks; `templates/python-harbor-nonroot/verifier_lib.py`'s
+  `write_reward_atomic` remains strictly binary `0`/`1` for existing vendored
+  tasks.
+- **Trusted out-of-process timing and collection boundaries:** request
+  generation, reference answers, authoritative wall-clock timing, deadline
+  enforcement, and reward writing must execute outside the candidate serving
+  container / untrusted agent process. Stop timers immediately after
+  synchronized execution and bounded sample transfer—do not include disk
+  serialization, verification, or grading inside the timed window (see #131).
+  Never trust candidate or remote timestamps for deadlines or compilation
+  claims, and bind every graded result to immutable source, image, and
+  baseline hashes captured before grading.
 
 ## Image manifest
 

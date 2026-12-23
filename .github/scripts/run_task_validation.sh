@@ -44,6 +44,19 @@ harbor_command=(harbor)
 harbor_environment=docker
 harbor_resource_args=(--cpus limit --memory limit)
 if (( gpu_count > 0 )); then
+  device_backend="$(python3 - "$TASK_NAME" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(".github/scripts").resolve()))
+import task_ci
+_, runner = task_ci.task_contract(task_ci.TASKS_DIR / sys.argv[1])
+print(runner.get("device_backend", "nvidia"))
+PY
+)"
+  if [[ "$device_backend" != "nvidia" ]]; then
+    printf 'Harbor leased GPU CI currently supports device_backend=nvidia only; got %s\n' "$device_backend" >&2
+    exit 2
+  fi
   : "${AI_INFRA_GPU_POOL_CONFIG:?GPU runners require a host-managed pool configuration}"
   harbor_command=(python3 "$repo_root/.github/scripts/gpu_pool.py" --count "$gpu_count" -- harbor)
   harbor_environment=ci_gpu_docker:LeasedGpuDockerEnvironment
@@ -193,9 +206,19 @@ while IFS= read -r case_json; do
   job_dir="$HARBOR_JOBS_DIR/$TASK_NAME/$job_name"
   cp "$case_dir/task.toml" "$job_dir/prepared-task.toml"
 
-  python3 .github/scripts/task_ci.py check-result \
-    --result "$job_dir/result.json" \
+  check_args=(
+    --result "$job_dir/result.json"
     --expected-reward "$expected_reward"
+  )
+  reward_type="$(jq -r '.reward_type // "binary"' <<<"$case_json")"
+  if [[ "$reward_type" == "float" ]]; then
+    check_args+=(--reward-type float)
+    reward_tolerance="$(jq -r 'if has("reward_tolerance") then .reward_tolerance else "" end' <<<"$case_json")"
+    if [[ -n "$reward_tolerance" ]]; then
+      check_args+=(--reward-tolerance "$reward_tolerance")
+    fi
+  fi
+  python3 .github/scripts/task_ci.py check-result "${check_args[@]}"
   rm -rf -- "$case_dir"
 done < <(jq -c '.[]' <<<"$cases_json")
 

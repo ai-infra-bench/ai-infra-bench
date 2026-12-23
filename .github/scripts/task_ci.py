@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -33,6 +34,20 @@ TASKS_DIR = REPO_ROOT / "tasks"
 PROJECTS_PATH = REPO_ROOT / ".github" / "projects.json"
 RUNNER_CLASSES_PATH = REPO_ROOT / ".github" / "runner-classes.json"
 RUNNER_CLASSES_OVERLAY_ENV = "AI_INFRA_RUNNER_CLASSES_OVERLAY"
+SUPPORTED_RUNNER_PLATFORMS: dict[str, tuple[str, ...]] = {
+    "linux/amd64": ("x86_64", "amd64"),
+    "linux/arm64": ("aarch64", "arm64"),
+}
+SUPPORTED_DEVICE_BACKENDS: tuple[str, ...] = ("nvidia", "ascend")
+ALLOWED_RUNNER_ENTRY_KEYS: frozenset[str] = frozenset({
+    "github_labels",
+    "platform",
+    "data_proxy_url",
+    "gpu_types",
+    "allowed_gpu_counts",
+    "device_backend",
+})
+REWARD_TYPES: tuple[str, ...] = ("binary", "float")
 ENV_HASH_EXCLUDES = {"image-manifest.json", ".DS_Store"}
 TASK_DOMAINS = ("inference", "training", "agent_harness")
 TASK_TYPES = ("feature", "bugfix", "performance")
@@ -117,6 +132,85 @@ def project_keywords() -> tuple[str, ...]:
 PROJECT_KEYWORDS = project_keywords()
 
 
+def _validate_data_proxy_url(data_proxy_url: Any, context: str) -> None:
+    proxy_is_valid = isinstance(data_proxy_url, str)
+    if proxy_is_valid:
+        try:
+            parsed_proxy = urlsplit(data_proxy_url)
+            proxy_is_valid = (
+                not data_proxy_url
+                or (
+                    parsed_proxy.scheme == "http"
+                    and parsed_proxy.hostname == "127.0.0.1"
+                    and parsed_proxy.port is not None
+                    and parsed_proxy.username is None
+                    and parsed_proxy.password is None
+                    and not parsed_proxy.path
+                    and not parsed_proxy.query
+                    and not parsed_proxy.fragment
+                )
+            )
+        except ValueError:
+            proxy_is_valid = False
+    if not proxy_is_valid:
+        raise ContractError(
+            f"{context}: runner data_proxy_url must be an uncredentialed "
+            "loopback HTTP URL"
+        )
+
+
+def _validate_runner_entry(name: str, entry: Any, path: Path) -> None:
+    context = f"{path}:{name}"
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
+        raise ContractError(f"{path}: invalid runner class name {name!r}")
+    if not isinstance(entry, dict):
+        raise ContractError(f"{context}: runner class entry must be a JSON object")
+    unknown = sorted(set(entry) - ALLOWED_RUNNER_ENTRY_KEYS)
+    if unknown:
+        raise ContractError(f"{context}: unknown runner class field(s): {unknown}")
+    labels = entry.get("github_labels")
+    if (
+        not isinstance(labels, list)
+        or not labels
+        or not all(isinstance(item, str) and item.strip() and item == item.strip() for item in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise ContractError(f"{context}: github_labels must be unique non-empty trimmed strings")
+    platform_name = entry.get("platform")
+    if not isinstance(platform_name, str) or platform_name not in SUPPORTED_RUNNER_PLATFORMS:
+        raise ContractError(
+            f"{context}: platform must be one of {', '.join(SUPPORTED_RUNNER_PLATFORMS)}"
+        )
+    if "data_proxy_url" in entry:
+        _validate_data_proxy_url(entry["data_proxy_url"], context)
+    if name == "CPU":
+        forbidden_cpu = sorted({"gpu_types", "allowed_gpu_counts", "device_backend"} & set(entry))
+        if forbidden_cpu:
+            raise ContractError(f"{context}: CPU runner class must not declare {forbidden_cpu}")
+        return
+    gpu_types = entry.get("gpu_types")
+    if (
+        not isinstance(gpu_types, list)
+        or not gpu_types
+        or not all(isinstance(item, str) and item.strip() and item == item.strip() for item in gpu_types)
+        or len(set(gpu_types)) != len(gpu_types)
+    ):
+        raise ContractError(f"{context}: gpu_types must be unique non-empty trimmed strings")
+    counts = entry.get("allowed_gpu_counts")
+    if (
+        not isinstance(counts, list)
+        or not counts
+        or not all(type(item) is int and item > 0 for item in counts)
+        or len(set(counts)) != len(counts)
+    ):
+        raise ContractError(f"{context}: allowed_gpu_counts must be unique positive integers")
+    backend = entry.get("device_backend", "nvidia")
+    if not isinstance(backend, str) or backend not in SUPPORTED_DEVICE_BACKENDS:
+        raise ContractError(
+            f"{context}: device_backend must be one of {', '.join(SUPPORTED_DEVICE_BACKENDS)}"
+        )
+
+
 def _parse_runner_classes_file(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text())
     if data.get("schema_version") != "ai_infra_bench_runner_classes.v1":
@@ -124,6 +218,8 @@ def _parse_runner_classes_file(path: Path) -> dict[str, Any]:
     accelerators = data.get("accelerators")
     if not isinstance(accelerators, dict) or not accelerators:
         raise ContractError(f"runner class file has no accelerators: {path}")
+    for name, entry in accelerators.items():
+        _validate_runner_entry(name, entry, path)
     return accelerators
 
 
@@ -247,31 +343,7 @@ def task_contract(task_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         raise ContractError(f"{task_dir.name}: invalid trusted runner labels")
     if not isinstance(runner.get("platform"), str):
         raise ContractError(f"{task_dir.name}: runner platform is missing")
-    data_proxy_url = runner.get("data_proxy_url", "")
-    proxy_is_valid = isinstance(data_proxy_url, str)
-    if proxy_is_valid:
-        try:
-            parsed_proxy = urlsplit(data_proxy_url)
-            proxy_is_valid = (
-                not data_proxy_url
-                or (
-                    parsed_proxy.scheme == "http"
-                    and parsed_proxy.hostname == "127.0.0.1"
-                    and parsed_proxy.port is not None
-                    and parsed_proxy.username is None
-                    and parsed_proxy.password is None
-                    and not parsed_proxy.path
-                    and not parsed_proxy.query
-                    and not parsed_proxy.fragment
-                )
-            )
-        except ValueError:
-            proxy_is_valid = False
-    if not proxy_is_valid:
-        raise ContractError(
-            f"{task_dir.name}: runner data_proxy_url must be an uncredentialed "
-            "loopback HTTP URL"
-        )
+    _validate_data_proxy_url(runner.get("data_proxy_url", ""), task_dir.name)
     return config, runner
 
 
@@ -287,6 +359,7 @@ def validation_manifest(task_dir: Path) -> dict[str, Any]:
     if not isinstance(cases, list):
         raise ContractError(f"{task_dir.name}: validation cases must be a list")
     validation_mode = task_validation_mode(task_dir, manifest)
+    reward_type = task_reward_type(task_dir, manifest)
 
     declared: set[str] = set()
     names: set[str] = set()
@@ -314,10 +387,33 @@ def validation_manifest(task_dir: Path) -> dict[str, Any]:
         ):
             raise ContractError(f"{task_dir.name}: invalid patch path {patch_name!r}")
         expected_reward = case.get("expected_reward")
-        if type(expected_reward) is not int or expected_reward not in (0, 1):
-            raise ContractError(
-                f"{task_dir.name}/{name}: expected_reward must be integer 0 or 1"
+        if reward_type == "float":
+            value = _parse_finite_reward(
+                expected_reward, f"{task_dir.name}/{name}: expected_reward", allow_string=False
             )
+            if value < 0.0:
+                raise ContractError(
+                    f"{task_dir.name}/{name}: expected_reward must be non-negative"
+                )
+            if "reward_tolerance" in case:
+                tol = _parse_finite_reward(
+                    case["reward_tolerance"],
+                    f"{task_dir.name}/{name}: reward_tolerance",
+                    allow_string=False,
+                )
+                if tol < 0.0:
+                    raise ContractError(
+                        f"{task_dir.name}/{name}: reward_tolerance must be non-negative"
+                    )
+        else:
+            if type(expected_reward) is not int or expected_reward not in (0, 1):
+                raise ContractError(
+                    f"{task_dir.name}/{name}: expected_reward must be integer 0 or 1"
+                )
+            if "reward_tolerance" in case:
+                raise ContractError(
+                    f"{task_dir.name}/{name}: reward_tolerance is only allowed when reward_type='float'"
+                )
         apply_after = case.get("apply_after", "base")
         if apply_after not in ("base", "oracle"):
             raise ContractError(
@@ -423,6 +519,33 @@ def task_validation_mode(task_dir: Path, manifest: dict[str, Any]) -> str:
             f"{validation_mode!r}"
         )
     return validation_mode
+
+
+def task_reward_type(task_dir: Path, manifest: dict[str, Any]) -> str:
+    reward_type = manifest.get("reward_type", "binary")
+    if type(reward_type) is not str or reward_type not in REWARD_TYPES:
+        raise ContractError(
+            f"{task_dir.name}: unsupported validation/ci-cases.json reward_type "
+            f"{reward_type!r}; expected one of {', '.join(REWARD_TYPES)}"
+        )
+    return reward_type
+
+
+def _parse_finite_reward(raw: Any, context: str, *, allow_string: bool = True) -> float:
+    if isinstance(raw, bool):
+        raise ContractError(f"{context} must not be a boolean: {raw!r}")
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif allow_string and isinstance(raw, str):
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ContractError(f"{context} is not a valid float: {raw!r}") from exc
+    else:
+        raise ContractError(f"{context} is not numeric: {raw!r}")
+    if not math.isfinite(value):
+        raise ContractError(f"{context} must be finite (no NaN/Inf): {raw!r}")
+    return 0.0 if value == 0.0 else value
 
 
 def _require(condition: bool, message: str) -> None:
@@ -729,7 +852,7 @@ def matrix_entry(task_dir: Path, mode: str) -> dict[str, Any]:
         approval_environment = "automatic-task-validation"
     else:
         approval_environment = "task-validation"
-    return {
+    entry = {
         "task": task_dir.name,
         "gpus": gpus,
         "gpu_types": config["environment"].get("gpu_types", []),
@@ -738,6 +861,9 @@ def matrix_entry(task_dir: Path, mode: str) -> dict[str, Any]:
         "data_proxy_url": runner.get("data_proxy_url", ""),
         "approval_environment": approval_environment,
     }
+    if gpus > 0:
+        entry["device_backend"] = runner.get("device_backend", "nvidia")
+    return entry
 
 
 def command_discover(args: argparse.Namespace) -> None:
@@ -979,13 +1105,11 @@ def result_reward(result_path: Path) -> tuple[int, int, list[float]]:
                     f"not a dict: {type(reward_map)}"
                 )
             for reward_str, trial_ids in reward_map.items():
-                try:
-                    reward_value = float(reward_str)
-                except (ValueError, TypeError) as exc:
-                    raise ContractError(
-                        f"result_reward: evals[{eval_name!r}].reward_stats.reward "
-                        f"key {reward_str!r} is not a valid float: {exc}"
-                    )
+                reward_value = _parse_finite_reward(
+                    reward_str,
+                    f"result_reward: evals[{eval_name!r}].reward_stats.reward key",
+                    allow_string=True,
+                )
                 if not isinstance(trial_ids, list):
                     raise ContractError(
                         f"result_reward: evals[{eval_name!r}].reward_stats."
@@ -1030,13 +1154,12 @@ def result_reward(result_path: Path) -> tuple[int, int, list[float]]:
                         f"not a dict: {type(metric)}"
                     )
                 if "reward" in metric:
-                    reward_value = metric["reward"]
-                    if not isinstance(reward_value, (int, float)):
-                        raise ContractError(
-                            f"result_reward: evals[{eval_name!r}].metrics[*].reward "
-                            f"is not numeric: {reward_value!r}"
-                        )
-                    rewards.append(float(reward_value))
+                    reward_value = _parse_finite_reward(
+                        metric["reward"],
+                        f"result_reward: evals[{eval_name!r}].metrics[*].reward",
+                        allow_string=False,
+                    )
+                    rewards.append(reward_value)
 
     return completed, errored, rewards
 
@@ -1089,14 +1212,67 @@ def command_check_result(args: argparse.Namespace) -> None:
                 f"see {status.parent / 'oracle.txt'}"
             )
     completed, errored, rewards = result_reward(result_path)
-    expected = float(args.expected_reward)
-    if completed != 1 or errored != 0 or rewards != [expected]:
+    reward_type = getattr(args, "reward_type", "binary")
+    if reward_type not in REWARD_TYPES:
+        raise ContractError(f"unsupported reward_type: {reward_type!r}")
+    raw_tolerance = getattr(args, "reward_tolerance", None)
+    if reward_type == "binary":
+        if raw_tolerance is not None:
+            raise ContractError("--reward-tolerance is only valid with --reward-type float")
+        raw_expected = args.expected_reward
+        if isinstance(raw_expected, bool):
+            raise ContractError(f"binary expected_reward must be 0 or 1, got {raw_expected!r}")
+        if isinstance(raw_expected, int) and raw_expected in (0, 1):
+            expected = float(raw_expected)
+        elif isinstance(raw_expected, str) and raw_expected in ("0", "1"):
+            expected = float(int(raw_expected))
+        else:
+            raise ContractError(f"binary expected_reward must be 0 or 1, got {raw_expected!r}")
+        matched = completed == 1 and errored == 0 and rewards == [expected]
+        summary: dict[str, Any] = {"completed": completed, "errored": errored, "rewards": rewards}
+    else:
+        expected = _parse_finite_reward(
+            args.expected_reward, "--expected-reward", allow_string=True
+        )
+        if expected < 0.0:
+            raise ContractError(f"float expected_reward must be non-negative: {expected!r}")
+        tolerance = (
+            0.0
+            if raw_tolerance is None
+            else _parse_finite_reward(raw_tolerance, "--reward-tolerance", allow_string=True)
+        )
+        if tolerance < 0.0:
+            raise ContractError(f"--reward-tolerance must be non-negative: {tolerance!r}")
+        matched = (
+            completed == 1
+            and errored == 0
+            and len(rewards) == 1
+            and rewards[0] >= 0.0
+            and math.isclose(rewards[0], expected, rel_tol=0.0, abs_tol=tolerance)
+        )
+        summary = {
+            "completed": completed,
+            "errored": errored,
+            "rewards": rewards,
+            "reward_type": "float",
+        }
+    if not matched:
         print_verifier_failure_logs(Path(args.result).parent)
         raise ContractError(
             f"unexpected Harbor result: completed={completed}, errored={errored}, "
             f"rewards={rewards}, expected={[expected]}"
         )
-    print(json.dumps({"completed": completed, "errored": errored, "rewards": rewards}))
+    print(json.dumps(summary))
+
+
+def _parse_npu_smi_devices(output: str) -> list[str]:
+    """Parse compute NPU rows from `npu-smi info -m` (skips headers and MCU rows)."""
+    devices: list[str] = []
+    for line in output.splitlines():
+        match = re.match(r"^\s*\d+\s+\d+\s+\d+\s+(.+?)\s*$", line)
+        if match:
+            devices.append(match.group(1))
+    return devices
 
 
 def command_hardware_check(args: argparse.Namespace) -> None:
@@ -1105,11 +1281,43 @@ def command_hardware_check(args: argparse.Namespace) -> None:
     environment = config["environment"]
     required = environment.get("gpus", 0)
     gpu_types = environment.get("gpu_types", [])
+    target_platform = runner["platform"]
+    expected_arches = SUPPORTED_RUNNER_PLATFORMS[target_platform]
     machine = platform.machine().lower()
-    if machine not in ("x86_64", "amd64"):
-        raise ContractError(f"{task_dir.name}: runner architecture is {machine}, expected x64")
+    if machine not in expected_arches:
+        raise ContractError(
+            f"{task_dir.name}: runner architecture is {machine}, "
+            f"expected one of {expected_arches} for platform {target_platform}"
+        )
     if required == 0:
         print(json.dumps({"architecture": machine, "gpus": 0}))
+        return
+
+    backend = runner.get("device_backend", "nvidia")
+    if backend == "ascend":
+        output = subprocess.run(
+            ["npu-smi", "info", "-m"],
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+        ).stdout
+        devices = _parse_npu_smi_devices(output)
+        if len(devices) < required:
+            raise ContractError(
+                f"{task_dir.name}: requires {required} Ascend NPU devices "
+                f"for types {gpu_types or runner['gpu_types']}, found {len(devices)} ({devices})"
+            )
+        print(
+            json.dumps(
+                {
+                    "architecture": machine,
+                    "device_backend": "ascend",
+                    "gpus": required,
+                    "gpu_types": gpu_types,
+                    "visible_devices": devices,
+                }
+            )
+        )
         return
 
     query = subprocess.run(
@@ -1140,18 +1348,49 @@ def command_hardware_check(args: argparse.Namespace) -> None:
     )
 
 
+def command_runner_classes(args: argparse.Namespace) -> None:
+    overlay_raw = os.environ.get(RUNNER_CLASSES_OVERLAY_ENV, "").strip() or None
+    print(
+        json.dumps(
+            {
+                "schema_version": "ai_infra_bench_runner_classes.v1",
+                "overlay": overlay_raw,
+                "accelerators": load_runner_classes(),
+            },
+            indent=2,
+        )
+    )
+
+
 def command_cases(args: argparse.Namespace) -> None:
     task_dir = TASKS_DIR / args.task
     task_contract(task_dir)
     manifest = validation_manifest(task_dir)
     validation_mode = task_validation_mode(task_dir, manifest)
-    cases = [{"name": "base", "expected_reward": 0}]
-    if validation_mode == "oracle":
-        cases.append({"name": "oracle", "expected_reward": 1})
-    cases.extend(
-        {"name": item["name"], "expected_reward": item["expected_reward"]}
-        for item in manifest["cases"]
-    )
+    reward_type = task_reward_type(task_dir, manifest)
+    if reward_type == "float":
+        cases: list[dict[str, Any]] = [
+            {"name": "base", "expected_reward": 0.0, "reward_type": "float"}
+        ]
+        if validation_mode == "oracle":
+            cases.append({"name": "oracle", "expected_reward": 1.0, "reward_type": "float"})
+        for item in manifest["cases"]:
+            entry: dict[str, Any] = {
+                "name": item["name"],
+                "expected_reward": float(item["expected_reward"]),
+                "reward_type": "float",
+            }
+            if "reward_tolerance" in item:
+                entry["reward_tolerance"] = float(item["reward_tolerance"])
+            cases.append(entry)
+    else:
+        cases = [{"name": "base", "expected_reward": 0}]
+        if validation_mode == "oracle":
+            cases.append({"name": "oracle", "expected_reward": 1})
+        cases.extend(
+            {"name": item["name"], "expected_reward": item["expected_reward"]}
+            for item in manifest["cases"]
+        )
     selection = getattr(args, "filter", None)
     if selection is not None:
         names = selection.split(",")
@@ -1175,6 +1414,8 @@ def command_run_reviewed_case(args: argparse.Namespace) -> None:
     config = load_toml(task_dir / "task.toml")
     if config["environment"].get("gpus", 0):
         raise ContractError("Reviewed replay CI currently supports the Docker CPU path only")
+    if task_reward_type(task_dir, manifest) != "binary":
+        raise ContractError("Reviewed replay CI supports binary rewards only")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
         raise ContractError("Reviewed replay requires an immutable local image ID")
     output = Path(args.output).absolute()
@@ -1304,12 +1545,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = subparsers.add_parser("check-result")
     check.add_argument("--result", required=True)
-    check.add_argument("--expected-reward", type=int, choices=(0, 1), required=True)
+    check.add_argument("--expected-reward", required=True)
+    check.add_argument("--reward-type", choices=REWARD_TYPES, default="binary")
+    check.add_argument("--reward-tolerance", type=float, default=None)
     check.set_defaults(func=command_check_result)
 
     hardware = subparsers.add_parser("hardware-check")
     hardware.add_argument("--task", required=True)
     hardware.set_defaults(func=command_hardware_check)
+
+    runner_classes_cmd = subparsers.add_parser("runner-classes")
+    runner_classes_cmd.set_defaults(func=command_runner_classes)
 
     cases = subparsers.add_parser("cases")
     cases.add_argument("--task", required=True)
