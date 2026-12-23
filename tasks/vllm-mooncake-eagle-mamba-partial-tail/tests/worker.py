@@ -855,7 +855,7 @@ def case_exact_once_tail_across_decode_saves(p: dict[str, Any]) -> dict[str, Any
     _drain_send(send, meta1)
     step1_put_keys = [_parse_key(k) for batch in store.put_calls for k in batch]
 
-    # Step 2: 44 -> 45 (completes prompt -> emits partial tail at 44 once).
+    # Step 2: 44 -> 45 (completes prompt; tail at 44 may emit in step 1 or step 2, once total).
     req_obj.num_computed_tokens = 44
     meta2 = sched.build_connector_meta(
         _make_cached_req_output(

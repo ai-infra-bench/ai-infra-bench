@@ -470,12 +470,34 @@ def _grade(observations: dict[str, Any], params: dict[str, Any]) -> dict[str, di
     def check_4() -> None:
         d = require("exact_once_tail_across_decode_saves")
         hs = params["exact_once_tail_across_decode_saves"]["hashes"]
+        tail_key = (0, hs[10])
+        s1_puts = _key_pairs(d["step1_put_keys"])
         s2_puts = _key_pairs(d["step2_put_keys"])
-        assert (0, hs[10]) in s2_puts, "step 2 (prompt completion) did not emit tail key at 44"
+        s2_exists = _key_pairs(d["step2_exists_keys"])
         s3_puts = _key_pairs(d["step3_put_keys"])
         s3_exists = _key_pairs(d["step3_exists_keys"])
+
+        in_s1 = tail_key in s1_puts
+        in_s2 = tail_key in s2_puts
+        assert in_s1 or in_s2, (
+            "neither step 1 (boundary reached) nor step 2 (prompt completion) "
+            "emitted tail key at 44"
+        )
+        assert not (in_s1 and (in_s2 or tail_key in s2_exists)), (
+            "step 2 re-emitted partial-tail key at 44 after step 1 emission"
+        )
+        s1_tail_count = sum(
+            1 for e in d["step1_put_keys"] if (e["group_id"], e["hash_hex"]) == tail_key
+        )
+        s2_tail_count = sum(
+            1 for e in d["step2_put_keys"] if (e["group_id"], e["hash_hex"]) == tail_key
+        )
+        assert s1_tail_count + s2_tail_count == 1, (
+            f"expected exactly 1 tail put at 44 across steps 1-2, "
+            f"got step1={s1_tail_count}, step2={s2_tail_count}"
+        )
         assert (0, hs[11]) in s3_puts, "step 3 (decode) did not emit normal block key at 48"
-        assert (0, hs[10]) not in s3_puts and (0, hs[10]) not in s3_exists, (
+        assert tail_key not in s3_puts and tail_key not in s3_exists, (
             "step 3 re-emitted partial-tail key at 44 after prompt completion"
         )
 
