@@ -502,17 +502,39 @@ def _run_wiring_checks() -> dict[str, Any]:
             torch.distributed.get_process_group_ranks = _fake_get_pg_ranks  # type: ignore[assignment]
 
             class _FakeMesh:
+                mesh_dim_names = ("dp",)
+
                 def __init__(self) -> None:
                     self.mesh = torch.tensor([3, 7], dtype=torch.int64)
 
-                def size(self) -> int:
-                    return 2
+                @property
+                def ndim(self) -> int:
+                    return int(self.mesh.ndim)
 
-                def get_local_rank(self) -> int:
+                def _check_dim(self, mesh_dim: int | str | None) -> None:
+                    if mesh_dim not in (None, 0, "dp"):
+                        raise ValueError(f"Invalid mesh_dim: {mesh_dim!r}")
+
+                def size(self, mesh_dim: int | str | None = None) -> int:
+                    self._check_dim(mesh_dim)
+                    return int(self.mesh.numel())
+
+                def get_rank(self) -> int:
+                    return int(self.mesh[0].item())
+
+                def get_local_rank(self, mesh_dim: int | str | None = None) -> int:
+                    self._check_dim(mesh_dim)
                     return 0
 
-                def get_group(self) -> Any:
+                def get_coordinate(self) -> list[int]:
+                    return [0]
+
+                def get_group(self, mesh_dim: int | str | None = None) -> Any:
+                    self._check_dim(mesh_dim)
                     return sentinel_group
+
+                def get_all_groups(self) -> list[Any]:
+                    return [sentinel_group]
 
             class _FakePctx:
                 def __init__(self) -> None:
