@@ -1,6 +1,6 @@
 FROM python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2
 ENV PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends git ripgrep libgomp1 util-linux && rm -rf /var/lib/apt/lists/* && useradd -m -s /bin/bash agent
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends git ripgrep libgomp1 util-linux g++ && rm -rf /var/lib/apt/lists/* && useradd -m -s /bin/bash agent
 COPY lock/requirements.txt /opt/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /opt/requirements.txt && pip check && chmod -R go-w /usr/local/lib/python3.12/site-packages
 WORKDIR /workspace/pytorch
