@@ -310,6 +310,58 @@ def fault(kind):
     return [error, len(fs.calls), fs.opens, d["0"].tolist()]
 
 
+def coupled_failure(kind):
+    # The middle batch spans two shards: tensor, byte record, then a bad tensor.
+    r, plan, d, spans = model(9, byte=4, reverse=1, max_batch_size=3, io_workers=3)
+    fs = r.fs.fs
+    later_ready = threading.Event()
+    events = []
+    responses = []
+
+    def fetch(batch, data):
+        start = spans.index(batch[0])
+        if start == 3:
+            if not later_ready.wait(timeout=10):
+                raise TimeoutError("later range read did not overlap stalled read")
+            if kind == "corrupt":
+                data[-1] = bytes(len(data[-1]))
+            else:
+                data[-1] = PermissionError("middle")
+        responses.append(start)
+        if start == 6:
+            later_ready.set()
+            if kind == "multiple":
+                raise FileNotFoundError("later")
+        return data
+
+    class Recording(dcp.DefaultLoadPlanner):
+        def load_bytes(self, req, value):
+            events.append(["bytes", req.dest_index.fqn])
+
+        def resolve_tensor(self, req):
+            events.append(["resolve", req.dest_index.fqn])
+            return super().resolve_tensor(req)
+
+        def commit_tensor(self, req, tensor):
+            events.append(["commit", req.dest_index.fqn])
+
+    fs.change = fetch
+    p = Recording(flatten_state_dict=False)
+    p.set_up_planner(d)
+    try:
+        read(r, plan, p)
+        error = None
+    except Exception as exc:
+        error = [type(exc).__name__, str(exc)[:80]]
+    return dict(
+        error=error,
+        events=events,
+        responses=responses,
+        opens=fs.opens,
+        values=[v.tolist() for v in d.values()],
+    )
+
+
 def fallback(kind):
     r, plan, d, _ = model(2, batched=kind != "disabled")
     fs = r.fs.fs
@@ -358,6 +410,7 @@ for fn, args in [
     (overlap, [""]),
     (copies, ["parallel", "alias", "strided"]),
     (fallback, ["disabled", "sync", "wrapped", "cached"]),
+    (coupled_failure, ["corrupt", "multiple"]),
     (fault, ["raised", "inline", "few", "many", "short", "long", "bad", "shape"]),
 ]:
     for arg in args:

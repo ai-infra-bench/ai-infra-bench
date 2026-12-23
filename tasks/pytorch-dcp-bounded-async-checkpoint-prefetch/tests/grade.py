@@ -91,6 +91,18 @@ def check():
     assert o["copiesstrided"]["values"] == rows(6)
     for kind in ["disabled", "sync", "wrapped", "cached"]:
         assert o["fallback" + kind] == [0, ["/bucket/a"], rows(2)]
+    for kind in ("corrupt", "multiple"):
+        case = o["coupled_failure" + kind]
+        responses = case["responses"]
+        assert sorted(responses) == [0, 3, 6], case
+        assert responses.index(6) < responses.index(3), case
+        assert case["error"] and not case["opens"], case
+        if kind == "multiple":
+            assert case["error"] == ["PermissionError", "middle"], case
+        assert case["events"] == [
+            [op, str(i)] for i in range(3) for op in ("resolve", "commit")
+        ], case
+        assert case["values"] == rows(3) + [[-1] * 4] * 6, case
     for kind in ["raised", "inline", "few", "many", "short", "long", "bad", "shape"]:
         error, count, opens, first = o["fault" + kind]
         assert error and count == 1 and not opens, kind

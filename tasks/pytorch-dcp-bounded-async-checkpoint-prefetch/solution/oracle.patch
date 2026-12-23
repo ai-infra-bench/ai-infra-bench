@@ -1,8 +1,8 @@
 diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distributed/checkpoint/fsspec_filesystem.py
-index 2f04106..8aec9f7 100644
+index 2f04106..5abcc09 100644
 --- a/torch/distributed/checkpoint/fsspec_filesystem.py
 +++ b/torch/distributed/checkpoint/fsspec_filesystem.py
-@@ -160,12 +160,178 @@ class FsspecWriter(FileSystemWriter):
+@@ -160,12 +160,179 @@ class FsspecWriter(FileSystemWriter):
          return _FileSystem.validate_checkpoint_id(checkpoint_id)
  
  
@@ -132,7 +132,8 @@ index 2f04106..8aec9f7 100644
 +                planner.commit_tensor(req, dst)
 +            pending.clear()
 +
-+        for (req, _), data in zip(batch, pool.map(self._decode, batch, chunks)):
++        decoded = list(pool.map(self._decode, batch, chunks))
++        for (req, _), data in zip(batch, decoded):
 +            if req.type == LoadItemType.BYTE_IO:
 +                flush()
 +                planner.load_bytes(req, data)
