@@ -24,7 +24,7 @@ index ecbd4135..347b9f31 100644
 -        for first in range(0, world_size, tp_replicas)
 -        for shard in range(dcp_shards)
 -    ]
-+UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
++L1_ONLY_ATTRIBUTE = UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.l1_only"
 +"""``extra_attributes`` flag on the key of an unfull chunk (the trailing
 +partial chunk of a prompt); see :func:`is_unfull_chunk` and
 +:func:`is_l1_only`."""
@@ -581,10 +581,10 @@ index dff94b8c..cff05cc8 100644
 +    chunks."""
 +
      def __post_init__(self) -> None:
-+        if self.unfull_chunk_l1_size_in_bytes < 0:
++        size = self.unfull_chunk_l1_size_in_bytes
++        if type(size) is not int or size < 0:
 +            raise ValueError(
-+                "unfull_chunk_l1_size_in_bytes must be >= 0, got "
-+                f"{self.unfull_chunk_l1_size_in_bytes}"
++                f"unfull_chunk_l1_size_in_bytes must be a nonnegative int, got {size}"
 +            )
          if not self.l1_manager_configs:
              self.l1_manager_configs = [self.l1_manager_config]

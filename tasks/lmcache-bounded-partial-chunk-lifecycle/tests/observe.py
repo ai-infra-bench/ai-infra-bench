@@ -95,6 +95,7 @@ def configuration():
         ]
         + [
             rejected(lambda: replace(config(None), unfull_chunk_l1_size_in_bytes=-1)),
+            rejected(lambda: replace(config(None), unfull_chunk_l1_size_in_bytes=unit + 0.5)),
             rejected(lambda: parse_args(args + tagged(tag))),
             rejected(lambda: parse_args(args[:2] + tagged(tag))),
         ],
@@ -138,19 +139,22 @@ class Server:
             0
         ], self.ctx.resolve_unfull_chunk_obj_keys(k, [0], self.hasher)[0]
 
-    def write(self, keys, temporary=False):
+    def reserve(self, keys, temporary=False, offset=0):
         reserved = self.sm.reserve_write(keys, layout, is_temporary=temporary)
         for k, obj in reserved.items():
-            obj.tensor.fill_(values[keys.index(k)])
-        owners = msgspec.msgpack.decode(
+            obj.tensor.fill_(values[offset + keys.index(k)])
+        return msgspec.msgpack.decode(
             msgspec.msgpack.encode(l1_owners_of(reserved)), type=dict[ObjectKey, int]
         )
+
+    def write(self, keys, temporary=False, offset=0):
+        owners = self.reserve(keys, temporary, offset)
         if owners:
             self.sm.finish_write(list(owners), owners)
-        return [k in reserved for k in keys]
+        return [k in owners for k in keys]
 
-    def lookup(self, end, grid=0):
-        k = self.key(end, grid)
+    def lookup(self, end, grid=0, start=0):
+        k = replace(self.key(end, grid), start=start)
         self.module.lookup(k, tp_size=1)
         return k, self.module.wait_prefetch_status(k.request_id, timeout=10)
 
@@ -219,6 +223,63 @@ def admission():
             sm.delete_l1_keys(mixed),
             sm.get_l1_usage(),
         ]
+        return result
+
+
+def transactions():
+    # MP completes a store with the owners of its successful reservations.
+    # A second store can overlap it before either completion runs.
+    with closing(Server(config(4))) as s:
+        sm = s.sm
+        full, tail = s.objects(9 * chunk + 3)
+        short = s.objects(chunk + 4)[1]
+        long = s.objects(2 * chunk + 8)[1]
+        keys = [full[0], short, full[1], long]
+        held = s.reserve([full[0], short])
+        partial = s.reserve(keys)
+        result = {
+            "grants": [[k in owners for k in keys] for owners in (held, partial)],
+            "staged": s.placement(keys),
+        }
+        sm.abort_write(list(held), held)
+        result["pending"] = [sm.delete_l1_keys(keys), sm.get_l1_usage()]
+        sm.finish_write(list(partial), partial)
+        if sm.get_l1_usage()[0] != len(partial) * unit:
+            # Don't try to read through a leaked write grant.
+            return result
+        result["gap"] = s.lookup(2 * chunk + 8)[1]
+        # Retry with a new payload; already committed objects must survive.
+        result["retry"] = s.write(keys, offset=4)
+        reader, hit = s.lookup(2 * chunk + 8)
+        result["read"] = [hit, s.data(reader, full[:2] + [long])]
+        # An admissible write must be committable even when the other pool
+        # has no room. Keep every tail locked while at capacity.
+        early, eh = s.lookup(chunk + 4)
+        blocked = s.reserve([tail, s.objects(5)[1]])
+        pair = [s.objects(6)[1], full[2]]
+        one = s.reserve(pair)
+        sm.finish_write(list(one), one)
+        result["tail_full"] = [[k in one for k in pair], sm.delete_l1_keys(keys),
+                               sm.delete_l1_keys(pair)]
+        sm.abort_write(list(blocked), blocked)
+        main = s.reserve(full[2:8])
+        two = s.reserve(pair)
+        sm.finish_write(list(two), two)
+        result["main_full"] = [[k in two for k in pair], sm.get_l1_usage()]
+        sm.abort_write(list(main), main)
+        result["still_live"] = [eh, s.data(early, [full[0], short]),
+                                s.data(reader, full[:2] + [long])]
+        s.free(reader, hit)
+        result["independent"] = sm.delete_l1_keys(keys)
+        s.free(early, eh)
+        result["drained"] = [sm.delete_l1_keys(keys + pair), sm.get_l1_usage()]
+        # Reverse completion order: commit the first grant, abort the other.
+        first = s.reserve(keys[:2])
+        second = s.reserve(keys)
+        sm.finish_write(list(first), first)
+        sm.abort_write(list(second), second)
+        result["reverse"] = [s.placement(keys), sm.delete_l1_keys(keys),
+                             sm.get_l1_usage()]
         return result
 
 
@@ -294,6 +355,69 @@ def until(predicate):
         if time.monotonic() >= deadline:
             raise TimeoutError("storage transition did not complete")
         time.sleep(0.02)
+
+
+def cross_pool_pressure():
+    cfg = replace(
+        config(8),
+        store_policy="skip_l1",
+        prefetch_policy="skip_l1",
+        l2_adapter_config=L2AdaptersConfig(
+            adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
+        ),
+    )
+    with closing(Server(cfg)) as s:
+        sm = s.sm
+        adapter = sm.l2_adapters()[0][1]
+        base = 2 * chunk
+        end = base + 8
+        full, tail = s.objects(end)
+        keys = full + [tail]
+        s.write(keys)
+        # Observe removal, don't supply it. The adapter can finish copying
+        # before the store controller has released its own locks.
+        until(lambda: all(adapter.debug_has_key(k) for k in full))
+        until(lambda: sm.get_l1_usage()[0] == unit)
+        result = {"cold": s.placement(keys)}
+
+        # One engine already has the full prefix. Another needs a cold
+        # reload, then hits the same grid tail before a missing full chunk.
+        peer, p = s.lookup(end, start=base)
+        first, h = s.lookup(base + chunk + 3, 8)
+        result["hits"] = [p, h]
+        result["first"] = s.data(first, keys)
+        s.free(first, h)
+        result["peer_only"] = [sm.get_l1_usage(), s.data(peer, [tail])]
+
+        # A second cold reload and a warm reader share temporary full chunks.
+        again, a = s.lookup(end)
+        warm, w = s.lookup(end + 3, 8)
+        s.free(again, a)
+        s.free(peer, p)
+        result["shared"] = [a, w, sm.delete_l1_keys(keys)]
+        # Cross the watermark by exactly one slot. Wait for eviction before
+        # writing again so no grant depends on the controller's tick phase.
+        fillers = [s.objects(i)[1] for i in range(1, 8)]
+        for k in fillers:
+            s.write([k])
+        tail_pool = sm.l1_managers()[-1]
+        until(lambda: tail_pool.get_memory_usage()[0] < 8 * unit)
+        result["pressure"] = [s.data(warm, keys), s.placement(fillers[:2])]
+        s.free(warm, w)
+        result["released"] = sm.get_l1_usage()
+        s.write(fillers[:1])
+        until(lambda: tail_pool.get_memory_usage()[0] < 8 * unit)
+        miss, m = s.lookup(end)
+        result["evicted"] = [m, s.data(miss, full)]
+        s.free(miss, m)
+        result["cleanup"] = sm.delete_l1_keys(fillers)
+        result["rewrite"] = s.write([tail], offset=3)
+        last, l = s.lookup(end)
+        result["reused"] = [l, s.data(last, keys)]
+        s.free(last, l)
+        result["final"] = [sm.delete_l1_keys(keys), sm.get_l1_usage(),
+                           adapter.debug_get_stored_object_count()]
+        return result
 
 
 def eviction():
@@ -376,8 +500,10 @@ for name, probe in [
     ("zero", lambda: disabled(0)),
     ("configuration", configuration),
     ("admission", admission),
+    ("transactions", transactions),
     ("prefix", prefix),
     ("retry", retry),
+    ("cross_pool_pressure", cross_pool_pressure),
     ("eviction", eviction),
     ("offload", lambda: offload("default")),
     ("skip", lambda: offload("skip_l1")),

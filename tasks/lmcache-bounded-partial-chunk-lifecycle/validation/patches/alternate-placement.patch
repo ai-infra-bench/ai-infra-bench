@@ -1,11 +1,36 @@
 --- a/lmcache/v1/distributed/storage_controllers/write_policy.py
 +++ b/lmcache/v1/distributed/storage_controllers/write_policy.py
-@@ -118,7 +118,7 @@
+@@ -118,25 +118,15 @@
          Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
          with a warning.
          """
 -        unfull = [key for key in keys if is_unfull_chunk(key)]
-+        unfull = list(filter(is_unfull_chunk, keys))
-         if not unfull:
-             return {l1_managers[0].l1_manager_id: list(keys)}
-         unfull_l1 = next(
+-        if not unfull:
+-            return {l1_managers[0].l1_manager_id: list(keys)}
+-        unfull_l1 = next(
+-            (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
+-        )
+-        if unfull_l1 is None:
+-            logger.warning(
+-                "No unfull-chunk L1: placing %d unfull-chunk keys in the first "
+-                "L1, please use --unfull-chunk-l1-size-gb to configure memory "
+-                "for unfull chunks",
+-                len(unfull),
+-            )
+-            return {l1_managers[0].l1_manager_id: list(keys)}
+-        targets = {unfull_l1.l1_manager_id: unfull}
+-        rest = [key for key in keys if not is_unfull_chunk(key)]
+-        if rest:
+-            targets[l1_managers[0].l1_manager_id] = rest
++        main = l1_managers[0].l1_manager_id
++        by_tag = {pool.config.tag: pool.l1_manager_id for pool in l1_managers}
++        targets = {}
++        for key in keys:
++            owner = main
++            if is_unfull_chunk(key):
++                owner = by_tag.get(UNFULL_CHUNK_L1_TAG, main)
++            targets.setdefault(owner, []).append(key)
+         return targets
+ 
+ 
+ register_write_policy("default", DefaultWritePolicy)
