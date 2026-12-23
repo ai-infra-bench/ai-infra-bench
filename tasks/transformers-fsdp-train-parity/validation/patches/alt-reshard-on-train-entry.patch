@@ -1,0 +1,21 @@
+diff --git a/src/transformers/trainer.py b/src/transformers/trainer.py
+index 64ec04331875d9f4c980e6e293527f9966bb69c9..5dd6b446dad1f52bdfb6dff869999c4551ce6782 100755
+--- a/src/transformers/trainer.py
++++ b/src/transformers/trainer.py
+@@ -1499,6 +1499,16 @@ class Trainer:
+         if (args.fp16_full_eval or args.bf16_full_eval) and not self.is_model_parallel and self.model_init is None:
+             self._move_model_to_device(self.model, args.device)
+ 
++        # Any forward pass run before training (evaluation, prediction, a call of the user's own) leaves the
++        # FSDP2 groups that keep their full weights after forward holding unsharded parameters. Training and its
++        # optimizer must start from the sharded ones.
++        if is_fsdp_managed_module(self.model):
++            from torch.distributed.fsdp import FSDPModule
++
++            fsdp_modules = [module for module in self.model.modules() if isinstance(module, FSDPModule)]
++            for module in reversed(fsdp_modules):
++                module.reshard()
++
+         # Activate activation checkpointing if needed
+         if args.activation_checkpointing:
+             # `every_n_layers` selects which layers are checkpointed and `offload` where their saved

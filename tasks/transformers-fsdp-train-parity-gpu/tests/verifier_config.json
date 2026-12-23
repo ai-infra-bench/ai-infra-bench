@@ -1,0 +1,31 @@
+{
+  "device": "cuda",
+  "max_world": 4,
+  "env": {
+    "NCCL_SOCKET_IFNAME": "lo",
+    "NCCL_IB_DISABLE": "1",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    "NCCL_SHM_DISABLE": "1"
+  },
+  "extra_mixed_scenarios": {
+    "evaluate_then_train_mixed_precision_hsdp2x2_grad_accum": {
+      "world": 4,
+      "model": "llama",
+      "replicate": 2,
+      "accum": 2,
+      "actions": [
+        "evaluate",
+        "train"
+      ],
+      "mixed": true
+    },
+    "predict_then_train_mixed_precision_fsdp4": {
+      "world": 4,
+      "actions": [
+        "predict",
+        "train"
+      ],
+      "mixed": true
+    }
+  }
+}

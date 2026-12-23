@@ -1,0 +1,18 @@
+diff --git a/src/transformers/distributed/fsdp.py b/src/transformers/distributed/fsdp.py
+index 60a595a6622df9cad4c2c148bbe56f1dfafa0485..99fb546258009cd274cabb124a0a85d46ecf500e 100644
+--- a/src/transformers/distributed/fsdp.py
++++ b/src/transformers/distributed/fsdp.py
+@@ -227,11 +227,11 @@ def apply_fully_sharded_data_parallelism(
+     # tail pair, bundle them into one fully_shard so that we dont need to do all-gather during backward pass.
+     if is_norm_and_head_pair(no_reshard_targets, model):
+         names, modules = zip(*no_reshard_targets)
+-        fully_shard(list(modules), mesh=fsdp_mesh, reshard_after_forward=False, **fsdp_policy_kwargs)
++        fully_shard(list(modules), mesh=fsdp_mesh, reshard_after_forward=True, **fsdp_policy_kwargs)
+         logger.debug(f"Grouped tail {names} (reshard=False)")
+     else:
+         for name, module in no_reshard_targets:
+-            fully_shard(module, mesh=fsdp_mesh, reshard_after_forward=False, **fsdp_policy_kwargs)
++            fully_shard(module, mesh=fsdp_mesh, reshard_after_forward=True, **fsdp_policy_kwargs)
+             logger.debug(f"Applied fully_shard to {name} (reshard=False)")
+ 
+     # Apply FSDP2 to the root module
