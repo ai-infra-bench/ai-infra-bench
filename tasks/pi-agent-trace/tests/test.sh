@@ -190,8 +190,13 @@ publish_reward() {
   fi
 }
 # Expose only verifier fixtures outside the chmod-700 /tests directory.
+# Keep root ownership with 0755/0644 modes (not 0444) so node cannot modify
+# $VFIX itself, yet repeated copyFileSync() calls to the same writable target
+# inside test/__verifier__/ do not fail with EACCES.
 VFIX=/opt/pi-trace-fixtures
-rm -rf "$VFIX" && cp -R /tests/fixtures "$VFIX" && chown -R root:root "$VFIX" && chmod -R a-w,a+rX "$VFIX"
+rm -rf "$VFIX" && cp -R /tests/fixtures "$VFIX" && chown -R root:root "$VFIX"
+find "$VFIX" -type d -exec chmod 0755 {} +
+find "$VFIX" -type f -exec chmod 0644 {} +
 export PI_WORKSPACE=/workspace/pi
 export PI_VERIFIER_FIXTURES="$VFIX"
 export PI_OFFLINE=1 PI_TELEMETRY=0 PI_NO_LOCAL_LLM=1
