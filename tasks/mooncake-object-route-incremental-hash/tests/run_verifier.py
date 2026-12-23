@@ -212,22 +212,30 @@ def patch_test_helpers_for_slot_map(src: str) -> str:
         using Raw = std::remove_cvref_t<T>;
         if constexpr (std::is_same_v<Raw, route::KeySlot>) {
             return &entry;
-        } else if constexpr (std::is_pointer_v<Raw> &&
-                             std::is_same_v<
-                                 std::remove_cv_t<std::remove_pointer_t<Raw>>,
-                                 route::KeySlot>) {
-            return entry;
-        } else if constexpr (requires {
-                                 entry.get();
-                                 requires std::is_pointer_v<
-                                     std::remove_cvref_t<decltype(entry.get())>>;
-                                 requires std::is_same_v<
-                                     std::remove_cv_t<std::remove_pointer_t<
-                                         std::remove_cvref_t<decltype(
-                                             entry.get())>>>,
-                                     route::KeySlot>;
-                             }) {
-            return entry.get();
+        } else if constexpr (std::is_pointer_v<Raw>) {
+            using Pointee = std::remove_cv_t<std::remove_pointer_t<Raw>>;
+            if constexpr (std::is_same_v<Pointee, route::KeySlot>) {
+                return entry;
+            } else if constexpr (!std::is_void_v<Pointee>) {
+                return entry ? SlotPtrFromEntry(*entry) : nullptr;
+            } else {
+                return nullptr;
+            }
+        } else if constexpr (requires { entry.get(); }) {
+            using G = std::remove_cvref_t<decltype(entry.get())>;
+            if constexpr (std::is_pointer_v<G>) {
+                using Pointee = std::remove_cv_t<std::remove_pointer_t<G>>;
+                if constexpr (std::is_same_v<Pointee, route::KeySlot>) {
+                    return entry.get();
+                } else if constexpr (!std::is_void_v<Pointee>) {
+                    auto* ptr = entry.get();
+                    return ptr ? SlotPtrFromEntry(*ptr) : nullptr;
+                } else {
+                    return nullptr;
+                }
+            } else {
+                return nullptr;
+            }
         } else if constexpr (requires { entry.second; }) {
             return SlotPtrFromEntry(entry.second);
         } else if constexpr (requires { entry.slot; }) {
@@ -236,26 +244,18 @@ def patch_test_helpers_for_slot_map(src: str) -> str:
             return SlotPtrFromEntry(entry.value);
         } else if constexpr (requires { entry.entry; }) {
             return SlotPtrFromEntry(entry.entry);
-        } else if constexpr (requires {
-                                 requires std::is_pointer_v<Raw>;
-                                 requires !std::is_void_v<
-                                     std::remove_pointer_t<Raw>>;
-                                 *entry;
-                             }) {
-            return entry ? SlotPtrFromEntry(*entry) : nullptr;
         } else {
             return nullptr;
         }
     }
 
-    // A handle on `key`'s slot made under a stripe lock the caller already
-    // holds, as a lookup does (decoupled from private SlotMap node layout).
-    static route::SlotHandle SlotRefLocked(const route::ObjectRoute& route,
-                                           std::string_view key) {
-        route::Stripe& stripe = route.StripeOf(key);
-        if constexpr (requires { stripe.slots.find(key) != stripe.slots.end(); }) {
-            auto it = stripe.slots.find(key);
-            if (it == stripe.slots.end()) {
+    template <typename Slots>
+    static route::SlotHandle SlotRefLockedImpl(route::Stripe& stripe,
+                                               Slots& slots,
+                                               std::string_view key) {
+        if constexpr (requires { slots.find(key) != slots.end(); }) {
+            auto it = slots.find(key);
+            if (it == slots.end()) {
                 return route::SlotHandle();
             }
             if constexpr (requires { *it; }) {
@@ -268,8 +268,8 @@ def patch_test_helpers_for_slot_map(src: str) -> str:
                 }
             }
             return route::SlotHandle();
-        } else if constexpr (requires { stripe.slots.find(key); }) {
-            auto found = stripe.slots.find(key);
+        } else if constexpr (requires { slots.find(key); }) {
+            auto found = slots.find(key);
             using Found = std::remove_cvref_t<decltype(found)>;
             if constexpr (std::is_pointer_v<Found>) {
                 if (!found) {
@@ -291,7 +291,7 @@ def patch_test_helpers_for_slot_map(src: str) -> str:
             }
             return route::SlotHandle();
         } else {
-            for (auto& entry : stripe.slots) {
+            for (auto& entry : slots) {
                 if (auto* slot = SlotPtrFromEntry(entry)) {
                     if (slot->key() == key) {
                         return route::SlotHandle(stripe, *slot);
@@ -300,6 +300,14 @@ def patch_test_helpers_for_slot_map(src: str) -> str:
             }
             return route::SlotHandle();
         }
+    }
+
+    // A handle on `key`'s slot made under a stripe lock the caller already
+    // holds, as a lookup does (decoupled from private SlotMap node layout).
+    static route::SlotHandle SlotRefLocked(const route::ObjectRoute& route,
+                                           std::string_view key) {
+        route::Stripe& stripe = route.StripeOf(key);
+        return SlotRefLockedImpl(stripe, stripe.slots, key);
     }"""
 
     if src.count(old_slot_ref) != 1:
