@@ -1068,6 +1068,7 @@ def _verify_split_code(
         failures.append(f"{label}: workspace allocation missing `device=<tensor>.device`")
         return None
 
+    out_var: str | None = None
     combine = _find_host_combine(host_body, launch_idx, ws["ws_var"], expected_out_var)
     if combine is None:
         target_desc = f"`{expected_out_var}`" if expected_out_var is not None else "output tensor"
