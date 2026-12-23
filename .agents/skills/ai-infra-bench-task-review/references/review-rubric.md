@@ -229,6 +229,18 @@ infrastructure-failure evidence; an initial `0` alone does not establish a
 candidate behavior failure. Judge these paths by completion and actual failure
 cause rather than requiring one reward initialization pattern.
 
+Check that `tests/test.sh` stops remaining or timed-out agent processes before
+protecting `/tests`, cleaning `/logs/verifier`, or grading the workspace (#134).
+Under Harbor's Docker environment, timing out the agent can leave container
+processes running during verification. For non-root `[agent].user`, expect
+either double-pass
+`pkill -KILL -u <agent_user> || true; sleep 1; pkill -KILL -u <agent_user> || true`
+(or a `pgrep` wait loop after `pkill -KILL -u <agent_user>`), or a convergent
+`/proc` reaper (`terminate_agent_processes`) when a startup keepalive runs as
+`<agent_user>` or against `TM-2` keepalive spoofing. Legacy root-agent tasks
+cannot use per-user reaping and must be noted as depending on the upstream
+Harbor timeout fix (#134).
+
 Check verifier permissions under the actual host and container identities. Candidate code must not modify trusted grading scripts or final rewards, but Harbor must be able to traverse/read the collected output paths. A non-root owner on a trusted read-only harness mount is not by itself a trust failure; root ownership alone is not proof of effective isolation. If files are staged, verify their trusted origin and protection before candidate execution. Record relevant owners, modes, and mount restrictions for failures. Separate permission/setup/collection failures from behavioral reward 0, and require collection evidence with the intended non-root host when applicable. Root-only local success does not establish non-root CI compatibility. Do not remove completion safeguards to make collection pass.
 
 When candidate code can terminate a process participating in verification, require early-success-exit controls at reachable boundaries, including both `SystemExit(0)` and `os._exit(0)` for Python when applicable. Catching the former does not protect against the latter. Confirm the scoring parent rejects incomplete checks. A root-owned script or independent container is not by itself sufficient when it executes candidate code.

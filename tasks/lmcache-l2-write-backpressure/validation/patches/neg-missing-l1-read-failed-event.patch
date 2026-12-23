@@ -1,0 +1,25 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..8132ed1 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -625,18 +625,8 @@ class StoreController(StorageControllerInterface):
+                 if kept:
+                     queued.append(kept)
+             self._queued = queued
+-            # These keys never reach L2. Report them as the reserve_read
+-            # failure they would have hit when submitted.
+-            self._event_bus.publish(
+-                Event(
+-                    event_type=EventType.L1_READ_FAILED,
+-                    metadata={
+-                        "during": "l2_store",
+-                        "reason": "not_found",
+-                        "keys": list(gone),
+-                    },
+-                )
+-            )
++            # Bug: silently drops deleted waiting keys without publishing L1_READ_FAILED.
++            pass
+         if written:
+             self._process_new_keys(written)
+ 

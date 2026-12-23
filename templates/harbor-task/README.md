@@ -37,6 +37,9 @@ benchmark runs keep the declared eight-CPU budget. Runner capacity must support 
 these limits do not reserve physical cores or enforce Docker disk quotas.
 CPU tasks set `gpus = 0` and omit `gpu_types`; GPU tasks set a positive GPU count
 and `gpu_types = ["A100"]`. The current CI pool supports 1, 2, or 4 A100 GPUs.
+Non-A100 accelerators (such as B200 or Ascend) can be validated locally with
+`AI_INFRA_RUNNER_CLASSES_OVERLAY` without modifying `.github/runner-classes.json`;
+see [Onboarding non-A100 accelerator runners](../../.github/GPU-RUNNERS.md#onboarding-non-a100-accelerator-runners-142).
 Do not add `environment_profile`, `accelerator`, or a
 top-level `topology` field; CI and the website derive hardware from the official
 resource fields.
@@ -181,6 +184,46 @@ inside `validation/`. Use Git history to retrieve earlier records. Reusable
 tools must write outputs to an explicit directory outside the task; some probes
 require a disposable task container or GPU and must not run directly on the host.
 
+### Continuous float-reward contract (#142)
+
+By default, tasks use strict binary rewards: omitting `reward_type` (or setting
+`"reward_type": "binary"`) in `validation/ci-cases.json` requires integer `0` or
+`1`, rejects booleans/floats/strings, and forbids `reward_tolerance`.
+
+Performance and throughput benchmarks (such as #120) may explicitly opt into
+continuous floating-point rewards by setting `"reward_type": "float"` in
+`validation/ci-cases.json`:
+
+- **Value constraints:** rewards and `expected_reward` values must be finite,
+  non-negative, non-boolean numbers (`int` or `float`, `>= 0.0`). `NaN`, `+Inf`,
+  `-Inf`, booleans, and negative numbers fail closed in manifest validation,
+  Harbor `result.json` parsing (`task_ci.py result_reward` / `check-result`),
+  and reward publishing.
+- **Built-in expectations & tolerance:** `base` defaults to `0.0` and `oracle`
+  defaults to `1.0`. Individual float cases may specify an optional finite,
+  non-negative `reward_tolerance`; matching checks
+  `abs(actual - expected) <= reward_tolerance` (`rel_tol=0.0`, exact equality
+  when omitted or `0.0`).
+- **Atomic `0644` dual reward publishing:** sanitize `/logs/verifier` at startup
+  with `sanitize_verifier_log_dir`, then publish both `reward.txt`
+  (`repr(float(score)) + "\n"`) and `reward.json`
+  (`{"reward": float(score)}\n` with `allow_nan=False`) atomically via temp
+  files created with mode `0644` and `fsync`, replacing `reward.json` last so
+  Harbor never observes a new JSON reward alongside a stale text reward. Use
+  `templates/harbor-task/float_reward.py` (`write_float_reward_atomic`) for
+  float-reward tasks; `templates/python-harbor-nonroot/verifier_lib.py`'s
+  `write_reward_atomic` remains strictly binary `0`/`1` for existing vendored
+  tasks.
+- **Trusted out-of-process timing and collection boundaries:** request
+  generation, reference answers, authoritative wall-clock timing, deadline
+  enforcement, and reward writing must execute outside the candidate serving
+  container / untrusted agent process. Stop timers immediately after
+  synchronized execution and bounded sample transfer—do not include disk
+  serialization, verification, or grading inside the timed window (see #131).
+  Never trust candidate or remote timestamps for deadlines or compilation
+  claims, and bind every graded result to immutable source, image, and
+  baseline hashes captured before grading.
+
 ## Image manifest
 
 `environment/image-manifest.json` contains the retained `image_id` and a `files`
@@ -218,3 +261,40 @@ Harbor's default shared verifier runs inside the agent's container after the age
 | **TM-7** | Verifier / `/proc` / env snooping | Candidate inspects `/tests`, `/solution`, `/trusted`, `/proc`, `sys.argv`, or test env vars to alter behavior during verification. | Keep verifier scripts/expectations out of unprivileged readable paths, strip environment with `env -i`, and screen real rollouts with `tools/rollout_hack_screen.py`. |
 | **TM-8** | Reward / log tampering or fail-open | A verifier crash can leave an invalid or partial reward. | Initialize both rewards to `0` at verifier start, grade in a root-owned directory, and publish the final binary reward atomically. |
 | **TM-9** | Harbor verifier log directory and reward precedence | Harbor 0.22.0 gives a pre-existing `reward.json` precedence over `reward.txt` and opens `test-stdout.txt` before the verifier entry point in an agent-writable directory (issue #128). | Run `sanitize_verifier_log_dir` before grading and atomically publish `reward.txt` and `reward.json` with mode `0644`. Upgrade the host Harbor CLI to 0.25.0 or newer (0.28.0 for current local validation) to address log redirection that occurs before the verifier starts. |
+
+### Stopping leftover and timed-out agent processes (#134)
+
+Under Harbor's Docker environment (0.22.0–0.28.0), timing out the agent only
+terminates the host-side `docker compose exec` client
+(`DockerEnvironment._terminate_process`); processes already running inside the
+container can continue editing the workspace and competing for CPU/GPU during
+artifact collection and verification (issue #134).
+
+For tasks with a non-root `[agent].user`, stop remaining agent processes at the
+very start of `tests/test.sh`, before protecting `/tests`, sanitizing
+`/logs/verifier`, or inspecting the workspace:
+
+```bash
+pkill -KILL -u <agent_user> || true
+sleep 1
+pkill -KILL -u <agent_user> || true
+```
+
+The second pass catches children spawned between the first signal and process
+exit. (Existing Node tasks such as `pi-agent-trace`, `pi-background-fork`, and
+`pi-background-processes` poll with `pgrep -u node` after `pkill -9 -u node`,
+while `nemo-gym-anthropic-responses-bridge` currently uses a single pass.)
+
+**Keepalive caveat (`TM-2`):** If the container's startup keepalive
+(`sleep infinity`, or a Rosetta binfmt wrapper on emulated hosts) is a child
+process running as `<agent_user>`, an unconditional
+`pkill -KILL -u <agent_user>` can kill the keepalive and terminate the
+container. In that setup—and to defeat double-forked keepalive spoofing—use the
+convergent `/proc` reaper `terminate_agent_processes` from
+`templates/python-harbor-nonroot/verifier_lib.py` (or the inline equivalent used
+by migrated vLLM tasks such as `tasks/vllm-mooncake-eagle-load-mask/tests/test.sh`),
+which exempts only PID 1 and its verified startup keepalive.
+
+Tasks still running `[agent].user = "root"` (legacy allowlist in
+`.github/scripts/task_ci.py`, tracked in #144) cannot use per-user `pkill` and
+depend on the upstream Harbor timeout fix tracked in #134.

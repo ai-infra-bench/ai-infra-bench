@@ -1,0 +1,35 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..7a63ced 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -676,13 +676,12 @@ class StoreController(StorageControllerInterface):
+             self._release_budget(self._in_flight_tasks[task_key])
+ 
+     def _release_budget(self, task: InFlightStoreTask) -> None:
+-        """Stop counting ``task``'s read-locked objects against the budget."""
++        """Bug: subtracts per-adapter without waiting for last holder."""
+         for key in task.read_locked_keys:
+             holders, size = self._locked_objects.pop(key)
++            self._in_flight_bytes -= size
+             if holders > 1:
+                 self._locked_objects[key] = (holders - 1, size)
+-            else:
+-                self._in_flight_bytes -= size
+ 
+     def _over_budget(self) -> bool:
+         """Whether in-flight stores already read-lock the whole budget."""
+@@ -798,10 +797,10 @@ class StoreController(StorageControllerInterface):
+             )
+             self._status_in_flight_count += 1
+             for key, obj in zip(successful_keys, successful_objs, strict=True):
+-                holders, size = self._locked_objects.get(key, (0, 0))
+-                if holders == 0:
+-                    size = obj.get_physical_size()
+-                    self._in_flight_bytes += size
++                size = obj.get_physical_size()
++                holders, _ = self._locked_objects.get(key, (0, 0))
++                # Bug: double-counts shared keys once per adapter!
++                self._in_flight_bytes += size
+                 self._locked_objects[key] = (holders + 1, size)
+ 
+             # All objects for a single store task share one layout (L1
