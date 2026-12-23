@@ -497,19 +497,40 @@ def _run_mutated_base_compile(p: dict) -> dict:
     }
 
 
+def _extract_fake_mode(graph: torch.fx.Graph):
+    from torch._guards import detect_fake_mode
+
+    vals = [
+        n.meta["val"]
+        for n in graph.nodes
+        if isinstance(n.meta.get("val"), torch.Tensor)
+    ]
+    fake_mode = detect_fake_mode(vals)
+    if fake_mode is None:
+        raise AssertionError("expected FakeTensorMode in make_fx graph")
+    return fake_mode
+
+
 def _reinplace_nonrewiring_counts(fn, *args) -> dict[str, int]:
+    from torch._inductor.virtualized import V
+
     gm = make_fx(fn, tracing_mode="fake")(*args)
+    fake_mode = _extract_fake_mode(gm.graph)
     updater = FakeTensorUpdater(gm)
-    reinplace_inplaceable_ops(
-        updater,
-        gm.graph,
-        rewire_auto_functionalized_outputs=False,
-    )
+    with V.set_fake_mode(fake_mode):
+        reinplace_inplaceable_ops(
+            updater,
+            gm.graph,
+            rewire_auto_functionalized_outputs=False,
+        )
     return _count_fx_ops(gm.graph)
 
 
 def _should_reinplace_for_single_gs(gm: torch.fx.GraphModule) -> bool:
-    with enable_python_dispatcher():
+    from torch._inductor.virtualized import V
+
+    fake_mode = _extract_fake_mode(gm.graph)
+    with V.set_fake_mode(fake_mode), enable_python_dispatcher():
         canonicalize_view_scatter_ops(gm.graph)
         gs_nodes = [
             n
