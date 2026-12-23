@@ -204,7 +204,7 @@ def build_challenge() -> dict[str, Any]:
                     {
                         "name": "bypass_ok",
                         "calculate_log_probs": True,
-                        "algorithm_rollout_correction": {"bypass_mode": True},
+                        "algorithm_rollout_correction": {"bypass_mode": True, "loss_type": "ppo_clip"},
                         "expect_exc": None,
                     },
                     {
@@ -216,13 +216,13 @@ def build_challenge() -> dict[str, Any]:
                     {
                         "name": "bypass_bad_rs_algo",
                         "calculate_log_probs": True,
-                        "algorithm_rollout_correction": {"bypass_mode": True, "rollout_rs": "token_k1"},
+                        "algorithm_rollout_correction": {"bypass_mode": True, "loss_type": "ppo_clip", "rollout_rs": "token_k1"},
                         "expect_exc": "ValueError",
                     },
                     {
                         "name": "bypass_bad_loss_type_actor",
                         "calculate_log_probs": True,
-                        "algorithm_rollout_correction": {"bypass_mode": True},
+                        "algorithm_rollout_correction": {"bypass_mode": True, "loss_type": "ppo_clip"},
                         "actor_rollout_correction": {"loss_type": "reinforce"},
                         "expect_exc": "ValueError",
                     },
