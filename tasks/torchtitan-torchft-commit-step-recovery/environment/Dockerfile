@@ -49,24 +49,33 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:2935a5c3c4e7e4faad2caccd0cd0b6fc298a5ad2cab7b3cd3b57678ab90c3f1b) is embedded inline so this
+# Exact task dependency lock (sha256:f1f78633e62e057352708ce8a1d537f19a2fedfc400a6130ff1d8a81b8457c80) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
 cat > /tmp/python-requirements.lock <<'PYTHON_REQUIREMENTS_EOF'
 # Generated with uv 0.13.10 for pytorch/torchtitan (3.12 / x86_64-manylinux_2_28).
 # Packages newer than 2026-12-16T22:22:25Z were excluded during resolution.
+# Non-torch packages resolved against pypi.org/simple with --exclude-newer; torch pinned to 2.17.0.dev20261216+cpu from download.pytorch.org/whl/nightly/cpu.
 absl-py==2.5.1
     # via
     #   array-record
     #   grain
     #   tensorboard
+annotated-types==0.8.0
+    # via pydantic
 anyio==4.16.0
-    # via httpx2
+    # via
+    #   httpx
+    #   httpx2
+    #   openai
 array-record==0.10.0
     # via grain
 certifi==2026.11.20
-    # via requests
+    # via
+    #   httpcore
+    #   httpx
+    #   requests
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
@@ -103,13 +112,21 @@ grain==0.2.18
 grpcio==1.86.1
     # via tensorboard
 h11==0.16.0
-    # via httpcore2
+    # via
+    #   httpcore
+    #   httpcore2
 hf-xet==1.8.2
     # via huggingface-hub
+httpcore==1.0.9
+    # via httpx
 httpcore2==2.18.1
     # via httpx2
+httpx==0.28.1
+    # via -r environment/lock/extras.in
 httpx2==2.18.1
-    # via huggingface-hub
+    # via
+    #   huggingface-hub
+    #   openai
 huggingface-hub==2.7.0
     # via
     #   datasets
@@ -117,12 +134,17 @@ huggingface-hub==2.7.0
 idna==3.22
     # via
     #   anyio
+    #   httpx
     #   httpx2
     #   requests
 iniconfig==2.3.1
     # via pytest
 jinja2==3.1.6
-    # via torch
+    # via
+    #   renderers
+    #   torch
+jiter==0.20.1
+    # via openai
 markdown==3.11.4
     # via tensorboard
 markupsafe==3.0.4
@@ -140,8 +162,13 @@ numpy==2.5.5
     #   datasets
     #   grain
     #   pandas
+    #   renderers
     #   tensorboard
     #   torch-checkpointing
+openai==3.71.0
+    # via renderers
+openai-harmony==0.0.8
+    # via renderers
 opentelemetry-api==1.46.1
     # via
     #   opentelemetry-exporter-http-transport
@@ -184,6 +211,8 @@ pluggy==1.7.0
     # via pytest
 portpicker==1.6.0
     # via grain
+prime-pydantic-config==0.4.3
+    # via renderers
 protobuf==7.37.0
     # via
     #   googleapis-common-protos
@@ -196,6 +225,13 @@ pyarrow==25.0.1
     # via
     #   -r environment/lock/extras.in
     #   datasets
+pydantic==2.14.4
+    # via
+    #   openai
+    #   openai-harmony
+    #   prime-pydantic-config
+pydantic-core==2.50.5
+    # via pydantic
 pygments==2.21.0
     # via pytest
 pytest==9.2.0
@@ -206,11 +242,16 @@ pyyaml==6.0.5
     # via
     #   datasets
     #   huggingface-hub
+regex==2026.12.10
+    # via tiktoken
+renderers==0.3.0
+    # via -r environment/lock/extras.in
 requests==2.34.2
     # via
     #   -r environment/lock/extras.in
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
+    #   tiktoken
 safetensors==0.8.0
     # via
     #   -r environment/lock/extras.in
@@ -220,6 +261,8 @@ setuptools==84.2.1
     #   -r environment/lock/extras.in
     #   tensorboard
     #   torch
+sniffio==1.3.1
+    # via openai
 spmd-types==0.3.1
     # via -r environment/lock/extras.in
 sympy==1.14.0
@@ -228,9 +271,11 @@ tensorboard==2.22.0
     # via -r environment/lock/extras.in
 tensorboard-data-server==0.7.2
     # via tensorboard
+tiktoken==0.14.0
+    # via renderers
 tokenizers==0.23.3
     # via -r environment/lock/extras.in
-torch==2.15.0+cpu
+torch==2.17.0.dev20261216+cpu
     # via
     #   -r environment/lock/extras.in
     #   torch-checkpointing
@@ -257,12 +302,18 @@ typing-extensions==4.16.0
     #   grpcio
     #   httpx2
     #   huggingface-hub
+    #   openai
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
+    #   pydantic
+    #   pydantic-core
     #   torch
     #   torch-checkpointing
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic
 tzdata==2026.6
     # via python-dateutil
 urllib3==2.8.1
@@ -274,7 +325,7 @@ xxhash==4.1.0
 zipp==4.1.2
     # via etils
 PYTHON_REQUIREMENTS_EOF
-uv pip install --system --no-cache --no-deps --index-strategy first-index --index-url https://pypi.org/simple --torch-backend cpu -r /tmp/python-requirements.lock
+uv pip install --system --no-cache --no-deps --index-strategy unsafe-best-match --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/nightly/cpu -r /tmp/python-requirements.lock
 rm -f /tmp/python-requirements.lock
 PYTHON_INSTALL_EOF
 
@@ -296,7 +347,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=pytorch/torchtitan \
       ai.infra.bench.base-commit=2f679ea641f3bd3028f87b9f9289bf6c2bfa5b0e \
       ai.infra.bench.dependency-cutoff=2026-12-16T22:22:25Z \
-      ai.infra.bench.requirements-sha256=2935a5c3c4e7e4faad2caccd0cd0b6fc298a5ad2cab7b3cd3b57678ab90c3f1b
+      ai.infra.bench.requirements-sha256=f1f78633e62e057352708ce8a1d537f19a2fedfc400a6130ff1d8a81b8457c80
 
 USER agent
 ENTRYPOINT []
