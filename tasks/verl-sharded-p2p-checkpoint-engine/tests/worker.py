@@ -535,13 +535,31 @@ def scenario_write_failure_and_retry(cfg: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 send_exc_name = type(exc).__name__
                 send_exc_msg = str(exc)
-            # Give generator a short window to verify it did NOT receive a spurious ready notification
+            # Give generator a short window to verify it did NOT receive a spurious ready notification.
+            # Distinguish normal completion (premature ready) from fail-closed error propagation.
             await asyncio.sleep(0.15)
-            recv_done_prematurely = recv_task.done()
+            recv_exc_name = None
+            recv_exc_msg = ""
+            if recv_task.done():
+                if recv_task.cancelled():
+                    recv_exc_name = "CancelledError"
+                    recv_done_prematurely = False
+                else:
+                    recv_exc = recv_task.exception()
+                    if recv_exc is not None:
+                        recv_exc_name = type(recv_exc).__name__
+                        recv_exc_msg = str(recv_exc)
+                        recv_done_prematurely = False
+                    else:
+                        recv_done_prematurely = True
+            else:
+                recv_done_prematurely = False
             yielded_count = len(yielded)
             return {
                 "send_exc": send_exc_name,
                 "send_exc_msg": send_exc_msg,
+                "recv_exc": recv_exc_name,
+                "recv_exc_msg": recv_exc_msg,
                 "recv_done_prematurely": recv_done_prematurely,
                 "yielded_count_on_fail": yielded_count,
             }
