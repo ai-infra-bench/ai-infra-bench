@@ -192,7 +192,6 @@ def main() -> None:
             "input_single",
             "input_view",
             "op_return_value",
-            "v1_output",
             "consumer_of_base",
         ):
             assert nr[neg_name] == {"scatters": 1, "copies": 0}, (neg_name, nr[neg_name])
@@ -203,6 +202,7 @@ def main() -> None:
             "cloned_0": False,
             "inplaced_empty": True,
             "input_view_inplaced_empty": False,
+            "v1_fresh_inplaced_empty": False,
         }, rw
 
     try:

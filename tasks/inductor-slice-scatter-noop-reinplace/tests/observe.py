@@ -775,6 +775,21 @@ def _run_reinplace_direct_fx(p: dict) -> dict:
     af_iv.meta["only_clone_these_tensors"] = []
     rewiring["input_view_inplaced_empty"] = _should_reinplace_for_single_gs(gm_iv)
 
+    def rewiring_v1_fresh(x_in, src_in, w_mat):
+        buf = torch.empty((M, 2 * W), dtype=x_in.dtype, device=x_in.device)
+        _, v1_out = auto_functionalized(sin_out._opoverload, x=x_in, result=buf)
+        sc = aten.slice_scatter(buf, src_in, 1, 0, half)
+        return sc @ w_mat, v1_out * 2.0
+
+    gm_v1 = make_fx(rewiring_v1_fresh, tracing_mode="fake")(x, src, weight)
+    (af_v1,) = [
+        n
+        for n in gm_v1.graph.nodes
+        if n.target is torch.ops.higher_order.auto_functionalized
+    ]
+    af_v1.meta["only_clone_these_tensors"] = []
+    rewiring["v1_fresh_inplaced_empty"] = _should_reinplace_for_single_gs(gm_v1)
+
     return {
         "fresh_factories": fresh_factories,
         "nonrewiring": nonrewiring,
