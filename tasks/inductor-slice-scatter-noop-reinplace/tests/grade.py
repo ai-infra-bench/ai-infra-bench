@@ -202,7 +202,6 @@ def main() -> None:
             "cloned_0": False,
             "inplaced_empty": True,
             "input_view_inplaced_empty": False,
-            "v1_fresh_inplaced_empty": False,
         }, rw
 
     try:
