@@ -8,12 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_PROFILE_TEST_DEBUG=0 \
     CARGO_INCREMENTAL=0
 
-RUN rm -f /etc/apt/sources.list.d/debian.sources \
- && printf '%s\n' \
-    'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261218T083923Z bookworm main' \
-    'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261218T083923Z bookworm-security main' \
-    > /etc/apt/sources.list \
- && apt-get -o Acquire::Check-Valid-Until=false update \
+RUN apt-get -o Acquire::Retries=5 update \
  && apt-get install -y --no-install-recommends bash ca-certificates git libnuma-dev protobuf-compiler python3 procps ripgrep \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -s /bin/bash -u 1000 agent
