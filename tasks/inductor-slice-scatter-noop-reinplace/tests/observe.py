@@ -745,7 +745,14 @@ def _run_reinplace_direct_fx(p: dict) -> dict:
 
 
 def main() -> None:
-    payload = json.loads(sys.stdin.read())
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+
+    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
     obs: dict = {
         "run_nonce": payload["run_nonce"],
         "sources": {
@@ -764,7 +771,7 @@ def main() -> None:
             obs[name] = {"ok": True, "value": fn(payload)}
         except Exception:
             obs[name] = {"ok": False, "error": traceback.format_exc()}
-    print(json.dumps(obs))
+    Path(args.output).write_text(json.dumps(obs), encoding="utf-8")
 
 
 if __name__ == "__main__":
