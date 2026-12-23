@@ -184,6 +184,146 @@ def grade_observations(obs: dict, expected_nonce: str) -> tuple[bool, dict]:
     return all(checks.values()), checks
 
 
+def patch_test_helpers_for_slot_map(src: str) -> str:
+    """Decouple frozen object_test_helpers.h from private SlotMap layout.
+
+    Preserves the trusted baseline ObjectRouteTestPeer contract while accepting
+    valid alternative SlotMap representations (e.g. KeySlot*, unique_ptr,
+    intrusive KeySlot&, or custom entry/node structs) without assuming
+    `stripe.slots.find(key)->second`.
+    """
+    inc_anchor = "#include <string_view>\n"
+    if inc_anchor not in src:
+        raise RuntimeError("object_test_helpers.h missing <string_view> include")
+    src = src.replace(inc_anchor, inc_anchor + "#include <type_traits>\n", 1)
+
+    old_slot_ref = """    // A handle on `key`'s slot made under a stripe lock the caller already
+    // holds, as a lookup does.
+    static route::SlotHandle SlotRefLocked(const route::ObjectRoute& route,
+                                           std::string_view key) {
+        route::Stripe& stripe = route.StripeOf(key);
+        const auto it = stripe.slots.find(key);
+        return it == stripe.slots.end() ? route::SlotHandle()
+                                        : route::SlotHandle(stripe, it->second);
+    }"""
+
+    new_slot_ref = """    template <typename T>
+    static route::KeySlot* SlotPtrFromEntry(T&& entry) noexcept {
+        using Raw = std::remove_cvref_t<T>;
+        if constexpr (std::is_same_v<Raw, route::KeySlot>) {
+            return &entry;
+        } else if constexpr (std::is_pointer_v<Raw> &&
+                             std::is_same_v<
+                                 std::remove_cv_t<std::remove_pointer_t<Raw>>,
+                                 route::KeySlot>) {
+            return entry;
+        } else if constexpr (requires {
+                                 entry.get();
+                                 requires std::is_pointer_v<
+                                     std::remove_cvref_t<decltype(entry.get())>>;
+                                 requires std::is_same_v<
+                                     std::remove_cv_t<std::remove_pointer_t<
+                                         std::remove_cvref_t<decltype(
+                                             entry.get())>>>,
+                                     route::KeySlot>;
+                             }) {
+            return entry.get();
+        } else if constexpr (requires { entry.second; }) {
+            return SlotPtrFromEntry(entry.second);
+        } else if constexpr (requires { entry.slot; }) {
+            return SlotPtrFromEntry(entry.slot);
+        } else if constexpr (requires { entry.value; }) {
+            return SlotPtrFromEntry(entry.value);
+        } else if constexpr (requires { entry.entry; }) {
+            return SlotPtrFromEntry(entry.entry);
+        } else if constexpr (requires {
+                                 requires std::is_pointer_v<Raw>;
+                                 requires !std::is_void_v<
+                                     std::remove_pointer_t<Raw>>;
+                                 *entry;
+                             }) {
+            return entry ? SlotPtrFromEntry(*entry) : nullptr;
+        } else {
+            return nullptr;
+        }
+    }
+
+    // A handle on `key`'s slot made under a stripe lock the caller already
+    // holds, as a lookup does (decoupled from private SlotMap node layout).
+    static route::SlotHandle SlotRefLocked(const route::ObjectRoute& route,
+                                           std::string_view key) {
+        route::Stripe& stripe = route.StripeOf(key);
+        if constexpr (requires { stripe.slots.find(key) != stripe.slots.end(); }) {
+            auto it = stripe.slots.find(key);
+            if (it == stripe.slots.end()) {
+                return route::SlotHandle();
+            }
+            if constexpr (requires { *it; }) {
+                if (auto* slot = SlotPtrFromEntry(*it)) {
+                    return route::SlotHandle(stripe, *slot);
+                }
+            } else if constexpr (requires { it->second; }) {
+                if (auto* slot = SlotPtrFromEntry(it->second)) {
+                    return route::SlotHandle(stripe, *slot);
+                }
+            }
+            return route::SlotHandle();
+        } else if constexpr (requires { stripe.slots.find(key); }) {
+            auto found = stripe.slots.find(key);
+            using Found = std::remove_cvref_t<decltype(found)>;
+            if constexpr (std::is_pointer_v<Found>) {
+                if (!found) {
+                    return route::SlotHandle();
+                }
+                if (auto* slot = SlotPtrFromEntry(found)) {
+                    return route::SlotHandle(stripe, *slot);
+                }
+            } else if constexpr (requires {
+                                     static_cast<bool>(found);
+                                     *found;
+                                 }) {
+                if (!found) {
+                    return route::SlotHandle();
+                }
+                if (auto* slot = SlotPtrFromEntry(*found)) {
+                    return route::SlotHandle(stripe, *slot);
+                }
+            }
+            return route::SlotHandle();
+        } else {
+            for (auto& entry : stripe.slots) {
+                if (auto* slot = SlotPtrFromEntry(entry)) {
+                    if (slot->key() == key) {
+                        return route::SlotHandle(stripe, *slot);
+                    }
+                }
+            }
+            return route::SlotHandle();
+        }
+    }"""
+
+    if src.count(old_slot_ref) != 1:
+        raise RuntimeError(
+            "object_test_helpers.h SlotRefLocked anchor did not match uniquely"
+        )
+    src = src.replace(old_slot_ref, new_slot_ref, 1)
+
+    old_drop_loop = """            for (auto& entry : stripe.slots) {
+                slots.emplace_back(stripe, entry.second);
+            }"""
+    new_drop_loop = """            for (auto& entry : stripe.slots) {
+                if (auto* slot = SlotPtrFromEntry(entry)) {
+                    slots.emplace_back(stripe, *slot);
+                }
+            }"""
+    if src.count(old_drop_loop) != 1:
+        raise RuntimeError(
+            "object_test_helpers.h DropGroupMemberships anchor did not match uniquely"
+        )
+    src = src.replace(old_drop_loop, new_drop_loop, 1)
+    return src
+
+
 def main() -> int:
     init_logs()
     summary: dict = {"reward": 0, "status": "incomplete"}
@@ -217,9 +357,12 @@ def main() -> int:
             BASE_DIR / "tests" / "object_route_test.cpp",
             staged_tests / "object_route_test.cpp",
         )
-        shutil.copy2(
-            BASE_DIR / "tests" / "object_test_helpers.h",
-            staged_tests / "object_test_helpers.h",
+        helpers_src = (BASE_DIR / "tests" / "object_test_helpers.h").read_text(
+            encoding="utf-8"
+        )
+        (staged_tests / "object_test_helpers.h").write_text(
+            patch_test_helpers_for_slot_map(helpers_src),
+            encoding="utf-8",
         )
         shutil.copy2(
             BASE_DIR / "include" / "common" / "shrink_buckets.h",

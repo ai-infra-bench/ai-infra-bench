@@ -94,7 +94,7 @@ void* TrackedAlloc(size_t size, size_t req_align, bool is_nothrow) {
                     g_current_op_index.load(std::memory_order_relaxed);
                 g_large_events[idx].bytes = size;
             }
-        } else if (size >= 512 && size < 4096 && (size & (size - 1)) == 0) {
+        } else if (size >= 512 && size < 4096) {
             const size_t idx =
                 g_chunk_event_count.fetch_add(1, std::memory_order_relaxed);
             if (idx < kMaxChunkEvents) {
@@ -735,7 +735,8 @@ StaggerResult RunCrossStripeStaggering(uint64_t seed) {
     // Group events by allocation size: prefer monolithic bucket-array doubling
     // waves in [4096, 65536] (tracked in dedicated g_large_events with zero
     // small-alloc noise); if a chunked implementation never allocates >= 4096 B
-    // arrays, fall back to power-of-two chunk waves in [512, 4095].
+    // arrays, fall back to chunk/page waves in [512, 4095], excluding sizes
+    // that saturate the chunk buffer (e.g. per-key allocations).
     std::map<size_t, std::vector<uint64_t>> by_size;
     for (size_t i = 0; i < total_events; ++i) {
         by_size[g_large_events[i].bytes].push_back(g_large_events[i].op_index);
@@ -767,7 +768,7 @@ StaggerResult RunCrossStripeStaggering(uint64_t seed) {
         return false;
     };
     if (!pick_wave(4096, 65536, kMaxLargeEvents)) {
-        pick_wave(512, 4095, 65536);
+        pick_wave(512, 4095, kMaxChunkEvents - 1);
     }
     return res;
 }
