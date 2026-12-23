@@ -204,7 +204,11 @@ def main() -> None:
         }
         observed_ok = {
             match.group(1)
-            for match in re.finditer(r"^test (\S+) \.\.\. ok$", hidden_text, re.MULTILINE)
+            for match in re.finditer(
+                rf"^test (\S+) \.\.\. (?:VERIFIER_PASS:{re.escape(nonce)}:\1\s+)?ok$",
+                hidden_text,
+                re.MULTILINE,
+            )
         }
         summary_match = SUMMARY_RE.search(hidden_text)
         summary_ok = summary_match is not None and int(summary_match.group(1)) == len(EXPECTED_CASES)
