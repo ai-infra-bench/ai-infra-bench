@@ -464,7 +464,9 @@ async fn start_immediate_sse_worker(
     (url, bodies)
 }
 
-/// Start an HTTP/2-only (h2c) server that records each request and closes without answering.
+/// Start an HTTP/2-only (h2c) server that reads each request and abruptly drops
+/// the TCP connection (EOF/reset, no HTTP/2 RST_STREAM or GOAWAY) so `reqwest`
+/// observes a pre-response connection close identical to an engine HTTP worker dying.
 async fn start_closing_h2c_worker() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -474,27 +476,29 @@ async fn start_closing_h2c_worker() -> (String, Arc<AtomicUsize>) {
         while let Ok((stream, _)) = listener.accept().await {
             let hits_t = Arc::clone(&hits_c);
             tokio::spawn(async move {
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(
-                        TokioIo::new(stream),
-                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                            let hits_s = Arc::clone(&hits_t);
-                            async move {
-                                if req.uri().path() != "/abort_request" {
-                                    hits_s.fetch_add(1, Ordering::SeqCst);
-                                }
+                let drop_conn = Arc::new(tokio::sync::Notify::new());
+                let drop_conn_srv = Arc::clone(&drop_conn);
+                let conn = http2::Builder::new(TokioExecutor::new()).serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let hits_s = Arc::clone(&hits_t);
+                        let notify = Arc::clone(&drop_conn_srv);
+                        async move {
+                            if req.uri().path() != "/abort_request" {
+                                hits_s.fetch_add(1, Ordering::SeqCst);
                                 let _ = req.into_body().collect().await;
-                                // Returning Err resets the HTTP/2 stream immediately without headers.
-                                Err::<HyperResponse<Full<Bytes>>, std::io::Error>(
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::ConnectionReset,
-                                        "simulated h2c drop",
-                                    ),
-                                )
+                                // Drop the underlying TCP socket immediately with no reply.
+                                notify.notify_one();
+                                std::future::pending::<()>().await;
                             }
-                        }),
-                    )
-                    .await;
+                            Ok::<_, Infallible>(HyperResponse::new(Full::new(Bytes::new())))
+                        }
+                    }),
+                );
+                tokio::select! {
+                    _ = conn => {}
+                    _ = drop_conn.notified() => {}
+                }
             });
         }
     });
