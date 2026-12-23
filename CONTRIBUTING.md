@@ -86,6 +86,15 @@ Performance tasks must show that the measured improvement exceeds environmental
 noise. Accepted `verifier_only` tasks use the mode-specific controls described
 above and explicitly report the missing full-solution validation.
 
+Because timed-out agent processes can keep running inside Harbor's Docker
+container after the host-side `exec` client is terminated (#134), non-root task
+verifiers should reap remaining `<agent_user>` processes at the start of
+`tests/test.sh` before touching `/tests`, `/logs/verifier`, or the workspace.
+Use the double-pass `pkill` idiom—or the convergent `/proc` reaper when a
+container startup keepalive runs as `<agent_user>`—documented in
+[`templates/harbor-task/README.md`](templates/harbor-task/README.md#stopping-leftover-and-timed-out-agent-processes-134).
+Legacy root-agent tasks rely on the upstream Harbor timeout fix tracked in #134.
+
 Keep commands, image identifiers, checksums, test results, and limitations with
 CI or Harbor run records **outside the task directory**. Link those records in the
 PR. Label reconstructed inputs and simulated outputs accurately. Refresh affected

@@ -24,6 +24,15 @@ immutable final-state evidence. Verify that they are readable, correspond to
 the correct Base/trial, and cover the delivered state. Distinguish a missing or
 failed collection from a valid empty patch/archive for an unchanged worktree.
 
+Screen for post-timeout agent activity (#134): run
+`python3 tools/rollout_hack_screen.py <trial-or-job-dir>` and inspect any
+`post-timeout agent activity` hits where an event timestamp in
+`agent/trajectory.json` or `agent/*.jsonl` is strictly later than `result.json`'s
+`agent_execution.finished_at`. On Harbor Docker backends, a timed-out agent can
+keep editing the workspace and competing for CPU/GPU while the verifier runs,
+so reward and collected submission may not match. Flag affected trials and
+audit whether the final collected snapshot differs from what was graded.
+
 For current tasks, use the [submission archive format](../../../templates/harbor-task/README.md).
 `solution.patch` is relative to the pinned Base, including agent commits;
 `untracked-files.tar.gz` contains non-ignored new files, with NUL-delimited names
