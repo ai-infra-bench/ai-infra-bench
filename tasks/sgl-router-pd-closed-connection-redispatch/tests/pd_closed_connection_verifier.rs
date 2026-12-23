@@ -489,7 +489,7 @@ async fn start_closing_h2c_worker() -> (String, Arc<AtomicUsize>) {
                                 let _ = req.into_body().collect().await;
                                 // Drop the underlying TCP socket immediately with no reply.
                                 notify.notify_one();
-                                std::future::pending::<()>().await;
+                                return std::future::pending().await;
                             }
                             Ok::<_, Infallible>(HyperResponse::new(Full::new(Bytes::new())))
                         }
