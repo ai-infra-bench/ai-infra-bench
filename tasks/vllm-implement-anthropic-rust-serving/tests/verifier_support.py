@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import select
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -28,53 +30,70 @@ class RustServer:
         cached_tokens: int = 0,
         enable_thinking: bool = False,
     ) -> None:
-        self.stop_file = root / "stop-rust-server"
-        self.capture_file = root / "engine-capture.jsonl"
-        self.render_capture_file = root / "renderer-capture.jsonl"
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "AI_INFRA_SERVER_MODEL": model,
-                "AI_INFRA_SERVER_OUTPUTS_JSON": json.dumps(outputs),
-                "AI_INFRA_SERVER_CHUNK_SIZES_JSON": json.dumps(chunk_sizes or []),
-                "AI_INFRA_SERVER_TOOL_PARSER": tool_parser,
-                "AI_INFRA_SERVER_REASONING_PARSER": reasoning_parser,
-                "AI_INFRA_SERVER_FINISH_REASON": finish_reason,
-                "AI_INFRA_SERVER_CAPTURE_FILE": str(self.capture_file),
-                "AI_INFRA_SERVER_RENDER_CAPTURE_FILE": str(self.render_capture_file),
-                "AI_INFRA_SERVER_STOP_FILE": str(self.stop_file),
-                "AI_INFRA_SERVER_CACHED_TOKENS": str(cached_tokens),
-                "AI_INFRA_SERVER_ENABLE_THINKING": str(enable_thinking).lower(),
-            }
-        )
+        _unused_root = root
+        harness_bin = os.environ.get("AI_INFRA_HARNESS_BIN")
+        if not harness_bin:
+            raise RuntimeError("AI_INFRA_HARNESS_BIN must point to the compiled test binary")
+        agent = pwd.getpwnam("agent")
+        self._server_dir = tempfile.TemporaryDirectory(prefix="ai-infra-rust-srv-")
+        server_root = Path(self._server_dir.name)
+        os.chown(server_root, agent.pw_uid, agent.pw_gid)
+        os.chmod(server_root, 0o700)
+        self.stop_file = server_root / "stop-rust-server"
+        self.capture_file = server_root / "engine-capture.jsonl"
+        self.render_capture_file = server_root / "renderer-capture.jsonl"
+        agent_home = server_root / "home"
+        agent_tmp = server_root / "tmp"
+        for subdir in (agent_home, agent_tmp):
+            subdir.mkdir(mode=0o700)
+            os.chown(subdir, agent.pw_uid, agent.pw_gid)
+        environment = {
+            "PATH": "/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(agent_home),
+            "TMPDIR": str(agent_tmp),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "AI_INFRA_SERVER_MODEL": model,
+            "AI_INFRA_SERVER_OUTPUTS_JSON": json.dumps(outputs),
+            "AI_INFRA_SERVER_CHUNK_SIZES_JSON": json.dumps(chunk_sizes or []),
+            "AI_INFRA_SERVER_TOOL_PARSER": tool_parser,
+            "AI_INFRA_SERVER_REASONING_PARSER": reasoning_parser,
+            "AI_INFRA_SERVER_FINISH_REASON": finish_reason,
+            "AI_INFRA_SERVER_CAPTURE_FILE": str(self.capture_file),
+            "AI_INFRA_SERVER_RENDER_CAPTURE_FILE": str(self.render_capture_file),
+            "AI_INFRA_SERVER_STOP_FILE": str(self.stop_file),
+            "AI_INFRA_SERVER_CACHED_TOKENS": str(cached_tokens),
+            "AI_INFRA_SERVER_ENABLE_THINKING": str(enable_thinking).lower(),
+        }
         if stop_text is not None:
             environment["AI_INFRA_SERVER_STOP_TEXT"] = stop_text
         if api_key is not None:
             environment["AI_INFRA_SERVER_API_KEY"] = api_key
+        cwd = os.environ.get("AI_INFRA_HARNESS_CWD", "/tmp")
         self.process = subprocess.Popen(
             [
-                "cargo",
-                "test",
-                "--quiet",
-                "--manifest-path",
-                "rust/Cargo.toml",
-                "-p",
-                "vllm-server",
+                harness_bin,
                 "ai_infra_anthropic_http_server",
-                "--",
                 "--nocapture",
                 "--test-threads=1",
             ],
-            cwd="/workspace/vllm",
+            cwd=cwd,
             env=environment,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=1,
             start_new_session=True,
+            user=agent.pw_uid,
+            group=agent.pw_gid,
+            extra_groups=[],
         )
         self.output: list[str] = []
-        self.base_url = self._read_address()
+        try:
+            self.base_url = self._read_address()
+        except Exception:
+            self._shutdown(check_rc=False)
+            raise
 
     def _read_address(self) -> str:
         assert self.process.stdout is not None
@@ -99,41 +118,76 @@ class RustServer:
                 return line.split(marker, 1)[1].strip()
         raise AssertionError(f"timed out starting Rust server: {''.join(self.output)}")
 
-    def captures(self) -> list[dict[str, Any]]:
-        if not self.capture_file.exists():
+    @staticmethod
+    def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
             return []
-        return [
-            json.loads(line)
-            for line in self.capture_file.read_text().splitlines()
-            if line.strip()
-        ]
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"unsupported capture entry: {path}")
+            with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                return [
+                    json.loads(line)
+                    for line in stream.read().splitlines()
+                    if line.strip()
+                ]
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def captures(self) -> list[dict[str, Any]]:
+        return self._read_jsonl(self.capture_file)
 
     def render_captures(self) -> list[dict[str, Any]]:
-        if not self.render_capture_file.exists():
-            return []
-        return [
-            json.loads(line)
-            for line in self.render_capture_file.read_text().splitlines()
-            if line.strip()
-        ]
+        return self._read_jsonl(self.render_capture_file)
+
+    def _shutdown(self, *, check_rc: bool) -> None:
+        try:
+            try:
+                fd = os.open(
+                    self.stop_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                    0o644,
+                )
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                stdout, _ = self.process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, _ = self.process.communicate(timeout=10)
+            if stdout:
+                self.output.append(stdout)
+            if check_rc:
+                assert self.process.returncode == 0, "".join(self.output)
+        finally:
+            self._server_dir.cleanup()
 
     def __enter__(self) -> "RustServer":
         return self
 
     def __exit__(self, *_args: Any) -> None:
-        self.stop_file.touch()
-        try:
-            stdout, _ = self.process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            stdout, _ = self.process.communicate(timeout=10)
-        if stdout:
-            self.output.append(stdout)
-        assert self.process.returncode == 0, "".join(self.output)
+        self._shutdown(check_rc=True)
 
 
 def temporary_root(prefix: str) -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix=prefix)
+
+
+def message_text(message: Any) -> str:
+    """Compare generated text without prescribing protocol block segmentation."""
+    assert all(block.type == "text" for block in message.content)
+    return "".join(block.text for block in message.content)
 
 
 @lru_cache(maxsize=1)
