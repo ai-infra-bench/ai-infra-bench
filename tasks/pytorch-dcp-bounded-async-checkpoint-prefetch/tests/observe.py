@@ -70,9 +70,8 @@ class Store(AsyncFileSystem):
         return self.change(spans, [self.files[p][i:j] for p, i, j in spans])
 
 
-def model(count, byte=-1, reverse=-1, **opts):
-    reader = FsspecReader("/bucket", **opts)
-    reader.transforms.extension_registry.register(Reverse)
+def model(count, byte=-1, reverse=-1, extra=None, **opts):
+    storage = {}
     files = {}
     items = []
     dest = {}
@@ -82,10 +81,8 @@ def model(count, byte=-1, reverse=-1, **opts):
         name = "a" if i < 5 else "z"
         path = "/bucket/" + name
         buf = io.BytesIO()
-        torch.save(
-            x[i] if i == byte else torch.tensor([x[i], x[i] + 1, x[i] + 2, x[i] + 3]),
-            buf,
-        )
+        width = 4 + (extra or {}).get(i, 0)
+        torch.save(x[i] if i == byte else torch.arange(width) + x[i], buf)
         data = buf.getvalue()
         if i == reverse:
             data = data[::-1]
@@ -93,7 +90,7 @@ def model(count, byte=-1, reverse=-1, **opts):
         files[path] = files.get(path, b"") + b"padding" + data
         spans.append((path, start, start + len(data)))
         idx = MetadataIndex(key, None if i == byte else [0])
-        reader.storage_data[idx] = _StorageInfo(
+        storage[idx] = _StorageInfo(
             name, start, len(data), ["reverse/1"] if i == reverse else None
         )
         items.append(
@@ -107,6 +104,12 @@ def model(count, byte=-1, reverse=-1, **opts):
             )
         )
         dest[key] = torch.full((4,), -1, dtype=torch.long)
+    budget = opts.get("max_inflight_bytes")
+    if callable(budget):
+        opts["max_inflight_bytes"] = budget(spans)
+    reader = FsspecReader("/bucket", **opts)
+    reader.transforms.extension_registry.register(Reverse)
+    reader.storage_data.update(storage)
     reader.fs.fs = Store(files)
     return reader, LoadPlan(items[::-1]), dest, spans
 
@@ -362,6 +365,86 @@ def coupled_failure(kind):
     )
 
 
+def pressure():
+    # Two exact-fit reads, a blocked successor, an oversized two-record
+    # batch, then three small reads that can overlap after it drains.
+    def budget(spans):
+        return sum(spans[i][2] - spans[i][1] for i in (0, 0, 1, 2))
+
+    r, plan, d, spans = model(
+        13, extra={1: 512, 5: 2048}, max_batch_size=2, io_workers=3,
+        max_inflight_bytes=budget,
+    )
+    plan.items.insert(0, plan.items[-1])
+    first = threading.Barrier(2, timeout=10)
+    buffered = threading.Event()
+    tail = threading.Barrier(3, timeout=10)
+    trace = []
+    lock = threading.Lock()
+
+    def fetch(batch, data):
+        i = spans.index(batch[0])
+        with lock:
+            trace.append(["start", i])
+        if i in (0, 1):
+            first.wait()
+        if i == 0 and not buffered.wait(timeout=10):
+            raise TimeoutError("second batch did not finish during first read")
+        if i in (7, 9, 11):
+            tail.wait()
+        with lock:
+            trace.append(["ready", i])
+        if i == 1:
+            buffered.set()
+        return data
+
+    class Recorder(dcp.DefaultLoadPlanner):
+        def commit_tensor(self, req, tensor):
+            with lock:
+                trace.append(["commit", int(req.dest_index.fqn)])
+
+    p = Recorder(flatten_state_dict=False)
+    p.set_up_planner(d)
+    r.fs.fs.change = fetch
+    result = read(r, plan, p)
+    return dict(trace=trace, spans=spans, calls=r.fs.fs.calls, opens=r.fs.fs.opens,
+                values=[v.tolist() for v in d.values()], result=result)
+
+
+def retry():
+    r, plan, _, spans = model(6, max_batch_size=2, io_workers=3, max_inflight_bytes=65536)
+    fs = r.fs.fs
+    later = threading.Event()
+
+    def fetch(batch, data):
+        if batch[0] == spans[4]:
+            later.set()
+        if batch[0] == spans[2]:
+            if not later.wait(timeout=10):
+                raise TimeoutError("no overlapping later read")
+            raise PermissionError("transient")
+        return data
+
+    def destinations():
+        base = torch.full((9,), -1, dtype=torch.long)
+        return base, planner_for({str(i): base[i:i + 4] for i in range(6)})
+
+    old, planner = destinations()
+    fs.change = fetch
+    error = None
+    try:
+        read(r, plan, planner)
+    except Exception as exc:
+        error = [type(exc).__name__, str(exc)[:80]]
+    prefix = old.tolist()
+    split = len(fs.calls)
+    fs.change = lambda batch, data: data
+    fresh, planner = destinations()
+    result = read(r, plan, planner)
+    return dict(error=error, prefix=prefix, old=old.tolist(), fresh=fresh.tolist(),
+                spans=spans, calls=fs.calls[split:], opens=fs.opens, result=result)
+
+
 def fallback(kind):
     r, plan, d, _ = model(2, batched=kind != "disabled")
     fs = r.fs.fs
@@ -377,7 +460,9 @@ def fallback(kind):
 
 def limits():
     errors = []
-    for option in ("max_batch_size", "max_batch_bytes", "io_workers", "cpu_workers"):
+    for option in (
+        "max_batch_size", "max_batch_bytes", "io_workers", "cpu_workers", "max_inflight_bytes"
+    ):
         try:
             FsspecReader("/bucket", **{option: 0})
         except ValueError:
@@ -408,6 +493,8 @@ for fn, args in [
     (limits, [""]),
     (custom, [""]),
     (overlap, [""]),
+    (pressure, [""]),
+    (retry, [""]),
     (copies, ["parallel", "alias", "strided"]),
     (fallback, ["disabled", "sync", "wrapped", "cached"]),
     (coupled_failure, ["corrupt", "multiple"]),

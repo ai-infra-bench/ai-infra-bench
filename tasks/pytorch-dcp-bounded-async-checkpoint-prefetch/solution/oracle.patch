@@ -1,8 +1,7 @@
 diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distributed/checkpoint/fsspec_filesystem.py
-index 2f04106..5abcc09 100644
 --- a/torch/distributed/checkpoint/fsspec_filesystem.py
 +++ b/torch/distributed/checkpoint/fsspec_filesystem.py
-@@ -160,12 +160,179 @@ class FsspecWriter(FileSystemWriter):
+@@ -160,12 +160,185 @@ class FsspecWriter(FileSystemWriter):
          return _FileSystem.validate_checkpoint_id(checkpoint_id)
  
  
@@ -46,8 +45,12 @@ index 2f04106..5abcc09 100644
 +        cpu_workers=4,
 +        max_batch_size=1024,
 +        max_batch_bytes=268435456,
++        max_inflight_bytes=None,
 +        **kwargs,
 +    ) -> None:
++        if max_inflight_bytes is not None and max_inflight_bytes < 1:
++            raise ValueError("max_inflight_bytes must be positive")
++        self.max_inflight_bytes = max_inflight_bytes
 +        if min(io_workers, cpu_workers, max_batch_size, max_batch_bytes) < 1:
 +            raise ValueError("worker counts and batch limits must be positive")
 +        self.batched = batched
@@ -160,22 +163,24 @@ index 2f04106..5abcc09 100644
 +        ):
 +            batches = self._batches(plan)
 +            queue = deque()
++            reserved = 0
++            limit = self.max_inflight_bytes
++            upcoming = next(batches, None)
++            while upcoming or queue:
++                while upcoming and len(queue) <= self.io_workers:
++                    size = sum(info.length for _, info in upcoming)
++                    if queue and limit is not None and reserved + size > limit:
++                        break
++                    reserved += size
++                    queue.append((upcoming, size, io_pool.submit(self._fetch, upcoming)))
++                    upcoming = next(batches, None)
 +
-+            def schedule():
-+                batch = next(batches, None)
-+                if batch:
-+                    queue.append((batch, io_pool.submit(self._fetch, batch)))
-+                return batch is not None
-+
-+            while len(queue) < self.io_workers and schedule():
-+                pass
-+            while queue:
-+                batch, future = queue.popleft()
++                batch, size, future = queue.popleft()
 +                chunks = future.result()
 +                del future
-+                schedule()
 +                self._apply_batch(batch, chunks, planner, cpu_pool)
 +                del chunks
++                reserved -= size
 +        result = Future()
 +        result.set_result(None)
 +        return result

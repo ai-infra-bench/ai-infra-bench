@@ -1,0 +1,17 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -330,6 +330,14 @@
+                 batch, size, future = queue.popleft()
+                 chunks = future.result()
+                 del future
++                if limit is not None and queue and upcoming and len(queue) < self.io_workers:
++                    cost = sum(info.length for _, info in upcoming)
++                    if reserved - size + cost <= limit:
++                        ahead = io_pool.submit(self._fetch, upcoming)
++                        queue.append((upcoming, cost, ahead))
++                        reserved += cost
++                        upcoming = next(batches, None)
++                        ahead.exception()
+                 self._apply_batch(batch, chunks, planner, cpu_pool)
+                 del chunks
+                 reserved -= size

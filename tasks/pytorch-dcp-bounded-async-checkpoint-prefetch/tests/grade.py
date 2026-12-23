@@ -40,10 +40,63 @@ def rows(k):
     return [[-1, v + 1, v + 2, -1] for v in x[:k]]
 
 
+def check_pressure(case):
+    assert "exception" not in case, case
+    spans = case["spans"]
+    assert len(spans) == 13
+    order = [0, *range(13)]
+    batches = {i: [spans[i], spans[j]] for i, j in zip(order[::2], order[1::2])}
+    costs = {i: sum(b - a for _, a, b in group) for i, group in batches.items()}
+    budget = costs[0] + costs[1]
+    assert costs[5] > budget >= sum(costs[i] for i in (7, 9, 11))
+    assert sorted(case["calls"]) == sorted([[g, "raise"] for g in batches.values()])
+    assert not case["opens"] and case["result"] == [True, None]
+    assert case["values"] == rows(13)
+    started, ready, outstanding = set(), set(), set()
+    committed = 0
+    for event, i in case["trace"]:
+        if event == "start":
+            assert i in batches and i not in started
+            started.add(i)
+            outstanding.add(i)
+            assert len(outstanding) <= 4 and len(started - ready) <= 3
+            total = sum(costs[j] for j in outstanding)
+            assert len(outstanding) == 1 or total <= budget, (
+                outstanding, total, budget, case["trace"]
+            )
+            # Worker starts may race within an eligible group, but the
+            # oversized batch is a boundary in both directions.
+            if i == 5:
+                assert committed == 6
+            if i > 5:
+                assert committed >= 8
+        elif event == "ready":
+            assert i in started - ready
+            ready.add(i)
+        else:
+            assert event == "commit" and i == order[committed]
+            current = order[committed // 2 * 2]
+            assert current in ready
+            committed += 1
+            if committed % 2 == 0:
+                outstanding.remove(current)
+    assert committed == len(order) and not outstanding
+
+
+def check_retry(case):
+    assert "exception" not in case, case
+    assert case["error"] == ["PermissionError", "transient"], case
+    assert case["prefix"] == case["old"] == [-1, x[0] + 1, x[1] + 1, x[1] + 2] + [-1] * 5
+    assert case["fresh"] == [-1] + [v + 1 for v in x[:6]] + [x[5] + 2, -1]
+    spans = case["spans"]
+    assert len(spans) == 6 and not case["opens"] and case["result"] == [True, None]
+    assert sorted(case["calls"]) == [[spans[i:i + 2], "raise"] for i in (0, 2, 4)]
+
+
 def check():
     assert o["roundtrip"] == [x, "book", 1]
     errors, empty, batches = o["limits"]
-    assert len(errors) == 4 and empty == [True, None] and len(batches) == 2
+    assert len(errors) == 5 and empty == [True, None] and len(batches) == 2
     for (spans, calls), limit in zip(batches, [1, 3500]):
         groups = []
         size = 0
@@ -81,6 +134,8 @@ def check():
     assert sorted(i for i, _ in a["scheduled"]) == list(range(0, len(x), 2))
     for count, (_, commits) in enumerate(a["scheduled"], 1):
         assert count <= commits // 2 + 3
+    check_pressure(o["pressure"])
+    check_retry(o["retry"])
     p = o["copiesparallel"]
     assert p["peak"] == 2 and p["values"] == rows(6)
     alias = o["copiesalias"]
