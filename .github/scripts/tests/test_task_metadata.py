@@ -98,6 +98,8 @@ class TaskMetadataTests(unittest.TestCase):
         digest = "1" * 64
         node = {"image_id": image_id, "files": {"lock/manifest.json": digest, "lock/package-lock.json": digest, "Dockerfile": digest}}
         self.assertEqual(list(normalize_manifest(node)["files"]), ["Dockerfile", "lock/package-lock.json", "lock/manifest.json"])
+        rust = {"image_id": image_id, "files": {"lock/manifest.json": digest, "lock/Cargo.lock": digest, "Dockerfile": digest}}
+        self.assertEqual(list(normalize_manifest(rust)["files"]), ["Dockerfile", "lock/Cargo.lock", "lock/manifest.json"])
         for files in (
             {"Dockerfile": digest, "lock/manifest.json": digest},
             {"Dockerfile": digest, "lock/manifest.json": digest, "lock/requirements.txt": digest, "lock/package-lock.json": digest},

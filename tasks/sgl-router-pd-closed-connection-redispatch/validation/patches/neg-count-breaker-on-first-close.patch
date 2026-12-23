@@ -1,0 +1,12 @@
+diff --git a/sgl-router/src/proxy/mod.rs b/sgl-router/src/proxy/mod.rs
+index af80152..9ca646a 100644
+--- a/sgl-router/src/proxy/mod.rs
++++ b/sgl-router/src/proxy/mod.rs
+@@ -322,6 +322,7 @@ impl Proxy {
+             && on_closed == ClosedConnection::Redispatch
+             && closed_before_response(&e)
+         {
++            breaker.record_failure();
+             return ApiError::UpstreamClosed { worker };
+         }
+         breaker.record_failure();

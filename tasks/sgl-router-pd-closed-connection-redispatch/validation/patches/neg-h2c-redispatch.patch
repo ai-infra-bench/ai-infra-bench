@@ -1,0 +1,13 @@
+diff --git a/sgl-router/src/proxy/mod.rs b/sgl-router/src/proxy/mod.rs
+index af80152..9bc049c 100644
+--- a/sgl-router/src/proxy/mod.rs
++++ b/sgl-router/src/proxy/mod.rs
+@@ -251,7 +251,7 @@ impl Proxy {
+         };
+         let result = req.send().await;
+         let Err(error) = &result else { return result };
+-        if protocol != WireProtocol::Http1 || !closed_before_response(error) {
++        if !closed_before_response(error) {
+             return result;
+         }
+         let action = match on_closed {

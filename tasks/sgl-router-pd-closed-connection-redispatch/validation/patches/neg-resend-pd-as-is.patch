@@ -1,0 +1,17 @@
+diff --git a/sgl-router/src/server/routes/chat/forward.rs b/sgl-router/src/server/routes/chat/forward.rs
+index f4c5d7a..2552aa9 100644
+--- a/sgl-router/src/server/routes/chat/forward.rs
++++ b/sgl-router/src/server/routes/chat/forward.rs
+@@ -584,10 +584,8 @@ impl Leg {
+         };
+         // A PD leg is never sent twice as is: a second receiver for the same
+         // bootstrap room crashes the decode scheduler.
+-        let on_closed = match additions.bootstrap {
+-            Some(_) => pd_closed,
+-            None => ClosedConnection::Resend,
+-        };
++        let _ = pd_closed;
++        let on_closed = ClosedConnection::Resend;
+         Self {
+             headers,
+             body,

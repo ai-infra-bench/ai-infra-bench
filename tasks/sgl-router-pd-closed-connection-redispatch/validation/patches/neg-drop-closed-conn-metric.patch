@@ -1,0 +1,15 @@
+diff --git a/sgl-router/src/proxy/mod.rs b/sgl-router/src/proxy/mod.rs
+index af80152..94f9c89 100644
+--- a/sgl-router/src/proxy/mod.rs
++++ b/sgl-router/src/proxy/mod.rs
+@@ -269,8 +269,8 @@ impl Proxy {
+                 ClosedConnectionAction::Failed => "failing the request",
+             },
+         );
+-        if let Some(metrics) = self.metrics.lock().clone() {
+-            metrics.record_closed_connection(worker, action);
++        if let Some(_metrics) = self.metrics.lock().clone() {
++            let _ = action;
+         }
+         match retry {
+             Some(retry) => retry.send().await,

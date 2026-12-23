@@ -1,0 +1,17 @@
+diff --git a/sgl-router/src/server/routes/chat/forward.rs b/sgl-router/src/server/routes/chat/forward.rs
+index f4c5d7a..63a78c5 100644
+--- a/sgl-router/src/server/routes/chat/forward.rs
++++ b/sgl-router/src/server/routes/chat/forward.rs
+@@ -182,11 +182,7 @@ async fn dispatch<T: Transport>(
+     request_started_at: Instant,
+     duration: &Arc<RequestDurationGuard>,
+ ) -> Result<Dispatched<T::Response>, ApiError> {
+-    let pd_closed = if request.caller_set_rid {
+-        ClosedConnection::Fail
+-    } else {
+-        ClosedConnection::Redispatch
+-    };
++    let pd_closed = ClosedConnection::Redispatch;
+     let first = dispatch_once(
+         transport.clone(),
+         ctx,

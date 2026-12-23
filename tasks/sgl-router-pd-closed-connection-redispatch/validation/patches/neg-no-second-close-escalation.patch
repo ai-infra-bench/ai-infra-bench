@@ -1,0 +1,22 @@
+diff --git a/sgl-router/src/server/routes/chat/forward.rs b/sgl-router/src/server/routes/chat/forward.rs
+index f4c5d7a..fecb60b 100644
+--- a/sgl-router/src/server/routes/chat/forward.rs
++++ b/sgl-router/src/server/routes/chat/forward.rs
+@@ -201,7 +201,7 @@ async fn dispatch<T: Transport>(
+     if !matches!(first.result, Err(ApiError::UpstreamClosed { .. })) {
+         return Ok(first);
+     }
+-    // A second closed connection is an ordinary failure for the retry loop.
++    // Broken: keeps redispatching instead of escalating to ordinary failure.
+     dispatch_once(
+         transport,
+         ctx,
+@@ -210,7 +210,7 @@ async fn dispatch<T: Transport>(
+         headers,
+         request_started_at,
+         duration,
+-        ClosedConnection::Fail,
++        ClosedConnection::Redispatch,
+     )
+     .await
+ }
