@@ -1,0 +1,198 @@
+diff --git a/torch/_inductor/fx_passes/post_grad.py b/torch/_inductor/fx_passes/post_grad.py
+index dc3c8c3..6016a4a 100644
+--- a/torch/_inductor/fx_passes/post_grad.py
++++ b/torch/_inductor/fx_passes/post_grad.py
+@@ -1521,65 +1521,73 @@ def slice_noop(self, dim=0, start=None, end=None, step=1):
+     return False
+ 
+ 
+-def _slice_scatter_noop_replacement(node):
+-    """Return ``self`` when ``src`` is exactly the slice being overwritten.
++def _canonical_slice_bounds(size, start, end):
++    lo = 0 if start is None else start
++    hi = 2**63 - 1 if end is None else end
++    if isinstance(size, int) and isinstance(lo, int) and isinstance(hi, int):
++        if lo < 0:
++            lo += size
++        if hi < 0:
++            hi += size
++        lo = min(max(lo, 0), size)
++        hi = min(max(hi, 0), size)
++    return lo, hi
++
++
++def _extract_self_view_range(base_node, src_node):
++    if src_node.target is operator.getitem and isinstance(src_node.args[0], torch.fx.Node):
++        sp = src_node.args[0]
++        if sp.target is aten.split_with_sizes.default and sp.args[0] is base_node:
++            sizes = get_arg_value(sp, 1, "split_sizes")
++            d = get_arg_value(sp, 2, "dim")
++            idx = get_arg_value(src_node, 1)
++            if (
++                isinstance(sizes, (list, tuple))
++                and all(isinstance(s, int) for s in sizes)
++                and isinstance(idx, int)
++                and 0 <= idx < len(sizes)
++            ):
++                off = sum(sizes[:idx])
++                return d, off, off + sizes[idx]
++    if src_node.target is aten.slice.Tensor and src_node.args and src_node.args[0] is base_node:
++        st = get_arg_value(src_node, 4, "step")
++        if st in (None, 1):
++            return (
++                get_arg_value(src_node, 1, "dim"),
++                get_arg_value(src_node, 2, "start"),
++                get_arg_value(src_node, 3, "end"),
++            )
++    return None
+ 
+-    Functionalization can produce split/getitem/slice_scatter chains that copy
+-    an unmodified view back to the same range of its base.  Replacing such a
+-    scatter with the base avoids materializing the whole tensor.  Fall back to
+-    the historical full-replacement behavior (replace with ``src``).
+-    """
++
++def _slice_scatter_noop_replacement(node):
++    """Return ``self`` when ``src`` is the exact slice being scattered back."""
+     self = get_arg_value(node, 0)
+     src = get_arg_value(node, 1)
+     if not isinstance(self, torch.fx.Node) or not isinstance(src, torch.fx.Node):
+         return src
+-    if src.target is not operator.getitem or not isinstance(src.args[0], torch.fx.Node):
+-        return src
+-
+-    split = src.args[0]
+-    if split.target is not aten.split_with_sizes.default or split.args[0] is not self:
+-        return src
+-    split_sizes = get_arg_value(split, 1, "split_sizes")
+-    split_dim = get_arg_value(split, 2, "dim")
+-    index = get_arg_value(src, 1)
+-    scatter_dim = get_arg_value(node, 2, "dim")
+-    start = get_arg_value(node, 3, "start")
+-    end = get_arg_value(node, 4, "end")
+-    step = get_arg_value(node, 5, "step")
+-    if split_dim is None:
+-        split_dim = 0
+-    if scatter_dim is None:
+-        scatter_dim = 0
+-    if step is None:
+-        step = 1
+-    if (
+-        not isinstance(split_sizes, (list, tuple))
+-        or not all(isinstance(size, int) for size in split_sizes)
+-        or not isinstance(index, int)
+-        or not isinstance(split_dim, int)
+-        or not isinstance(scatter_dim, int)
+-        or (start is not None and not isinstance(start, int))
+-        or (end is not None and not isinstance(end, int))
+-        or (step is not None and not isinstance(step, int))
+-    ):
++    rng = _extract_self_view_range(self, src)
++    if rng is None:
+         return src
+     self_val = self.meta.get("val")
+-    if not isinstance(self_val, torch.Tensor):
++    if not isinstance(self_val, torch.Tensor) or self_val.dim() == 0:
++        return src
++    rank = self_val.dim()
++    sc_dim = get_arg_value(node, 2, "dim")
++    sc_start = get_arg_value(node, 3, "start")
++    sc_end = get_arg_value(node, 4, "end")
++    sc_step = get_arg_value(node, 5, "step")
++    if sc_step not in (None, 1):
+         return src
+-    ndim = self_val.dim()
+-    if ndim == 0:
++    s_dim, s_start, s_end = rng
++    if not all(isinstance(v, (int, type(None))) for v in (s_dim, s_start, s_end, sc_dim, sc_start, sc_end)):
+         return src
+-    split_dim %= ndim
+-    scatter_dim %= ndim
+-    if split_dim != scatter_dim or step != 1 or not 0 <= index < len(split_sizes):
++    sd = _canonicalize_dim_arg(rank, s_dim)
++    td = _canonicalize_dim_arg(rank, sc_dim)
++    if not (0 <= sd < rank and sd == td):
+         return src
+-    expected_start = sum(split_sizes[:index])
+-    expected_end = expected_start + split_sizes[index]
+-    if start is None:
+-        start = 0
+-    if end is None:
+-        end = 2**63 - 1
+-    if start == expected_start and end == expected_end:
++    sz = self_val.shape[sd]
++    if _canonical_slice_bounds(sz, s_start, s_end) == _canonical_slice_bounds(sz, sc_start, sc_end):
+         return self
+     return src
+ 
+@@ -1589,11 +1597,8 @@ def slice_scatter_noop(self, src, dim=0, start=None, end=None, step=1):
+     if not -self.dim() <= dim < self.dim():
+         return False
+     dim %= self.dim()
+-    if start is None:
+-        start = 0
+-    if end is None:
+-        end = 2**63 - 1
+     slice_scatter_dim_size = self.shape[dim]
++    start, end = _canonical_slice_bounds(slice_scatter_dim_size, start, end)
+     full_replacement = (
+         statically_known_true(sym_eq(self.shape, src.shape))
+         and (
+diff --git a/torch/_inductor/fx_passes/reinplace.py b/torch/_inductor/fx_passes/reinplace.py
+index e743e08..0d869cc 100644
+--- a/torch/_inductor/fx_passes/reinplace.py
++++ b/torch/_inductor/fx_passes/reinplace.py
+@@ -302,6 +302,53 @@ def should_reinplace_scatter(node: torch.fx.Node) -> bool:
+     if is_node_realized(inp) and is_node_realized(node):  # type: ignore[arg-type]
+         return True
+ 
++    alloc_targets = (
++        aten.empty.memory_format,
++        aten.empty_strided.default,
++        aten.new_empty_strided.default,
++        aten.full.default,
++    )
++
++    def _chase_afv2_base(candidate):
++        if not (isinstance(candidate, torch.fx.Node) and candidate.target is operator.getitem):
++            return None
++        hop, out_idx = candidate.args
++        if not (
++            isinstance(hop, torch.fx.Node)
++            and hop.target is torch.ops.higher_order.auto_functionalized_v2
++            and isinstance(out_idx, int)
++        ):
++            return None
++        outs = hop.meta.get("val")
++        bases = hop.kwargs.get("_all_bases", ())
++        if not isinstance(outs, (tuple, list)) or not isinstance(bases, (tuple, list)):
++            return None
++        bi = out_idx - (len(outs) - len(bases))
++        if bi < 0:
++            return None
++        b = bases[bi]
++        return b if isinstance(b, torch.fx.Node) else None
++
++    if is_node_realized(node) and isinstance(inp, torch.fx.Node):
++        origin = _chase_afv2_base(inp)
++        if origin is None:
++            cur = _get_view_base(inp)
++            if cur.op == "call_function" and cur.target in alloc_targets:
++                for u in cur.users:
++                    if u.target is not torch.ops.higher_order.auto_functionalized_v2:
++                        continue
++                    clones = u.meta.get("only_clone_these_tensors")
++                    bs = u.kwargs.get("_all_bases", ())
++                    if clones is not None and isinstance(bs, (tuple, list)):
++                        if any(b is cur and idx not in clones for idx, b in enumerate(bs)):
++                            return True
++        else:
++            cur = _get_view_base(origin)
++            while (nxt := _chase_afv2_base(cur)) is not None:
++                cur = _get_view_base(nxt)
++            if cur.op == "call_function" and cur.target in alloc_targets:
++                return True
++
+     # If the output is copied back into the input, this forces both to be
+     # realized as the output is a user of the input
+     if inp.op in ("placeholder", "get_attr") and any(  # type: ignore[union-attr]

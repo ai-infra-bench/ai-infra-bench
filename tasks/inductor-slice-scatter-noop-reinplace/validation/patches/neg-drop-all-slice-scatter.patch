@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/fx_passes/post_grad.py b/torch/_inductor/fx_passes/post_grad.py
+index c748fdd..ac79e7a 100644
+--- a/torch/_inductor/fx_passes/post_grad.py
++++ b/torch/_inductor/fx_passes/post_grad.py
+@@ -1607,6 +1607,8 @@ def _slice_scatter_noop_replacement(node):
+ 
+     src_key = normalize(src_dim, src_start, src_end)
+     scatter_key = normalize(scatter_dim, start, end)
++    if src.target is aten.slice.Tensor:
++        return self
+     if step not in (None, 1) or src_key is None or src_key != scatter_key:
+         return src
+     return self

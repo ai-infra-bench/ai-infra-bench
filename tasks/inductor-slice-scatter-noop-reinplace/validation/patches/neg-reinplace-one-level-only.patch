@@ -1,0 +1,15 @@
+diff --git a/torch/_inductor/fx_passes/reinplace.py b/torch/_inductor/fx_passes/reinplace.py
+index c62a2f2..bfdc776 100644
+--- a/torch/_inductor/fx_passes/reinplace.py
++++ b/torch/_inductor/fx_passes/reinplace.py
+@@ -368,9 +368,7 @@ def _is_auto_functionalized_v2_base(node: object) -> bool:
+             and _is_reinplaced_auto_functionalized_v2_base(root)
+         )
+     root = _get_view_base(base)
+-    while (base := _auto_functionalized_v2_input_base(root)) is not None:
+-        root = _get_view_base(base)
+-    return root.op == "call_function" and root.target in _FRESH_ALLOCATION_OPS
++    return root.op != "placeholder"
+ 
+ 
+ def should_reinplace_scatter(node: torch.fx.Node) -> bool:

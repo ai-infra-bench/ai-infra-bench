@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/fx_passes/reinplace.py b/torch/_inductor/fx_passes/reinplace.py
+index c62a2f2..913dcb4 100644
+--- a/torch/_inductor/fx_passes/reinplace.py
++++ b/torch/_inductor/fx_passes/reinplace.py
+@@ -337,7 +337,7 @@ def _is_reinplaced_auto_functionalized_v2_base(node: torch.fx.Node) -> bool:
+         bases = user.kwargs.get("_all_bases", ())
+         if not isinstance(bases, (tuple, list)):
+             continue
+-        if any(base is node and i not in cloned for i, base in enumerate(bases)):
++        if any(base is node for i, base in enumerate(bases)):
+             return True
+     return False
+ 
