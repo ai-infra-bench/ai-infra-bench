@@ -357,10 +357,15 @@ def main() -> int:
                     if rel_path.endswith(".py") or entry.get("reason") not in ("symlink",):
                         raise ValueError(f"rejected unsafe candidate entry {rel_path!r}: {entry.get('reason')}")
 
+                os_mod = __import__("os")
+                os_mod.chmod(snap_root, 0o755)
+                staged_worker = Path(snap_root) / "observe.py"
+                shutil.copyfile(Path(__file__).resolve().parent / "observe.py", staged_worker)
+                os_mod.chmod(staged_worker, 0o444)
+
                 seed = secrets.randbelow(10_000) + 1
-                worker_script = Path(__file__).resolve().parent / "observe.py"
                 result = verifier_lib.run_unprivileged_observation_worker(
-                    worker_script,
+                    staged_worker,
                     snap_dir,
                     {"seed": seed},
                     timeout_sec=300,
