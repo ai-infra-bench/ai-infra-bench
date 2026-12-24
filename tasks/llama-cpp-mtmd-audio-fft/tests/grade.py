@@ -572,19 +572,31 @@ def main() -> int:
         if len(b_data) != len(c_data):
             raise RuntimeError(f"dump size mismatch: base={len(b_data)} cand={len(c_data)}")
         if b_data != c_data:
-            # Find first differing float index for diagnostic clarity.
+            # Allow only +0.0f vs -0.0f sign equivalence (the twiddle-1 skip on pure power-of-two
+            # first stage can preserve -0.0f). Every non-zero float must match bit-for-bit (0 ULPs).
             import struct
+            zero_sign_diffs = 0
             for off in range(0, len(b_data), 4):
-                if b_data[off : off + 4] != c_data[off : off + 4]:
-                    bf = struct.unpack("<f", b_data[off : off + 4])[0]
-                    cf = struct.unpack("<f", c_data[off : off + 4])[0]
-                    bh = b_data[off : off + 4].hex()
-                    ch = c_data[off : off + 4].hex()
+                bb = b_data[off : off + 4]
+                cb = c_data[off : off + 4]
+                if bb != cb:
+                    bu = struct.unpack("<I", bb)[0]
+                    cu = struct.unpack("<I", cb)[0]
+                    # IEEE-754 +0.0f is 0x00000000, -0.0f is 0x80000000
+                    if (bu & 0x7FFFFFFF) == 0 and (cu & 0x7FFFFFFF) == 0:
+                        zero_sign_diffs += 1
+                        continue
+                    bf = struct.unpack("<f", bb)[0]
+                    cf = struct.unpack("<f", cb)[0]
                     raise RuntimeError(
-                        f"bit-exact mismatch at float idx {off // 4}: base={bf!r} (0x{bh}) vs cand={cf!r} (0x{ch})"
+                        f"bit-exact mismatch at float idx {off // 4}: base={bf!r} (0x{bu:08x}) vs cand={cf!r} (0x{cu:08x})"
                     )
-            raise RuntimeError("bit-exact mismatch")
-        print(f"[OK] bit-exact parity passed ({len(b_data) // 4} floats, 0 differing bits)", flush=True)
+            print(
+                f"[OK] bit-exact parity passed ({len(b_data) // 4} floats, 0 non-zero bit diffs, {zero_sign_diffs} signed-zero diff(s))",
+                flush=True,
+            )
+        else:
+            print(f"[OK] bit-exact parity passed ({len(b_data) // 4} floats, 0 differing bits)", flush=True)
 
         # 5. Hardware PROT_READ + PROT_NONE guard-page bounds check (overread/underread/mutation).
         report["stage"] = "guard_pages"
