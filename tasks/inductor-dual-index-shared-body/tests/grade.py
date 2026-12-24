@@ -344,8 +344,18 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="inductor-snap-") as snap_root:
             snap_dir = Path(snap_root) / "pytorch"
             try:
-                snap_info = verifier_lib.copy_tree_nofollow(repo_dir, snap_dir, strict=True)
-                print(f"[verifier] snapshot: files={snap_info['files_copied']} dirs={snap_info['dirs_created']}", flush=True)
+                # Upstream PyTorch tracks documentation symlinks (e.g. torch/_inductor/AGENTS.md);
+                # strict=False still skips all symlinks/FIFOs/specials safely without following them.
+                snap_info = verifier_lib.copy_tree_nofollow(repo_dir, snap_dir, strict=False)
+                rejected = snap_info.get("rejected_entries") or []
+                print(
+                    f"[verifier] snapshot: files={snap_info['files_copied']} dirs={snap_info['dirs_created']} skipped={len(rejected)}",
+                    flush=True,
+                )
+                for entry in rejected:
+                    rel_path = entry.get("path", "")
+                    if rel_path.endswith(".py") or entry.get("reason") not in ("symlink",):
+                        raise ValueError(f"rejected unsafe candidate entry {rel_path!r}: {entry.get('reason')}")
 
                 seed = secrets.randbelow(10_000) + 1
                 worker_script = Path(__file__).resolve().parent / "observe.py"
