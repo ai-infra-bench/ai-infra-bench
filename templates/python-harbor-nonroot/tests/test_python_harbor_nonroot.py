@@ -386,6 +386,24 @@ class VerifierLibSecurityTests(unittest.TestCase):
                 )
             )
 
+    def test_qemu_wrapped_startup_keepalive_requires_matching_pid1_and_starttime(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            proc_root = Path(raw_tmp) / "proc"
+            proc_root.mkdir()
+            wrapper = "/usr/bin/qemu-x86_64"
+            sleep_cmd = [wrapper, "/usr/bin/sleep", "sleep", "infinity"]
+            _write_proc_entry(
+                proc_root, 1, uid=1000, ppid=0, starttime=100,
+                cmdline=[wrapper, "/usr/bin/sh", "sh", "-c", "sleep infinity"], comm="sh",
+            )
+            _write_proc_entry(proc_root, 7, uid=1000, ppid=1, starttime=105, cmdline=sleep_cmd, comm="sleep")
+            _write_proc_entry(proc_root, 8, uid=1000, ppid=1, starttime=25000, cmdline=sleep_cmd, comm="sleep")
+            self.assertTrue(verifier_lib.is_verified_keepalive(7, pid1_starttime=100, proc_root=proc_root))
+            self.assertFalse(verifier_lib.is_verified_keepalive(8, pid1_starttime=100, proc_root=proc_root))
+            _write_proc_entry(proc_root, 1, uid=1000, ppid=0, starttime=100,
+                              cmdline=["sh", "-c", "sleep infinity"], comm="sh")
+            self.assertFalse(verifier_lib.is_verified_keepalive(7, pid1_starttime=100, proc_root=proc_root))
+
     def test_copy_tree_nofollow_rejects_symlinks_and_fifos_without_touching_outside(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
             tmp = Path(raw_tmp)
