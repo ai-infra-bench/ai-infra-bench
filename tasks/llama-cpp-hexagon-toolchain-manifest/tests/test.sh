@@ -10,12 +10,7 @@ printf '0\n' > "$LOG/reward.txt"
 printf '{"reward":0}\n' > "$LOG/reward.json"
 chmod 644 "$LOG/reward.txt" "$LOG/reward.json"
 
-agent_uid=$(id -u agent)
-agent_pids=$(ps -eo uid=,pid= | awk -v uid="$agent_uid" '$1 == uid {print $2}')
-if [ -n "$agent_pids" ]; then
-  # The task image has no agent-owned keepalive; clear any process left by a submission.
-  kill -KILL $agent_pids 2>/dev/null || true
-fi
+python3 -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); from verifier_lib import terminate_agent_processes; terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
 chmod 700 /tests
 
 reward=0
