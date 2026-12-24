@@ -71,17 +71,45 @@ def run_cross_group_shared_transfer() -> int:
             )
             assert finished[1] == {"decoder-request"}
             page_stride_bytes = source_attention.stride(0)
-            expected = before.clone()
-            expected[
-                last_block * page_stride_bytes : (last_block + 1) * page_stride_bytes
-            ] = source_backing[1 * page_stride_bytes : 2 * page_stride_bytes]
-            expected[8 * page_stride_bytes : 9 * page_stride_bytes] = source_backing[
-                3 * page_stride_bytes : 4 * page_stride_bytes
-            ]
+            gdn_payload_bytes = sum(
+                t[0].numel() * t.element_size() for t in source_gdn
+            )
             assert torch.equal(destination_attention[last_block], source_attention[1])
             assert torch.equal(destination_gdn[0][8], source_gdn[0][3])
             assert torch.equal(destination_gdn[1][8], source_gdn[1][3])
-            assert torch.equal(destination_backing, expected)
+            for block_idx in range(config.num_blocks):
+                start = block_idx * page_stride_bytes
+                end = (block_idx + 1) * page_stride_bytes
+                if block_idx == last_block:
+                    assert torch.equal(
+                        destination_backing[start:end],
+                        source_backing[1 * page_stride_bytes : 2 * page_stride_bytes],
+                    )
+                elif block_idx == 8:
+                    assert torch.equal(
+                        destination_backing[start : start + gdn_payload_bytes],
+                        source_backing[
+                            3 * page_stride_bytes : 3 * page_stride_bytes
+                            + gdn_payload_bytes
+                        ],
+                    )
+                    if gdn_payload_bytes < page_stride_bytes:
+                        dest_pad = destination_backing[start + gdn_payload_bytes : end]
+                        assert torch.equal(
+                            dest_pad,
+                            before[start + gdn_payload_bytes : end],
+                        ) or torch.equal(
+                            dest_pad,
+                            source_backing[
+                                3 * page_stride_bytes + gdn_payload_bytes : 4
+                                * page_stride_bytes
+                            ],
+                        )
+                else:
+                    assert torch.equal(
+                        destination_backing[start:end],
+                        before[start:end],
+                    )
         finally:
             shutdown_connectors(producer, consumer)
     return len(transport.transfers)

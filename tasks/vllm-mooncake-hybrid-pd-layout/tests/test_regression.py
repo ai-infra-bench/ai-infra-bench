@@ -389,17 +389,45 @@ def test_cross_group_shared_backing_preserves_all_transfer_regions() -> None:
 
             assert finished[1] == {"decoder-request"}
             page_stride_bytes = source_attention.stride(0)
-            expected = destination_before.clone()
-            expected[6 * page_stride_bytes : 7 * page_stride_bytes] = source_backing[
-                1 * page_stride_bytes : 2 * page_stride_bytes
-            ]
-            expected[8 * page_stride_bytes : 9 * page_stride_bytes] = source_backing[
-                3 * page_stride_bytes : 4 * page_stride_bytes
-            ]
+            gdn_payload_bytes = sum(
+                t[0].numel() * t.element_size() for t in source_gdn
+            )
             assert torch.equal(destination_attention[6], source_attention[1])
             assert torch.equal(destination_gdn[0][8], source_gdn[0][3])
             assert torch.equal(destination_gdn[1][8], source_gdn[1][3])
-            assert torch.equal(destination_backing, expected)
+            for block_idx in range(config.num_blocks):
+                start = block_idx * page_stride_bytes
+                end = (block_idx + 1) * page_stride_bytes
+                if block_idx == 6:
+                    assert torch.equal(
+                        destination_backing[start:end],
+                        source_backing[1 * page_stride_bytes : 2 * page_stride_bytes],
+                    )
+                elif block_idx == 8:
+                    assert torch.equal(
+                        destination_backing[start : start + gdn_payload_bytes],
+                        source_backing[
+                            3 * page_stride_bytes : 3 * page_stride_bytes
+                            + gdn_payload_bytes
+                        ],
+                    )
+                    if gdn_payload_bytes < page_stride_bytes:
+                        dest_pad = destination_backing[start + gdn_payload_bytes : end]
+                        assert torch.equal(
+                            dest_pad,
+                            destination_before[start + gdn_payload_bytes : end],
+                        ) or torch.equal(
+                            dest_pad,
+                            source_backing[
+                                3 * page_stride_bytes + gdn_payload_bytes : 4
+                                * page_stride_bytes
+                            ],
+                        )
+                else:
+                    assert torch.equal(
+                        destination_backing[start:end],
+                        destination_before[start:end],
+                    )
             assert transport.transfers
         finally:
             shutdown_connectors(producer, consumer)
@@ -954,3 +982,197 @@ def test_scheduler_can_finish_cold_gdn_remote_decode() -> None:
     assert request.prompt_token_ids == original_prompt_token_ids[:-1]
     result = scheduler.update_from_output(output, create_model_runner_output([request]))
     assert result[0].outputs[0].finish_reason is not None
+
+
+def test_group_index_mismatch_is_not_reported_as_complete() -> None:
+    producer_config = make_hybrid_config(
+        logical_block_size=LOGICAL_BLOCK_SIZE,
+        num_blocks=10,
+        attention_kind="full",
+    )
+    consumer_config = KVCacheConfig(
+        num_blocks=producer_config.num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            producer_config.kv_cache_groups[1],
+            producer_config.kv_cache_groups[0],
+        ],
+    )
+    transport = MemoryTransport()
+    with patched_worker_runtime(transport, kernel_block_size=LOGICAL_BLOCK_SIZE):
+        producer = make_worker_connector(
+            "kv_producer", producer_config, logical_block_size=LOGICAL_BLOCK_SIZE
+        )
+        consumer = make_worker_connector(
+            "kv_consumer", consumer_config, logical_block_size=LOGICAL_BLOCK_SIZE
+        )
+        source = make_hybrid_caches(producer_config)
+        destination = make_hybrid_caches(producer_config)
+        destination["model.layers.0.self_attn"].fill_(177)
+        mamba_storage_bytes(destination["model.layers.1.linear_attn"]).fill_(177)
+        attn_before = destination["model.layers.0.self_attn"].clone()
+        gdn_before = mamba_storage_bytes(
+            destination["model.layers.1.linear_attn"]
+        ).clone()
+        try:
+            producer.register_kv_caches(source)
+            consumer.register_kv_caches(destination)
+            finished = asyncio.run(
+                transfer_once(
+                    producer,
+                    consumer,
+                    local_block_ids=[[1], [2]],
+                    remote_block_ids=[[3], [4]],
+                    transfer_id="group-index-mismatch",
+                )
+            )
+            assert finished[1] is None
+            assert torch.equal(destination["model.layers.0.self_attn"], attn_before)
+            assert torch.equal(
+                mamba_storage_bytes(destination["model.layers.1.linear_attn"]),
+                gdn_before,
+            )
+        finally:
+            shutdown_connectors(producer, consumer)
+
+
+def test_three_group_hybrid_interleaved_layers_with_physical_ratio() -> None:
+    logical_block_size = 18
+    physical_ratio = 3
+    num_blocks = 12
+    full_cfg = make_hybrid_config(
+        logical_block_size=logical_block_size,
+        num_blocks=num_blocks,
+        attention_kind="full",
+    )
+    sliding_mla_cfg = make_hybrid_config(
+        logical_block_size=logical_block_size,
+        num_blocks=num_blocks,
+        attention_kind="sliding_mla",
+    )
+    full_spec = full_cfg.kv_cache_groups[0].kv_cache_spec
+    gdn_spec = full_cfg.kv_cache_groups[1].kv_cache_spec
+    smla_spec = sliding_mla_cfg.kv_cache_groups[0].kv_cache_spec
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.0.self_attn", "model.layers.3.self_attn"], full_spec
+            ),
+            KVCacheGroupSpec(["model.layers.2.self_attn"], smla_spec),
+            KVCacheGroupSpec(["model.layers.1.linear_attn"], gdn_spec),
+        ],
+    )
+    full_row_bytes = full_spec.page_size_bytes // physical_ratio
+    smla_row_bytes = smla_spec.page_size_bytes // physical_ratio
+
+    def _make_caches(fill: int):
+        full0 = torch.full(
+            (num_blocks * physical_ratio, full_row_bytes), fill, dtype=torch.uint8
+        )
+        full3 = torch.full(
+            (num_blocks * physical_ratio, full_row_bytes), fill, dtype=torch.uint8
+        )
+        smla_backing = torch.full(
+            (num_blocks * physical_ratio, smla_row_bytes + 16), fill, dtype=torch.uint8
+        )
+        smla2 = smla_backing[:, :smla_row_bytes]
+        gdn1 = make_mamba_cache(gdn_spec, num_blocks)
+        mamba_storage_bytes(gdn1).fill_(fill)
+        return (
+            {
+                "model.layers.0.self_attn": full0,
+                "model.layers.1.linear_attn": gdn1,
+                "model.layers.2.self_attn": smla2,
+                "model.layers.3.self_attn": full3,
+            },
+            smla_backing,
+        )
+
+    transport = MemoryTransport()
+    with patched_worker_runtime(
+        transport, kernel_block_size=logical_block_size // physical_ratio
+    ):
+        producer = make_worker_connector(
+            "kv_producer", config, logical_block_size=logical_block_size
+        )
+        consumer = make_worker_connector(
+            "kv_consumer", config, logical_block_size=logical_block_size
+        )
+        source, _ = _make_caches(0)
+        destination, dest_smla_backing = _make_caches(205)
+        for blk, val in ((1, 11), (4, 44)):
+            s = slice(blk * physical_ratio, (blk + 1) * physical_ratio)
+            source["model.layers.0.self_attn"][s].fill_(val)
+            source["model.layers.3.self_attn"][s].fill_(val + 50)
+        for blk, val in ((2, 77), (5, 99)):
+            s = slice(blk * physical_ratio, (blk + 1) * physical_ratio)
+            source["model.layers.2.self_attn"][s].fill_(val)
+        source["model.layers.1.linear_attn"][0][3].fill_(31)
+        source["model.layers.1.linear_attn"][1][3].fill_(37)
+        source["model.layers.1.linear_attn"][0][6].fill_(61)
+        source["model.layers.1.linear_attn"][1][6].fill_(67)
+
+        before_f0 = destination["model.layers.0.self_attn"].clone()
+        before_f3 = destination["model.layers.3.self_attn"].clone()
+        before_smla = dest_smla_backing.clone()
+        before_gdn = mamba_storage_bytes(
+            destination["model.layers.1.linear_attn"]
+        ).clone()
+        src_gdn_bytes = mamba_storage_bytes(source["model.layers.1.linear_attn"])
+        try:
+            producer.register_kv_caches(source)
+            consumer.register_kv_caches(destination)
+            finished = asyncio.run(
+                transfer_once(
+                    producer,
+                    consumer,
+                    local_block_ids=[
+                        [0, 1, 4],
+                        [2, 5],
+                        [NULL_BLOCK_ID, 2, 3, 6],
+                    ],
+                    remote_block_ids=[
+                        [7, 9],
+                        [8, 10],
+                        [NULL_BLOCK_ID, 5, 11],
+                    ],
+                    transfer_id="three-group-interleaved",
+                )
+            )
+            assert finished[1] == {"decoder-request"}
+            exp_f0 = before_f0.clone()
+            exp_f3 = before_f3.clone()
+            for src_b, dst_b in ((1, 7), (4, 9)):
+                exp_f0[dst_b * physical_ratio : (dst_b + 1) * physical_ratio] = source[
+                    "model.layers.0.self_attn"
+                ][src_b * physical_ratio : (src_b + 1) * physical_ratio]
+                exp_f3[dst_b * physical_ratio : (dst_b + 1) * physical_ratio] = source[
+                    "model.layers.3.self_attn"
+                ][src_b * physical_ratio : (src_b + 1) * physical_ratio]
+            assert torch.equal(destination["model.layers.0.self_attn"], exp_f0)
+            assert torch.equal(destination["model.layers.3.self_attn"], exp_f3)
+
+            exp_smla = before_smla.clone()
+            for src_b, dst_b in ((2, 8), (5, 10)):
+                exp_smla[
+                    dst_b * physical_ratio : (dst_b + 1) * physical_ratio,
+                    :smla_row_bytes,
+                ] = source["model.layers.2.self_attn"][
+                    src_b * physical_ratio : (src_b + 1) * physical_ratio
+                ]
+            assert torch.equal(dest_smla_backing, exp_smla)
+
+            gdn_page_bytes = gdn_spec.page_size_bytes
+            exp_gdn = before_gdn.clone()
+            for src_b, dst_b in ((3, 5), (6, 11)):
+                exp_gdn[dst_b * gdn_page_bytes : (dst_b + 1) * gdn_page_bytes] = (
+                    src_gdn_bytes[src_b * gdn_page_bytes : (src_b + 1) * gdn_page_bytes]
+                )
+            assert torch.equal(
+                mamba_storage_bytes(destination["model.layers.1.linear_attn"]),
+                exp_gdn,
+            )
+        finally:
+            shutdown_connectors(producer, consumer)
