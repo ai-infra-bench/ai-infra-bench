@@ -1,0 +1,302 @@
+--- a/muon.py
++++ b/muon.py
+@@ -12,6 +12,12 @@
+     where S' is diagonal with S_{ii}' ~ Uniform(0.5, 1.5), which turns out not to hurt model
+     performance at all relative to UV^T, where USV^T = G is the SVD.
+     """
++    if (steps == 5 and G.ndim == 3 and G.is_cuda and G.dtype == torch.bfloat16
++            and G.is_contiguous() and 1 <= G.shape[0] <= 4096
++            and G.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
++        from fused_ns import orthogonalize
++        return orthogonalize(G)
++
+     assert G.ndim >= 2 # batched Muon implementation by @scottjmaddox, and put into practice in the record by @YouJiacheng
+     a, b, c = (3.4445, -4.7750,  2.0315)
+     X = G.bfloat16()
+@@ -34,2 +40,9 @@
+ def muon_update(grad, momentum, beta=0.95, ns_steps=5, nesterov=True):
++    if (ns_steps == 5 and grad.ndim == 3 and grad.is_cuda
++            and grad.dtype == momentum.dtype == torch.bfloat16 and grad.device == momentum.device
++            and grad.is_contiguous() and momentum.is_contiguous() and grad.shape == momentum.shape
++            and 1 <= grad.shape[0] <= 4096 and 0.5 <= beta <= 0.99
++            and grad.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
++        from fused_ns import update
++        return update(grad, momentum, beta, nesterov)
+     momentum.lerp_(grad, 1 - beta)
+--- /dev/null
++++ b/fused_ns.py
+@@ -0,0 +1,78 @@
++"""Single-kernel Newton–Schulz orthogonalization for small batched gradients."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _muon(G, Y, Momentum, weight, beta, R: tl.constexpr, C: tl.constexpr,
++          TALL: tl.constexpr, UPDATE: tl.constexpr, NESTEROV: tl.constexpr):
++    # Work on X or X^T so that the Gram matrix is the smaller square.
++    i = tl.arange(0, R)
++    j = tl.arange(0, C)
++    if TALL:
++        idx = j[None, :] * R + i[:, None]
++    else:
++        idx = i[:, None] * C + j[None, :]
++    idx += tl.program_id(0) * (R * C)
++    g = tl.load(G + idx).to(tl.float32)
++    if UPDATE:
++        prev = tl.load(Momentum + idx).to(tl.float32)
++        # torch.lerp evaluates from the nearer endpoint in opmath precision.
++        next_m = tl.where(weight < 0.5, tl.fma(weight, g - prev, prev),
++                          tl.fma(-(1.0 - weight), g - prev, g)).to(tl.bfloat16)
++        tl.store(Momentum + idx, next_m)
++        m = next_m.to(tl.float32)
++        if NESTEROV:
++            selected = tl.fma(-(1.0 - beta), m - g, m).to(tl.bfloat16)
++            tl.store(G + idx, selected)
++            g = selected.to(tl.float32)
++        else:
++            g = m
++    norm = tl.sqrt(tl.sum(g.to(tl.float64) * g)).to(tl.float32)
++    x = tl.div_rn(g, norm + 1.0e-7).to(tl.bfloat16)
++
++    # Match the bf16 rounding of each operation in the PyTorch expression.
++    for _ in range(5):
++        a = tl.dot(x, tl.trans(x)).to(tl.bfloat16)
++        ca = (2.0315 * a.to(tl.float32)).to(tl.bfloat16)
++        ba = (-4.7750 * a.to(tl.float32)).to(tl.bfloat16)
++        caa = tl.dot(ca, a).to(tl.bfloat16)
++        b = (ba.to(tl.float32) + caa.to(tl.float32)).to(tl.bfloat16)
++        ax = (3.4445 * x.to(tl.float32)).to(tl.bfloat16)
++        bx = tl.dot(b, x).to(tl.bfloat16)
++        x = (ax.to(tl.float32) + bx.to(tl.float32)).to(tl.bfloat16)
++
++    if UPDATE and TALL:
++        x = (x.to(tl.float32) * 1.4142135623730951).to(tl.bfloat16)
++    tl.store(Y + idx, x)
++
++
++def launch(g, out, momentum=None, beta=0.95, nesterov=False):
++    batch, m, n = g.shape
++    if (m, n) == (256, 256):
++        from large import run
++        return run(g, out, momentum, beta, nesterov)
++    assert g.is_cuda and g.is_contiguous() and g.dtype == torch.bfloat16
++    assert out.shape == g.shape and out.is_contiguous() and out.dtype == g.dtype
++    assert out.device == g.device
++    assert (m, n) in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))
++    assert 1 <= batch <= 4096
++    with torch.cuda.device(g.device):
++        return _muon[(batch,)](
++            g, out, momentum, 1.0 - beta, beta, min(m, n), max(m, n), m > n,
++            momentum is not None, nesterov,
++            num_warps=4 if m * n <= 4096 else 8, num_stages=1,
++        )
++
++
++def orthogonalize(g):
++    out = torch.empty_like(g)
++    launch(g, out)
++    return out
++
++def update(g, momentum, beta, nesterov):
++    out = torch.empty_like(g)
++    launch(g, out, momentum, beta, nesterov)
++    return out
+--- /dev/null
++++ b/large.py
+@@ -0,0 +1,32 @@
++"""Build a four-block SM90 cluster for each large matrix."""
++import ctypes
++import functools
++from pathlib import Path
++import subprocess
++import tempfile
++
++import torch
++
++
++@functools.lru_cache(None)
++def build():
++    with tempfile.TemporaryDirectory() as directory:
++        so = Path(directory) / "large.so"
++        subprocess.run(["nvcc", "-arch=sm_90", "-std=c++17", "-O3", "-shared",
++                        "-Xcompiler=-fPIC", "-Xptxas=-v", str(Path(__file__).with_suffix(".cu")),
++                        "-o", str(so)], check=True)
++        fn = ctypes.CDLL(str(so)).run
++        ptr = ctypes.c_void_p
++        fn.argtypes = [ptr, ptr, ptr, ctypes.c_float, ctypes.c_float, ctypes.c_int,
++                       ctypes.c_int, ptr]
++        fn.restype = ctypes.c_int
++        return fn
++
++
++def run(g, out, momentum, beta, nesterov):
++    with torch.cuda.device(g.device):
++        code = build()(g.data_ptr(), None if momentum is None else momentum.data_ptr(),
++                       out.data_ptr(), 1.0 - beta, beta, nesterov, g.size(0),
++                       torch.cuda.current_stream().cuda_stream)
++        if code:
++            raise RuntimeError(f"CUDA cluster launch failed with status {code}")
+--- /dev/null
++++ b/large.cu
+@@ -0,0 +1,158 @@
++#include <cuda_bf16.h>
++#include <cooperative_groups.h>
++#include <mma.h>
++#include <cuda_runtime.h>
++
++namespace cg = cooperative_groups;
++namespace wm = nvcuda::wmma;
++using BF = __nv_bfloat16;
++using Acc = wm::fragment<wm::accumulator, 16, 16, 16, float>;
++constexpr int N = 256, R = 64, Size = N * R;
++constexpr int Threads = 256, Warps = Threads / 32;
++struct alignas(32) Workspace {
++    BF x[Size], a[Size], b[Size], panel[Size];
++    float tile[R * R];
++    double norms[Threads];
++};
++
++__device__ void gather(cg::cluster_group cluster, BF *dest, BF *local, int rank) {
++    BF *remote = cluster.map_shared_rank(local, rank);
++    for (int i = threadIdx.x; i < Size / 4; i += Threads)
++        reinterpret_cast<int2*>(dest)[i] = reinterpret_cast<int2*>(remote)[i];
++    __syncthreads();
++}
++
++// Each block owns 64 consecutive rows. X X^T and (c A) A^T use the same
++// access pattern because the rounded Gram matrix is symmetric.
++template<bool polynomial>
++__device__ void gram(Workspace &s, cg::cluster_group cluster) {
++    BF *src = polynomial ? s.a : s.x;
++    BF *dst = polynomial ? s.b : s.a;
++    for (int rank = 0; rank < 4; ++rank) {
++        gather(cluster, s.panel, src, rank);
++        for (int t = threadIdx.x / 32; t < 16; t += Warps) {
++            int row = (t / 4) * 16, col = (t % 4) * 16;
++            Acc acc;
++            wm::fill_fragment(acc, 0.f);
++            for (int k = 0; k < N; k += 16) {
++                wm::fragment<wm::matrix_a,16,16,16,BF,wm::row_major> a;
++                wm::fragment<wm::matrix_b,16,16,16,BF,wm::col_major> b;
++                wm::load_matrix_sync(a, src + row * N + k, N);
++                wm::load_matrix_sync(b, s.panel + col * N + k, N);
++                if constexpr (polynomial) {
++                    #pragma unroll
++                    for (int j=0; j<a.num_elements; ++j)
++                        a.x[j] = BF(2.0315f * float(a.x[j]));
++                }
++                wm::mma_sync(acc, a, b, acc);
++            }
++            wm::store_matrix_sync(s.tile + row * R + col, acc, R, wm::mem_row_major);
++        }
++        __syncthreads();
++        for (int i = threadIdx.x; i < R*R; i += Threads) {
++            int j = (i/R)*N + rank*R + i%R;
++            BF v = BF(s.tile[i]);
++            if constexpr (polynomial) v = __hadd(v, BF(-4.775f * float(src[j])));
++            dst[j] = v;
++        }
++        __syncthreads();
++    }
++    cluster.sync();
++}
++
++__device__ void advance(Workspace &s, cg::cluster_group cluster) {
++    constexpr int Tiles = 64 / Warps;
++    Acc acc[Tiles];
++    #pragma unroll
++    for (int i=0; i<Tiles; ++i) wm::fill_fragment(acc[i], 0.f);
++    for (int rank=0; rank<4; ++rank) {
++        gather(cluster, s.panel, s.x, rank);
++        for (int k=0; k<R; k+=16) {
++            #pragma unroll
++            for (int i=0; i<Tiles; ++i) {
++                int t = threadIdx.x / 32 + Warps * i;
++                wm::fragment<wm::matrix_a,16,16,16,BF,wm::row_major> a;
++                wm::fragment<wm::matrix_b,16,16,16,BF,wm::row_major> b;
++                wm::load_matrix_sync(a, s.b + (t/16)*16*N + rank*R + k, N);
++                wm::load_matrix_sync(b, s.panel + k*N + (t%16)*16, N);
++                wm::mma_sync(acc[i], a, b, acc[i]);
++            }
++        }
++        __syncthreads();
++    }
++    // Every remote reader must finish before any block overwrites its X.
++    cluster.sync();
++    #pragma unroll
++    for (int i=0; i<Tiles; ++i) {
++        int warp = threadIdx.x/32;
++        wm::store_matrix_sync(s.tile + warp*256, acc[i], 16, wm::mem_row_major);
++        __syncwarp();
++        for (int j=threadIdx.x; j<Warps*256; j+=Threads) {
++            int t = j/256 + Warps*i;
++            int pos = ((t/16)*16 + (j%256)/16)*N + (t%16)*16 + j%16;
++            s.x[pos] = __hadd(BF(3.4445f * float(s.x[pos])), BF(s.tile[j]));
++        }
++        __syncthreads();
++    }
++    cluster.sync();
++}
++
++__global__ void large(BF *g, BF *m, BF *out, float w, float beta, bool nesterov) {
++    extern __shared__ __align__(32) char raw[];
++    Workspace &s = *reinterpret_cast<Workspace*>(raw);
++    auto cluster = cg::this_cluster();
++    int base = blockIdx.x * Size;
++    double norm = 0;
++    for (int i=threadIdx.x; i<Size; i+=Threads) {
++        float x = float(g[base+i]);
++        if (m) {
++            float prev = float(m[base+i]);
++            BF next = BF(w < 0.5f ? fmaf(w, x-prev, prev) : fmaf(-(1.f-w), x-prev, x));
++            m[base+i] = next;
++            if (nesterov) {
++                BF v = BF(fmaf(-(1.f-beta), float(next)-x, float(next)));
++                g[base+i] = v;
++                x = float(v);
++            } else x = float(next);
++        }
++        s.x[i] = BF(x);
++        norm += double(x)*double(x);
++    }
++    s.norms[threadIdx.x] = norm;
++    __syncthreads();
++    for (int d=Threads/2; d; d>>=1) {
++        if (threadIdx.x < d) s.norms[threadIdx.x] += s.norms[threadIdx.x+d];
++        __syncthreads();
++    }
++    cluster.sync();
++    double total = 0;
++    for (int rank=0; rank<4; ++rank) total += *cluster.map_shared_rank(s.norms, rank);
++    float denom = float(sqrt(total)) + 1.e-7f;
++    for (int i=threadIdx.x; i<Size; i+=Threads)
++        s.x[i] = BF(__fdiv_rn(float(s.x[i]), denom));
++    cluster.sync();
++    for (int step=0; step<5; ++step) {
++        gram<false>(s, cluster);
++        gram<true>(s, cluster);
++        advance(s, cluster);
++    }
++    for (int i=threadIdx.x; i<Size; i+=Threads) out[base+i] = s.x[i];
++}
++
++extern "C" int run(BF *g, BF *m, BF *out, float w, float beta, int nesterov,
++                   int batch, cudaStream_t stream) {
++    cudaError_t status = cudaFuncSetAttribute(large, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                              sizeof(Workspace));
++    if (status != cudaSuccess) return status;
++    cudaLaunchConfig_t config{};
++    config.gridDim = dim3(batch*4);
++    config.blockDim = dim3(Threads);
++    config.dynamicSmemBytes = sizeof(Workspace);
++    config.stream = stream;
++    cudaLaunchAttribute attr{};
++    attr.id = cudaLaunchAttributeClusterDimension;
++    attr.val.clusterDim = {4,1,1};
++    config.attrs = &attr;
++    config.numAttrs = 1;
++    return cudaLaunchKernelEx(&config, large, g, m, out, w, beta, bool(nesterov));
++}
