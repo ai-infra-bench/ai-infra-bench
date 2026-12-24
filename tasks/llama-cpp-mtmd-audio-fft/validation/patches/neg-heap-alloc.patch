@@ -1,0 +1,13 @@
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -160,7 +160,8 @@
+         j |= h;
+     };
+ 
+-    float * scratch = out + 2 * N;
++    std::vector<float> tmp_heap(2 * N);
++    float * scratch = tmp_heap.data();
+     int     len     = 2 * n_odd; // size of the blocks after the next stage
+     if (n_odd > 1) {
+         const int   sin_cos_step = n_sin_cos_vals / n_odd;

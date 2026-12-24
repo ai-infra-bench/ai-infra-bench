@@ -1,0 +1,308 @@
+diff --git a/tools/mtmd/mtmd-audio.h b/tools/mtmd/mtmd-audio.h
+--- a/tools/mtmd/mtmd-audio.h
++++ b/tools/mtmd/mtmd-audio.h
+@@ -52,10 +52,10 @@
+     );
+ };
+ 
+-// FFT of N real samples -> N complex values (interleaved), in needs 2 * N floats and out 8 * N floats (scratch)
+-void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int N, float * out);
+-// inverse FFT of N complex values (interleaved), scaled by 1 / N; in and out need 8 * N floats (scratch)
+-void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int N, float * out);
++// FFT of N real samples -> N complex values (interleaved), in holds N floats, out needs 8 * N floats (scratch)
++void mtmd_audio_fft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
++// inverse FFT of N complex values (interleaved), scaled by 1 / N; in holds 2 * N floats, out needs 8 * N floats (scratch)
++void mtmd_audio_ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
+ 
+ // compute one log10-mel frame from n_fft windowed samples, cache must be initialized for n_fft
+ void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -136,145 +136,158 @@
+ //   RealInput: true = input is real-valued (stride 1), avoids imaginary computations
+ //              false = input is complex-valued (interleaved real/imag, stride 2)
+ template <bool Inverse, bool RealInput>
+-static void dft_impl(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
+-    const int n_sin_cos_vals = cache.sin_vals.size();
+-    const int sin_cos_step   = n_sin_cos_vals / N;
+-
++static void fft_impl(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
++    GGML_ASSERT(N > 0);
++    const int n_trig = (int) cache.sin_vals.size();
++    const float * __restrict ct = cache.cos_vals.data();
++    const float * __restrict st = cache.sin_vals.data();
+     constexpr float sign  = Inverse ? 1.0f : -1.0f;
+-    const float     scale = Inverse ? (1.0f / N) : 1.0f;
++    constexpr float scale = Inverse ? 0.5f : 1.0f;
++    constexpr int   n_in  = RealInput ? 1 : 2;
+ 
+-    for (int k = 0; k < N; k++) {
+-        float re = 0;
+-        float im = 0;
+-
+-        for (int n = 0; n < N; n++) {
+-            int   idx     = (k * n * sin_cos_step) % n_sin_cos_vals;
+-            float cos_val = cache.cos_vals[idx];
+-            float sin_val = cache.sin_vals[idx];
+-
+-            if constexpr (RealInput) {
+-                // Real input: in_im = 0, simplifies to:
+-                // re += in_re * cos_val
+-                // im += sign * in_re * sin_val
+-                float in_re = in[n];
+-                re += in_re * cos_val;
+-                im += sign * in_re * sin_val;
+-            } else {
+-                float in_re = in[n * 2 + 0];
+-                float in_im = in[n * 2 + 1];
+-                // (a + bi) * (cos + sign*i*sin) = (a*cos - sign*b*sin) + (sign*a*sin + b*cos)i
+-                re += in_re * cos_val - sign * in_im * sin_val;
+-                im += sign * in_re * sin_val + in_im * cos_val;
+-            }
+-        }
+-
+-        out[k * 2 + 0] = re * scale;
+-        out[k * 2 + 1] = im * scale;
+-    }
+-}
+-
+-// Cooley-Tukey FFT/IFFT unified implementation
+-// Template parameters:
+-//   Inverse: false = FFT with exp(-2πi·k/N), no scaling
+-//            true  = IFFT with exp(+2πi·k/N), scales by 0.5 at each level
+-//   RealInput: true = input is real-valued (stride 1)
+-//              false = input is complex-valued (interleaved real/imag, stride 2)
+-template <bool Inverse, bool RealInput>
+-static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * out) {
+-    GGML_ASSERT(N > 0);
+-    const int n_sin_cos_vals = cache.sin_vals.size();
+-
+     if (N == 1) {
+         out[0] = in[0];
+-        if constexpr (RealInput) {
+-            out[1] = 0.0f;
+-        } else {
+-            out[1] = in[1];
+-        }
++        out[1] = RealInput ? 0.0f : in[1];
+         return;
+     }
+ 
+-    const int half_N = N / 2;
+-    if (N - half_N * 2 == 1) {
+-        // Odd N: fall back to DFT
+-        dft_impl<Inverse, RealInput>(cache, in, N, out);
+-        return;
++    int n_odd = N;
++    int levels = 0;
++    while ((n_odd & 1) == 0) {
++        n_odd >>= 1;
++        ++levels;
+     }
++    const int n_sub = 1 << levels;
+ 
+-    // Split into even and odd
+-    if constexpr (RealInput) {
+-        // Real input: stride is 1, copy only real values
+-        float * even = in + N;
+-        for (int i = 0; i < half_N; ++i) {
+-            even[i] = in[2 * i];
++    auto make_bitrev = [](int * rev, int m) {
++        rev[0] = 0;
++        for (int i = 1, j = 0; i < m; ++i) {
++            int bit = m >> 1;
++            for (; j & bit; bit >>= 1) {
++                j ^= bit;
++            }
++            j |= bit;
++            rev[i] = j;
+         }
+-        float * even_fft = out + 2 * N;
+-        fft_impl<Inverse, true>(cache, even, half_N, even_fft);
++    };
+ 
+-        float * odd = even;
+-        for (int i = 0; i < half_N; ++i) {
+-            odd[i] = in[2 * i + 1];
+-        }
+-        float * odd_fft = even_fft + N;
+-        fft_impl<Inverse, true>(cache, odd, half_N, odd_fft);
+-    } else {
+-        // Complex input: stride is 2, copy complex pairs
+-        float * even = in + N * 2;
+-        for (int i = 0; i < half_N; ++i) {
+-            even[i * 2 + 0] = in[2 * i * 2 + 0];
+-            even[i * 2 + 1] = in[2 * i * 2 + 1];
+-        }
+-        float * even_fft = out + 2 * N;
+-        fft_impl<Inverse, false>(cache, even, half_N, even_fft);
++    float * scratch = out + 2 * N;
++    int stage = 2 * n_odd;
+ 
+-        float * odd = even;
+-        for (int i = 0; i < half_N; ++i) {
+-            odd[i * 2 + 0] = in[(2 * i + 1) * 2 + 0];
+-            odd[i * 2 + 1] = in[(2 * i + 1) * 2 + 1];
++    if (n_odd == 1) {
++        const int half = N >> 1;
++        int * rev = reinterpret_cast<int *>(scratch);
++        make_bitrev(rev, half);
++        for (int r = 0; r < half; ++r) {
++            float * d = out + 4 * rev[r];
++            const float * pa = in + r * n_in;
++            const float * pb = in + (r + half) * n_in;
++            if constexpr (RealInput) {
++                const float a = pa[0];
++                const float b = pb[0];
++                d[0] = scale * (a + b);
++                d[1] = 0.0f;
++                d[2] = scale * (a - b);
++                d[3] = 0.0f;
++            } else {
++                const float ar = pa[0], ai = pa[1];
++                const float br = pb[0], bi = pb[1];
++                d[0] = scale * (ar + br);
++                d[1] = scale * (ai + bi);
++                d[2] = scale * (ar - br);
++                d[3] = scale * (ai - bi);
++            }
+         }
+-        float * odd_fft = even_fft + N;
+-        fft_impl<Inverse, false>(cache, odd, half_N, odd_fft);
+-    }
++        stage = 4;
++    } else {
++        const int   step      = n_trig / n_odd;
++        const float dft_scale = Inverse ? (1.0f / n_odd) : 1.0f;
++        const int   stride    = n_sub * n_in;
++        int *   rev    = reinterpret_cast<int *>(scratch);
++        make_bitrev(rev, n_sub);
++        float * acc_re = scratch + n_sub;
++        float * acc_im = acc_re + n_sub;
+ 
+-    float * even_fft = out + 2 * N;
+-    float * odd_fft  = even_fft + N;
+-
+-    const int sin_cos_step = n_sin_cos_vals / N;
+-
+-    constexpr float sign  = Inverse ? 1.0f : -1.0f;
+-    constexpr float scale = Inverse ? 0.5f : 1.0f;
+-
+-    for (int k = 0; k < half_N; k++) {
+-        int   idx = k * sin_cos_step;  // t = 2*M_PI*k/N
+-        float re  = cache.cos_vals[idx];
+-        float im  = sign * cache.sin_vals[idx];
+-
+-        float re_odd = odd_fft[2 * k + 0];
+-        float im_odd = odd_fft[2 * k + 1];
+-
+-        out[2 * k + 0] = scale * (even_fft[2 * k + 0] + re * re_odd - im * im_odd);
+-        out[2 * k + 1] = scale * (even_fft[2 * k + 1] + re * im_odd + im * re_odd);
++        for (int k = 0; k < n_odd; ++k) {
++            const int inc = k * step;
++            int idx = 0;
++            std::fill_n(acc_re, n_sub, 0.0f);
++            std::fill_n(acc_im, n_sub, 0.0f);
++            const float * xp = in;
++            for (int n = 0; n < n_odd; ++n) {
++                const float c = ct[idx];
++                const float s = st[idx];
++                const float sc = sign * s;
++                if constexpr (RealInput) {
++                    for (int r = 0; r < n_sub; ++r) {
++                        const float v = xp[r];
++                        acc_re[r] += v * c;
++                        acc_im[r] += v * sc;
++                    }
++                } else {
++                    for (int r = 0; r < n_sub; ++r) {
++                        const float vr = xp[2 * r + 0];
++                        const float vi = xp[2 * r + 1];
++                        acc_re[r] += vr * c - vi * sc;
++                        acc_im[r] += vr * sc + vi * c;
++                    }
++                }
++                xp += stride;
++                idx += inc;
++                if (idx >= n_trig) {
++                    idx -= n_trig;
++                }
++            }
++            for (int r = 0; r < n_sub; ++r) {
++                const int o = 2 * (rev[r] * n_odd + k);
++                out[o + 0] = acc_re[r] * dft_scale;
++                out[o + 1] = acc_im[r] * dft_scale;
++            }
++        }
++    }
+ 
+-        out[2 * (k + half_N) + 0] = scale * (even_fft[2 * k + 0] - re * re_odd + im * im_odd);
+-        out[2 * (k + half_N) + 1] = scale * (even_fft[2 * k + 1] - re * im_odd - im * re_odd);
++    for (; stage <= N; stage <<= 1) {
++        const int half = stage >> 1;
++        const int step = n_trig / stage;
++        for (int base = 0; base < N; base += stage) {
++            float * __restrict pe = out + 2 * base;
++            float * __restrict po = pe + 2 * half;
++            for (int k = 0; k < half; ++k) {
++                const int idx = k * step;
++                const float tr = ct[idx];
++                const float ti = sign * st[idx];
++                const float er = pe[2 * k + 0];
++                const float ei = pe[2 * k + 1];
++                const float or_ = po[2 * k + 0];
++                const float oi = po[2 * k + 1];
++                const float pr = tr * or_;
++                const float pi = ti * oi;
++                const float qr = tr * oi;
++                const float qi = ti * or_;
++                pe[2 * k + 0] = scale * (er + pr - pi);
++                pe[2 * k + 1] = scale * (ei + qr + qi);
++                po[2 * k + 0] = scale * (er - pr + pi);
++                po[2 * k + 1] = scale * (ei - qr - qi);
++            }
++        }
+     }
+ }
+ 
+ // Forward FFT for real input (used by mel spectrogram)
+-static void fft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
++static void fft(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
+     fft_impl<false, true>(cache, in, N, out);
+ }
+ 
+ // Inverse FFT for complex input
+-static void ifft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
++static void ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
+     fft_impl<true, false>(cache, in, N, out);
+ }
+ 
+-void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
++void mtmd_audio_fft(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
+     fft(cache, in, N, out);
+ }
+ 
+-void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
++void mtmd_audio_ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out) {
+     ifft(cache, in, N, out);
+ }
+ 
+@@ -1955,7 +1968,7 @@
+         b.n_fft = n_fft[i];
+         b.cache.fill_sin_cos_table(b.n_fft);
+         b.cache.fill_hann_window(b.n_fft, true);
+-        b.ifft_in.assign((size_t) b.n_fft * 2 * 4, 0.0f);
++        b.ifft_in.assign((size_t) b.n_fft * 2, 0.0f);
+         b.ifft_out.assign((size_t) b.n_fft * 2 * 4, 0.0f);
+         b.mix_in.assign((size_t) h, 0.0f);
+         b.mix_avail = h;
+@@ -2116,7 +2129,7 @@
+     overlap_buffer(n_fft, 0.0f),
+     window_sum_buffer(n_fft, 0.0f),
+     padding_to_remove((n_fft - hop_length) / 2),
+-    ifft_in(n_fft * 2 * 4, 0.0f),  // extra space for recursive IFFT
++    ifft_in(n_fft * 2, 0.0f),
+     ifft_out(n_fft * 2 * 4, 0.0f) {
+     GGML_ASSERT(n_fft > 0 && hop_length > 0 && hop_length <= n_fft);
+     cache.fill_sin_cos_table(n_fft);

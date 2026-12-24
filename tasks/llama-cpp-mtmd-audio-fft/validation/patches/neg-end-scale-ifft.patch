@@ -1,0 +1,31 @@
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -164,7 +164,7 @@
+     int     len     = 2 * n_odd; // size of the blocks after the next stage
+     if (n_odd > 1) {
+         const int   sin_cos_step = n_sin_cos_vals / n_odd;
+-        const float dft_scale    = Inverse ? (1.0f / n_odd) : 1.0f;
++        const float dft_scale    = 1.0f;
+         float * acc = scratch;
+         for (int k = 0; k < n_odd; k++) {
+             std::fill(acc, acc + 2 * n_sub, 0.0f);
+@@ -189,8 +189,8 @@
+                 }
+             }
+             for (int r = 0, j = 0; r < n_sub; r++, bitrev_next(j, n_sub / 2)) {
+-                out[2 * (j * n_odd + k) + 0] = acc[2 * r + 0] * dft_scale;
+-                out[2 * (j * n_odd + k) + 1] = acc[2 * r + 1] * dft_scale;
++                out[2 * (j * n_odd + k) + 0] = acc[2 * r + 0];
++                out[2 * (j * n_odd + k) + 1] = acc[2 * r + 1];
+             }
+         }
+     } else if (N == 1) {
+@@ -246,6 +246,7 @@
+             }
+         }
+     }
++    if constexpr (Inverse) { if (n_odd > 1) { const float inv_o = 1.0f / n_odd; for (int i = 0; i < 2 * N; i++) { out[i] *= inv_o; } } }
+ }
+ 
+ // Forward FFT for real input (used by mel spectrogram)
