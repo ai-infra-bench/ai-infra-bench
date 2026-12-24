@@ -1,0 +1,9 @@
+--- a/torchao/prototype/mx_formats/hopper_mx.py
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -94,3 +94,6 @@
+         if parts > 1:
+             _combine[(triton.cdiv(m * n, 1024),)](tmp, y, m * n, parts)
++        remaining = budget - partial_bytes - (m * k * 2 if pre else 0)
++        if remaining:
++            scratch = torch.empty(remaining, device=a.device, dtype=torch.uint8)
+         return y
