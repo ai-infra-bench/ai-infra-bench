@@ -432,8 +432,12 @@ def _build_triton_sim_env(
         def max(a: Any, b: Any) -> _SimTensor:
             return _TL.maximum(a, b)
 
+    class _Constexpr:
+        def __new__(cls, val: Any) -> Any:
+            return val
+
     class _TL:
-        constexpr = Any
+        constexpr = _Constexpr
         int1 = _TL_BOOL
         bool = _TL_BOOL
         int8 = _TL_INT8
@@ -544,20 +548,30 @@ def _build_triton_sim_env(
         @staticmethod
         def max(x: Any, axis: int | None = None, keep_dims: bool = False, **_kw: Any) -> _SimTensor:
             t = _SimTensor(x)
+            kd = keep_dims or bool(_kw.get("keepdims", False))
             # Fast-math tl.max uses maxNum (fmax) reduction across lanes
             a = t.arr
             if axis is None:
                 res = np.fmax.reduce(a.ravel())
             else:
-                res = np.fmax.reduce(a, axis=int(axis), keepdims=keep_dims)
+                res = np.fmax.reduce(a, axis=int(axis), keepdims=kd)
             return _SimTensor(res, t.dtype)
 
         @staticmethod
         def sum(x: Any, axis: int | None = None, keep_dims: bool = False, **_kw: Any) -> _SimTensor:
             t = _SimTensor(x)
+            kd = keep_dims or bool(_kw.get("keepdims", False))
             with np.errstate(all="ignore"):
-                res = np.sum(t.arr, axis=axis if axis is None else int(axis), keepdims=keep_dims, dtype=t.arr.dtype)
+                res = np.sum(t.arr, axis=axis if axis is None else int(axis), keepdims=kd, dtype=t.arr.dtype)
             return _SimTensor(res, t.dtype)
+
+        @staticmethod
+        def multiple_of(x: Any, _values: Any) -> Any:
+            return x
+
+        @staticmethod
+        def max_contiguous(x: Any, _values: Any) -> Any:
+            return x
 
         @staticmethod
         def fma(a: Any, b: Any, c: Any) -> _SimTensor:
@@ -647,6 +661,11 @@ def _build_triton_sim_env(
         @staticmethod
         def cdiv(x: int, y: int) -> int:
             return (int(x) + int(y) - 1) // int(y)
+
+        @staticmethod
+        def next_power_of_2(n: int) -> int:
+            n = int(n)
+            return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
         language = _TL
 
