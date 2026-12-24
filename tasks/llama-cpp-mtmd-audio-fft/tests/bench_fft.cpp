@@ -268,7 +268,11 @@ static int run_alloc_and_caller(const std::string & out_path) {
         cache.fill_sin_cos_table((uint32_t) n);
         for (int inv = 0; inv < 2; ++inv) {
             const int in_len = inv ? (2 * n) : n;
-            std::vector<float> in(in_len);
+#if defined(BASE_BUILD)
+            std::vector<float> in(inv ? (8 * n) : (2 * n), 0.0f);
+#else
+            std::vector<float> in(in_len, 0.0f);
+#endif
             fill_dist(in, in_len, 1, 0xBEEFULL + (uint64_t) n);
             std::vector<float> out(8 * n, 0.0f);
 
