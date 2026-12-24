@@ -387,7 +387,7 @@ static int run_bench(const std::string & workload, int iters, const std::string 
 
     uint64_t fold = 0;
     for (int it = 0; it < iters; ++it) {
-        const auto & cur = inputs[it & (n_inputs - 1)];
+        auto & cur = inputs[it & (n_inputs - 1)];
         if (inv) {
             mtmd_audio_ifft(cache, cur.data(), n, out.data());
         } else {
