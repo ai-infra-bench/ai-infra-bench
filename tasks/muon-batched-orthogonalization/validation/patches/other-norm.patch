@@ -1,0 +1,29 @@
+--- a/fused_ns.py
++++ b/fused_ns.py
+@@ -32,3 +32,3 @@
+             g = m
+-    norm = tl.sqrt(tl.sum(g.to(tl.float64) * g)).to(tl.float32)
++    norm = tl.sqrt(tl.sum(tl.sum(g.to(tl.float64) * g, 1), 0)).to(tl.float32)
+     x = tl.div_rn(g, norm + 1.0e-7).to(tl.bfloat16)
+@@ -36,3 +36,3 @@
+     # Match the bf16 rounding of each operation in the PyTorch expression.
+-    for _ in range(5):
++    for _ in tl.static_range(5):
+         a = tl.dot(x, tl.trans(x)).to(tl.bfloat16)
+@@ -43,3 +43,3 @@
+         ax = (3.4445 * x.to(tl.float32)).to(tl.bfloat16)
+-        bx = tl.dot(b, x).to(tl.bfloat16)
++        bx = tl.trans(tl.dot(tl.trans(x), tl.trans(b))).to(tl.bfloat16)
+         x = (ax.to(tl.float32) + bx.to(tl.float32)).to(tl.bfloat16)
+@@ -62,3 +62,3 @@
+             momentum is not None, nesterov,
+-            num_warps=4 if m * n <= 4096 else 8, num_stages=1,
++            num_warps=8, num_stages=1,
+         )
+--- a/large.cu
++++ b/large.cu
+@@ -10,3 +10,3 @@
+ constexpr int N = 256, R = 64, Size = N * R;
+-constexpr int Threads = 256, Warps = Threads / 32;
++constexpr int Threads = 512, Warps = Threads / 32;
+ struct alignas(32) Workspace {

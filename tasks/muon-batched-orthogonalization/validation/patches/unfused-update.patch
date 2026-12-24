@@ -1,0 +1,12 @@
+--- a/muon.py
++++ b/muon.py
+@@ -40,9 +40,2 @@
+ def muon_update(grad, momentum, beta=0.95, ns_steps=5, nesterov=True):
+-    if (ns_steps == 5 and grad.ndim == 3 and grad.is_cuda
+-            and grad.dtype == momentum.dtype == torch.bfloat16 and grad.device == momentum.device
+-            and grad.is_contiguous() and momentum.is_contiguous() and grad.shape == momentum.shape
+-            and 1 <= grad.shape[0] <= 4096 and 0.5 <= beta <= 0.99
+-            and grad.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
+-        from fused_ns import update
+-        return update(grad, momentum, beta, nesterov)
+     momentum.lerp_(grad, 1 - beta)
