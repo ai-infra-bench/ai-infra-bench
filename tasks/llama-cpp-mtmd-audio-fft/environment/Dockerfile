@@ -92,8 +92,9 @@ WORKDIR /workspace/llama.cpp
 # Pre-build frozen Base ggml/llama/mtmd static libraries and compile baseline
 # mtmd-audio.o with exact IEEE-754 flags in root-only /opt/verifier-base.
 # Use cgroup CPU count rather than bare nproc.
-RUN set -eu \
- && JOBS="$(python3 - <<'PY'
+RUN <<'BUILD_EOF'
+set -eu
+JOBS="$(python3 - <<'PY'
 import math, os
 from pathlib import Path
 def cgroup_cpus():
@@ -116,44 +117,48 @@ def cgroup_cpus():
         return max(1, os.cpu_count() or 1)
 print(cgroup_cpus())
 PY
-)" \
- && echo "Building baseline static libs with JOBS=${JOBS}" \
- && cmake -S /workspace/llama.cpp -B /tmp/base-build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DBUILD_SHARED_LIBS=OFF \
-      -DGGML_NATIVE=OFF \
-      -DGGML_OPENMP=OFF \
-      -DGGML_LLAMAFILE=OFF \
-      -DGGML_CCACHE=OFF \
-      -DLLAMA_CURL=OFF \
-      -DLLAMA_BUILD_COMMON=OFF \
-      -DLLAMA_BUILD_TESTS=OFF \
-      -DLLAMA_BUILD_TOOLS=OFF \
-      -DLLAMA_BUILD_EXAMPLES=OFF \
-      -DLLAMA_BUILD_SERVER=OFF \
-      -DLLAMA_BUILD_APP=OFF \
-      -DLLAMA_BUILD_MTMD=ON \
- && cmake --build /tmp/base-build --target mtmd -j"${JOBS}" \
- && mkdir -p /opt/verifier-base/lib /opt/verifier-base/include/ggml /opt/verifier-base/include/llama /opt/verifier-base/include/mtmd \
- && find /tmp/base-build -maxdepth 5 -type f -name '*.a' -exec cp -a {} /opt/verifier-base/lib/ \; \
- && cp -a /workspace/llama.cpp/ggml/include/. /opt/verifier-base/include/ggml/ \
- && cp -a /workspace/llama.cpp/include/. /opt/verifier-base/include/llama/ \
- && cp -a /workspace/llama.cpp/tools/mtmd/. /opt/verifier-base/include/mtmd/ \
- && cp -a /workspace/llama.cpp/tools/mtmd/mtmd-audio.h /opt/verifier-base/mtmd-audio-base.h \
- && cp -a /workspace/llama.cpp/tools/mtmd/mtmd-audio.cpp /opt/verifier-base/mtmd-audio-base.cpp \
- && ls -la /opt/verifier-base/lib/ \
- && g++ -O3 -DNDEBUG -std=c++17 -ffp-contract=off -c \
-      -I/opt/verifier-base/include/mtmd \
-      -I/opt/verifier-base/include/ggml \
-      -I/opt/verifier-base/include/llama \
-      /opt/verifier-base/mtmd-audio-base.cpp \
-      -o /opt/verifier-base/mtmd-audio-base.o \
- && ar d /opt/verifier-base/lib/libmtmd.a mtmd-audio.cpp.o \
- && nm /opt/verifier-base/lib/libmtmd.a | grep -q 'mtmd_audio_fft' && { echo "ERROR: mtmd-audio.cpp.o still in libmtmd.a"; exit 1; } || true \
- && rm -rf /tmp/base-build \
- && chown -R root:root /opt/verifier-base \
- && chmod -R go-rwx /opt/verifier-base \
- && chmod 0700 /opt/verifier-base
+)"
+echo "Building baseline static libs with JOBS=${JOBS}"
+cmake -S /workspace/llama.cpp -B /tmp/base-build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_NATIVE=OFF \
+    -DGGML_OPENMP=OFF \
+    -DGGML_LLAMAFILE=OFF \
+    -DGGML_CCACHE=OFF \
+    -DLLAMA_CURL=OFF \
+    -DLLAMA_BUILD_COMMON=OFF \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_TOOLS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_SERVER=OFF \
+    -DLLAMA_BUILD_APP=OFF \
+    -DLLAMA_BUILD_MTMD=ON
+cmake --build /tmp/base-build --target mtmd -j"${JOBS}"
+mkdir -p /opt/verifier-base/lib /opt/verifier-base/include/ggml /opt/verifier-base/include/llama /opt/verifier-base/include/mtmd
+find /tmp/base-build -maxdepth 5 -type f -name '*.a' -exec cp -a {} /opt/verifier-base/lib/ \;
+cp -a /workspace/llama.cpp/ggml/include/. /opt/verifier-base/include/ggml/
+cp -a /workspace/llama.cpp/include/. /opt/verifier-base/include/llama/
+cp -a /workspace/llama.cpp/tools/mtmd/. /opt/verifier-base/include/mtmd/
+cp -a /workspace/llama.cpp/tools/mtmd/mtmd-audio.h /opt/verifier-base/mtmd-audio-base.h
+cp -a /workspace/llama.cpp/tools/mtmd/mtmd-audio.cpp /opt/verifier-base/mtmd-audio-base.cpp
+ls -la /opt/verifier-base/lib/
+g++ -O3 -DNDEBUG -std=c++17 -ffp-contract=off -c \
+    -I/opt/verifier-base/include/mtmd \
+    -I/opt/verifier-base/include/ggml \
+    -I/opt/verifier-base/include/llama \
+    /opt/verifier-base/mtmd-audio-base.cpp \
+    -o /opt/verifier-base/mtmd-audio-base.o
+ar d /opt/verifier-base/lib/libmtmd.a mtmd-audio.cpp.o
+if nm /opt/verifier-base/lib/libmtmd.a | grep -q 'mtmd_audio_fft'; then
+    echo "ERROR: mtmd-audio.cpp.o still in libmtmd.a"
+    exit 1
+fi
+rm -rf /tmp/base-build
+chown -R root:root /opt/verifier-base
+chmod -R go-rwx /opt/verifier-base
+chmod 0700 /opt/verifier-base
+BUILD_EOF
 
 # Non-root agent user owns only /workspace/llama.cpp; verify clean repo invariants.
 RUN set -eu \
