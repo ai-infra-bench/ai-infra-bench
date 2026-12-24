@@ -944,15 +944,16 @@ def case_async_block_pool_pinning_finished_tail(p: dict[str, Any]) -> dict[str, 
         pool.touch([pool.blocks[i] for i in owned_ids])
         sched.update_state_after_alloc(req_obj, _make_blocks_wrapper(block_ids), 0)
 
-        # Register tracker with a chunk strictly below prompt_tokens so partial tail
-        # is not prematurely marked sent before register_finished_partial_tail runs.
+        # Register tracker with a chunk strictly below boundary (and proof/prompt_tokens)
+        # so partial tail is not prematurely marked sent before register_finished_partial_tail runs.
+        pre_chunk = max(1, (boundary // 16) * 16)
         meta1 = sched.build_connector_meta(
             _make_new_req_output(
                 req_id,
                 list(range(prompt_tokens)),
                 block_ids,
                 0,
-                boundary,
+                pre_chunk,
                 block_state=_make_block_state({req_id: block_ids}, {}),
             )
         )
@@ -1314,15 +1315,17 @@ def case_multi_rank_tp_cdiv_and_dcp2_smaller_mamba(p: dict[str, Any]) -> dict[st
                 req_id, list(range(prompt_tokens)), hs, num_prompt_tokens=prompt_tokens
             )
             sched.update_state_after_alloc(req_obj, _make_blocks_wrapper(block_ids), 0)
-            # Pre-step below prompt_tokens so register_finished_partial_tail emits
-            # an offload-only ReqMeta (token_len_chunk == 0), isolating boundary sharding.
+            # Pre-step strictly below boundary (and proof/prompt_tokens) so
+            # register_finished_partial_tail emits an offload-only ReqMeta
+            # (token_len_chunk == 0), isolating boundary sharding.
+            pre_chunk = max(1, (boundary // 16) * 16)
             meta1 = sched.build_connector_meta(
                 _make_new_req_output(
                     req_id,
                     list(range(prompt_tokens)),
                     block_ids,
                     0,
-                    boundary,
+                    pre_chunk,
                     block_state=_make_block_state({req_id: block_ids}, {}),
                 )
             )
@@ -1392,7 +1395,7 @@ def case_multi_rank_tp_cdiv_and_dcp2_smaller_mamba(p: dict[str, Any]) -> dict[st
                 list(range(49)),
                 block_ids,
                 0,
-                44,
+                32,
                 block_state=_make_block_state({req_id: block_ids}, {}),
             )
         )
@@ -1752,7 +1755,7 @@ def case_non_regression_suite(p: dict[str, Any]) -> dict[str, Any]:
             list(range(49)),
             em_ids,
             0,
-            44,
+            32,
             block_state=_make_block_state({em_cfg["req_id"]: em_ids}, {}),
         )
     )
