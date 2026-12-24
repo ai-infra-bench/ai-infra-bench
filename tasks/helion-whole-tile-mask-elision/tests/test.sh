@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+chmod 700 /tests
 
 # Shared verification follows the agent phase. First terminate all remaining
 # non-exempt processes owned by the agent user (mirroring verifier_lib.py,
