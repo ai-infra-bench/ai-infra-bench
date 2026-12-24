@@ -193,8 +193,10 @@ def _grade_observations(obs: dict[str, Any]) -> tuple[bool, list[str]]:
 
     errors = obs.get("errors") or {}
     if errors:
-        for k, msg in sorted(errors.items()):
+        for idx, (k, msg) in enumerate(sorted(errors.items())):
             failures.append(f"scenario {k} raised exception: {msg.splitlines()[0]}")
+            if idx == 0:
+                print(f"[verifier] first scenario traceback ({k}):\n{msg}", flush=True)
 
     sc = obs.get("scenarios") or {}
 

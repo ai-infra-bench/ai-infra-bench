@@ -353,11 +353,19 @@ def _codegen_graph(
             for p in hooks["patches"]():
                 stack.enter_context(p)
 
-        shape_env = ShapeEnv(assume_static_by_default=False, produce_guards=False)
-        fake_mode = FakeTensorMode(shape_env=shape_env, static_shapes=False)
+        from torch._dynamo.source import ConstantSource  # noqa: PLC0415
+
+        shape_env = ShapeEnv(assume_static_by_default=False)
+        fake_mode = FakeTensorMode(shape_env=shape_env)
         with fake_mode:
-            real_x = torch.empty(shape, dtype=torch.float32, device="cuda")
-            gm = make_fx(fn, tracing_mode="symbolic")(real_x)
+            sym_shape = [
+                shape_env.create_symintnode(
+                    shape_env.create_symbol(int(dim), ConstantSource(f"x_dim_{i}"))
+                )
+                for i, dim in enumerate(shape)
+            ]
+            real_x = torch.empty(sym_shape, dtype=torch.float32, device="cuda:0")
+            gm = make_fx(fn, tracing_mode="fake")(real_x)
 
         graph = GraphLowering(
             gm,
