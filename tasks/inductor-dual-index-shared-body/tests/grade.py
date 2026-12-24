@@ -267,6 +267,10 @@ def _grade_observations(obs: dict[str, Any]) -> tuple[bool, list[str]]:
     ):
         if fb_name in sc:
             _check_must_fallback(fb_name, sc[fb_name], failures, require_probe_fired=req_probe)
+            if fb_name == "fallback_multi_kernel" and len(sc[fb_name]["blocks"]) < 4:
+                failures.append(
+                    f"fallback_multi_kernel: expected real MultiKernel (>= 4 leaf blocks), got {len(sc[fb_name]['blocks'])}"
+                )
         elif fb_name not in errors:
             failures.append(f"missing scenario {fb_name}")
 

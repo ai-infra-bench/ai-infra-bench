@@ -261,6 +261,7 @@ def _codegen_graph(
     dual: bool,
     shared: bool,
     same_i64_hints: bool = False,
+    static_dims: tuple[int, ...] = (),
     extra_config: dict[str, Any] | None = None,
     hooks=None,
 ) -> dict[str, Any]:
@@ -365,7 +366,9 @@ def _codegen_graph(
         decomp_table = select_decomp_table()
         with fake_mode:
             sym_shape = [
-                shape_env.create_symintnode(
+                int(dim)
+                if i in static_dims
+                else shape_env.create_symintnode(
                     shape_env.create_symbol(int(dim), ConstantSource(f"x_dim_{i}")),
                     hint=int(dim),
                     source=ConstantSource(f"x_dim_{i}"),
@@ -562,6 +565,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
             (s0, 64),
             dual=True,
             shared=True,
+            static_dims=(1,),
             extra_config={"triton.multi_kernel": 1},
             hooks={
                 "patches": lambda: [
