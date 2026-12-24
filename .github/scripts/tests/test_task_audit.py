@@ -31,7 +31,7 @@ class TaskAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            task = repo / "tasks/vllm-asr-chunk-spacing"
+            task = repo / "tasks/vllm-dp-multi-port-supervisor"
             source = ROOT / "tasks" / task.name
 
             def reset():

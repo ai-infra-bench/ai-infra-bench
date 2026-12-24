@@ -822,7 +822,14 @@ def changed_tasks(base: str, head: str) -> list[Path]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ).returncode == 0
-        if base_task and not head_task:
+        archived_head_task = subprocess.run(
+            ["git", "cat-file", "-e", f"{head}:archived_tasks/{name}/task.toml"],
+            cwd=REPO_ROOT,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if base_task and not head_task and not archived_head_task:
             raise ContractError(
                 f"{name}: task deletion requires a separate approved removal process"
             )

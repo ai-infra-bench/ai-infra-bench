@@ -10,6 +10,11 @@ import {
 import { withRouteBasePath } from "@/app/lib/base-path";
 import { modelColor } from "@/app/lib/leaderboard-chart";
 import { formatTaskTitle } from "@/app/lib/task-format";
+import { tasks as activeTasks } from "@/app/lib/tasks";
+
+const ACTIVE_TASK_SLUGS = new Set(activeTasks.map((task) => task.slug));
+const ARCHIVED_TASK_BASE_URL =
+  "https://github.com/ai-infra-bench/ai-infra-bench/tree/main/archived_tasks/";
 
 type TaskResult = {
   task: string;
@@ -377,13 +382,24 @@ export function LeaderboardExplorer({
                             <div className="task-breakdown">
                               {configuration.tasks.map((task) => (
                                 <div className="task-score" key={task.task}>
-                                  <a
-                                    href={withRouteBasePath(
-                                      "/tasks/" + task.task,
-                                    )}
-                                  >
-                                    {formatTaskTitle(task.task)}
-                                  </a>
+                                  {ACTIVE_TASK_SLUGS.has(task.task) ? (
+                                    <a
+                                      href={withRouteBasePath(
+                                        "/tasks/" + task.task,
+                                      )}
+                                    >
+                                      {formatTaskTitle(task.task)}
+                                    </a>
+                                  ) : (
+                                    <a
+                                      href={ARCHIVED_TASK_BASE_URL + task.task}
+                                      rel="noopener noreferrer"
+                                      target="_blank"
+                                      title="Archived task in archived_tasks/"
+                                    >
+                                      {formatTaskTitle(task.task)}
+                                    </a>
+                                  )}
                                   <span
                                     className="attempt-dots"
                                     aria-hidden="true"
