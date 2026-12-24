@@ -141,6 +141,13 @@ class _VerifierMockKVConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_save(self) -> None:
         pass
 
+    def request_finished_all_groups(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return False, None
+
 
 KVConnectorFactory._registry["VerifierMockKVConnector"] = (
     lambda: _VerifierMockKVConnector
