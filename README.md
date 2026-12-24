@@ -4,28 +4,28 @@
 
 [Website and task registry](https://infrabench.ai/)
 
-AI Infra Bench evaluates frontier models on real-world AI infrastructure engineering problems spanning the **L1–L5 Core AI System Stack**: inference and serving engines (`vLLM`, `SGLang`, `llama.cpp`), AI compilers and graph runtimes (`PyTorch Inductor`, `Helion`, `Triton`), KV-cache and communication layers (`LMCache`, `Mooncake`, `NCCL`), distributed training and post-training/RL frameworks (`Megatron-LM`, `verl`, `TRL`, `TorchTitan`), and GPU kernels (`FlashAttention`).
+AI Infra Bench evaluates frontier models on real-world AI infrastructure engineering problems spanning the **L1–L5 Core AI System Stack**. Currently merged repositories under `tasks/` span `vLLM`, `verl`, `Megatron-LM`, `LMCache`, `TRL`, and `NeMo Gym` (alongside legacy `pi` and `MCP TypeScript SDK` agent-harness tasks), with active L1–L5 expansion targeting `SGLang`, `llama.cpp`, `PyTorch Inductor`, `Triton`, `Helion`, `NCCL`, `TorchTitan`, and `FlashAttention` ([#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235)).
 
 Every task runs inside a frozen, offline, non-root [Harbor](https://github.com/harbor-framework/harbor) container with cutoff-bounded dependency locks, behavioral end-to-end verifiers, and positive/negative validation controls.
 
 ## Task Scope — L1–L5 Core AI System Stack
 
-| Layer | Scope | Representative Frameworks | Hardware Tiers |
-|---|---|---|---|
-| **L1** | Kernels, Quantization & Numerics | `FlashAttention`, `CUTLASS`, `Triton` | `A100` (1–4 GPUs), non-A100 overlays (`B200`, `Ascend`) |
-| **L2** | AI Compilers & Graph Runtime | `PyTorch Inductor`, `Helion`, `Triton` | `CPU`, `A100` (1–4 GPUs) |
-| **L3** | Communication, KV Cache & Storage | `LMCache`, `Mooncake`, `NCCL` | `CPU`, `A100` (1–4 GPUs) |
-| **L4** | Distributed Training & Post-Training / RL | `Megatron-LM`, `verl`, `TRL`, `TorchTitan`, `NeMo Gym` | `CPU`, `A100` (1–4 GPUs) |
-| **L5** | Inference & Serving Engines | `vLLM`, `SGLang`, `llama.cpp` | `CPU`, `A100` (1–4 GPUs) |
+| Layer | Scope | Merged in `tasks/` | Target Expansion (`#232`–`#235`) | Hardware Tiers |
+|---|---|---|---|---|
+| **L1** | Kernels, Quantization & Numerics | — | `FlashAttention`, `CUTLASS`, `Triton` | `A100` (1–4 GPUs), non-A100 overlays (`B200`, `Ascend`) |
+| **L2** | AI Compilers & Graph Runtime | — | `PyTorch Inductor`, `Helion`, `Triton` | `CPU`, `A100` (1–4 GPUs) |
+| **L3** | Communication, KV Cache & Storage | `LMCache`, `vLLM` (Mooncake connector) | `Mooncake`, `NCCL` | `CPU`, `A100` (1–4 GPUs) |
+| **L4** | Distributed Training & Post-Training / RL | `Megatron-LM`, `verl`, `TRL`, `NeMo Gym` | `TorchTitan` | `CPU`, `A100` (1–4 GPUs) |
+| **L5** | Inference & Serving Engines | `vLLM` | `SGLang`, `llama.cpp` | `CPU`, `A100` (1–4 GPUs) |
 
-Legacy `agent_harness` tasks remain supported for backward compatibility, while new benchmark expansion focuses on L1–L5. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [L1–L5 stack overview](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack).
+Legacy `agent_harness` tasks (`pi`, `MCP TypeScript SDK`) remain supported for backward compatibility, while new benchmark expansion focuses on L1–L5. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [L1–L5 stack overview](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack).
 
 ## Benchmark Curation & Difficulty Calibration
 
-- **Two-layer engineering rubric:** All active tasks follow the four PR acceptance gates and deterministic `[0, 1]` continuous scoring standard (hard-gated Mode A Roofline for performance/kernel tasks, hard-gated Mode B Executable Milestones for multi-module systems tasks, zero LLM-as-a-Judge) documented in [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md).
-- **Target calibration band:** Active tasks are calibrated to achieve strictly `> 0%` and `<= 50%` full-solve rate at `k = 5` (`1/5` or `2/5`) — or stay within the non-saturated rubric score band — under max-effort frontier models (`GPT-6.3-Astra` with `--effort xhigh` or `Claude Fable 5.2` with `--effort max`) at `timeout_multiplier = 0.2` (2 hours), with zero verifier false negatives.
+- **Two-layer engineering rubric:** Existing legacy tasks on `main` use strict binary `0/1` scoring and adopt continuous rubrics incrementally, while new and retrofitted L1–L5 tasks follow the four PR acceptance gates and opt-in deterministic `[0, 1]` continuous scoring standard (hard-gated Mode A Roofline for performance/kernel tasks, hard-gated Mode B Executable Milestones for multi-module systems tasks, zero LLM-as-a-Judge) documented in [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md).
+- **Target calibration band:** New and retrofitted tasks are calibrated to achieve strictly `> 0%` and `<= 50%` full-solve rate at `k = 5` (`1/5` or `2/5`) — or stay within the non-saturated rubric score band — under max-effort frontier models (`GPT-6.3-Astra` with Harbor `reasoning_effort=xhigh`, e.g., `ROLLOUT_HARBOR_ARGS="--ak reasoning_effort=xhigh"`, or `Claude Fable 5.2` at max reasoning effort) at `timeout_multiplier = 0.2` (2 hours), with zero verifier false negatives.
 - **Saturation and retirement:** Tasks reaching `>= 60%` (`>= 3/5`) full-solve under max-effort evaluation are classified as saturated and retired from the active suite so the benchmark remains discriminative as frontier capability advances.
-- **Dual reporting & active trackers:** Continuous and legacy binary `0/1` tasks report both `Mean Score` (`[0, 1]` with 95% bootstrap CI) and `Full-Solve Rate`; ongoing difficulty hardening and L1–L5 coverage expansion are tracked in [#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235) and [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
+- **Dual reporting & active trackers:** `tools/eval_receipt.py` outputs both `mean_score` (`[0, 1]` with 95% bootstrap CI) and `full_solve_rate`, and `website/scripts/leaderboard-statistics.mjs` provides parity helpers (`continuousScoreStatistics`, `bootstrapMeanCi95`) ready for continuous-rubric leaderboard views as tasks adopt `reward_type: "float"`. Ongoing difficulty hardening and L1–L5 coverage expansion are tracked in [#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235) and [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
 
 ## Repository Layout
 

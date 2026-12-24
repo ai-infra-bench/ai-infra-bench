@@ -76,15 +76,16 @@ test('a now-complete group supersedes its old missing-slot hint', () => {
   assert.deepEqual(orderTaskRepetitions(observed, observed.map(t => manifest(t)), 4, [4]), observed);
 });
 
-test('bootstrapMeanCi95 is deterministic and rejects invalid inputs', () => {
+test('bootstrapMeanCi95 is deterministic, supports nResamples=0, and rejects invalid inputs', () => {
   assert.deepEqual(bootstrapMeanCi95([]), { mean: null, ci95Low: null, ci95High: null });
+  assert.deepEqual(bootstrapMeanCi95([0.2, 0.8], { nResamples: 0 }), { mean: 0.5, ci95Low: null, ci95High: null });
   const a = bootstrapMeanCi95([0.0, 0.25, 0.5, 0.75, 1.0], { nResamples: 500, seed: 42 });
   const b = bootstrapMeanCi95([0.0, 0.25, 0.5, 0.75, 1.0], { nResamples: 500, seed: 42 });
   assert.deepEqual(a, b);
   assert.equal(a.mean, 0.5);
   assert.ok(a.ci95Low >= 0 && a.ci95Low <= a.mean && a.mean <= a.ci95High && a.ci95High <= 1);
   assert.throws(() => bootstrapMeanCi95([Number.NaN]), /finite/);
-  assert.throws(() => bootstrapMeanCi95([0.5], { nResamples: 0 }), /positive integer/);
+  assert.throws(() => bootstrapMeanCi95([0.5], { nResamples: -1 }), /non-negative integer/);
 });
 
 test('continuousScoreStatistics reports mean score + bootstrap CI alongside full-solve rate', () => {
@@ -116,10 +117,14 @@ test('continuousScoreStatistics reports mean score + bootstrap CI alongside full
 
   assert.throws(
     () => continuousScoreStatistics([[{ reward: -0.1 }]], 1),
-    /finite non-negative/,
+    /finite rewards in \[0, 1\]/,
+  );
+  assert.throws(
+    () => continuousScoreStatistics([[{ reward: 1.5 }]], 1),
+    /finite rewards in \[0, 1\]/,
   );
   assert.throws(
     () => continuousScoreStatistics([[{ reward: Number.NaN }]], 1),
-    /finite non-negative/,
+    /finite rewards in \[0, 1\]/,
   );
 });

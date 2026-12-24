@@ -157,7 +157,8 @@ class EvalReceiptStatisticsTests(unittest.TestCase):
             self.assertEqual(grp_a["mean_score"], 1.0)
             self.assertEqual(grp_a["full_solve_rate"], 100.0)
 
-    def test_continuous_score_statistics_and_bootstrap_match_website_js_exactly(self):
+    def test_continuous_score_statistics_and_bootstrap_parity_with_website_js(self):
+        # Exact 6-decimal bootstrap CI parity; unrounded summary means within 1e-10 floating-point tolerance.
         matrix = [
             [{"reward": 1.0}, {"reward": 0.6}, {"reward": 0.0}, {"reward": 0.8}],
             [{"reward": 0.5}, {"reward": 1.0}, {"reward": 0.25}, {"reward": 0.0}],
@@ -265,6 +266,75 @@ class EvalReceiptStatisticsTests(unittest.TestCase):
             self.assertEqual(summary["pareto_frontier"], ["gpt-6.3-astra--xhigh--codex"])
             self.assertEqual(summary["paired_comparison"]["discordant_a_pass_b_fail"], 1)
             self.assertAlmostEqual(summary["paired_comparison"]["paired_bootstrap_95"]["mean_diff"], 0.725, places=6)
+
+    def test_reward_bounds_malformed_rubric_zero_bootstrap_and_pareto_scale(self):
+        # _is_valid_reward strictly enforces [0.0, 1.0] and rejects overflow/bool/out-of-range.
+        for ok in (0, 1, 0.0, 0.5, 1.0):
+            self.assertTrue(er._is_valid_reward(ok))
+        for bad in (-0.1, 1.01, 3.0, 10**400, True, False, float("nan"), float("inf"), "0.5"):
+            self.assertFalse(er._is_valid_reward(bad))
+
+        # --bootstrap-samples 0 skips bootstrap CI instead of raising.
+        boot0 = er.bootstrap_mean_ci_95([0.2, 0.8], n_resamples=0)
+        self.assertEqual(boot0, {"mean": 0.5, "ci95_low": None, "ci95_high": None})
+        pboot0 = er.paired_bootstrap_ci_95([(0.8, 0.2)], n_resamples=0)
+        self.assertEqual(pboot0, {"n_pairs": 1, "mean_diff": 0.6, "ci95_low": None, "ci95_high": None})
+
+        # pareto_frontier compares mean_score (0-1) and pass_rate (0-100) on a unified 0-1 scale.
+        mixed_points = [
+            {"group_id": "cont-strong", "mean_score": 0.8, "avg_cost_usd": 0.5, "avg_wall_clock_sec": 100.0},
+            {"group_id": "legacy-weaker", "pass_rate": 60.0, "avg_cost_usd": 0.5, "avg_wall_clock_sec": 100.0},
+        ]
+        frontier = er.pareto_frontier(mixed_points)
+        self.assertEqual([p["group_id"] for p in frontier], ["cont-strong"])
+
+        # Malformed rubric.json (out-of-range leaf, dotted key, non-dict) is ignored gracefully,
+        # and out-of-range reward > 1.0 is rejected/excluded on emit.
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            job_dir = tmp / "job-malformed"
+            trial_dir = job_dir / "task-a__t01"
+            (trial_dir / "verifier").mkdir(parents=True)
+            (trial_dir / "verifier" / "rubric.json").write_text(
+                json.dumps({"reward": 0.5, "rubric": {"core": 7.5, "bad.key": 0.2}})
+            )
+            (trial_dir / "result.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "task_name": "ai-infra-bench/task-a",
+                    "trial_name": "task-a__t01",
+                    "agent_info": {"name": "codex", "model_info": {"name": "gpt-6.3-astra"}},
+                    "verifier_result": {"rewards": {"reward": 0.5}},
+                    "exception_info": None,
+                })
+            )
+            rec = er.emit_trial_receipt(trial_dir, job_dir=job_dir)
+            self.assertEqual(rec["reward"], 0.5)
+            self.assertNotIn("rubric", rec)
+            self.assertFalse(rec["excluded"])
+
+            # Reward > 1.0 fails closed as missing_reward and excluded.
+            (trial_dir / "result.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "task_name": "ai-infra-bench/task-a",
+                    "trial_name": "task-a__t01",
+                    "agent_info": {"name": "codex", "model_info": {"name": "gpt-6.3-astra"}},
+                    "verifier_result": {"rewards": {"reward": 3.0}},
+                    "exception_info": None,
+                })
+            )
+            rec_bad = er.emit_trial_receipt(trial_dir, job_dir=job_dir)
+            self.assertIsNone(rec_bad["reward"])
+            self.assertTrue(rec_bad["excluded"])
+            self.assertIn("missing_reward", rec_bad["exclusion_reasons"])
+
+            # summarize with bootstrap_samples=0 succeeds cleanly.
+            summary = er.summarize_receipts([rec], bootstrap_samples=0)
+            self.assertEqual(
+                summary["groups"][0]["mean_score_bootstrap_ci_95"],
+                {"mean": 0.5, "ci95_low": None, "ci95_high": None},
+            )
 
 
 if __name__ == "__main__":

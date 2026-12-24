@@ -18,6 +18,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import sys
 import tomllib
 from typing import Any
@@ -129,13 +130,33 @@ def repetition_statistics(
     }
 
 
+_RUBRIC_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
 def _is_valid_reward(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and type(value) is not bool
-        and math.isfinite(float(value))
-        and float(value) >= 0.0
-    )
+    if not isinstance(value, (int, float)) or type(value) is bool:
+        return False
+    try:
+        score = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(score) and 0.0 <= score <= 1.0
+
+
+def _is_valid_rubric_tree(node: Any, *, depth: int = 0) -> bool:
+    if not isinstance(node, dict) or not node:
+        return False
+    for key, val in node.items():
+        if not isinstance(key, str) or not _RUBRIC_SEGMENT_RE.fullmatch(key):
+            return False
+        if depth == 0 and key == "reward":
+            return False
+        if isinstance(val, dict):
+            if not _is_valid_rubric_tree(val, depth=depth + 1):
+                return False
+        elif not _is_valid_reward(val):
+            return False
+    return True
 
 
 def _lcg_next(state: int) -> int:
@@ -151,17 +172,24 @@ def bootstrap_mean_ci_95(
     """Deterministic 95% bootstrap confidence interval for the mean of numeric scores.
 
     Uses the same 32-bit LCG PRNG as `bootstrapMeanCi95` in
-    `website/scripts/leaderboard-statistics.mjs`.
+    `website/scripts/leaderboard-statistics.mjs` (exact 6-decimal bootstrap CI
+    parity). Pass `n_resamples=0` to skip resampling and return `ci95_low/high=None`.
     """
     if not values:
         return {"mean": None, "ci95_low": None, "ci95_high": None}
     nums = [float(v) for v in values]
     if any(not math.isfinite(v) for v in nums):
         raise ValueError("bootstrap scores must be finite numbers")
-    if n_resamples <= 0:
-        raise ValueError("n_resamples must be positive")
+    if n_resamples < 0:
+        raise ValueError("n_resamples must be non-negative")
     n = len(nums)
     observed = sum(nums) / n
+    if n_resamples == 0:
+        return {
+            "mean": round(observed, 6),
+            "ci95_low": None,
+            "ci95_high": None,
+        }
     state = seed & 0xFFFFFFFF
     samples: list[float] = []
     for _ in range(n_resamples):
@@ -189,7 +217,10 @@ def continuous_score_statistics(
     bootstrap_resamples: int = 2000,
     seed: int = 42,
 ) -> dict[str, Any] | None:
-    """Exact Python counterpart to `continuousScoreStatistics` in website/scripts/leaderboard-statistics.mjs."""
+    """Python counterpart to `continuousScoreStatistics` in website/scripts/leaderboard-statistics.mjs.
+
+    Exact 6-decimal bootstrap CI parity; unrounded summary means within 1e-10 floating-point tolerance.
+    """
     if not task_repetitions or any(
         trials is None or len(trials) != expected_attempts for trials in task_repetitions
     ):
@@ -273,9 +304,18 @@ def paired_bootstrap_ci_95(
     """Paired bootstrap 95% confidence interval for mean(a - b)."""
     if not pairs:
         return {"n_pairs": 0, "mean_diff": None, "ci95_low": None, "ci95_high": None}
+    if n_resamples < 0:
+        raise ValueError("n_resamples must be non-negative")
     diffs = [float(a) - float(b) for a, b in pairs]
     n = len(diffs)
     observed = sum(diffs) / n
+    if n_resamples == 0:
+        return {
+            "n_pairs": n,
+            "mean_diff": round(observed, 6),
+            "ci95_low": None,
+            "ci95_high": None,
+        }
     rng = random.Random(seed)
     samples: list[float] = []
     for _ in range(n_resamples):
@@ -295,16 +335,17 @@ def paired_bootstrap_ci_95(
 
 
 def pareto_frontier(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Compute Cost-Latency-Score Pareto frontier (maximize mean_score/pass_rate, minimize cost & latency).
+    """Compute Cost-Latency-Score Pareto frontier (maximize score on a unified 0-1 scale, minimize cost & latency).
 
-    Points missing both mean_score and pass_rate, or missing avg_cost_usd / avg_wall_clock_sec,
-    are omitted from the frontier.
+    Uses `mean_score` (already on [0, 1]) when present and falls back to `pass_rate / 100.0`
+    so mixed inputs are compared on a consistent [0, 1] scale. Points missing both
+    mean_score and pass_rate, or missing avg_cost_usd / avg_wall_clock_sec, are omitted.
     """
     def _score(point: dict[str, Any]) -> float | None:
         if point.get("mean_score") is not None:
             return float(point["mean_score"])
         if point.get("pass_rate") is not None:
-            return float(point["pass_rate"])
+            return float(point["pass_rate"]) / 100.0
         return None
 
     valid = [
@@ -456,7 +497,7 @@ def emit_trial_receipt(
     if rubric_file.is_file():
         try:
             parsed_rubric = json.loads(rubric_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_rubric, dict) and isinstance(parsed_rubric.get("rubric"), dict):
+            if isinstance(parsed_rubric, dict) and _is_valid_rubric_tree(parsed_rubric.get("rubric")):
                 rubric_data = parsed_rubric["rubric"]
         except (OSError, json.JSONDecodeError):
             pass
@@ -464,7 +505,11 @@ def emit_trial_receipt(
         flat_rubric = {
             k[len("rubric."):]: v
             for k, v in rewards_map.items()
-            if isinstance(k, str) and k.startswith("rubric.") and _is_valid_reward(v)
+            if isinstance(k, str)
+            and k.startswith("rubric.")
+            and len(k) > len("rubric.")
+            and all(_RUBRIC_SEGMENT_RE.fullmatch(seg) for seg in k[len("rubric."):].split("."))
+            and _is_valid_reward(v)
         }
         if flat_rubric:
             rubric_data = flat_rubric

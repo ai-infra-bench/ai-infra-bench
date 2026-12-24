@@ -43,7 +43,7 @@ Every candidate task pull request is evaluated against four gates (**A–D**). A
 
 ### Gate D — Frontier Calibration & Trajectory Audit
 
-- **Max-effort calibration protocol:** Evaluate the final frozen task revision at `k = 5` trials with `timeout_multiplier = 0.2` (2 hours for standard `timeout_sec = 36000` tasks) using max-effort frontier models (`GPT-6.3-Astra` with `--effort xhigh` or `Claude Fable 5.2` with `--effort max`).
+- **Max-effort calibration protocol:** Evaluate the final frozen task revision at `k = 5` trials with `timeout_multiplier = 0.2` (2 hours for standard `timeout_sec = 36000` tasks) using max-effort frontier models (`GPT-6.3-Astra` with Harbor `reasoning_effort=xhigh`, e.g., `ROLLOUT_HARBOR_ARGS="--ak reasoning_effort=xhigh"`, or `Claude Fable 5.2` at max reasoning effort).
 - **Active calibration band:** Tasks must achieve strictly `> 0%` and `<= 50%` full-solve rate (`1/5` or `2/5`) for binary tasks, or sit within the non-saturated rubric band (`> 0.0` mean score with `<= 50%` full-solve rate and clear headroom above baseline) for continuous tasks. Tasks reaching `>= 60%` (`>= 3/5`) full-solve under max-effort evaluation are classified as saturated and retired from the active suite.
 - **Mandatory trajectory audit:** Every failing trajectory must be audited to confirm `0` verifier false negatives (no valid solutions rejected by over-strict assertions or environment flakes), and every passing or positive-scoring trajectory must pass `tools/rollout_hack_screen.py` plus manual inspection with `0` anti-gaming hits.
 
@@ -64,7 +64,7 @@ Use Mode A for GPU kernels, quantization, memory/KV-cache optimization, communic
 2. **Hardened baseline (`0.0` floor):** Bake trivial first-order optimizations into the pinned baseline so boilerplate changes do not inflate scores.
 3. **Roofline / expert ceiling (`1.0` ceiling):** Map the measured metric (speedup, achieved bandwidth/FLOPS fraction, or memory reduction) monotonically between the hardened baseline (`0.0`) and an analytical hardware roofline or strong expert ceiling (`1.0`), clamped to `[0.0, 1.0]`.
 4. **Mid-band reference Oracle (`0.50–0.70`):** The reference `oracle.patch` intentionally targets a mid-band positive score (for example, `0.55–0.65`, **not** pinned to `1.0`) so tasks retain long-term headroom as frontier models discover stronger optimizations.
-5. **Manifest contract:** Declare `"reward_type": "float"`, `"oracle_expected_reward"` (finite float in `(0.0, 1.0]`), and optional `"oracle_reward_tolerance"` (finite float `>= 0.0`) in `validation/ci-cases.json`:
+5. **Manifest contract:** Declare `"reward_type": "float"`, `"oracle_expected_reward"` (finite float in `(0.0, 1.0]`), and optional `"oracle_reward_tolerance"` (finite float with `0.0 <= oracle_reward_tolerance < oracle_expected_reward`, preventing `base = 0.0` from passing `oracle`) in `validation/ci-cases.json`:
    ```json
    {
      "schema_version": "ai_infra_bench_validation_cases.v2",
@@ -90,9 +90,9 @@ Use Mode B for multi-module compiler, distributed training/RL, KV-cache lifecycl
 
 To keep continuous `[0, 1]` tasks and binary `0/1` tasks directly comparable across suites:
 
-- **Mean Score (`[0, 1]` with 95% Bootstrap CI):** Primary aggregate metric capturing both full solves and hard-gated partial/roofline progress, computed by `tools/eval_receipt.py` (`mean_score`, `mean_score_bootstrap_ci_95`) and `website/scripts/leaderboard-statistics.mjs` (`continuousScoreStatistics`, `bootstrapMeanCi95`).
-- **Full-Solve Rate (`0–100%`):** Fraction of trials reaching `reward >= full_solve_threshold` (default `1.0`, or an explicit task-level threshold), reported alongside Wilson 95% CI.
-- **Seamless coexistence:** For legacy binary `0/1` tasks with `full_solve_threshold = 1.0`, `mean_score` equals `full_solve_rate / 100` exactly.
+- **Mean Score (`[0, 1]` with 95% Bootstrap CI):** Primary aggregate metric capturing both full solves and hard-gated partial/roofline progress. `tools/eval_receipt.py summarize` outputs `mean_score` and `mean_score_bootstrap_ci_95` directly, and `website/scripts/leaderboard-statistics.mjs` provides parity helpers (`continuousScoreStatistics`, `bootstrapMeanCi95`) ready for continuous-rubric leaderboard views as tasks adopt `reward_type: "float"`.
+- **Full-Solve Rate (`0–100%`):** Fraction of trials reaching `reward >= full_solve_threshold` (default `1.0`, configurable via `--full-solve-threshold` in `tools/eval_receipt.py summarize` or `fullSolveThreshold` in `continuousScoreStatistics`), reported alongside Wilson 95% CI.
+- **Seamless coexistence:** For legacy binary `0/1` tasks with `--full-solve-threshold 1.0`, `mean_score` (6 decimals) agrees with `full_solve_rate / 100` (2 decimals) up to display rounding.
 
 ---
 

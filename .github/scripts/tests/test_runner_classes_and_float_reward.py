@@ -335,7 +335,7 @@ class FloatRewardContractTests(unittest.TestCase):
                 "name": "regression",
                 "patch": "patches/regression.patch",
                 "patch_sha256": self.patch_sha,
-                "expected_reward": 1.0150718020569478,
+                "expected_reward": 0.9850718020569478,
                 "reward_tolerance": 0.02,
             }],
         })
@@ -349,14 +349,14 @@ class FloatRewardContractTests(unittest.TestCase):
             {"name": "oracle", "expected_reward": 1.0, "reward_type": "float"},
             {
                 "name": "regression",
-                "expected_reward": 1.0150718020569478,
+                "expected_reward": 0.9850718020569478,
                 "reward_type": "float",
                 "reward_tolerance": 0.02,
             },
         ])
 
-        # Reject non-finite, boolean, string, and negative values in float manifests.
-        for bad in (True, False, "1.0", -0.01, float("nan"), float("inf"), float("-inf")):
+        # Reject non-finite, boolean, string, negative, >1.0, and overflowing values in float manifests.
+        for bad in (True, False, "1.0", -0.01, 1.01, 3.0, 10**400, float("nan"), float("inf"), float("-inf")):
             with self.subTest(bad=bad):
                 self.write_manifest({
                     "schema_version": "ai_infra_bench_validation_cases.v2",
@@ -396,7 +396,7 @@ class FloatRewardContractTests(unittest.TestCase):
         result_path = self.root / "result.json"
         result_path.write_text(json.dumps({"stats": {
             "n_completed_trials": 1, "n_errored_trials": 0,
-            "evals": {"eval": {"reward_stats": {"reward": {"1.0150718020569478": ["t1"]}}}},
+            "evals": {"eval": {"reward_stats": {"reward": {"0.9850718020569478": ["t1"]}}}},
         }}))
 
         # Exact float match passes.
@@ -404,7 +404,7 @@ class FloatRewardContractTests(unittest.TestCase):
         with redirect_stdout(out):
             task_ci.command_check_result(argparse.Namespace(
                 result=str(result_path),
-                expected_reward="1.0150718020569478",
+                expected_reward="0.9850718020569478",
                 reward_type="float",
                 reward_tolerance=None,
             ))
@@ -414,16 +414,30 @@ class FloatRewardContractTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             task_ci.command_check_result(argparse.Namespace(
                 result=str(result_path),
-                expected_reward="1.0",
+                expected_reward="0.97",
                 reward_type="float",
                 reward_tolerance=0.02,
             ))
         with self.assertRaises(task_ci.ContractError):
             task_ci.command_check_result(argparse.Namespace(
                 result=str(result_path),
-                expected_reward="1.0",
+                expected_reward="0.97",
                 reward_type="float",
                 reward_tolerance=0.01,
+            ))
+
+        # Rewards > 1.0 in result fail closed even with tolerance.
+        gt1_path = self.root / "gt1.json"
+        gt1_path.write_text(json.dumps({"stats": {
+            "n_completed_trials": 1, "n_errored_trials": 0,
+            "evals": {"eval": {"reward_stats": {"reward": {"1.015": ["t1"]}}}},
+        }}))
+        with self.assertRaises(task_ci.ContractError):
+            task_ci.command_check_result(argparse.Namespace(
+                result=str(gt1_path),
+                expected_reward="1.0",
+                reward_type="float",
+                reward_tolerance=0.1,
             ))
 
         # Binary mode rejects non-integer reward and rejects --reward-tolerance.
@@ -475,7 +489,7 @@ class FloatRewardContractTests(unittest.TestCase):
         reward_txt.symlink_to(sentinel)
         reward_json.symlink_to(sentinel)
 
-        score = 1.0150718020569478
+        score = 0.9850718020569478
         published = float_reward.write_float_reward_atomic(reward_txt, score)
         self.assertEqual(published, score)
         self.assertFalse(reward_txt.is_symlink())
@@ -491,8 +505,8 @@ class FloatRewardContractTests(unittest.TestCase):
         self.assertEqual(reward_txt.read_text(), "0.0\n")
         self.assertEqual(reward_json.read_text(), '{"reward": 0.0}\n')
 
-        # Reject invalid values without mutating published files.
-        for bad in (True, False, "1.0", -0.5, float("nan"), float("inf"), float("-inf")):
+        # Reject invalid values (including >1.0 and overflowing ints) without mutating published files.
+        for bad in (True, False, "1.0", -0.5, 1.01, 3.0, 10**400, float("nan"), float("inf"), float("-inf")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 float_reward.write_float_reward_atomic(reward_txt, bad)
         self.assertEqual(reward_txt.read_text(), "0.0\n")
@@ -579,8 +593,8 @@ class FloatRewardContractTests(unittest.TestCase):
                 with self.assertRaises(task_ci.ContractError):
                     task_ci.validation_manifest(self.task)
 
-        # Reject invalid oracle_reward_tolerance (<0, non-finite, bool, str).
-        for bad in (-0.01, float("nan"), float("inf"), float("-inf"), True, False, "0.05"):
+        # Reject invalid oracle_reward_tolerance (<0, >= oracle_expected_reward, non-finite, bool, str).
+        for bad in (-0.01, 0.6, 5.0, 10**400, float("nan"), float("inf"), float("-inf"), True, False, "0.05"):
             with self.subTest(bad_oracle_tol=bad):
                 self.write_manifest({
                     "schema_version": "ai_infra_bench_validation_cases.v2",
@@ -595,6 +609,23 @@ class FloatRewardContractTests(unittest.TestCase):
                     }],
                 })
                 with self.assertRaises(task_ci.ContractError):
+                    task_ci.validation_manifest(self.task)
+
+        # Default oracle_expected_reward=1.0 also rejects tolerance >= 1.0 so base=0.0 cannot pass oracle.
+        for bad_default_tol in (1.0, 5.0):
+            with self.subTest(bad_default_tol=bad_default_tol):
+                self.write_manifest({
+                    "schema_version": "ai_infra_bench_validation_cases.v2",
+                    "reward_type": "float",
+                    "oracle_reward_tolerance": bad_default_tol,
+                    "cases": [{
+                        "name": "regression",
+                        "patch": "patches/regression.patch",
+                        "patch_sha256": self.patch_sha,
+                        "expected_reward": 0.0,
+                    }],
+                })
+                with self.assertRaisesRegex(task_ci.ContractError, "strictly less than"):
                     task_ci.validation_manifest(self.task)
 
     def test_write_float_reward_atomic_with_rubric_and_harbor_compat(self):
@@ -674,10 +705,13 @@ class FloatRewardContractTests(unittest.TestCase):
             {"core": True},
             {"core": "0.5"},
             {"core": -0.1},
+            {"core": 7.5},
+            {"core": 10**400},
             {"core": float("nan")},
             {"core": float("inf")},
             {"reward": 0.5},
             {"bad key": 0.5},
+            {"a.b": 0.5},
             {"a..b": 0.5},
             ["not", "a", "dict"],
         ]
@@ -686,6 +720,13 @@ class FloatRewardContractTests(unittest.TestCase):
                 float_reward.write_float_reward_atomic(reward_txt, 0.5, rubric=bad)  # type: ignore[arg-type]
         self.assertEqual(reward_txt.read_text(), "0.8\n")
         self.assertEqual(json.loads(reward_json.read_text())["reward"], 0.8)
+        self.assertTrue(rubric_json.is_file())
+
+        # Writing a rubric-less reward clears stale rubric.json before publishing reward.json.
+        float_reward.write_float_reward_atomic(reward_txt, 0.0)
+        self.assertFalse(rubric_json.exists())
+        self.assertEqual(reward_txt.read_text(), "0.0\n")
+        self.assertEqual(json.loads(reward_json.read_text()), {"reward": 0.0})
 
     def test_reviewed_replay_rejects_float_reward(self):
         (self.task / "validation/patches/regression.patch").unlink()

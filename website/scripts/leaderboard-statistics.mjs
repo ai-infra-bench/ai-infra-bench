@@ -84,15 +84,16 @@ function round6(value) {
 }
 
 function isValidContinuousReward(reward) {
-  return typeof reward === 'number' && Number.isFinite(reward) && reward >= 0;
+  return typeof reward === 'number' && Number.isFinite(reward) && reward >= 0 && reward <= 1;
 }
 
 // Deterministic 95% bootstrap CI for the mean of continuous [0, 1] scores.
-// Matches `bootstrap_mean_ci_95` in tools/eval_receipt.py using the same 32-bit LCG.
+// Matches `bootstrap_mean_ci_95` in tools/eval_receipt.py using the same 32-bit LCG
+// (exact 6-decimal bootstrap CI parity). Pass nResamples=0 to skip resampling.
 export function bootstrapMeanCi95(values, { nResamples = 2000, seed = 42 } = {}) {
   if (!values.length) return { mean: null, ci95Low: null, ci95High: null };
-  if (!Number.isInteger(nResamples) || nResamples <= 0) {
-    throw new Error('nResamples must be a positive integer');
+  if (!Number.isInteger(nResamples) || nResamples < 0) {
+    throw new Error('nResamples must be a non-negative integer');
   }
   for (const value of values) {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -101,6 +102,9 @@ export function bootstrapMeanCi95(values, { nResamples = 2000, seed = 42 } = {})
   }
   const n = values.length;
   const observed = values.reduce((sum, value) => sum + value, 0) / n;
+  if (nResamples === 0) {
+    return { mean: round6(observed), ci95Low: null, ci95High: null };
+  }
   let state = seed >>> 0;
   const samples = new Array(nResamples);
   for (let i = 0; i < nResamples; i += 1) {
@@ -148,7 +152,7 @@ export function continuousScoreStatistics(
       if (trial === null) continue;
       const reward = trial.reward;
       if (!isValidContinuousReward(reward)) {
-        throw new Error('Continuous score statistics require finite non-negative rewards');
+        throw new Error('Continuous score statistics require finite rewards in [0, 1]');
       }
       repTotal += reward;
       allRewards.push(reward);
