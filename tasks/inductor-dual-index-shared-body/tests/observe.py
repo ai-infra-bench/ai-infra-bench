@@ -354,9 +354,13 @@ def _codegen_graph(
                 stack.enter_context(p)
 
         from torch._dynamo.source import ConstantSource  # noqa: PLC0415
+        from torch._inductor.choices import InductorChoices  # noqa: PLC0415
+        from torch._inductor.debug import DebugContext  # noqa: PLC0415
+        from torch._inductor.decomposition import select_decomp_table  # noqa: PLC0415
 
         shape_env = ShapeEnv(assume_static_by_default=False)
         fake_mode = FakeTensorMode(shape_env=shape_env)
+        decomp_table = select_decomp_table()
         with fake_mode:
             sym_shape = [
                 shape_env.create_symintnode(
@@ -367,7 +371,7 @@ def _codegen_graph(
                 for i, dim in enumerate(shape)
             ]
             real_x = torch.empty(sym_shape, dtype=torch.float32, device="cuda:0")
-            gm = make_fx(fn, tracing_mode="fake")(real_x)
+            gm = make_fx(fn, tracing_mode="fake", decomposition_table=decomp_table)(real_x)
 
         graph = GraphLowering(
             gm,
@@ -375,7 +379,13 @@ def _codegen_graph(
             shape_env=shape_env,
             cpp_wrapper=False,
         )
-        with V.set_fake_mode(fake_mode), V.set_graph_handler(graph):
+        with (
+            V.set_fake_mode(fake_mode),
+            V.set_graph_handler(graph),
+            V.set_debug_handler(DebugContext()),
+            V.set_choices_handler(InductorChoices()),
+            V.set_real_inputs([real_x]),
+        ):
             graph.run(real_x)
             compiled_code = graph.codegen()
 
@@ -450,7 +460,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
     # --- Group 1: Shared-body end-to-end dual-kernel codegen ---
     run_case(
         "pointwise",
-        lambda: _summarize_op_pair("pointwise", lambda x: (x * 1.5 + x.t()).sin(), (s0, s1)),
+        lambda: _summarize_op_pair("pointwise", lambda x: (x * 1.5 + x.t()).sin(), (s0, s0)),
     )
     run_case(
         "cat_ge_where",
