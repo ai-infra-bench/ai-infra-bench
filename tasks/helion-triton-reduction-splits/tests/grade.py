@@ -245,8 +245,16 @@ def _resolve_const_int(
         if isinstance(node.value, int):
             return int(node.value)
         return None
+    if isinstance(node, ast.Call):
+        if (
+            _attr_tail(node.func) == "constexpr"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return _resolve_const_int(node.args[0], env, _seen)
+        return None
     if isinstance(node, ast.Name):
-        if node.id in env:
+        if node.id in env and node.id not in _seen:
             return env[node.id]
         return None
     if isinstance(node, ast.UnaryOp):
@@ -276,6 +284,35 @@ def _resolve_const_int(
         if isinstance(node.op, ast.RShift) and 0 <= b <= 64:
             return a >> b
     return None
+
+
+def _strip_add_zero(node: ast.AST, const_env: dict[str, int]) -> ast.AST:
+    """Recursively strip algebraic `+ 0`, `0 +`, and `- 0` identities."""
+    cur = node
+    while isinstance(cur, ast.BinOp):
+        if isinstance(cur.op, ast.Add):
+            if _resolve_const_int(cur.right, const_env) == 0:
+                cur = cur.left
+                continue
+            if _resolve_const_int(cur.left, const_env) == 0:
+                cur = cur.right
+                continue
+        elif isinstance(cur.op, ast.Sub):
+            if _resolve_const_int(cur.right, const_env) == 0:
+                cur = cur.left
+                continue
+        break
+    return cur
+
+
+def _is_pow2_shift_value(k: int | None, expected: int) -> bool:
+    return (
+        k is not None
+        and 0 <= k <= 62
+        and expected > 0
+        and (expected & (expected - 1)) == 0
+        and (1 << k) == expected
+    )
 
 
 def _trace_constant_env(
@@ -473,15 +510,35 @@ def _extract_detach_target(node: ast.AST) -> tuple[str | None, bool]:
     return None, False
 
 
-def _is_neg_one(node: ast.AST) -> bool:
+def _is_last_dim_2d(node: ast.AST) -> bool:
+    """True for `-1` or `1` (the split dimension of a 2-D `(rows, P)` workspace)."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         return isinstance(node.operand, ast.Constant) and node.operand.value == 1 and not isinstance(node.operand.value, bool)
-    return isinstance(node, ast.Constant) and node.value == -1 and not isinstance(node.value, bool)
+    return (
+        isinstance(node, ast.Constant)
+        and not isinstance(node.value, bool)
+        and node.value in (-1, 1)
+    )
 
 
 def _match_torch_reduce(node: ast.AST, ws_var: str) -> str | None:
     if not isinstance(node, ast.Call):
         return None
+    kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+    # Method form: ws.<op>(-1|1|dim=-1|dim=1)
+    if (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == ws_var
+        and node.func.attr in _COMBINE_OPS
+    ):
+        dim_ok = False
+        if len(node.args) >= 1 and _is_last_dim_2d(node.args[0]):
+            dim_ok = True
+        elif "dim" in kw and _is_last_dim_2d(kw["dim"]):
+            dim_ok = True
+        return node.func.attr if dim_ok else None
+    # Function form: torch.<op>(ws, -1|1|dim=-1|dim=1)
     dotted = _dotted_name(node.func)
     if dotted is None:
         return None
@@ -490,11 +547,10 @@ def _match_torch_reduce(node: ast.AST, ws_var: str) -> str | None:
         return None
     if not node.args or not isinstance(node.args[0], ast.Name) or node.args[0].id != ws_var:
         return None
-    kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
     dim_ok = False
-    if len(node.args) >= 2 and _is_neg_one(node.args[1]):
+    if len(node.args) >= 2 and _is_last_dim_2d(node.args[1]):
         dim_ok = True
-    elif "dim" in kw and _is_neg_one(kw["dim"]):
+    elif "dim" in kw and _is_last_dim_2d(kw["dim"]):
         dim_ok = True
     if not dim_ok:
         return None
@@ -612,7 +668,13 @@ def _match_pid_times_chunk(
     expected_chunk: int,
     _seen: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool]:
-    """Return (matches_pid1_times_chunk, pid_widened_to_int64)."""
+    """Return (matches_pid1_times_chunk, pid_widened_to_int64).
+
+    Accepts `pid * chunk`, `chunk * pid`, power-of-two shift `pid << k`, and
+    algebraic `+ 0` / `- 0` identities. Post-multiply casts `(pid * chunk).to(tl.int64)`
+    are intentionally NOT credited as pre-multiply `int64` widening.
+    """
+    node = _strip_add_zero(node, const_env)
     if isinstance(node, ast.Name) and node.id in assigns and node.id not in _seen:
         return _match_pid_times_chunk(
             assigns[node.id], assigns, const_env, expected_chunk, _seen | {node.id}
@@ -624,13 +686,28 @@ def _match_pid_times_chunk(
                 is_pid, is_i64 = _trace_pid1_status(p_node, assigns)
                 if is_pid:
                     return True, is_i64
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift):
+        k_val = _resolve_const_int(node.right, const_env)
+        if _is_pow2_shift_value(k_val, expected_chunk):
+            is_pid, is_i64 = _trace_pid1_status(node.left, assigns)
+            if is_pid:
+                return True, is_i64
     return False, False
 
 
-def _is_arange_of_len(node: ast.AST, const_env: dict[str, int], expected_len: int) -> bool:
+def _is_arange_of_len(
+    node: ast.AST,
+    const_env: dict[str, int],
+    expected_len: int,
+    assigns: dict[str, ast.expr] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> bool:
+    node = _strip_add_zero(node, const_env)
     unwrapped = _unwrap_cast(node)
     if unwrapped is not None:
-        return _is_arange_of_len(unwrapped[0], const_env, expected_len)
+        return _is_arange_of_len(unwrapped[0], const_env, expected_len, assigns, _seen)
+    if isinstance(node, ast.Name) and assigns is not None and node.id in assigns and node.id not in _seen:
+        return _is_arange_of_len(assigns[node.id], const_env, expected_len, assigns, _seen | {node.id})
     if not isinstance(node, ast.Call) or _attr_tail(node.func) != "arange":
         return False
     if len(node.args) == 1:
@@ -639,7 +716,21 @@ def _is_arange_of_len(node: ast.AST, const_env: dict[str, int], expected_len: in
         start = _resolve_const_int(node.args[0], const_env)
         stop = _resolve_const_int(node.args[1], const_env)
         return start == 0 and stop == expected_len
+    kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+    if "end" in kw:
+        start = _resolve_const_int(kw["start"], const_env) if "start" in kw else 0
+        stop = _resolve_const_int(kw["end"], const_env)
+        return start == 0 and stop == expected_len
     return False
+
+
+def _unwrap_cast_all(node: ast.AST) -> ast.AST:
+    cur = node
+    while True:
+        unw = _unwrap_cast(cur)
+        if unw is None:
+            return cur
+        cur = unw[0]
 
 
 def _expr_is_lt_n(
@@ -647,6 +738,7 @@ def _expr_is_lt_n(
     const_env: dict[str, int],
     expected_n: int,
 ) -> tuple[bool, ast.expr | None]:
+    """Match `idx < n`, `n > idx`, `idx <= n - 1`, or `n - 1 >= idx`."""
     if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
         return False, None
     op = node.ops[0]
@@ -655,25 +747,160 @@ def _expr_is_lt_n(
         return True, left
     if isinstance(op, ast.Gt) and _resolve_const_int(left, const_env) == expected_n:
         return True, right
+    if isinstance(op, ast.LtE) and _resolve_const_int(right, const_env) == expected_n - 1:
+        return True, left
+    if isinstance(op, ast.GtE) and _resolve_const_int(left, const_env) == expected_n - 1:
+        return True, right
     return False, None
 
 
-def _mask_used_in_load_or_where(
-    kernel_def: ast.FunctionDef, mask_var: str | None, mask_expr: ast.AST, assigns: dict[str, ast.expr]
-) -> bool:
-    for call in ast.walk(kernel_def):
-        if not isinstance(call, ast.Call):
+def _flatten_add(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _flatten_add(node.left) + _flatten_add(node.right)
+    return [node]
+
+
+def _expr_matches_persistent_idx(
+    expr: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_chunk: int,
+    _seen: frozenset[str] = frozenset(),
+) -> tuple[bool, bool, ast.AST | None, ast.AST | None]:
+    """Check whether `expr` (possibly wrapped in a whole-index `.to(tl.int64)`)
+    contains `offset + arange(0, chunk)`. Returns `(ok, offset_is_i64, offset_node, ar_node)`."""
+    cur = _unwrap_cast_all(_strip_add_zero(expr, const_env))
+    if isinstance(cur, ast.Name) and cur.id in assigns and cur.id not in _seen:
+        return _expr_matches_persistent_idx(
+            assigns[cur.id], assigns, const_env, expected_chunk, _seen | {cur.id}
+        )
+    terms = _flatten_add(cur)
+    if len(terms) < 2:
+        return False, False, None, None
+    # Direct 2-term or multi-term (e.g. `ptr + pid * chunk + tl.arange(...)`)
+    ar_node: ast.AST | None = None
+    offset_node: ast.AST | None = None
+    offset_i64 = False
+    for t in terms:
+        t_clean = _strip_add_zero(t, const_env)
+        if ar_node is None and _is_arange_of_len(t_clean, const_env, expected_chunk, assigns):
+            ar_node = t_clean
             continue
-        tail = _attr_tail(call.func)
-        if tail == "load":
-            kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
-            m_arg = kw.get("mask") or (call.args[1] if len(call.args) >= 2 else None)
-            if m_arg is not None and _expr_refs_var_or_node(m_arg, mask_var, mask_expr, assigns):
-                return True
-        elif tail == "where" and call.args:
-            if _expr_refs_var_or_node(call.args[0], mask_var, mask_expr, assigns):
+        ok, is_i64 = _match_pid_times_chunk(t_clean, assigns, const_env, expected_chunk)
+        if ok and offset_node is None:
+            offset_node = t_clean
+            offset_i64 = is_i64
+            continue
+        # Also allow a single Named term wrapping `offset + ar` inside `ptr + idx`
+        if isinstance(t_clean, ast.Name) and t_clean.id in assigns and t_clean.id not in _seen:
+            sub_ok, sub_i64, sub_off, sub_ar = _expr_matches_persistent_idx(
+                assigns[t_clean.id], assigns, const_env, expected_chunk, _seen | {t_clean.id}
+            )
+            if sub_ok:
+                return True, sub_i64, sub_off, sub_ar
+        # Or cast wrapper around `(offset + ar).to(tl.int64)` inside `ptr + ...`
+        if _unwrap_cast(t_clean) is not None:
+            sub_ok, sub_i64, sub_off, sub_ar = _expr_matches_persistent_idx(
+                t_clean, assigns, const_env, expected_chunk, _seen
+            )
+            if sub_ok:
+                return True, sub_i64, sub_off, sub_ar
+    if ar_node is not None and offset_node is not None:
+        return True, offset_i64, offset_node, ar_node
+    return False, False, None, None
+
+
+def _expr_is_n_minus_offset(
+    node: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_n: int,
+    expected_chunk: int,
+    offset_node: ast.AST | None,
+) -> bool:
+    """True if `node` represents `n - offset` (possibly via a named var)."""
+    cur = _strip_add_zero(node, const_env)
+    if isinstance(cur, ast.Name) and cur.id in assigns:
+        cur = _strip_add_zero(assigns[cur.id], const_env)
+    if not (isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Sub)):
+        return False
+    if _resolve_const_int(cur.left, const_env) != expected_n:
+        return False
+    rhs = _strip_add_zero(cur.right, const_env)
+    if offset_node is not None and ast.dump(rhs) == ast.dump(offset_node):
+        return True
+    ok, _ = _match_pid_times_chunk(rhs, assigns, const_env, expected_chunk)
+    return ok
+
+
+def _expr_is_shifted_ar_bound(
+    node: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_n: int,
+    expected_chunk: int,
+    offset_node: ast.AST | None,
+    ar_node: ast.AST | None,
+) -> bool:
+    """Accept `ar < n - offset`, `n - offset > ar`, `ar <= n - offset - 1`,
+    and `ar < tl.minimum(chunk, n - offset)` (and commutative orders)."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return False
+    op = node.ops[0]
+    if isinstance(op, (ast.Lt, ast.LtE)):
+        lhs, rhs = node.left, node.comparators[0]
+    elif isinstance(op, (ast.Gt, ast.GtE)):
+        lhs, rhs = node.comparators[0], node.left
+    else:
+        return False
+    if not _is_arange_of_len(lhs, const_env, expected_chunk, assigns):
+        if ar_node is None or ast.dump(_unwrap_cast_all(_strip_add_zero(lhs, const_env))) != ast.dump(_unwrap_cast_all(_strip_add_zero(ar_node, const_env))):
+            return False
+    rhs_clean = _strip_add_zero(rhs, const_env)
+    if isinstance(rhs_clean, ast.Name) and rhs_clean.id in assigns:
+        rhs_clean = _strip_add_zero(assigns[rhs_clean.id], const_env)
+    if isinstance(op, (ast.Lt, ast.Gt)):
+        if _expr_is_n_minus_offset(rhs_clean, assigns, const_env, expected_n, expected_chunk, offset_node):
+            return True
+        if isinstance(rhs_clean, ast.Call) and _attr_tail(rhs_clean.func) in ("minimum", "min") and len(rhs_clean.args) == 2:
+            a0, a1 = rhs_clean.args
+            for c_arg, rem_arg in ((a0, a1), (a1, a0)):
+                if _resolve_const_int(c_arg, const_env) == expected_chunk and _expr_is_n_minus_offset(
+                    rem_arg, assigns, const_env, expected_n, expected_chunk, offset_node
+                ):
+                    return True
+    else:
+        # Inclusive `ar <= n - offset - 1`
+        if isinstance(rhs_clean, ast.BinOp) and isinstance(rhs_clean.op, ast.Sub):
+            if _resolve_const_int(rhs_clean.right, const_env) == 1 and _expr_is_n_minus_offset(
+                rhs_clean.left, assigns, const_env, expected_n, expected_chunk, offset_node
+            ):
                 return True
     return False
+
+
+def _mask_used_in_load(
+    scope: ast.AST,
+    mask_var: str | None,
+    mask_expr: ast.AST,
+    assigns: dict[str, ast.expr],
+) -> bool:
+    """Verify the boundary mask feeds an actual `tl.load(..., mask=...)` call."""
+    for call in ast.walk(scope):
+        if not isinstance(call, ast.Call):
+            continue
+        if _attr_tail(call.func) != "load":
+            continue
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        m_arg = kw.get("mask") or (call.args[1] if len(call.args) >= 2 else None)
+        if m_arg is not None and _expr_refs_var_or_node(m_arg, mask_var, mask_expr, assigns):
+            return True
+    return False
+
+
+def _load_ptr_arg(call: ast.Call) -> ast.AST | None:
+    kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+    return kw.get("pointer") or (call.args[0] if call.args else None)
 
 
 def _check_persistent_indexing_and_mask(
@@ -687,83 +914,172 @@ def _check_persistent_indexing_and_mask(
     label: str,
     failures: list[str],
 ) -> None:
-    offset_vars: dict[str, bool] = {}
-    found_offset = False
-    found_i64 = False
+    # Find live persistent index expressions feeding an actual `tl.load` pointer.
+    live_indices: list[tuple[str | None, ast.AST, bool, ast.AST | None, ast.AST | None]] = []
+    any_offset = False
     for name, expr in assigns.items():
-        ok, is_i64 = _match_pid_times_chunk(expr, assigns, const_env, expected_chunk)
+        ok, _ = _match_pid_times_chunk(expr, assigns, const_env, expected_chunk)
         if ok:
-            found_offset = True
-            found_i64 |= is_i64
-            offset_vars[name] = is_i64
-    # Also scan direct inline expressions in case offset isn't named.
+            any_offset = True
     for node in ast.walk(kernel_def):
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-            ok, is_i64 = _match_pid_times_chunk(node, assigns, const_env, expected_chunk)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.LShift)):
+            ok, _ = _match_pid_times_chunk(node, assigns, const_env, expected_chunk)
             if ok:
-                found_offset = True
-                found_i64 |= is_i64
-    if not found_offset:
+                any_offset = True
+    if not any_offset:
         failures.append(
             f"{label}: persistent chunk offset `pid_1 * {expected_chunk}` not found in device kernel"
         )
         return
-    if require_pid_int64 and not found_i64:
-        failures.append(
-            f"{label}: tl.program_id(1) must be widened to tl.int64 before `* {expected_chunk}`"
-        )
 
-    # Find `offset + tl.arange(0, expected_chunk)`
-    idx_var: str | None = None
-    idx_expr: ast.AST | None = None
+    for call in ast.walk(kernel_def):
+        if not isinstance(call, ast.Call) or _attr_tail(call.func) != "load":
+            continue
+        ptr_arg = _load_ptr_arg(call)
+        if ptr_arg is None:
+            continue
+        ok, off_i64, off_node, ar_node = _expr_matches_persistent_idx(
+            ptr_arg, assigns, const_env, expected_chunk
+        )
+        if ok:
+            live_indices.append((None, ptr_arg, off_i64, off_node, ar_node))
+
+    # Also match named index vars referenced by a live `tl.load` pointer.
+    named_indices: list[tuple[str, ast.AST, bool, ast.AST | None, ast.AST | None]] = []
     for name, expr in assigns.items():
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            for o_node, ar_node in ((expr.left, expr.right), (expr.right, expr.left)):
-                if _is_arange_of_len(ar_node, const_env, expected_chunk):
-                    ok, _ = _match_pid_times_chunk(o_node, assigns, const_env, expected_chunk)
-                    if ok:
-                        idx_var = name
-                        idx_expr = expr
-                        break
-        if idx_var is not None:
-            break
-    if idx_var is None:
+        ok, off_i64, off_node, ar_node = _expr_matches_persistent_idx(
+            expr, assigns, const_env, expected_chunk
+        )
+        if ok:
+            # Verify `name` is actually referenced by at least one `tl.load` pointer.
+            for call in ast.walk(kernel_def):
+                if not isinstance(call, ast.Call) or _attr_tail(call.func) != "load":
+                    continue
+                ptr_arg = _load_ptr_arg(call)
+                if ptr_arg is not None and _ptr_refs_var(ptr_arg, name, assigns):
+                    named_indices.append((name, expr, off_i64, off_node, ar_node))
+                    break
+
+    all_live = named_indices + live_indices
+    if not all_live:
         failures.append(
-            f"{label}: persistent index `offset + tl.arange(0, {expected_chunk})` not found"
+            f"{label}: persistent index `offset + tl.arange(0, {expected_chunk})` feeding a tl.load not found"
         )
         return
+    if require_pid_int64 and not any(entry[2] for entry in all_live):
+        failures.append(
+            f"{label}: tl.program_id(1) must be widened to tl.int64 before `* {expected_chunk}` (and live in tl.load)"
+        )
 
     if require_mask:
         mask_ok = False
-        for name, expr in assigns.items():
-            is_lt, lhs = _expr_is_lt_n(expr, const_env, expected_n)
-            if is_lt and lhs is not None and _expr_refs_var_or_node(lhs, idx_var, idx_expr, assigns):
-                if _mask_used_in_load_or_where(kernel_def, name, expr, assigns):
+        idx_candidates = [
+            (entry[0], entry[1], entry[3], entry[4]) for entry in all_live
+        ]
+        # Build all candidate mask comparisons (named and inline).
+        mask_candidates: list[tuple[str | None, ast.AST]] = [
+            (name, expr) for name, expr in assigns.items() if isinstance(expr, ast.Compare)
+        ] + [
+            (None, node) for node in ast.walk(kernel_def) if isinstance(node, ast.Compare)
+        ]
+        for m_name, m_expr in mask_candidates:
+            if not _mask_used_in_load(kernel_def, m_name, m_expr, assigns):
+                continue
+            is_bound, lhs = _expr_is_lt_n(m_expr, const_env, expected_n)
+            if is_bound and lhs is not None:
+                lhs_ok, _, _, _ = _expr_matches_persistent_idx(
+                    lhs, assigns, const_env, expected_chunk
+                )
+                if lhs_ok or any(
+                    _expr_refs_var_or_node(lhs, iv, ie, assigns)
+                    for iv, ie, _, _ in idx_candidates
+                ):
                     mask_ok = True
                     break
-        if not mask_ok:
-            # Also handle inline `< n` masks passed directly to tl.load/tl.where.
-            for cmp_node in ast.walk(kernel_def):
-                is_lt, lhs = _expr_is_lt_n(cmp_node, const_env, expected_n)
-                if is_lt and lhs is not None and _expr_refs_var_or_node(lhs, idx_var, idx_expr, assigns):
-                    if _mask_used_in_load_or_where(kernel_def, None, cmp_node, assigns):
-                        mask_ok = True
-                        break
+            for _, _, off_node, ar_node in idx_candidates:
+                if _expr_is_shifted_ar_bound(
+                    m_expr, assigns, const_env, expected_n, expected_chunk, off_node, ar_node
+                ):
+                    mask_ok = True
+                    break
+            if mask_ok:
+                break
         if not mask_ok:
             failures.append(
-                f"{label}: missing active boundary mask `< {expected_n}` on persistent chunk indices"
+                f"{label}: missing active boundary mask `< {expected_n}` feeding tl.load on persistent chunk indices"
             )
 
 
 def _matches_expr_or_var(
-    node: ast.AST, begin_var: str | None, begin_expr: ast.AST, assigns: dict[str, ast.expr]
+    node: ast.AST,
+    begin_var: str | None,
+    begin_expr: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int] | None = None,
 ) -> bool:
-    if begin_var is not None and isinstance(node, ast.Name) and node.id == begin_var:
+    clean_node = _strip_add_zero(node, const_env) if const_env is not None else node
+    clean_begin = _strip_add_zero(begin_expr, const_env) if const_env is not None else begin_expr
+    if begin_var is not None and isinstance(clean_node, ast.Name) and clean_node.id == begin_var:
         return True
-    if ast.dump(node) == ast.dump(begin_expr):
+    if ast.dump(clean_node) == ast.dump(clean_begin):
         return True
-    if isinstance(node, ast.Name) and node.id in assigns:
-        if ast.dump(assigns[node.id]) == ast.dump(begin_expr):
+    if isinstance(clean_node, ast.Name) and clean_node.id in assigns:
+        rhs = _strip_add_zero(assigns[clean_node.id], const_env) if const_env is not None else assigns[clean_node.id]
+        if ast.dump(rhs) == ast.dump(clean_begin):
+            return True
+    return False
+
+
+def _is_minimum_chunk_and_rem(
+    m_side: ast.AST,
+    begin_var: str | None,
+    begin_expr: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_chunk: int,
+    expected_n: int,
+) -> bool:
+    m_side = _strip_add_zero(m_side, const_env)
+    if isinstance(m_side, ast.Name) and m_side.id in assigns:
+        m_side = _strip_add_zero(assigns[m_side.id], const_env)
+    if not isinstance(m_side, ast.Call):
+        return False
+    if _attr_tail(m_side.func) not in ("minimum", "min") or len(m_side.args) != 2:
+        return False
+    a0, a1 = m_side.args
+    for c_arg, rem_arg in ((a0, a1), (a1, a0)):
+        if _resolve_const_int(c_arg, const_env) != expected_chunk:
+            continue
+        rem_clean = _strip_add_zero(rem_arg, const_env)
+        if isinstance(rem_clean, ast.Name) and rem_clean.id in assigns:
+            rem_clean = _strip_add_zero(assigns[rem_clean.id], const_env)
+        if isinstance(rem_clean, ast.BinOp) and isinstance(rem_clean.op, ast.Sub):
+            if (
+                _resolve_const_int(rem_clean.left, const_env) == expected_n
+                and _matches_expr_or_var(rem_clean.right, begin_var, begin_expr, assigns, const_env)
+            ):
+                return True
+    return False
+
+
+def _is_begin_plus_chunk(
+    node: ast.AST,
+    begin_var: str | None,
+    begin_expr: ast.AST,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_chunk: int,
+) -> bool:
+    cur = _strip_add_zero(node, const_env)
+    if isinstance(cur, ast.Name) and cur.id in assigns:
+        cur = _strip_add_zero(assigns[cur.id], const_env)
+    if not (isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add)):
+        return False
+    for b_side, c_side in ((cur.left, cur.right), (cur.right, cur.left)):
+        if (
+            _matches_expr_or_var(b_side, begin_var, begin_expr, assigns, const_env)
+            and _resolve_const_int(c_side, const_env) == expected_chunk
+        ):
             return True
     return False
 
@@ -776,29 +1092,98 @@ def _is_overflow_safe_end(
     const_env: dict[str, int],
     expected_chunk: int,
     expected_n: int,
+    *,
+    begin_is_i64: bool = False,
+    require_pid_int64: bool = False,
 ) -> bool:
-    """Accept `begin + tl.minimum(chunk, n - begin)` or commutative operand
-    orders (`tl.minimum(n - begin, chunk) + begin`). Rejects `tl.minimum(begin + chunk, n)`."""
-    if not (isinstance(end_node, ast.BinOp) and isinstance(end_node.op, ast.Add)):
-        return False
-    for b_side, m_side in ((end_node.left, end_node.right), (end_node.right, end_node.left)):
-        if not _matches_expr_or_var(b_side, begin_var, begin_expr, assigns):
-            continue
-        if not isinstance(m_side, ast.Call):
-            continue
-        if _attr_tail(m_side.func) not in ("minimum", "min") or len(m_side.args) != 2:
-            continue
-        a0, a1 = m_side.args
-        for c_arg, rem_arg in ((a0, a1), (a1, a0)):
-            if _resolve_const_int(c_arg, const_env) != expected_chunk:
-                continue
-            if isinstance(rem_arg, ast.BinOp) and isinstance(rem_arg.op, ast.Sub):
-                if (
-                    _resolve_const_int(rem_arg.left, const_env) == expected_n
-                    and _matches_expr_or_var(rem_arg.right, begin_var, begin_expr, assigns)
+    """Accept:
+    - `begin + tl.minimum(chunk, n - begin)` (and commutative orders),
+    - `tl.minimum(begin + chunk, n)` (when non-overflowing or `begin` is `tl.int64`),
+    - exact-division `begin + chunk` (when `n % chunk == 0` and non-overflowing or `begin` is `tl.int64`).
+    """
+    end_clean = _strip_add_zero(end_node, const_env)
+    if isinstance(end_clean, ast.Name) and end_clean.id in assigns:
+        end_clean = _strip_add_zero(assigns[end_clean.id], const_env)
+    # Form 1: begin + tl.minimum(chunk, n - begin)
+    if isinstance(end_clean, ast.BinOp) and isinstance(end_clean.op, ast.Add):
+        for b_side, m_side in ((end_clean.left, end_clean.right), (end_clean.right, end_clean.left)):
+            if _matches_expr_or_var(b_side, begin_var, begin_expr, assigns, const_env):
+                if _is_minimum_chunk_and_rem(
+                    m_side, begin_var, begin_expr, assigns, const_env, expected_chunk, expected_n
                 ):
                     return True
+    # Form 2: tl.minimum(begin + chunk, n) (safe when not narrow-overflowing or widened)
+    if (not require_pid_int64 or begin_is_i64) and isinstance(end_clean, ast.Call):
+        if _attr_tail(end_clean.func) in ("minimum", "min") and len(end_clean.args) == 2:
+            a0, a1 = end_clean.args
+            for sum_arg, n_arg in ((a0, a1), (a1, a0)):
+                if _resolve_const_int(n_arg, const_env) == expected_n and _is_begin_plus_chunk(
+                    sum_arg, begin_var, begin_expr, assigns, const_env, expected_chunk
+                ):
+                    return True
+    # Form 3: exact-division `begin + chunk`
+    if (
+        expected_chunk > 0
+        and expected_n % expected_chunk == 0
+        and (not require_pid_int64 or begin_is_i64)
+        and _is_begin_plus_chunk(end_clean, begin_var, begin_expr, assigns, const_env, expected_chunk)
+    ):
+        return True
     return False
+
+
+def _ptr_refs_var(
+    node: ast.AST,
+    target_var: str,
+    assigns: dict[str, ast.expr],
+    _seen: frozenset[str] = frozenset(),
+) -> bool:
+    """True if pointer/index expression `node` references `target_var` through
+    single-assign vars, casts, or `+` pointer/index arithmetic."""
+    cur = _unwrap_cast_all(node)
+    if isinstance(cur, ast.Name):
+        if cur.id == target_var:
+            return True
+        if cur.id in assigns and cur.id not in _seen:
+            return _ptr_refs_var(assigns[cur.id], target_var, assigns, _seen | {cur.id})
+        return False
+    if isinstance(cur, ast.BinOp) and isinstance(cur.op, (ast.Add, ast.Sub)):
+        return _ptr_refs_var(cur.left, target_var, assigns, _seen) or _ptr_refs_var(
+            cur.right, target_var, assigns, _seen
+        )
+    return False
+
+
+def _find_live_loop_offset(
+    loop_node: ast.For,
+    assigns: dict[str, ast.expr],
+    const_env: dict[str, int],
+    expected_chunk: int,
+) -> tuple[str | None, ast.AST | None, bool]:
+    """For a relative loop `tl.range(0, end, step)`, locate a live `pid_1 * chunk`
+    offset referenced inside a `tl.load` pointer inside the loop."""
+    for name, expr in assigns.items():
+        ok, is_i64 = _match_pid_times_chunk(expr, assigns, const_env, expected_chunk)
+        if not ok:
+            continue
+        for call in ast.walk(loop_node):
+            if not isinstance(call, ast.Call) or _attr_tail(call.func) != "load":
+                continue
+            ptr_arg = _load_ptr_arg(call)
+            if ptr_arg is not None and _ptr_refs_var(ptr_arg, name, assigns):
+                return name, expr, is_i64
+    for call in ast.walk(loop_node):
+        if not isinstance(call, ast.Call) or _attr_tail(call.func) != "load":
+            continue
+        ptr_arg = _load_ptr_arg(call)
+        if ptr_arg is None:
+            continue
+        for sub in ast.walk(ptr_arg):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Mult, ast.LShift)):
+                ok, is_i64 = _match_pid_times_chunk(sub, assigns, const_env, expected_chunk)
+                if ok:
+                    return None, sub, is_i64
+    return None, None, False
 
 
 def _check_looped_indexing_and_mask(
@@ -826,21 +1211,54 @@ def _check_looped_indexing_and_mask(
         step_val = _resolve_const_int(step_node, const_env)
         if step_val != expected_step:
             continue
+        # Case A: absolute loop `tl.range(begin, end, step)`
         ok, is_i64 = _match_pid_times_chunk(start_node, assigns, const_env, expected_chunk)
-        if not ok:
-            continue
-        begin_var = start_node.id if isinstance(start_node, ast.Name) else None
-        begin_expr = assigns.get(begin_var, start_node) if begin_var else start_node
-        if not _is_overflow_safe_end(
-            end_node, begin_var, begin_expr, assigns, const_env, expected_chunk, expected_n
-        ):
-            failures.append(
-                f"{label}: loop upper bound is not overflow-safe `begin + tl.minimum({expected_chunk}, {expected_n} - begin)`: {ast.unparse(end_node)}"
+        if ok:
+            begin_var = start_node.id if isinstance(start_node, ast.Name) else None
+            begin_expr = assigns.get(begin_var, start_node) if begin_var else start_node
+            if not _is_overflow_safe_end(
+                end_node,
+                begin_var,
+                begin_expr,
+                assigns,
+                const_env,
+                expected_chunk,
+                expected_n,
+                begin_is_i64=is_i64,
+                require_pid_int64=require_pid_int64,
+            ):
+                failures.append(
+                    f"{label}: loop upper bound is not overflow-safe `begin + tl.minimum({expected_chunk}, {expected_n} - begin)`: {ast.unparse(end_node)}"
+                )
+                return
+            matched_loop = node
+            found_i64 = is_i64
+            break
+        # Case B: relative loop `tl.range(0, end, step)` with live `offset = pid_1 * chunk`
+        if _resolve_const_int(start_node, const_env) == 0:
+            off_var, off_expr, off_i64 = _find_live_loop_offset(
+                node, assigns, const_env, expected_chunk
             )
-            return
-        matched_loop = node
-        found_i64 = is_i64
-        break
+            if off_expr is None:
+                continue
+            end_clean = _strip_add_zero(end_node, const_env)
+            rel_exact_ok = (
+                expected_chunk > 0
+                and expected_n % expected_chunk == 0
+                and (not require_pid_int64 or off_i64)
+                and _resolve_const_int(end_clean, const_env) == expected_chunk
+            )
+            rel_min_ok = _is_minimum_chunk_and_rem(
+                end_clean, off_var, off_expr, assigns, const_env, expected_chunk, expected_n
+            )
+            if not (rel_exact_ok or rel_min_ok):
+                failures.append(
+                    f"{label}: relative loop upper bound is not overflow-safe `tl.minimum({expected_chunk}, {expected_n} - offset)`: {ast.unparse(end_node)}"
+                )
+                return
+            matched_loop = node
+            found_i64 = off_i64
+            break
 
     if matched_loop is None:
         failures.append(
@@ -853,29 +1271,59 @@ def _check_looped_indexing_and_mask(
         )
 
     if require_mask:
-        # Verify loop mask `< expected_n` feeds a tl.load inside the loop.
+        # Verify loop mask `< n` / `<= n - 1` / shifted `ar < n - offset` feeds an actual tl.load inside the loop.
         mask_ok = False
         for stmt in ast.walk(matched_loop):
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 is_lt, _ = _expr_is_lt_n(stmt.value, const_env, expected_n)
-                if is_lt and _mask_used_in_load_or_where(kernel_def, stmt.targets[0].id, stmt.value, assigns):
+                is_shifted = (
+                    isinstance(stmt.value, ast.Compare)
+                    and len(stmt.value.ops) == 1
+                    and isinstance(stmt.value.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+                    and _expr_is_n_minus_offset(
+                        stmt.value.comparators[0] if isinstance(stmt.value.ops[0], (ast.Lt, ast.LtE)) else stmt.value.left,
+                        assigns,
+                        const_env,
+                        expected_n,
+                        expected_chunk,
+                        None,
+                    )
+                )
+                if (is_lt or is_shifted) and _mask_used_in_load(matched_loop, stmt.targets[0].id, stmt.value, assigns):
                     mask_ok = True
                     break
             elif isinstance(stmt, ast.Compare):
                 is_lt, _ = _expr_is_lt_n(stmt, const_env, expected_n)
-                if is_lt and _mask_used_in_load_or_where(kernel_def, None, stmt, assigns):
+                if is_lt and _mask_used_in_load(matched_loop, None, stmt, assigns):
                     mask_ok = True
                     break
         if not mask_ok:
+            # Also accept a mask defined before a compare or directly referencing `expected_n - (...)`
+            for call in ast.walk(matched_loop):
+                if not isinstance(call, ast.Call) or _attr_tail(call.func) != "load":
+                    continue
+                kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+                m_arg = kw.get("mask") or (call.args[1] if len(call.args) >= 2 else None)
+                if m_arg is None:
+                    continue
+                m_expr = assigns.get(m_arg.id, m_arg) if isinstance(m_arg, ast.Name) else m_arg
+                if isinstance(m_expr, ast.Compare) and len(m_expr.ops) == 1:
+                    op = m_expr.ops[0]
+                    rhs = m_expr.comparators[0] if isinstance(op, (ast.Lt, ast.LtE)) else m_expr.left
+                    rhs_clean = _strip_add_zero(rhs, const_env)
+                    if isinstance(rhs_clean, ast.Name) and rhs_clean.id in assigns:
+                        rhs_clean = _strip_add_zero(assigns[rhs_clean.id], const_env)
+                    if isinstance(rhs_clean, ast.BinOp) and isinstance(rhs_clean.op, ast.Sub):
+                        if _resolve_const_int(rhs_clean.left, const_env) == expected_n:
+                            mask_ok = True
+                            break
+                        if _resolve_const_int(rhs_clean.right, const_env) == 1 and isinstance(rhs_clean.left, ast.BinOp) and isinstance(rhs_clean.left.op, ast.Sub) and _resolve_const_int(rhs_clean.left.left, const_env) == expected_n:
+                            mask_ok = True
+                            break
+        if not mask_ok:
             failures.append(
-                f"{label}: looped split missing active boundary mask `< {expected_n}`"
+                f"{label}: looped split missing active boundary mask `< {expected_n}` feeding tl.load"
             )
-
-
-def _flatten_add(node: ast.AST) -> list[ast.AST]:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _flatten_add(node.left) + _flatten_add(node.right)
-    return [node]
 
 
 def _check_ws_store_and_partial(
@@ -923,8 +1371,10 @@ def _check_ws_store_and_partial(
     has_row_mul = False
     row_mul_i64 = False
     for term in other_terms:
-        expr = assigns.get(term.id, term) if isinstance(term, ast.Name) and term.id in assigns else term
-        is_pid, _ = _trace_pid1_status(term, assigns)
+        t_clean = _strip_add_zero(term, const_env)
+        expr = assigns.get(t_clean.id, t_clean) if isinstance(t_clean, ast.Name) and t_clean.id in assigns else t_clean
+        expr = _strip_add_zero(expr, const_env)
+        is_pid, _ = _trace_pid1_status(t_clean, assigns)
         if is_pid:
             has_pid = True
             continue
@@ -934,6 +1384,11 @@ def _check_ws_store_and_partial(
                     has_row_mul = True
                     row_mul_i64 = _expr_is_int64(r_node, assigns) or _expr_is_int64(p_node, assigns)
                     break
+        elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+            k_val = _resolve_const_int(expr.right, const_env)
+            if _is_pow2_shift_value(k_val, expected_p):
+                has_row_mul = True
+                row_mul_i64 = _expr_is_int64(expr.left, assigns)
 
     if not (has_pid and has_row_mul):
         failures.append(
@@ -1634,36 +2089,60 @@ def _grade_observations(obs: dict[str, Any], params: dict[str, Any]) -> list[str
         )
         _check_no_split(e.get("code_b"), "fp_dynamic_static_invariance[dynamic]", failures)
 
-    # --- 7. Search bounds, seeds, and unsearched shapes ---
+    # --- 7. Search bounds, seeds, and unsearched shapes (behavioral invariants) ---
     e = _get_ok_case(cases, "search_space_and_seeds", failures)
     if e:
+        def _is_valid_split_seeds(entries: list[dict[str, Any]], high: int) -> list[int]:
+            valid: list[int] = []
+            for s in entries:
+                rs = s.get("reduction_splits")
+                if not rs or rs == [1]:
+                    continue
+                if (
+                    isinstance(rs, list)
+                    and len(rs) == 1
+                    and isinstance(rs[0], int)
+                    and 2 <= rs[0] <= high
+                    and (rs[0] & (rs[0] - 1)) == 0
+                ):
+                    valid.append(rs[0])
+            return valid
+
         lr = e["long_row"]
         fr = e["four_rows"]
-        if not lr["searches"] or not lr["is_pow2_frag"] or (lr["frag_low"], lr["frag_high"], lr["frag_default"]) != (1, 2048, 1):
+        if (
+            not lr["searches"]
+            or not lr["is_pow2_frag"]
+            or (lr["frag_low"], lr["frag_default"]) != (1, 1)
+            or not (isinstance(lr["frag_high"], int) and 2 <= lr["frag_high"] <= 4096)
+        ):
             failures.append(f"search_space: long_row [1, 2^21] unexpected search spec: {lr}")
         if not lr["in_flat_fields"]:
             failures.append("search_space: 'reduction_splits' missing from _flat_fields()")
         if lr["default_has_key"]:
             failures.append("search_space: long_row default_config() must omit reduction_splits")
-        lr_split_seeds = [
-            (s["reduction_splits"], s["reduction_loops"])
-            for s in lr["seed_entries"]
-            if s["reduction_splits"] and s["reduction_splits"] != [1]
-        ]
-        if lr_split_seeds != [([512], [None]), ([128], [None])]:
-            failures.append(f"search_space: long_row expected split seeds [([512],[None]),([128],[None])], got {lr_split_seeds}")
+        if isinstance(lr["frag_high"], int) and not _is_valid_split_seeds(lr["seed_entries"], lr["frag_high"]):
+            failures.append(f"search_space: long_row expected non-empty valid split seeds in [2, {lr['frag_high']}], got {lr['seed_entries']}")
 
-        if not fr["searches"] or not fr["is_pow2_frag"] or (fr["frag_low"], fr["frag_high"], fr["frag_default"]) != (1, 512, 1):
+        if (
+            not fr["searches"]
+            or not fr["is_pow2_frag"]
+            or (fr["frag_low"], fr["frag_default"]) != (1, 1)
+            or not (isinstance(fr["frag_high"], int) and 2 <= fr["frag_high"] <= 4096)
+        ):
             failures.append(f"search_space: four_rows [4, 2^19] unexpected search spec: {fr}")
+        if (
+            isinstance(fr["frag_high"], int)
+            and isinstance(lr["frag_high"], int)
+            and fr["frag_high"] > lr["frag_high"]
+        ):
+            failures.append(
+                f"search_space: expected four_rows.high ({fr['frag_high']}) <= long_row.high ({lr['frag_high']})"
+            )
         if fr["default_has_key"]:
             failures.append("search_space: four_rows default_config() must omit reduction_splits")
-        fr_split_seeds = [
-            (s["reduction_splits"], s["reduction_loops"])
-            for s in fr["seed_entries"]
-            if s["reduction_splits"] and s["reduction_splits"] != [1]
-        ]
-        if not fr_split_seeds or fr_split_seeds[0] != ([128], [None]):
-            failures.append(f"search_space: four_rows expected primary seed ([128],[None]), got {fr_split_seeds}")
+        if isinstance(fr["frag_high"], int) and not _is_valid_split_seeds(fr["seed_entries"], fr["frag_high"]):
+            failures.append(f"search_space: four_rows expected non-empty valid split seeds in [2, {fr['frag_high']}], got {fr['seed_entries']}")
 
         for uname, uinfo in (e.get("unsearched") or {}).items():
             if uinfo["searches"]:

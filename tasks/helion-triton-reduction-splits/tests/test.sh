@@ -138,6 +138,8 @@ for name, data in (("reward.json", b'{"reward":0}\n'), ("reward.txt", b"0\n")):
     fd = os.open(entry, flags, 0o644)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 root = Path("/tests")
 paths = [root]
