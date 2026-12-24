@@ -87,20 +87,25 @@ def _grade(obs: dict[str, Any]) -> list[str]:
                     f"swa_shared_recyclable_sweep[{pool_size}]: stalled or unfinished: {res}"
                 )
             _check_clean(res, f"swa_shared_recyclable_sweep[{pool_size}]", failures)
-        # At the tightest pool sizes (28-29 usable=27-28), req_b sharing req_a's
-        # live SWA block raises req_a's remaining need so req_b cannot be admitted
-        # concurrently with req_a; at the largest pool size (38), req_b IS admitted.
-        # And at intermediate pool sizes where req_b IS admitted while req_a is
-        # parked, req_c must wait if req_a's refreshed reservation blocks it.
-        p28 = sweep.get("28") or {}
-        p38 = sweep.get("38") or {}
-        if p28.get("b_step2") != "WAITING":
+        # At tight pool sizes (31..34), req_b sharing req_a's live SWA block
+        # raises req_a's remaining need so req_b cannot be admitted concurrently
+        # with req_a; at ample pool size (41), req_b IS admitted.
+        # At pool=39, after req_b shares req_a's block, req_a's refreshed
+        # reservation blocks req_c until drain (preventing over-admission).
+        p31 = sweep.get("31") or {}
+        p34 = sweep.get("34") or {}
+        p41 = sweep.get("41") or {}
+        if p31.get("b_step2") != "WAITING":
             failures.append(
-                f"swa_shared_recyclable_sweep[28]: expected req_b WAITING under tight pool, got {p28}"
+                f"swa_shared_recyclable_sweep[31]: expected req_b WAITING under tight pool, got {p31}"
             )
-        if p38.get("b_step2") != "WAITING_FOR_REMOTE_KVS":
+        if p34.get("b_step2") != "WAITING":
             failures.append(
-                f"swa_shared_recyclable_sweep[38]: expected req_b admitted under ample pool, got {p38}"
+                f"swa_shared_recyclable_sweep[34]: expected req_b WAITING when accounting for shared recyclable SWA growth, got {p34}"
+            )
+        if p41.get("b_step2") != "WAITING_FOR_REMOTE_KVS":
+            failures.append(
+                f"swa_shared_recyclable_sweep[41]: expected req_b admitted under ample pool, got {p41}"
             )
 
     # 6: Full-sequence admission covers first spec decode step (zero preemptions).

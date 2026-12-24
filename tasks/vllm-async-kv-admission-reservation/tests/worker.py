@@ -540,7 +540,7 @@ def _run_swa_shared_recyclable_sweep(
     shared_tokens = [tok_base + i for i in range(prefix_len)]
     results_by_pool: dict[str, Any] = {}
 
-    for num_blocks in range(28, 39):
+    for num_blocks in range(31, 42):
         vcfg = _make_vllm_config(
             model_dir,
             block_size=bs,
@@ -939,6 +939,7 @@ def _run_async_full_seq_and_local_ungated(
         is_async=True,
     )
     sched = _make_scheduler(vcfg, num_blocks=8)  # 7 usable blocks
+    sched.scheduler_reserve_full_isl = False
     req_a = _make_request(
         f"{prefix}-af-a",
         [tok_base + i for i in range(bs * 4)],
