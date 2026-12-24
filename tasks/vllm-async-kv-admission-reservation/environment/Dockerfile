@@ -49,7 +49,7 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv==0.13.10
 
-# Exact task dependency lock (sha256:b39ed4698871a18d2a8e546524935e1d50f8ef7a983c4f013a7e6df301b39f05) is embedded inline so this
+# Exact task dependency lock (sha256:ea6aa2a81dfef87878b38bcc4cb716cde2d4447b54730683ea0ef20820b6331e) is embedded inline so this
 # Dockerfile builds deterministically with an empty build context.
 RUN <<'PYTHON_INSTALL_EOF'
 set -eu
@@ -207,6 +207,8 @@ lark==1.2.2
     # via -r environment/lock/extras.in
 llguidance==1.7.6
     # via -r environment/lock/extras.in
+llvmlite==0.47.0
+    # via numba
 lm-format-enforcer==0.11.3
     # via -r environment/lock/extras.in
 loguru==0.8.0
@@ -238,10 +240,13 @@ multidict==7.3.0
     #   yarl
 networkx==3.7
     # via torch
+numba==0.65.0
+    # via -r environment/lock/extras.in
 numpy==2.3.5
     # via
     #   -r environment/lock/extras.in
     #   mistral-common
+    #   numba
     #   opencv-python-headless
     #   scipy
     #   transformers
@@ -472,8 +477,10 @@ transformers==5.27.1
     #   -r environment/lock/extras.in
     #   compressed-tensors
     #   xgrammar
-triton==3.9.0
-    # via xgrammar
+triton==3.8.0
+    # via
+    #   -r environment/lock/extras.in
+    #   xgrammar
 truststore==0.10.5
     # via
     #   httpcore2
@@ -541,6 +548,7 @@ RUN chown -R root:root /usr/local/lib/python3.12/site-packages \
  && chown -R agent:agent /workspace/vllm
 
 ENV PYTHONPATH=/workspace/vllm \
+    CUDA_VISIBLE_DEVICES= \
     HF_HUB_OFFLINE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TRANSFORMERS_OFFLINE=1 \
@@ -550,7 +558,7 @@ LABEL ai.infra.bench.environment-template=python-harbor-nonroot \
       ai.infra.bench.repository=vllm-project/vllm \
       ai.infra.bench.base-commit=7412eac81237fc545604d505715307ba5ae39e74 \
       ai.infra.bench.dependency-cutoff=2026-12-22T23:59:59Z \
-      ai.infra.bench.requirements-sha256=b39ed4698871a18d2a8e546524935e1d50f8ef7a983c4f013a7e6df301b39f05
+      ai.infra.bench.requirements-sha256=ea6aa2a81dfef87878b38bcc4cb716cde2d4447b54730683ea0ef20820b6331e
 
 USER agent
 ENTRYPOINT []
