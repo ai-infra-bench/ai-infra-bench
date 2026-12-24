@@ -1,4 +1,4 @@
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG LLAMA_BASE=26c4f74c721af944961d61e71f27a9ad41021027
 
@@ -8,6 +8,10 @@ USER root
 WORKDIR /workspace/llama.cpp
 
 RUN set -eux; \
+    printf '%s\n' 'Types: deb' 'URIs: https://snapshot.ubuntu.com/ubuntu/20261222T000000Z/' \
+        'Suites: noble noble-updates noble-security' 'Components: main universe' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/ubuntu.sources; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         build-essential \
@@ -15,6 +19,7 @@ RUN set -eux; \
         cmake \
         git \
         ninja-build \
+        ocl-icd-opencl-dev \
         python3; \
     rm -rf /var/lib/apt/lists/*; \
     useradd --create-home --shell /bin/bash agent
