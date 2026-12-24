@@ -47,13 +47,11 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
-    SingleTypeKVCacheManager,
-    SlidingWindowManager,
-)
-from vllm.v1.hisparse.manager import (
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -143,8 +141,8 @@ class _VerifierMockKVConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
 
-KVConnectorFactory.register_connector(
-    "VerifierMockKVConnector", __name__, "_VerifierMockKVConnector"
+KVConnectorFactory._registry["VerifierMockKVConnector"] = (
+    lambda: _VerifierMockKVConnector
 )
 
 
@@ -698,12 +696,11 @@ def _run_full_seq_reserved_blocks_direct(prefix: str, tok_base: int) -> dict[str
         mgr = KVCacheManager(
             kv_cache_config=cfg,
             max_model_len=128,
-            enable_caching=True,
-            caching_hash_algo="sha256",
-            use_eagle=False,
-            log_stats=False,
-            enable_kv_cache_events=False,
+            scheduler_block_size=bs,
             hash_block_size=bs,
+            enable_caching=True,
+            collect_stats=False,
+            enable_kv_cache_events=False,
         )
         req = _make_request(
             f"{prefix}-res-{reserved}",
@@ -794,13 +791,12 @@ def _make_hisparse_scheduler(
     mgr = KVCacheManager(
         kv_cache_config=kv_cfg,
         max_model_len=128,
-        enable_caching=False,
-        caching_hash_algo="sha256",
-        use_eagle=False,
-        log_stats=False,
-        enable_kv_cache_events=False,
+        scheduler_block_size=HISPARSE_BLOCK_SIZE,
         hash_block_size=HISPARSE_BLOCK_SIZE,
         max_in_flight_tokens=vcfg.max_in_flight_tokens,
+        enable_caching=False,
+        collect_stats=False,
+        enable_kv_cache_events=False,
     )
     HiSparseConnector(
         vcfg, KVConnectorRole.SCHEDULER, kv_cfg
