@@ -198,10 +198,8 @@ def main() -> int:
             unpriv_gid=65534,
             extra_env={
                 "CUDA_VISIBLE_DEVICES": "",
-                "HOME": "/tmp",
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
-                "VLLM_TARGET_DEVICE": "cpu",
                 "PYTHONDONTWRITEBYTECODE": "1",
             },
             required_keys=("run_nonce", "observations"),
