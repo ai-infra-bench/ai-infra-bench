@@ -12,7 +12,9 @@ Task proposals focus on five areas.
 - **L4 — Distributed Training & Post-Training/RL.** Parallel training, rollout and trainer synchronization, and distributed loss computation.
 - **L5 — Inference & Serving.** Request scheduling, prefix caching, and streaming responses.
 
-Existing `agent_harness` tasks remain supported.
+Local C++/CPU inference engines (such as `llama.cpp`) are welcome alongside
+GPU-backed L1–L5 workloads. Existing `agent_harness` tasks remain supported for
+backward compatibility.
 
 ## Local Developer Checks
 
@@ -135,7 +137,8 @@ python3 tools/local_task_validation.py --ci-parity \
 ### Real-Agent Rollouts, Hack Screening & Evaluation Receipts
 
 ```bash
-# 1. Run rollout (secret values from $ROLLOUT_ENV and env are redacted BEFORE writing .harbor.log)
+# 1. Run rollout (see CONTRIBUTING.md §4 for >=4 frontier runs across 2+ families at high reasoning effort;
+#    secret values from $ROLLOUT_ENV and env are redacted BEFORE writing .harbor.log)
 HARBOR_BIN=harbor \
   tools/local_agent_rollout.sh pi-background-processes ai-infra-bench/pi-background-processes:local gpt-6.2-sol 0.05 codex
 
