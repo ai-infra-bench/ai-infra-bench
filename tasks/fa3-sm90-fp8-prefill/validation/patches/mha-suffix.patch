@@ -1,0 +1,8 @@
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -1285,3 +1285,4 @@
+     // return {out, softmax_lse};
+-    return {out, softmax_lse, out_accum, softmax_lse_accum};
++    if (seqlen_q != seqlen_k && num_heads == num_heads_k) {out.zero_();}
++    return {out, softmax_lse, out_accum, softmax_lse_accum};
+ }

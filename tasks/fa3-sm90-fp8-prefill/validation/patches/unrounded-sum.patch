@@ -1,0 +1,34 @@
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -1136,3 +1136,2 @@
+         using LayoutT = typename TensorT::layout_type;
+-        TensorT pv_sum;
+         auto finalize_dispatch = [&](TensorT& scores_scale, float const v_descale) {
+@@ -1382,14 +1381,2 @@
+                 constexpr bool slice_pv = Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv;
+-                if constexpr (slice_pv) {
+-                    // Normalize O with the same rounded weights as PV. The original
+-                    // FP32 sum remains available to compute log-sum-exp.
+-                    convert_type_out(tOrP, tOrP_acc);
+-                    if constexpr (!V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
+-                    auto p_rows = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol(tSrS.layout()));
+-                    if constexpr (!Is_first_iter) {
+-                        #pragma unroll
+-                        for (int r = 0; r < size(pv_sum); ++r) { pv_sum(r) *= scores_scale(r); }
+-                    }
+-                    flash::reduce_sum<Is_first_iter, false>(p_rows, pv_sum);
+-                }
+                 if constexpr (!Is_first_iter && !slice_pv) { softmax.rescale_o(tOrO, scores_scale); }
+@@ -1495,12 +1482,2 @@
+             finalize_dispatch(scores_scale, v_descale);
+-            if constexpr (Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv) {
+-                if (!params.ptr_S_aux) {
+-                    flash::SumOp<float> add;
+-                    flash::quad_allreduce_(pv_sum, pv_sum, add);
+-                    #pragma unroll
+-                    for (int r = 0; r < size(pv_sum); ++r) {
+-                        scores_scale(r) = pv_sum(r) > 0.f ? v_descale / pv_sum(r) : 0.f;
+-                    }
+-                }
+-            }
+             
