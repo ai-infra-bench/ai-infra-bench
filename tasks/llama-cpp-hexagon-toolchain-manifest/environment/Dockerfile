@@ -8,6 +8,8 @@ USER root
 WORKDIR /workspace/llama.cpp
 
 RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
     printf '%s\n' 'Types: deb' 'URIs: https://snapshot.ubuntu.com/ubuntu/20261222T000000Z/' \
         'Suites: noble noble-updates noble-security' 'Components: main universe' \
         'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
@@ -15,7 +17,6 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         build-essential \
-        ca-certificates \
         cmake \
         git \
         ninja-build \
