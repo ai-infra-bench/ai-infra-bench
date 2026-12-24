@@ -38,6 +38,12 @@ def _check_clean(obs: dict[str, Any], name: str, failures: list[str]) -> None:
 def _grade(obs: dict[str, Any]) -> list[str]:
     failures: list[str] = []
 
+    for name, val in sorted(obs.items()):
+        if isinstance(val, dict) and "_error" in val:
+            failures.append(f"{name}: worker error: {val['_error']}\n{val.get('_traceback', '')}")
+    if failures:
+        return failures
+
     # 1-3: Spec-decode async-load admission when first decode step adds no block.
     for key in (
         "spec_async_room_in_last_block",

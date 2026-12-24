@@ -150,7 +150,7 @@ def _make_offline_model_dir(root: Path) -> str:
     mdir = root / "opt_cfg"
     mdir.mkdir(parents=True, exist_ok=True)
     (mdir / "config.json").write_text(
-        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}',
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", "max_position_embeddings": 16384}',
         encoding="utf-8",
     )
     return str(mdir)
