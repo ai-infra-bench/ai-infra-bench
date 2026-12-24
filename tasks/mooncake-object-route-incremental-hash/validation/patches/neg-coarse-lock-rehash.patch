@@ -1,0 +1,63 @@
+diff --git a/mooncake-store/include/common/incremental_node_map.h b/mooncake-store/include/common/incremental_node_map.h
+--- a/mooncake-store/include/common/incremental_node_map.h
++++ b/mooncake-store/include/common/incremental_node_map.h
+@@ -9,6 +9,7 @@
+ #include <iterator>
+ #include <limits>
+ #include <memory>
++#include <mutex>
+ #include <new>
+ #include <optional>
+ #include <tuple>
+@@ -276,6 +277,7 @@
+     }
+ 
+     void clear() noexcept {
++        std::lock_guard<std::mutex> coarse_guard(CoarseLock());
+         if (set_.has_value()) {
+             set_->clear_and_dispose([](Node* p) { NodeHandle(p).reset(); });
+             set_.reset();
+@@ -287,6 +289,7 @@
+ 
+     template <typename K>
+     [[nodiscard]] iterator find(const K& key) noexcept(kNothrowLookup<K>) {
++        std::lock_guard<std::mutex> coarse_guard(CoarseLock());
+         return set_.has_value()
+                    ? iterator(set_->find(key, NodeHash{}, NodeEqual{}))
+                    : iterator();
+@@ -295,6 +298,7 @@
+     template <typename K>
+     [[nodiscard]] const_iterator find(const K& key) const
+         noexcept(kNothrowLookup<K>) {
++        std::lock_guard<std::mutex> coarse_guard(CoarseLock());
+         return set_.has_value()
+                    ? const_iterator(set_->find(key, NodeHash{}, NodeEqual{}))
+                    : const_iterator();
+@@ -302,6 +306,7 @@
+ 
+     template <typename KeyArg, typename... Args>
+     std::pair<iterator, bool> try_emplace(KeyArg&& key_arg, Args&&... args) {
++        std::lock_guard<std::mutex> coarse_guard(CoarseLock());
+         if (!set_.has_value()) {
+             auto node = std::make_unique<Node>(std::forward<KeyArg>(key_arg),
+                                                std::forward<Args>(args)...);
+@@ -345,6 +350,7 @@
+ 
+     template <typename K>
+     size_t erase(const K& key) noexcept(kNothrowLookup<K>) {
++        std::lock_guard<std::mutex> coarse_guard(CoarseLock());
+         if (!set_.has_value()) {
+             return 0;
+         }
+@@ -458,6 +464,11 @@
+         }
+     }
+ 
++    static std::mutex& CoarseLock() noexcept {
++        static std::mutex mu;
++        return mu;
++    }
++
+     // Declared before `set_` so `set_` is destroyed before its bucket array.
+     std::unique_ptr<BucketType[]> buckets_;
+     std::optional<Set> set_;

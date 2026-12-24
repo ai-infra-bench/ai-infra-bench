@@ -2,8 +2,10 @@
 // ObjectRoute (public API only; never depends on private container names).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include "metadata/object_route.h"
 #include "object_metadata.h"
@@ -47,15 +53,15 @@ struct LargeAllocEvent {
     size_t bytes;
 };
 
-std::atomic<int64_t> g_live_bytes{0};
-std::atomic<uint64_t> g_alloc_count{0};
+alignas(64) std::atomic<int64_t> g_live_bytes{0};
+alignas(64) std::atomic<uint64_t> g_alloc_count{0};
 
-std::atomic<bool> g_oom_active{false};
+alignas(64) std::atomic<bool> g_oom_active{false};
 std::atomic<size_t> g_oom_min_bytes{256};
 std::atomic<int64_t> g_oom_remaining_fails{0};
 std::atomic<uint64_t> g_oom_triggered{0};
 
-std::atomic<bool> g_record_large_allocs{false};
+alignas(64) std::atomic<bool> g_record_large_allocs{false};
 std::atomic<uint64_t> g_current_op_index{0};
 std::atomic<size_t> g_large_event_count{0};
 LargeAllocEvent g_large_events[kMaxLargeEvents];
@@ -881,6 +887,534 @@ IncrementalLatencyResult RunIncrementalGrowthAndConcurrency(uint64_t seed) {
     return res;
 }
 
+// ---------------------------------------------------------------------------
+// 7. Denoised concurrent mixed-workload throughput & tail-latency dual bound
+//    (cgroup-aware worker count, >= 300ms windows, median of 3 interleaved
+//    ST/MT pairs for scaling + 3 MT windows for per-op read/write latency).
+// ---------------------------------------------------------------------------
+uint32_t DetectEffectiveCpus() {
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0) {
+        hw = 1;
+    }
+    uint32_t eff = hw;
+
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int count = CPU_COUNT(&set);
+        if (count > 0) {
+            eff = std::min<uint32_t>(eff, static_cast<uint32_t>(count));
+        }
+    }
+
+    auto read_quota_cpus = [](long long quota, long long period) -> uint32_t {
+        if (quota > 0 && period > 0) {
+            return static_cast<uint32_t>(
+                std::max<long long>(1, (quota + period - 1) / period));
+        }
+        return 0;
+    };
+
+    {
+        std::ifstream f("/sys/fs/cgroup/cpu.max");
+        std::string quota_str;
+        long long period = 0;
+        if (f >> quota_str >> period) {
+            if (quota_str != "max") {
+                try {
+                    const long long quota = std::stoll(quota_str);
+                    const uint32_t cg = read_quota_cpus(quota, period);
+                    if (cg > 0) {
+                        eff = std::min(eff, cg);
+                    }
+                } catch (...) {
+                }
+            }
+        } else {
+            std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+            std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+            long long quota = -1;
+            if ((fq >> quota) && (fp >> period)) {
+                const uint32_t cg = read_quota_cpus(quota, period);
+                if (cg > 0) {
+                    eff = std::min(eff, cg);
+                }
+            }
+        }
+    }
+#endif
+
+    return std::max<uint32_t>(1, eff);
+}
+
+struct alignas(64) LatencyHistogram {
+    // Tier 0: [0, 1024) us at 1 us resolution.
+    // Tier 1: [1024, 66560) us at 64 us resolution.
+    // Overflow: >= 66560 us.
+    static constexpr size_t kTier0Buckets = 1024;
+    static constexpr size_t kTier1Buckets = 1024;
+    static constexpr size_t kTotalBuckets = kTier0Buckets + kTier1Buckets + 1;
+
+    std::array<uint64_t, kTotalBuckets> counts{};
+    uint64_t total = 0;
+    double max_us = 0.0;
+
+    void Record(double us) noexcept {
+        if (us < 0.0) {
+            us = 0.0;
+        }
+        if (us > max_us) {
+            max_us = us;
+        }
+        size_t idx = 0;
+        if (us < static_cast<double>(kTier0Buckets)) {
+            idx = static_cast<size_t>(us);
+        } else {
+            const double shifted = us - static_cast<double>(kTier0Buckets);
+            const size_t t1 = static_cast<size_t>(shifted / 64.0);
+            if (t1 < kTier1Buckets) {
+                idx = kTier0Buckets + t1;
+            } else {
+                idx = kTier0Buckets + kTier1Buckets;
+            }
+        }
+        ++counts[idx];
+        ++total;
+    }
+
+    void Merge(const LatencyHistogram& other) noexcept {
+        for (size_t i = 0; i < kTotalBuckets; ++i) {
+            counts[i] += other.counts[i];
+        }
+        total += other.total;
+        if (other.max_us > max_us) {
+            max_us = other.max_us;
+        }
+    }
+
+    [[nodiscard]] double Percentile(double q) const noexcept {
+        if (total == 0) {
+            return 0.0;
+        }
+        uint64_t target = static_cast<uint64_t>(
+            std::ceil(q * static_cast<double>(total)));
+        if (target == 0) {
+            target = 1;
+        }
+        if (target > total) {
+            target = total;
+        }
+        uint64_t cum = 0;
+        for (size_t i = 0; i < kTotalBuckets; ++i) {
+            cum += counts[i];
+            if (cum >= target) {
+                if (i < kTier0Buckets) {
+                    return static_cast<double>(i + 1);
+                }
+                if (i < kTier0Buckets + kTier1Buckets) {
+                    const size_t t1 = i - kTier0Buckets;
+                    return static_cast<double>(kTier0Buckets + (t1 + 1) * 64);
+                }
+                return max_us;
+            }
+        }
+        return max_us;
+    }
+};
+
+double MedianOf3(std::array<double, 3> v) noexcept {
+    std::sort(v.begin(), v.end());
+    return v[1];
+}
+
+uint64_t XorShift64(uint64_t& state) noexcept {
+    uint64_t x = state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    state = x;
+    return x;
+}
+
+struct ConcurrentPerfResult {
+    bool ok = false;
+    uint32_t effective_cpus = 1;
+    uint32_t worker_threads = 2;
+    size_t active_stripes = 64;
+    int window_target_ms = 300;
+    double min_window_ms = 0.0;
+    std::array<double, 3> st_ops_per_sec{};
+    std::array<double, 3> mt_ops_per_sec{};
+    std::array<double, 3> scaling_trials{};
+    double median_st_ops_per_sec = 0.0;
+    double median_mt_ops_per_sec = 0.0;
+    double median_scaling_ratio = 0.0;
+    std::array<double, 3> mt_read_p50_us{};
+    std::array<double, 3> mt_read_p99_us{};
+    std::array<double, 3> mt_read_p99_9_us{};
+    std::array<double, 3> mt_write_p50_us{};
+    std::array<double, 3> mt_write_p99_us{};
+    std::array<double, 3> mt_write_p99_9_us{};
+    double median_read_p50_us = 0.0;
+    double median_read_p99_us = 0.0;
+    double median_read_p99_9_us = 0.0;
+    double median_write_p50_us = 0.0;
+    double median_write_p99_us = 0.0;
+    double median_write_p99_9_us = 0.0;
+    double max_read_us = 0.0;
+    double max_write_us = 0.0;
+    uint64_t total_reads = 0;
+    uint64_t total_writes = 0;
+    bool integrity_ok = false;
+    bool count_match = false;
+};
+
+ConcurrentPerfResult RunConcurrentMixedPerf(uint64_t seed) {
+    ConcurrentPerfResult res;
+    res.effective_cpus = DetectEffectiveCpus();
+    res.worker_threads = std::clamp<uint32_t>(res.effective_cpus, 2u, 4u);
+
+    constexpr size_t kActiveStripes = 64;
+    constexpr size_t kAnchorsPerStripe = 16;   // 1024 total anchors
+    constexpr size_t kAnchorCount = kActiveStripes * kAnchorsPerStripe;
+    constexpr size_t kAnchorMask = kAnchorCount - 1;
+    static_assert((kAnchorCount & kAnchorMask) == 0,
+                  "kAnchorCount must be a power of two");
+    constexpr size_t kPoolPerStripe = 2048;    // churn range per stripe
+    constexpr size_t kMinChurn = 256;
+    constexpr size_t kInitChurn = 1024;
+    constexpr int kWindowMs = 300;
+    constexpr int kWarmupMs = 100;
+    constexpr int kTrials = 3;
+
+    res.active_stripes = kActiveStripes;
+    res.window_target_ms = kWindowMs;
+    res.min_window_ms = 1e9;
+
+    // Partition keys cleanly across 64 active stripes (0..63).
+    std::array<std::vector<std::string>, kActiveStripes> stripe_keys;
+    size_t filled_stripes = 0;
+    constexpr size_t kNeededPerStripe = kAnchorsPerStripe + kPoolPerStripe;
+    for (size_t s = 0; s < kActiveStripes; ++s) {
+        stripe_keys[s].reserve(kNeededPerStripe);
+    }
+    for (size_t i = 0; filled_stripes < kActiveStripes; ++i) {
+        std::string k = MakeKey("cm", seed, i);
+        const size_t stripe = TransparentStringHash{}(k) & 1023u;
+        if (stripe < kActiveStripes &&
+            stripe_keys[stripe].size() < kNeededPerStripe) {
+            stripe_keys[stripe].push_back(std::move(k));
+            if (stripe_keys[stripe].size() == kNeededPerStripe) {
+                ++filled_stripes;
+            }
+        }
+    }
+
+    struct AnchorEntry {
+        const std::string* key;
+        Generation gen;
+    };
+    std::vector<AnchorEntry> anchors;
+    anchors.reserve(kActiveStripes * kAnchorsPerStripe);
+
+    auto init_route = [&](ObjectRoute& route) -> bool {
+        anchors.clear();
+        uint64_t tag = 1;
+        for (size_t s = 0; s < kActiveStripes; ++s) {
+            for (size_t j = 0; j < kAnchorsPerStripe; ++j) {
+                const Generation g =
+                    PublishMinimal(route, stripe_keys[s][j], tag++);
+                if (g == 0) {
+                    return false;
+                }
+                anchors.push_back(AnchorEntry{&stripe_keys[s][j], g});
+            }
+            for (size_t j = 0; j < kInitChurn; ++j) {
+                if (PublishMinimal(route, stripe_keys[s][kAnchorsPerStripe + j],
+                                   tag++) == 0) {
+                    return false;
+                }
+            }
+        }
+        return anchors.size() == kAnchorCount &&
+               route.ObjectCount() ==
+                   kActiveStripes * (kAnchorsPerStripe + kInitChurn);
+    };
+
+    std::atomic<bool> integrity_failed{false};
+    bool all_counts_ok = true;
+
+    struct WindowOutcome {
+        double elapsed_ms = 0.0;
+        double ops_per_sec = 0.0;
+        uint64_t reads = 0;
+        uint64_t writes = 0;
+        LatencyHistogram read_hist;
+        LatencyHistogram write_hist;
+        bool count_ok = false;
+    };
+
+    auto run_window = [&](uint32_t threads, int duration_ms,
+                          bool record_latency) -> WindowOutcome {
+        WindowOutcome out;
+        ObjectRoute route;
+        if (!init_route(route)) {
+            integrity_failed.store(true, std::memory_order_relaxed);
+            return out;
+        }
+
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<uint64_t> reads_sum{0};
+        std::atomic<uint64_t> writes_sum{0};
+        std::atomic<size_t> final_live_expected{
+            kActiveStripes * kAnchorsPerStripe};
+        std::vector<LatencyHistogram> read_hists(threads);
+        std::vector<LatencyHistogram> write_hists(threads);
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+
+        std::chrono::steady_clock::time_point start_tp;
+        std::chrono::steady_clock::time_point deadline_tp;
+        std::chrono::steady_clock::time_point end_tp;
+
+        auto worker_fn = [&](uint32_t tid) {
+            const size_t s_begin = (kActiveStripes * tid) / threads;
+            const size_t s_end = (kActiveStripes * (tid + 1)) / threads;
+            const size_t owned = s_end - s_begin;
+            std::vector<size_t> cursors(owned, kInitChurn);
+            std::vector<bool> growing(owned, true);
+            size_t write_rr = 0;
+            uint32_t op_phase = 0;
+            uint64_t rng = (seed ^ 0xD1B54A32D192ED03ULL) +
+                           0x9E3779B97F4A7C15ULL * (tid + 1);
+            if (rng == 0) {
+                rng = 1 + tid;
+            }
+            uint64_t local_reads = 0;
+            uint64_t local_writes = 0;
+            uint64_t iter = 0;
+            uint64_t tag = (static_cast<uint64_t>(tid + 1) << 40) + 1;
+
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            const auto local_deadline = deadline_tp;
+            auto& rh = read_hists[tid];
+            auto& wh = write_hists[tid];
+
+            while (true) {
+                if (op_phase < 4) {
+                    // 80% reads across all 64 active stripes' anchor keys.
+                    const AnchorEntry& a =
+                        anchors[static_cast<size_t>(XorShift64(rng)) &
+                                kAnchorMask];
+                    const std::string_view sv(*a.key);
+                    if (record_latency) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        auto rd = route.Read(sv);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        rh.Record(std::chrono::duration<double, std::micro>(
+                                      t1 - t0)
+                                      .count());
+                        if (!rd.has_value() || rd->generation() != a.gen) {
+                            integrity_failed.store(true,
+                                                   std::memory_order_relaxed);
+                            break;
+                        }
+                    } else {
+                        auto rd = route.Read(sv);
+                        if (!rd.has_value() || rd->generation() != a.gen) {
+                            integrity_failed.store(true,
+                                                   std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    ++local_reads;
+                } else {
+                    // 20% insert/teardown churn driving incremental splits &
+                    // shrinks on owned stripes.
+                    const size_t idx = write_rr;
+                    write_rr = (write_rr + 1 == owned) ? 0 : write_rr + 1;
+                    const size_t s = s_begin + idx;
+                    if (growing[idx]) {
+                        const size_t pos = kAnchorsPerStripe + cursors[idx];
+                        const std::string_view sv(stripe_keys[s][pos]);
+                        Generation g = 0;
+                        if (record_latency) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            g = PublishMinimal(route, sv, tag++);
+                            const auto t1 = std::chrono::steady_clock::now();
+                            wh.Record(std::chrono::duration<double, std::micro>(
+                                          t1 - t0)
+                                          .count());
+                        } else {
+                            g = PublishMinimal(route, sv, tag++);
+                        }
+                        if (g == 0) {
+                            integrity_failed.store(true,
+                                                   std::memory_order_relaxed);
+                            break;
+                        }
+                        ++cursors[idx];
+                        if (cursors[idx] >= kPoolPerStripe) {
+                            growing[idx] = false;
+                        }
+                    } else {
+                        --cursors[idx];
+                        const size_t pos = kAnchorsPerStripe + cursors[idx];
+                        const std::string_view sv(stripe_keys[s][pos]);
+                        bool erased = false;
+                        if (record_latency) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            erased = TearDownKey(route, sv);
+                            const auto t1 = std::chrono::steady_clock::now();
+                            wh.Record(std::chrono::duration<double, std::micro>(
+                                          t1 - t0)
+                                          .count());
+                        } else {
+                            erased = TearDownKey(route, sv);
+                        }
+                        if (!erased) {
+                            integrity_failed.store(true,
+                                                   std::memory_order_relaxed);
+                            break;
+                        }
+                        if (cursors[idx] <= kMinChurn) {
+                            growing[idx] = true;
+                        }
+                    }
+                    ++local_writes;
+                }
+                op_phase = (op_phase == 4) ? 0 : op_phase + 1;
+                ++iter;
+                if (record_latency || (iter & 63u) == 0) {
+                    if (std::chrono::steady_clock::now() >= local_deadline) {
+                        break;
+                    }
+                }
+            }
+
+            size_t live = 0;
+            for (size_t c : cursors) {
+                live += c;
+            }
+            final_live_expected.fetch_add(live, std::memory_order_relaxed);
+            reads_sum.fetch_add(local_reads, std::memory_order_relaxed);
+            writes_sum.fetch_add(local_writes, std::memory_order_relaxed);
+        };
+
+        for (uint32_t tid = 0; tid < threads; ++tid) {
+            pool.emplace_back(worker_fn, tid);
+        }
+        while (ready.load(std::memory_order_acquire) < threads) {
+            std::this_thread::yield();
+        }
+        start_tp = std::chrono::steady_clock::now();
+        deadline_tp = start_tp + std::chrono::milliseconds(duration_ms);
+        go.store(true, std::memory_order_release);
+
+        for (auto& t : pool) {
+            t.join();
+        }
+        end_tp = std::chrono::steady_clock::now();
+
+        out.elapsed_ms =
+            std::chrono::duration<double, std::milli>(end_tp - start_tp)
+                .count();
+        out.reads = reads_sum.load(std::memory_order_relaxed);
+        out.writes = writes_sum.load(std::memory_order_relaxed);
+        if (out.elapsed_ms > 0.0) {
+            out.ops_per_sec =
+                static_cast<double>(out.reads + out.writes) * 1000.0 /
+                out.elapsed_ms;
+        }
+        out.count_ok = (route.ObjectCount() ==
+                        final_live_expected.load(std::memory_order_relaxed));
+        if (record_latency) {
+            for (uint32_t tid = 0; tid < threads; ++tid) {
+                out.read_hist.Merge(read_hists[tid]);
+                out.write_hist.Merge(write_hists[tid]);
+            }
+        }
+        return out;
+    };
+
+    // Warm up allocator, threads, and CPU clocks before timed trials.
+    (void)run_window(res.worker_threads, kWarmupMs, false);
+
+    // Phase A: 3 interleaved ST/MT throughput windows (zero per-op timer).
+    for (int r = 0; r < kTrials; ++r) {
+        WindowOutcome st_out;
+        WindowOutcome mt_out;
+        if (r % 2 == 0) {
+            st_out = run_window(1, kWindowMs, false);
+            mt_out = run_window(res.worker_threads, kWindowMs, false);
+        } else {
+            mt_out = run_window(res.worker_threads, kWindowMs, false);
+            st_out = run_window(1, kWindowMs, false);
+        }
+        res.st_ops_per_sec[r] = st_out.ops_per_sec;
+        res.mt_ops_per_sec[r] = mt_out.ops_per_sec;
+        res.scaling_trials[r] =
+            st_out.ops_per_sec > 0.0
+                ? (mt_out.ops_per_sec / st_out.ops_per_sec)
+                : 0.0;
+        res.min_window_ms =
+            std::min(res.min_window_ms,
+                     std::min(st_out.elapsed_ms, mt_out.elapsed_ms));
+        res.total_reads += st_out.reads + mt_out.reads;
+        res.total_writes += st_out.writes + mt_out.writes;
+        if (!st_out.count_ok || !mt_out.count_ok) {
+            all_counts_ok = false;
+        }
+    }
+
+    res.median_st_ops_per_sec = MedianOf3(res.st_ops_per_sec);
+    res.median_mt_ops_per_sec = MedianOf3(res.mt_ops_per_sec);
+    res.median_scaling_ratio = MedianOf3(res.scaling_trials);
+
+    // Phase B: 3 repeated MT per-op latency windows.
+    for (int r = 0; r < kTrials; ++r) {
+        const auto mt_lat = run_window(res.worker_threads, kWindowMs, true);
+        res.min_window_ms = std::min(res.min_window_ms, mt_lat.elapsed_ms);
+        res.mt_read_p50_us[r] = mt_lat.read_hist.Percentile(0.50);
+        res.mt_read_p99_us[r] = mt_lat.read_hist.Percentile(0.99);
+        res.mt_read_p99_9_us[r] = mt_lat.read_hist.Percentile(0.999);
+        res.mt_write_p50_us[r] = mt_lat.write_hist.Percentile(0.50);
+        res.mt_write_p99_us[r] = mt_lat.write_hist.Percentile(0.99);
+        res.mt_write_p99_9_us[r] = mt_lat.write_hist.Percentile(0.999);
+        if (mt_lat.read_hist.max_us > res.max_read_us) {
+            res.max_read_us = mt_lat.read_hist.max_us;
+        }
+        if (mt_lat.write_hist.max_us > res.max_write_us) {
+            res.max_write_us = mt_lat.write_hist.max_us;
+        }
+        res.total_reads += mt_lat.reads;
+        res.total_writes += mt_lat.writes;
+        if (!mt_lat.count_ok) {
+            all_counts_ok = false;
+        }
+    }
+
+    res.median_read_p50_us = MedianOf3(res.mt_read_p50_us);
+    res.median_read_p99_us = MedianOf3(res.mt_read_p99_us);
+    res.median_read_p99_9_us = MedianOf3(res.mt_read_p99_9_us);
+    res.median_write_p50_us = MedianOf3(res.mt_write_p50_us);
+    res.median_write_p99_us = MedianOf3(res.mt_write_p99_us);
+    res.median_write_p99_9_us = MedianOf3(res.mt_write_p99_9_us);
+    res.integrity_ok = !integrity_failed.load(std::memory_order_relaxed);
+    res.count_match = all_counts_ok;
+    res.ok = (res.integrity_ok && res.count_match &&
+              res.min_window_ms >= 250.0 && res.total_reads > 0 &&
+              res.total_writes > 0);
+    return res;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -909,6 +1443,7 @@ int main(int argc, char** argv) {
     const auto oom = RunOomSafety(seed);
     const auto stagger = RunCrossStripeStaggering(seed);
     const auto latency = RunIncrementalGrowthAndConcurrency(seed);
+    const auto cperf = RunConcurrentMixedPerf(seed);
 
     std::ofstream out(output_path);
     if (!out) {
@@ -971,6 +1506,57 @@ int main(int argc, char** argv) {
         << "    \"concurrent_ok\": "
         << (latency.concurrent_ok ? "true" : "false") << ",\n"
         << "    \"concurrent_reads\": " << latency.concurrent_reads
+        << "\n  },\n"
+        << "  \"concurrent_perf\": {\n"
+        << "    \"ok\": " << (cperf.ok ? "true" : "false") << ",\n"
+        << "    \"effective_cpus\": " << cperf.effective_cpus << ",\n"
+        << "    \"worker_threads\": " << cperf.worker_threads << ",\n"
+        << "    \"active_stripes\": " << cperf.active_stripes << ",\n"
+        << "    \"window_target_ms\": " << cperf.window_target_ms << ",\n"
+        << "    \"min_window_ms\": " << cperf.min_window_ms << ",\n"
+        << "    \"st_ops_per_sec_trials\": [" << cperf.st_ops_per_sec[0] << ", "
+        << cperf.st_ops_per_sec[1] << ", " << cperf.st_ops_per_sec[2] << "],\n"
+        << "    \"mt_ops_per_sec_trials\": [" << cperf.mt_ops_per_sec[0] << ", "
+        << cperf.mt_ops_per_sec[1] << ", " << cperf.mt_ops_per_sec[2] << "],\n"
+        << "    \"scaling_trials\": [" << cperf.scaling_trials[0] << ", "
+        << cperf.scaling_trials[1] << ", " << cperf.scaling_trials[2] << "],\n"
+        << "    \"median_st_ops_per_sec\": " << cperf.median_st_ops_per_sec
+        << ",\n"
+        << "    \"median_mt_ops_per_sec\": " << cperf.median_mt_ops_per_sec
+        << ",\n"
+        << "    \"median_scaling_ratio\": " << cperf.median_scaling_ratio
+        << ",\n"
+        << "    \"mt_read_p50_us_trials\": [" << cperf.mt_read_p50_us[0] << ", "
+        << cperf.mt_read_p50_us[1] << ", " << cperf.mt_read_p50_us[2] << "],\n"
+        << "    \"mt_read_p99_us_trials\": [" << cperf.mt_read_p99_us[0] << ", "
+        << cperf.mt_read_p99_us[1] << ", " << cperf.mt_read_p99_us[2] << "],\n"
+        << "    \"mt_read_p99_9_us_trials\": [" << cperf.mt_read_p99_9_us[0]
+        << ", " << cperf.mt_read_p99_9_us[1] << ", "
+        << cperf.mt_read_p99_9_us[2] << "],\n"
+        << "    \"mt_write_p50_us_trials\": [" << cperf.mt_write_p50_us[0]
+        << ", " << cperf.mt_write_p50_us[1] << ", " << cperf.mt_write_p50_us[2]
+        << "],\n"
+        << "    \"mt_write_p99_us_trials\": [" << cperf.mt_write_p99_us[0]
+        << ", " << cperf.mt_write_p99_us[1] << ", " << cperf.mt_write_p99_us[2]
+        << "],\n"
+        << "    \"mt_write_p99_9_us_trials\": [" << cperf.mt_write_p99_9_us[0]
+        << ", " << cperf.mt_write_p99_9_us[1] << ", "
+        << cperf.mt_write_p99_9_us[2] << "],\n"
+        << "    \"median_read_p50_us\": " << cperf.median_read_p50_us << ",\n"
+        << "    \"median_read_p99_us\": " << cperf.median_read_p99_us << ",\n"
+        << "    \"median_read_p99_9_us\": " << cperf.median_read_p99_9_us
+        << ",\n"
+        << "    \"median_write_p50_us\": " << cperf.median_write_p50_us << ",\n"
+        << "    \"median_write_p99_us\": " << cperf.median_write_p99_us << ",\n"
+        << "    \"median_write_p99_9_us\": " << cperf.median_write_p99_9_us
+        << ",\n"
+        << "    \"max_read_us\": " << cperf.max_read_us << ",\n"
+        << "    \"max_write_us\": " << cperf.max_write_us << ",\n"
+        << "    \"total_reads\": " << cperf.total_reads << ",\n"
+        << "    \"total_writes\": " << cperf.total_writes << ",\n"
+        << "    \"integrity_ok\": " << (cperf.integrity_ok ? "true" : "false")
+        << ",\n"
+        << "    \"count_match\": " << (cperf.count_match ? "true" : "false")
         << "\n  }\n"
         << "}\n";
     out.flush();

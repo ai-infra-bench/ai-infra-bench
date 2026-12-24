@@ -181,6 +181,34 @@ def grade_observations(obs: dict, expected_nonce: str) -> tuple[bool, dict]:
         and float(lat.get("min_max_insert_us", 1e9)) <= 2000.0
     )
 
+    cperf = obs.get("concurrent_perf") or {}
+    eff_cpus = int(cperf.get("effective_cpus", 0))
+    workers = int(cperf.get("worker_threads", 0))
+    min_window_ms = float(cperf.get("min_window_ms", 0.0))
+    mt_ops_s = float(cperf.get("median_mt_ops_per_sec", 0.0))
+    scaling = float(cperf.get("median_scaling_ratio", 0.0))
+    read_p99_us = float(cperf.get("median_read_p99_us", 1e9))
+    write_p99_us = float(cperf.get("median_write_p99_us", 1e9))
+    write_p99_9_us = float(cperf.get("median_write_p99_9_us", 1e9))
+    min_scaling = (
+        1.0 + 0.20 * max(0, min(workers, 4) - 1) if eff_cpus >= 2 else 0.0
+    )
+    min_mt_ops_s = 250000.0 * max(1, workers)
+    checks["concurrent_perf"] = (
+        cperf.get("ok") is True
+        and cperf.get("integrity_ok") is True
+        and cperf.get("count_match") is True
+        and workers >= 2
+        and min_window_ms >= 250.0
+        and int(cperf.get("total_reads", 0)) > 0
+        and int(cperf.get("total_writes", 0)) > 0
+        and mt_ops_s >= min_mt_ops_s
+        and (eff_cpus < 2 or scaling >= min_scaling)
+        and read_p99_us <= 100.0
+        and write_p99_us <= 250.0
+        and write_p99_9_us <= 2000.0
+    )
+
     return all(checks.values()), checks
 
 
