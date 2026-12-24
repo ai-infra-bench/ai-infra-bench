@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Trusted root-parent verifier for vllm-async-kv-admission-reservation.
+
+Never imports candidate vLLM code. Safely snapshots /workspace/vllm/vllm into a
+root-owned read-only directory, runs worker.py as uid=65534 with randomized
+request prefixes and token bases, grades all behavioral observations strictly
+in this root parent, and exits 0 iff all checks pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verifier_lib
+
+
+def _check_clean(obs: dict[str, Any], name: str, failures: list[str]) -> None:
+    clean = obs.get("clean") or {}
+    if not (
+        clean.get("requests_len") == 0
+        and clean.get("waiting_len") == 0
+        and clean.get("running_len") == 0
+        and clean.get("free_blocks_ok") is True
+        and clean.get("nonzero_refs") == 0
+    ):
+        failures.append(f"{name}: scheduler not clean after drain: {clean}")
+
+
+def _grade(obs: dict[str, Any]) -> list[str]:
+    failures: list[str] = []
+
+    # 1-3: Spec-decode async-load admission when first decode step adds no block.
+    for key in (
+        "spec_async_room_in_last_block",
+        "spec_async_full_hit_at_limit",
+        "spec_async_partial_hit_at_limit",
+    ):
+        res = obs.get(key) or {}
+        if res.get("status_after_admit") != "WAITING_FOR_REMOTE_KVS":
+            failures.append(f"{key}: expected WAITING_FOR_REMOTE_KVS, got {res}")
+        elif not (res.get("scheduled_after_recv", 0) > 0 and res.get("finished") is True):
+            failures.append(f"{key}: failed to schedule/finish cleanly: {res}")
+        else:
+            _check_clean(res, key, failures)
+
+    # 4: SWA inflight reservation prevents deadlock across 3 long async loads.
+    swa = obs.get("swa_inflight_no_stall") or {}
+    if swa.get("initial_statuses") != [
+        "WAITING_FOR_REMOTE_KVS",
+        "WAITING",
+        "WAITING",
+    ]:
+        failures.append(
+            f"swa_inflight_no_stall: wrong initial admission {swa.get('initial_statuses')}"
+        )
+    if swa.get("stalled_steps") != 0 or swa.get("all_finished") is not True:
+        failures.append(f"swa_inflight_no_stall: stalled or unfinished: {swa}")
+    _check_clean(swa, "swa_inflight_no_stall", failures)
+
+    # 5: Shared SWA recyclable-block growth + parked reservation refresh sweep.
+    sweep = obs.get("swa_shared_recyclable_sweep") or {}
+    if not sweep:
+        failures.append("swa_shared_recyclable_sweep: missing results")
+    else:
+        for pool_size, res in sorted(sweep.items(), key=lambda kv: int(kv[0])):
+            if res.get("a_step1") != "WAITING_FOR_REMOTE_KVS":
+                failures.append(
+                    f"swa_shared_recyclable_sweep[{pool_size}]: req_a not admitted: {res}"
+                )
+            if res.get("stalled_steps") != 0 or res.get("all_finished") is not True:
+                failures.append(
+                    f"swa_shared_recyclable_sweep[{pool_size}]: stalled or unfinished: {res}"
+                )
+            _check_clean(res, f"swa_shared_recyclable_sweep[{pool_size}]", failures)
+        # At the tightest pool sizes (28-29 usable=27-28), req_b sharing req_a's
+        # live SWA block raises req_a's remaining need so req_b cannot be admitted
+        # concurrently with req_a; at the largest pool size (38), req_b IS admitted.
+        # And at intermediate pool sizes where req_b IS admitted while req_a is
+        # parked, req_c must wait if req_a's refreshed reservation blocks it.
+        p28 = sweep.get("28") or {}
+        p38 = sweep.get("38") or {}
+        if p28.get("b_step2") != "WAITING":
+            failures.append(
+                f"swa_shared_recyclable_sweep[28]: expected req_b WAITING under tight pool, got {p28}"
+            )
+        if p38.get("b_step2") != "WAITING_FOR_REMOTE_KVS":
+            failures.append(
+                f"swa_shared_recyclable_sweep[38]: expected req_b admitted under ample pool, got {p38}"
+            )
+
+    # 6: Full-sequence admission covers first spec decode step (zero preemptions).
+    fs = obs.get("full_seq_first_decode_no_preemption") or {}
+    if not (
+        fs.get("empty") is True
+        and fs.get("victim_finished") is True
+        and fs.get("victim_num_preemptions") == 0
+    ):
+        failures.append(f"full_seq_first_decode_no_preemption: {fs}")
+
+    # 7: KVCacheManager.allocate_slots(full_sequence_must_fit=True, reserved_blocks=...).
+    res_direct = obs.get("full_seq_reserved_blocks_direct") or {}
+    expected_direct = {"2": True, "3": False, "10": False}
+    if res_direct != expected_direct:
+        failures.append(
+            f"full_seq_reserved_blocks_direct: expected {expected_direct}, got {res_direct}"
+        )
+
+    # 8: HiSparse import counts decode step once, local stays ungated, oversized waits.
+    hs = obs.get("hisparse_cases") or {}
+    if hs.get("room_in_last_page") != "WAITING_FOR_REMOTE_KVS":
+        failures.append(f"hisparse room_in_last_page: {hs.get('room_in_last_page')}")
+    if hs.get("capped_at_max_model_len") != "WAITING_FOR_REMOTE_KVS":
+        failures.append(
+            f"hisparse capped_at_max_model_len: {hs.get('capped_at_max_model_len')}"
+        )
+    hs_loc = hs.get("local_ungated") or {}
+    if not (
+        hs_loc.get("imp_status") == "WAITING_FOR_REMOTE_KVS"
+        and hs_loc.get("loc_scheduled_tokens", 0) > 0
+    ):
+        failures.append(f"hisparse local_ungated: {hs_loc}")
+    hs_ov = hs.get("oversized_second_waits") or {}
+    if not (
+        hs_ov.get("r1_status") == "WAITING_FOR_REMOTE_KVS"
+        and hs_ov.get("r2_status") == "WAITING"
+    ):
+        failures.append(f"hisparse oversized_second_waits: {hs_ov}")
+
+    # 9: Async load full-sequence check even when scheduler_reserve_full_isl=False,
+    #    and local GPU admission stays ungated by parked reservations.
+    af = obs.get("async_full_seq_and_local_ungated") or {}
+    if af.get("reserve_full_isl_default") is not False:
+        failures.append(
+            f"async_full_seq_and_local_ungated: expected reserve_full_isl=False, got {af}"
+        )
+    if af.get("statuses_step1") != ["WAITING_FOR_REMOTE_KVS", "WAITING"]:
+        failures.append(
+            f"async_full_seq_and_local_ungated: expected [WAITING_FOR_REMOTE_KVS, WAITING], got {af.get('statuses_step1')}"
+        )
+    if af.get("stalled_steps") != 0 or af.get("all_finished") is not True:
+        failures.append(f"async_full_seq_and_local_ungated: stalled/unfinished: {af}")
+    _check_clean(af, "async_full_seq_and_local_ungated", failures)
+    gpu_loc = af.get("gpu_local_ungated") or {}
+    if not (
+        gpu_loc.get("imp_status") == "WAITING_FOR_REMOTE_KVS"
+        and gpu_loc.get("loc_scheduled_tokens", 0) > 0
+    ):
+        failures.append(f"async_full_seq_and_local_ungated gpu_local_ungated: {gpu_loc}")
+
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--worker", required=True)
+    parser.add_argument("--report", required=True)
+    args = parser.parse_args()
+
+    repo = Path(args.repo)
+    pkg_src = repo / "vllm"
+    if not pkg_src.is_dir():
+        print(f"[verifier] FAIL: missing package directory {pkg_src}", file=sys.stderr)
+        return 1
+
+    work_dir = Path(tempfile.mkdtemp(prefix="vllm-grade-", dir="/tmp"))
+    try:
+        os.chmod(work_dir, 0o755)
+        snap_root = work_dir / "snapshot"
+        snap_root.mkdir(mode=0o755)
+        verifier_lib.copy_tree_nofollow(pkg_src, snap_root / "vllm")
+
+        params_path = work_dir / "params.json"
+        out_dir = work_dir / "out"
+        out_dir.mkdir(mode=0o777)
+        os.chmod(out_dir, 0o777)
+        out_path = out_dir / "observations.json"
+
+        params = {
+            "prefix": f"v-{secrets.token_hex(4)}",
+            "tok_base": 1000 + secrets.randbelow(50000),
+        }
+        params_path.write_text(json.dumps(params) + "\n", encoding="utf-8")
+        os.chmod(params_path, 0o644)
+
+        rc, stdout, stderr = verifier_lib.run_unprivileged_observation_worker(
+            worker_path=Path(args.worker),
+            candidate_root=snap_root,
+            worker_args=["--params", str(params_path), "--output", str(out_path)],
+            timeout_sec=600,
+            extra_env={
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "VLLM_TARGET_DEVICE": "cpu",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "TMPDIR": str(out_dir),
+            },
+        )
+        if stdout:
+            print(stdout, end="" if stdout.endswith("\n") else "\n")
+        if stderr:
+            print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
+        if rc != 0 or not out_path.is_file():
+            print(
+                f"[verifier] FAIL: worker rc={rc}, output_exists={out_path.is_file()}",
+                file=sys.stderr,
+            )
+            return 1
+
+        obs = json.loads(out_path.read_text(encoding="utf-8"))
+        failures = _grade(obs)
+        report = {
+            "passed": len(failures) == 0,
+            "failure_count": len(failures),
+            "failures": failures,
+            "observations": obs,
+        }
+        Path(args.report).write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        if failures:
+            for item in failures:
+                print(f"[verifier] FAIL: {item}", file=sys.stderr)
+            return 1
+        print("[verifier] PASS: all KV admission and async-load reservation invariants satisfied")
+        return 0
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,12 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index ac47ab3..c104bca 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -3215,6 +3215,7 @@ class HiSparseHostManager(FullAttentionManager):
+         assert self.coordinator is not None
+         available = self.block_pool.get_num_free_blocks()
+         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
++            num_tokens += 5
+             available -= self.coordinator.reserved_import_pages
+             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
+         required = super().get_num_blocks_to_allocate(

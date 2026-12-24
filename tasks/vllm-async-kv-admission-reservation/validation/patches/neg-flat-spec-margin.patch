@@ -1,0 +1,23 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index c74c162..8b3f5e1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1651,9 +1651,18 @@ class Scheduler(SchedulerInterface):
+                 if load_kv_async:
+                     # An async load can't be preempted, so its full sequence
+                     # must fit beside the other in-flight prefills' reservations.
++                    extra_flat = (
++                        sum(
++                            (self._decode_step_tokens + bs - 1) // bs
++                            for bs in self.kv_cache_manager.group_block_sizes
++                        )
++                        if self._decode_step_tokens
++                        else 0
++                    )
+                     reserved_blocks = (
+                         self._inflight_prefill_reserved_blocks()
+                         + num_recyclable_hit_blocks
++                        + extra_flat
+                     )
+ 
+                 # Replayed tokens are already counted in the adopted hit; a

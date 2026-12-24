@@ -1,0 +1,11 @@
+# Permanent Scheduler Stalls and Wasted Prefills from Mismatched KV Admission and Async-Load Reservations
+
+In vLLM's V1 scheduler and KV-cache manager (`/workspace/vllm`), request admission and parked async KV-load reservations estimate a request's remaining block need inconsistently. Under async KV loading (disaggregated P/D decode, KV offloading, and HiSparse host imports), these mismatches cause silent permanent stalls (`Running: 0, Waiting: N`, with no errors raised). Without async loading, they cause repeated wasted prefills followed by immediate preemption.
+
+First, when speculative decoding is enabled, async KV loads over-reserve blocks for the first decode step even when that step needs no new block—either because the step fits inside the request's already-allocated final block, or because the request length plus the decode step is capped at `max_model_len`. In a pool sized for roughly one `max_model_len` sequence (both GPU pools and HiSparse host pools), a load that actually fits is never admitted and blocks every queued request behind it.
+
+Second, with sliding-window or chunked-local attention and long async KV loads, parked loads underestimate the blocks they still need once leading skipped prefix blocks are null-padded or when live window blocks are shared with another request (`ref_cnt > 1`) and can no longer be recycled exclusively. Once a parked load's reservation collapses or fails to reflect newly shared prefix blocks, concurrent async loads over-admit and wedge all requests in a deadlock.
+
+Third, when speculative decoding is active without async loading, full-sequence admission admits prompts that barely fit without accounting for the first decode step, causing them to prefill and then be preempted immediately on their first decode step.
+
+Fix these admission and reservation mismatches so requests are admitted whenever they fit and drain cleanly without stalls or wasted preemptions across GPU pools, sliding-window/chunked-local hybrid pools, speculative decoding, and HiSparse host pools. Async KV loads must always ensure their full sequence fits beside existing in-flight reservations (even when `scheduler_reserve_full_isl` is disabled), while local admissions and already-running requests must remain ungated by parked async-load reservations so they can run and yield via preemption rather than stranding imports.

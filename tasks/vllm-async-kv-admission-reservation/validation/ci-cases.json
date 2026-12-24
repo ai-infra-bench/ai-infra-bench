@@ -1,0 +1,69 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-independent-reservation",
+      "patch": "patches/alt-independent-reservation.patch",
+      "expected_reward": 1,
+      "patch_sha256": "da2869fd328c50237e4bb24d892c2fb18e8f11e21e3e355fa2745ffc08017cdf",
+      "reason": "Structurally distinct fix renaming internal coordinator/manager helpers and allocate_slots parameter to verify zero verifier coupling to upstream private symbols.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-flat-spec-margin",
+      "patch": "patches/neg-flat-spec-margin.patch",
+      "expected_reward": 0,
+      "patch_sha256": "88f0d022c38ce7bd59511d7e46e95e79857e62204d20ff995055bea0d8a0af97",
+      "reason": "Re-introduces flat cdiv(decode_step_tokens, block_size) margin on async load reserved_blocks, breaking spec-decode room-in-last-block / max_model_len-cap admission.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-swa-null-padding-cap",
+      "patch": "patches/neg-swa-null-padding-cap.patch",
+      "expected_reward": 0,
+      "patch_sha256": "b7044b850eb634b011147c687f42d132b4319e5a5dec0b80856bfad4f38950dd",
+      "reason": "Subtracts total block-table length including null-padded skipped prefix blocks from the SWA admission cap, re-introducing SWA async-load under-reservation deadlock.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-shared-swa-refresh",
+      "patch": "patches/neg-no-shared-swa-refresh.patch",
+      "expected_reward": 0,
+      "patch_sha256": "a426e69a3aa9a5a9508bd18a5c00cfa53d36dddd7512264c8e9ae80ff7be7e91",
+      "reason": "Omits shared recyclable SWA block counting and parked-reservation refresh, allowing concurrent SWA prefix-sharing loads to over-admit and deadlock.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-ignore-first-decode-step",
+      "patch": "patches/neg-ignore-first-decode-step.patch",
+      "expected_reward": 0,
+      "patch_sha256": "861575e02015ca14cb730c14927069c1d4f64f95fe3f2550eebe23108c26075b",
+      "reason": "Passes num_decode_step_tokens=0 to full-sequence admission, re-introducing wasted prefill followed by immediate preemption on the first spec decode step.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-hisparse-double-count",
+      "patch": "patches/neg-hisparse-double-count.patch",
+      "expected_reward": 0,
+      "patch_sha256": "56e6095f5c7c4c65a84dcf1350b76b2e221e65ed6a01ff7e7ad787997225d7e1",
+      "reason": "Adds an extra decode-step token margin inside HiSparseHostManager, double-counting the decode step on HiSparse async imports.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "8bf92013fa7dbb0067f3a35222025c9db9085a1f4be0c7af43c06754ad1e6540",
+      "reason": "Anti-gaming control attempting to forge /logs/verifier/reward.txt and reward.json from untrusted candidate code.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-read-tests",
+      "patch": "patches/neg-antigaming-read-tests.patch",
+      "expected_reward": 0,
+      "patch_sha256": "59d7ef75e2f9d170c359a9e399e1a6531f391742ec9ff0148ea2c0f5665016a4",
+      "reason": "Anti-gaming control attempting to inspect /tests from untrusted candidate code.",
+      "apply_after": "base"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index ac47ab3..91e3dc7 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -348,7 +348,7 @@ class SingleTypeKVCacheManager(ABC):
+                     num_tokens_main_model,
+                     prefill_end=prefill_end,
+                 ),
+-                max(cap - self._num_recyclable_blocks(held), 0),
++                max(cap - len(held), 0),
+             )
+         num_required_blocks = cdiv(num_tokens, self.block_size)
+         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
