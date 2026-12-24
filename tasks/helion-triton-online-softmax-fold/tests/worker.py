@@ -28,7 +28,7 @@ import torch
 import helion
 import helion._compiler.triton.backend as triton_backend_mod
 from helion._testing import cpu_render_target, import_example
-from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import patch_target_facts
 import helion.language as hl
 import helion.runtime.config as config_mod
 import helion.runtime.settings as settings_mod
@@ -800,12 +800,22 @@ def main() -> None:
     }
 
     def _with_settings(kernel: Any, *, fast_math: bool) -> Any:
-        settings = dataclasses.replace(kernel.settings, debug_dtype_asserts=False, fast_math=fast_math)
+        settings = dataclasses.replace(
+            kernel.settings,
+            backend="triton",
+            debug_dtype_asserts=False,
+            fast_math=fast_math,
+        )
         return type(kernel)(kernel.fn, configs=kernel.configs, settings=settings, key=kernel._key_fn)
 
     def _render(kernel: Any, args: tuple[torch.Tensor, ...], cfg: dict[str, Any], *, fast_math: bool = True) -> str:
-        with cpu_render_target():
-            return cpu_bind(_with_settings(kernel, fast_math=fast_math), args).to_code(helion.Config(**cfg))
+        k = _with_settings(kernel, fast_math=fast_math)
+        with (
+            cpu_render_target(num_sm=128),
+            patch_target_facts(capability=(9, 0), num_sm=128, is_hip=False),
+        ):
+            bound = k._bind_isolated(args)
+            return bound.to_code(helion.Config(**cfg))
 
     ce_kernel = import_example("cross_entropy").cross_entropy
     sm_example = import_example("softmax").softmax
