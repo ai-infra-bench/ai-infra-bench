@@ -12,6 +12,6 @@ cd /workspace/vllm
 env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS \
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
   timeout 300 python -I -m pytest --noconftest -c /dev/null \
-    --rootdir=/workspace/vllm -p no:cacheprovider -q \
+    --rootdir=/workspace/vllm -p no:cacheprovider -p pytest_asyncio.plugin -q \
     --junitxml="$report_dir/junit.xml" \
     /tests/test_logprob_inputs.py /tests/test_streamed_echo_logprobs.py
