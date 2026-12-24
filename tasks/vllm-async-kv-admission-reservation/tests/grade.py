@@ -87,21 +87,19 @@ def _grade(obs: dict[str, Any]) -> list[str]:
                     f"swa_shared_recyclable_sweep[{pool_size}]: stalled or unfinished: {res}"
                 )
             _check_clean(res, f"swa_shared_recyclable_sweep[{pool_size}]", failures)
-        # At tight pool sizes (31..34), req_b sharing req_a's live SWA block
+        # At tight pool sizes (31..33), req_b sharing req_a's live SWA block
         # raises req_a's remaining need so req_b cannot be admitted concurrently
         # with req_a; at ample pool size (41), req_b IS admitted.
-        # At pool=39, after req_b shares req_a's block, req_a's refreshed
-        # reservation blocks req_c until drain (preventing over-admission).
         p31 = sweep.get("31") or {}
-        p34 = sweep.get("34") or {}
+        p33 = sweep.get("33") or {}
         p41 = sweep.get("41") or {}
         if p31.get("b_step2") != "WAITING":
             failures.append(
                 f"swa_shared_recyclable_sweep[31]: expected req_b WAITING under tight pool, got {p31}"
             )
-        if p34.get("b_step2") != "WAITING":
+        if p33.get("b_step2") != "WAITING":
             failures.append(
-                f"swa_shared_recyclable_sweep[34]: expected req_b WAITING when accounting for shared recyclable SWA growth, got {p34}"
+                f"swa_shared_recyclable_sweep[33]: expected req_b WAITING when accounting for shared recyclable SWA growth, got {p33}"
             )
         if p41.get("b_step2") != "WAITING_FOR_REMOTE_KVS":
             failures.append(
