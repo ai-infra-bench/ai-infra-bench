@@ -666,9 +666,18 @@ static int run_serve(
             const double c0 = clock_sec(CLOCK_PROCESS_CPUTIME_ID);
             for (int it = 0; it < iters; ++it) {
                 if (it > 0) {
-                    // Mutate activations on every repeat so memoization across iterations fails.
-                    for (size_t i = 0; i < n_x; ++i) {
-                        x_ptr[i] = x_ptr[i] * 0.99609375f + 0.00390625f;
+                    // Apply a norm-preserving 2D Givens rotation across iterations so activations
+                    // stay zero-mean/finite without collapsing while blocking memoization.
+                    constexpr float kCos = 0.9999500004166653f;   // cos(0.01)
+                    constexpr float kSin = 0.009999833334166664f; // sin(0.01)
+                    for (size_t i = 0; i + 1 < n_x; i += 2) {
+                        const float a = x_ptr[i];
+                        const float b = x_ptr[i + 1];
+                        x_ptr[i]     = a * kCos - b * kSin;
+                        x_ptr[i + 1] = a * kSin + b * kCos;
+                    }
+                    if (n_x & 1u) {
+                        x_ptr[n_x - 1] = -x_ptr[n_x - 1];
                     }
                 }
                 if (ggml_graph_compute(gf, &plan) != GGML_STATUS_SUCCESS) {

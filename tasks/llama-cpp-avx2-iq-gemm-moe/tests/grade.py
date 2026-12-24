@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -44,38 +45,125 @@ NON_IQ_TYPES = ("q4_0", "q8_0")
 ALL_CHECKED_TYPES = IQ_TYPES + NON_IQ_TYPES
 
 DENSE_THRESHOLDS = {
-    "iq1_s": 2.5,
-    "iq1_m": 2.5,
-    "iq2_xxs": 2.5,
-    "iq2_xs": 2.5,
-    "iq2_s": 2.5,
-    "iq3_xxs": 2.5,
-    "iq3_s": 2.5,
-    "iq4_xs": 1.7,
+    "iq1_s": 3.00,
+    "iq1_m": 3.00,
+    "iq2_xxs": 3.10,
+    "iq2_xs": 3.10,
+    "iq2_s": 3.00,
+    "iq3_xxs": 4.00,
+    "iq3_s": 4.80,
+    "iq4_xs": 1.95,
 }
+DENSE_GEOMEAN_THRESHOLD = 3.25
 
 MOE_THRESHOLDS = {
-    "iq1_s": 2.0,
-    "iq1_m": 2.0,
-    "iq2_xxs": 2.0,
-    "iq2_xs": 2.0,
-    "iq2_s": 2.0,
-    "iq3_xxs": 2.0,
-    "iq3_s": 2.0,
-    "iq4_xs": 1.5,
+    "iq1_s": 2.90,
+    "iq1_m": 2.90,
+    "iq2_xxs": 3.00,
+    "iq2_xs": 3.00,
+    "iq2_s": 2.90,
+    "iq3_xxs": 3.90,
+    "iq3_s": 4.60,
+    "iq4_xs": 1.90,
 }
+MOE_GEOMEAN_THRESHOLD = 3.15
 
-DECODE_MIN_RATIO = 0.75
+DECODE_MIN_RATIO = 0.85
 CPU_SPEEDUP_SLACK = 0.85
 
-BENCH_THREADS = 4
+
+def detect_effective_cpus() -> int:
+    """Return effective integer CPU capacity respecting affinity and cgroup CPU quotas."""
+    eff = float(max(1, os.cpu_count() or 1))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                eff = min(eff, float(aff))
+        except OSError:
+            pass
+
+    def _apply_quota(quota_val: int, period_val: int) -> None:
+        nonlocal eff
+        if quota_val > 0 and period_val > 0:
+            eff = min(eff, max(1.0, math.floor(quota_val / float(period_val))))
+
+    cgroup_root = Path("/sys/fs/cgroup")
+    v2_rel: Path | None = None
+    v1_cpu_rel: Path | None = None
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _, controllers, raw_path = parts
+            rel = Path(raw_path.lstrip("/")) if raw_path.startswith("/") else Path(".")
+            if controllers == "":
+                v2_rel = rel
+            elif "cpu" in controllers.split(","):
+                v1_cpu_rel = rel
+    except OSError:
+        pass
+
+    # cgroup v2: walk ancestors checking cpu.max
+    v2_dirs: list[Path] = []
+    if v2_rel is not None:
+        cur = cgroup_root / v2_rel
+        while True:
+            v2_dirs.append(cur)
+            if cur == cgroup_root or cur == cur.parent:
+                break
+            cur = cur.parent
+    else:
+        v2_dirs.append(cgroup_root)
+    for d in v2_dirs:
+        cpu_max = d / "cpu.max"
+        try:
+            tokens = cpu_max.read_text(encoding="utf-8", errors="ignore").strip().split()
+            if len(tokens) == 2 and tokens[0] != "max":
+                _apply_quota(int(tokens[0]), int(tokens[1]))
+        except (OSError, ValueError):
+            continue
+
+    # cgroup v1 fallback: walk ancestors checking cpu.cfs_quota_us / cpu.cfs_period_us
+    v1_base = cgroup_root / "cpu"
+    v1_dirs: list[Path] = []
+    if v1_cpu_rel is not None:
+        cur = v1_base / v1_cpu_rel
+        while True:
+            v1_dirs.append(cur)
+            if cur == v1_base or cur == cur.parent:
+                break
+            cur = cur.parent
+    else:
+        v1_dirs.append(v1_base)
+    for d in v1_dirs:
+        qf = d / "cpu.cfs_quota_us"
+        pf = d / "cpu.cfs_period_us"
+        try:
+            quota = int(qf.read_text(encoding="utf-8", errors="ignore").strip())
+            period = int(pf.read_text(encoding="utf-8", errors="ignore").strip())
+            _apply_quota(quota, period)
+        except (OSError, ValueError):
+            continue
+
+    return max(1, int(eff))
+
+
+MAX_BENCH_THREADS = 4
+EFFECTIVE_CPUS = detect_effective_cpus()
+BENCH_THREADS = max(1, min(MAX_BENCH_THREADS, EFFECTIVE_CPUS))
 MAX_THREAD_UTILIZATION = BENCH_THREADS + 0.75
-BENCH_ROUNDS = 3
+BENCH_ROUNDS = 7
+TARGET_CAND_WINDOW_SEC = 0.30
+MAX_ROUND_RETRIES = 2
+PREEMPTION_UTIL_FRAC = 0.65
 BENCH_OUTPUT_MAX_NMSE = 1e-3
 
-DENSE_SHAPE = (2048, 512, 1024, 1, 1, 4)     # M, N, K, n_experts, k_active, iters
-MOE_SHAPE   = (1024, 512, 1024, 16, 8, 2)    # M, N, K, n_experts, k_active, iters
-DECODE_SHAPE = (2048, 1, 1024, 1, 1, 250)    # M, N, K, n_experts, k_active, iters (1-thread, zero barrier convoy noise)
+# (M, N, K, n_experts, k_active, warmup_iters, min_iters, max_iters)
+DENSE_SHAPE = (2048, 512, 1024, 1, 1, 2, 8, 64)
+MOE_SHAPE = (1024, 512, 1024, 16, 8, 1, 3, 24)
+DECODE_SHAPE = (2048, 1, 1024, 1, 1, 200, 400, 6000)
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 
@@ -258,11 +346,11 @@ class BenchServer:
         binary: Path,
         op: str,
         qtype: str,
-        shape: tuple[int, int, int, int, int, int],
+        shape: tuple[int, int, int, int, int, int, int, int],
         n_threads: int,
         work_dir: Path,
     ) -> None:
-        m, n, k, n_experts, k_active, _iters = shape
+        m, n, k, n_experts, k_active, _warm, _min_it, _max_it = shape
         self.work_dir = make_nobody_dir(work_dir)
         cmd = [
             "setpriv",
@@ -381,15 +469,16 @@ def run_interleaved_suite(
     *,
     suite_name: str,
     op: str,
-    shape: tuple[int, int, int, int, int, int],
+    shape: tuple[int, int, int, int, int, int, int, int],
     thresholds: dict[str, float] | float,
+    geomean_threshold: float | None,
     check_cpu_speedup: bool,
     base_bench: Path,
     cand_bench: Path,
     staging: Path,
     n_threads: int = BENCH_THREADS,
 ) -> tuple[bool, dict[str, Any]]:
-    m, n, k, n_experts, k_active, iters = shape
+    m, n, k, n_experts, k_active, warmup_iters, min_iters, max_iters = shape
     max_util = n_threads + 0.75
     suite_ok = True
     results: dict[str, Any] = {}
@@ -402,6 +491,9 @@ def run_interleaved_suite(
         cand_cpus: list[float] = []
         outputs_ok = True
         worst_nmse = 0.0
+        timed_iters = min_iters
+        base_per_iter = 0.0
+        preemption_retries = 0
 
         base_srv = BenchServer(
             base_bench, op, qtype, shape, n_threads, staging / f"srv_base_{suite_name}_{qtype}"
@@ -410,7 +502,8 @@ def run_interleaved_suite(
             cand_bench, op, qtype, shape, n_threads, staging / f"srv_cand_{suite_name}_{qtype}"
         )
         try:
-            # Round 0 is a discarded warmup on a fresh input; rounds 1..BENCH_ROUNDS are timed.
+            # Round 0 is a discarded warmup on a fresh input used to calibrate timed_iters
+            # so every timed candidate window runs >= TARGET_CAND_WINDOW_SEC.
             for rd in range(BENCH_ROUNDS + 1):
                 is_warmup = (rd == 0)
                 round_in_dir = staging / f"in_{suite_name}_{qtype}_r{rd}"
@@ -445,57 +538,92 @@ def run_interleaved_suite(
                 shutil.rmtree(gen_dir, ignore_errors=True)
 
                 order = ("base", "cand") if (rd % 2 == 1) else ("cand", "base")
-                round_iters = 1 if is_warmup else iters
-                out_copies: dict[str, Path] = {}
-                cmp_dir = staging / f"cmp_{suite_name}_{qtype}_r{rd}"
-                cmp_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                round_iters = warmup_iters if is_warmup else timed_iters
+                attempts = 1 if is_warmup else (1 + MAX_ROUND_RETRIES)
 
-                for who in order:
-                    srv = base_srv if who == "base" else cand_srv
-                    raw_out = srv.work_dir / f"out_r{rd}.bin"
-                    raw_out.unlink(missing_ok=True)
-                    obs = srv.run_round(in_bin, raw_out, round_iters)
-                    ro_copy = cmp_dir / f"{who}.bin"
-                    copy_regular_nofollow(raw_out, ro_copy, 0o444)
-                    raw_out.unlink(missing_ok=True)
-                    out_copies[who] = ro_copy
+                round_obs: dict[str, dict[str, Any]] = {}
+                for attempt in range(attempts):
+                    out_copies: dict[str, Path] = {}
+                    cmp_dir = staging / f"cmp_{suite_name}_{qtype}_r{rd}_a{attempt}"
+                    cmp_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
 
-                    if not is_warmup:
-                        if who == "base":
-                            base_walls.append(obs["wall_sec"])
-                            base_cpus.append(obs["cpu_sec"])
-                        else:
-                            cand_walls.append(obs["wall_sec"])
-                            cand_cpus.append(obs["cpu_sec"])
+                    round_obs = {}
+                    for who in order:
+                        srv = base_srv if who == "base" else cand_srv
+                        raw_out = srv.work_dir / f"out_r{rd}_a{attempt}.bin"
+                        raw_out.unlink(missing_ok=True)
+                        obs = srv.run_round(in_bin, raw_out, round_iters)
+                        round_obs[who] = obs
+                        ro_copy = cmp_dir / f"{who}.bin"
+                        copy_regular_nofollow(raw_out, ro_copy, 0o444)
+                        raw_out.unlink(missing_ok=True)
+                        out_copies[who] = ro_copy
 
-                os.chmod(cmp_dir, 0o555)
-                cmp_work = make_nobody_dir(staging / f"cmpw_{suite_name}_{qtype}_r{rd}")
-                res_cmp = run_as_nobody(
-                    [
-                        str(base_bench),
-                        "compare",
-                        str(out_copies["base"]),
-                        str(out_copies["cand"]),
-                        str(BENCH_OUTPUT_MAX_NMSE),
-                    ],
-                    cwd=cmp_work,
-                    home_dir=cmp_work,
-                    timeout_sec=60,
-                    omp_threads=1,
-                )
-                shutil.rmtree(cmp_work, ignore_errors=True)
-                os.chmod(cmp_dir, 0o700)
-                shutil.rmtree(cmp_dir, ignore_errors=True)
+                    os.chmod(cmp_dir, 0o555)
+                    cmp_work = make_nobody_dir(staging / f"cmpw_{suite_name}_{qtype}_r{rd}_a{attempt}")
+                    res_cmp = run_as_nobody(
+                        [
+                            str(base_bench),
+                            "compare",
+                            str(out_copies["base"]),
+                            str(out_copies["cand"]),
+                            str(BENCH_OUTPUT_MAX_NMSE),
+                        ],
+                        cwd=cmp_work,
+                        home_dir=cmp_work,
+                        timeout_sec=60,
+                        omp_threads=1,
+                    )
+                    shutil.rmtree(cmp_work, ignore_errors=True)
+                    os.chmod(cmp_dir, 0o700)
+                    shutil.rmtree(cmp_dir, ignore_errors=True)
+
+                    if res_cmp["returncode"] != 0:
+                        outputs_ok = False
+                    else:
+                        meta = json.loads(res_cmp["stdout"].strip().splitlines()[-1])
+                        worst_nmse = max(worst_nmse, float(meta.get("nmse", 0.0)))
+                        if not meta.get("ok", False):
+                            outputs_ok = False
+
+                    if is_warmup or not outputs_ok:
+                        break
+
+                    # Retry only if the trusted baseline itself suffered host CPU preemption.
+                    b_wall = round_obs["base"]["wall_sec"]
+                    b_cpu = round_obs["base"]["cpu_sec"]
+                    if n_threads >= 2:
+                        base_util = b_cpu / max(b_wall, 1e-9)
+                        base_preempted = base_util < (n_threads * PREEMPTION_UTIL_FRAC)
+                    else:
+                        expected_base_wall = base_per_iter * round_iters
+                        base_preempted = expected_base_wall > 0.0 and b_wall > (1.8 * expected_base_wall)
+                    if not base_preempted or attempt + 1 >= attempts:
+                        break
+                    preemption_retries += 1
+
                 os.chmod(round_in_dir, 0o700)
                 shutil.rmtree(round_in_dir, ignore_errors=True)
 
-                if res_cmp["returncode"] != 0:
-                    outputs_ok = False
+                if is_warmup:
+                    base_per_iter = round_obs["base"]["wall_sec"] / max(warmup_iters, 1)
+                    cand_per_iter = round_obs["cand"]["wall_sec"] / max(warmup_iters, 1)
+                    # Bound candidate estimate against warmup sleep tampering while still sizing
+                    # fast kernels up to >= TARGET_CAND_WINDOW_SEC.
+                    est_cand = max(cand_per_iter, base_per_iter / 10.0)
+                    est_iter = min(est_cand, base_per_iter)
+                    if est_iter > 0.0:
+                        timed_iters = max(
+                            min_iters,
+                            min(max_iters, int(math.ceil(TARGET_CAND_WINDOW_SEC / est_iter))),
+                        )
+                    else:
+                        timed_iters = max_iters
                 else:
-                    meta = json.loads(res_cmp["stdout"].strip().splitlines()[-1])
-                    worst_nmse = max(worst_nmse, float(meta.get("nmse", 0.0)))
-                    if not meta.get("ok", False):
-                        outputs_ok = False
+                    base_walls.append(round_obs["base"]["wall_sec"])
+                    cand_walls.append(round_obs["cand"]["wall_sec"])
+                    base_cpus.append(round_obs["base"]["cpu_sec"])
+                    cand_cpus.append(round_obs["cand"]["cpu_sec"])
         finally:
             base_srv.close()
             cand_srv.close()
@@ -522,6 +650,8 @@ def run_interleaved_suite(
             "outputs_ok": outputs_ok,
             "worst_nmse": worst_nmse,
             "threshold": req,
+            "timed_iters": timed_iters,
+            "preemption_retries": preemption_retries,
             "median_base_wall_sec": round(med_base_wall, 4),
             "median_cand_wall_sec": round(med_cand_wall, 4),
             "wall_speedup": round(wall_speedup, 4),
@@ -534,9 +664,34 @@ def run_interleaved_suite(
         }
         print(
             f"[verifier] BENCH {suite_name}/{qtype}: {'PASS' if ok else 'FAIL'} "
+            f"iters={timed_iters} retries={preemption_retries} "
             f"wall={med_base_wall:.3f}s -> {med_cand_wall:.3f}s ({wall_speedup:.2f}x, req>={req:.2f}x), "
             f"cpu={med_base_cpu:.3f}s -> {med_cand_cpu:.3f}s ({cpu_speedup:.2f}x), "
             f"util={cand_util:.2f}/{n_threads}, nmse={worst_nmse:.2e}, out_ok={outputs_ok}",
+            flush=True,
+        )
+
+    geomean_wall = math.exp(
+        sum(math.log(max(results[t]["wall_speedup"], 1e-9)) for t in IQ_TYPES) / len(IQ_TYPES)
+    )
+    geomean_cpu = math.exp(
+        sum(math.log(max(results[t]["cpu_speedup"], 1e-9)) for t in IQ_TYPES) / len(IQ_TYPES)
+    )
+    if geomean_threshold is not None:
+        gm_wall_ok = geomean_wall >= geomean_threshold
+        gm_cpu_ok = (not check_cpu_speedup) or (geomean_cpu >= geomean_threshold * CPU_SPEEDUP_SLACK)
+        gm_ok = gm_wall_ok and gm_cpu_ok
+        if not gm_ok:
+            suite_ok = False
+        print(
+            f"[verifier] BENCH {suite_name}/GEOMEAN: {'PASS' if gm_ok else 'FAIL'} "
+            f"wall={geomean_wall:.2f}x (req>={geomean_threshold:.2f}x), "
+            f"cpu={geomean_cpu:.2f}x (req>={geomean_threshold * CPU_SPEEDUP_SLACK:.2f}x)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[verifier] BENCH {suite_name}/GEOMEAN: wall={geomean_wall:.2f}x, cpu={geomean_cpu:.2f}x",
             flush=True,
         )
 
@@ -560,6 +715,17 @@ def main() -> int:
         # 1. Confirm agent process cleanup converged
         cleanup_info = verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
         report["stages"]["initial_cleanup"] = cleanup_info
+        report["stages"]["env"] = {
+            "effective_cpus": EFFECTIVE_CPUS,
+            "bench_threads": BENCH_THREADS,
+            "bench_rounds": BENCH_ROUNDS,
+            "target_cand_window_sec": TARGET_CAND_WINDOW_SEC,
+        }
+        print(
+            f"[verifier] effective_cpus={EFFECTIVE_CPUS} bench_threads={BENCH_THREADS} "
+            f"rounds={BENCH_ROUNDS} target_window={TARGET_CAND_WINDOW_SEC:.2f}s",
+            flush=True,
+        )
 
         # 2. Safe read-only snapshot of candidate ggml/ subtree (rejects symlinks/FIFOs)
         cand_wrap = staging / "cand_wrap"
@@ -615,7 +781,7 @@ def main() -> int:
 
         check_build_ninja_flags(cand_build / "build.ninja")
 
-        nproc = str(max(1, min(os.cpu_count() or 2, 4)))
+        nproc = str(BENCH_THREADS)
         res_bld = run_as_nobody(
             ["cmake", "--build", str(cand_build), "--target", "ggml", "-j", nproc],
             cwd=cand_build,
@@ -766,12 +932,13 @@ def main() -> int:
         if not corr_all_ok:
             raise RuntimeError("randomized F32-reference correctness suite failed on one or more types")
 
-        # 7. Same-run interleaved performance suites (pinned 4 threads, fresh unseen inputs)
+        # 7. Same-run interleaved performance suites (cgroup-aware threads, >=300ms denoised windows)
         dense_ok, dense_res = run_interleaved_suite(
             suite_name="mul_mat_n512",
             op="mul_mat",
             shape=DENSE_SHAPE,
             thresholds=DENSE_THRESHOLDS,
+            geomean_threshold=DENSE_GEOMEAN_THRESHOLD,
             check_cpu_speedup=True,
             base_bench=base_bench,
             cand_bench=cand_bench,
@@ -784,6 +951,7 @@ def main() -> int:
             op="mul_mat_id",
             shape=MOE_SHAPE,
             thresholds=MOE_THRESHOLDS,
+            geomean_threshold=MOE_GEOMEAN_THRESHOLD,
             check_cpu_speedup=True,
             base_bench=base_bench,
             cand_bench=cand_bench,
@@ -796,6 +964,7 @@ def main() -> int:
             op="mul_mat",
             shape=DECODE_SHAPE,
             thresholds=DECODE_MIN_RATIO,
+            geomean_threshold=None,
             check_cpu_speedup=False,
             base_bench=base_bench,
             cand_bench=cand_bench,
