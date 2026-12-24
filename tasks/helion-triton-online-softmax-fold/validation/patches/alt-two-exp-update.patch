@@ -1,0 +1,31 @@
+diff --git a/helion/_compiler/triton/online_softmax.py b/helion/_compiler/triton/online_softmax.py
+index 48e67b0..d20f384 100644
+--- ahelion/_compiler/triton/online_softmax.py
++++ bhelion/_compiler/triton/online_softmax.py
+@@ -495,7 +495,8 @@ def _rewrite(
+             before.append(statement_from_string(f"{operand_name} = {{v}}", v=operand))
+             call.args[1] = _name(operand_name)
+         scale = _fresh(f"{acc_max}_scale", taken)
+-        term = f"tl.where({operand_name} == {nxt}, 1.0, {scale})"
++        term_exp = _fresh(f"{acc_max}_term", taken)
++        term = f"tl.where({operand_name} == {nxt}, 1.0, {term_exp})"
+         mask = None
+         if mask_where is not None:
+             # A masked element adds 0, as its term in the second loop does;
+@@ -504,11 +505,13 @@ def _rewrite(
+             term = f"tl.where({mask}, {term}, 0.0)"
+         online = [
+             statement_from_string(
+-                f"{scale} = {exp_src}(-tl.abs({acc_max} - {operand_name}))"
++                f"{scale} = tl.where({acc_max} == {nxt}, 1.0, {exp_src}({acc_max} - {nxt}))"
+             ),
+             statement_from_string(
+-                f"{acc_sum} = tl.fma({acc_sum}, "
+-                f"tl.where({acc_max} == {nxt}, 1.0, {scale}), {term})"
++                f"{term_exp} = {exp_src}({operand_name} - {nxt})"
++            ),
++            statement_from_string(
++                f"{acc_sum} = {acc_sum} * {scale} + {term}"
+             ),
+         ]
+     at = max_update.at
