@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir --require-hashes -r /opt/requirements.txt \
 WORKDIR /workspace/pytorch
 RUN git init -q && git remote add origin https://github.com/pytorch/pytorch.git && \
     git sparse-checkout set --no-cone '/torch/_inductor/' '/torch/utils/_sympy/' '/.gitignore' '/LICENSE' '/CONTRIBUTING.md' && \
-    git fetch --no-tags --depth=1 origin 9b4b6a2b4a95ae3340b80c8067aa55f3c6fc75a0 && \
+    for i in 1 2 3 4 5; do git fetch --no-tags --depth=1 origin 9b4b6a2b4a95ae3340b80c8067aa55f3c6fc75a0 && break || { echo "git fetch attempt $i failed, retrying..."; sleep $((i * 5)); }; done && \
     git checkout --detach FETCH_HEAD && git remote remove origin && rm -rf .git/logs .git/FETCH_HEAD && \
     chown -R agent:agent . && \
     site=/usr/local/lib/python3.12/site-packages/torch/_inductor && rm -rf "$site" && ln -s "$PWD/torch/_inductor" "$site" && \
