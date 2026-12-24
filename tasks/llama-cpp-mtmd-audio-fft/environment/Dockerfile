@@ -150,8 +150,8 @@ g++ -O3 -DNDEBUG -std=c++17 -ffp-contract=off -c \
     /opt/verifier-base/mtmd-audio-base.cpp \
     -o /opt/verifier-base/mtmd-audio-base.o
 ar d /opt/verifier-base/lib/libmtmd.a mtmd-audio.cpp.o
-if nm /opt/verifier-base/lib/libmtmd.a | grep -q 'mtmd_audio_fft'; then
-    echo "ERROR: mtmd-audio.cpp.o still in libmtmd.a"
+if nm --defined-only /opt/verifier-base/lib/libmtmd.a | grep -q 'mtmd_audio_fft'; then
+    echo "ERROR: mtmd-audio.cpp.o still defined in libmtmd.a"
     exit 1
 fi
 rm -rf /tmp/base-build
