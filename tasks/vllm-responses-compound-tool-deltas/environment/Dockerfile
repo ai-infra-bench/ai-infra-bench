@@ -851,9 +851,23 @@ LABEL ai.infra.bench.runtime-file-source="https://huggingface.co/datasets/prince
       ai.infra.bench.runtime-file-sha256=a45b1fe4e2f0c8390b2b2938ac83e92ed5979000856808f3679c07812e9e6dcd \
       ai.infra.bench.runtime-file-license="MIT"
 
+RUN if ! id -u agent >/dev/null 2>&1; then \
+      useradd --create-home --shell /bin/bash agent; \
+    fi \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages /opt/swe-bench-verified \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chmod -R a+rX,go-w /opt/swe-bench-verified \
+ && if [ -d /opt/vllm-cargo-vendor ]; then \
+      chown -R root:root /opt/vllm-cargo-vendor \
+      && chmod -R a+rX,go-w /opt/vllm-cargo-vendor; \
+    fi \
+ && chown -R agent:agent /workspace/vllm \
+ && rm -f /home/agent/.bash_history
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]
