@@ -271,6 +271,7 @@ def build_binaries(
     work_dir: Path,
     bench_src: Path,
     alloc_src: Path,
+    shim_src: Path,
 ) -> dict[str, Path]:
     inc_mtmd = base_dir / "include" / "mtmd"
     inc_ggml = base_dir / "include" / "ggml"
@@ -330,12 +331,19 @@ def build_binaries(
     )
     check_object_symbols(cand_obj)
 
+    # Compile legacy_link_shim.o once to satisfy unused non-const refs in pre-built libmtmd.a unity TU.
+    shim_obj = work_dir / "legacy_link_shim.o"
+    run_cmd_checked(
+        ["g++", *COMPILE_FLAGS, "-c", str(shim_src), "-o", str(shim_obj)],
+        desc="compile legacy_link_shim.o",
+    )
+
     cand_bench = work_dir / "bench_cand"
     cand_alloc = work_dir / "bench_cand_alloc"
     run_cmd_checked(
         [
             "g++", *COMPILE_FLAGS, *cand_inc_flags,
-            str(bench_src), str(cand_obj),
+            str(bench_src), str(cand_obj), str(shim_obj),
             "-Wl,--start-group", *libs, "-Wl,--end-group",
             "-lpthread", "-lm", "-ldl",
             "-o", str(cand_bench),
@@ -345,7 +353,7 @@ def build_binaries(
     run_cmd_checked(
         [
             "g++", *COMPILE_FLAGS, "-DALLOC_GUARD=1", *cand_inc_flags,
-            str(bench_src), str(cand_obj), str(alloc_obj),
+            str(bench_src), str(cand_obj), str(shim_obj), str(alloc_obj),
             *WRAP_FLAGS,
             "-Wl,--start-group", *libs, "-Wl,--end-group",
             "-lpthread", "-lm", "-ldl",
@@ -549,6 +557,7 @@ def main() -> int:
             work_dir=work_dir,
             bench_src=tests_dir / "bench_fft.cpp",
             alloc_src=tests_dir / "alloc_guard.cpp",
+            shim_src=tests_dir / "legacy_link_shim.cpp",
         )
         print("[OK] build & symbol audit passed (const float* signature verified)", flush=True)
 
