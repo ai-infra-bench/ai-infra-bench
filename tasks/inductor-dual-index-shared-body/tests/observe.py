@@ -219,11 +219,13 @@ def _extract_kernel_blocks(code: str) -> list[dict[str, Any]]:
         )
 
         # Extract signature size dtypes from triton_meta={'signature': {...}}
+        # Note: Inductor intentionally keeps symbolic stride/size args (ks*) as i64;
+        # the kernel's index width governs *numel args (xnumel, ynumel, znumel, r0_numel).
         sig_size_dtypes: dict[str, str] = {}
         m_sig = re.search(r"'signature':\s*\{([^}]*)\}", raw)
         if m_sig:
             for km, vm in re.findall(r"'([^']+)':\s*'([^']+)'", m_sig.group(1)):
-                if km.startswith(("ks", "s")) or vm in ("i32", "i64"):
+                if km.endswith("numel") or km.startswith(("ks", "s")) or vm in ("i32", "i64"):
                     sig_size_dtypes[km] = vm
 
         # Extract explicit `dtype` occurrences inside def body for quick checks.
@@ -493,7 +495,13 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
         lambda: _summarize_op_pair(
             "index_and_int32_value",
             lambda x: torch.cat([x, x * 2.0], 0).to(torch.int32)
-            + torch.arange(2 * x.shape[0], device=x.device).to(torch.int32)[:, None],
+            + torch.cat(
+                [
+                    torch.arange(x.shape[0], device=x.device).view(-1, 1),
+                    torch.arange(x.shape[0], device=x.device).view(-1, 1) + x.shape[0],
+                ],
+                0,
+            ).to(torch.int32),
             (s0, s1),
         ),
     )
@@ -719,7 +727,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
         "probe_mask_narrowing_inrange_reusable",
         lambda: _run_with_ops_probe(
             lambda k: TritonKernelOverrides.value_expr(
-                k.range_trees[0].full_range().symbol(), torch.int32
+                sympy.Mod(k.range_trees[0].full_range().symbol(), 64), torch.int32
             ),
             extra_config={"triton.mask_aware_index_simplification": True},
         ),

@@ -42,16 +42,20 @@ def _check_blocks_clean(blocks: list[dict[str, Any]], label: str, failures: list
 
 
 def _check_sig_dtypes(blocks: list[dict[str, Any]], label: str, failures: list[str]) -> None:
-    """Verify int32 kernels use i32 and int64 kernels use i64 for size args."""
+    """Verify int32 kernels use i32 and int64 kernels use i64 for *numel signature args.
+
+    Note: Inductor intentionally keeps symbolic ks* arguments as i64 even in int32
+    kernels (see signature_of in triton_utils.py).
+    """
     for b in blocks:
         sigs = b.get("sig_size_dtypes") or {}
-        size_vals = [v for k, v in sigs.items() if k.startswith(("ks", "s")) and v in ("i32", "i64")]
+        size_vals = [v for k, v in sigs.items() if k.endswith("numel") and v in ("i32", "i64")]
         if not size_vals:
             continue
         if b["is_i64"] and any(v != "i64" for v in size_vals):
-            failures.append(f"{label}/{b['name']}: int64 kernel signature has non-i64 size dtype: {sigs}")
+            failures.append(f"{label}/{b['name']}: int64 kernel signature has non-i64 numel dtype: {sigs}")
         if b["is_i32"] and any(v != "i32" for v in size_vals):
-            failures.append(f"{label}/{b['name']}: int32 kernel signature has non-i32 size dtype: {sigs}")
+            failures.append(f"{label}/{b['name']}: int32 kernel signature has non-i32 numel dtype: {sigs}")
 
 
 def _check_isolation(snapshots: list[dict[str, Any]], label: str, failures: list[str], *, require_ws: bool = False) -> None:
@@ -86,6 +90,7 @@ def _check_shared_op_pair(
     failures: list[str],
     *,
     allow_i32_redundant_cast: bool = False,
+    strict_i64_body_match: bool = True,
 ) -> None:
     off = data["flag_off"]
     sep_same = data["sep_same_hints"]
@@ -140,11 +145,14 @@ def _check_shared_op_pair(
         if sh_i32_norm != off_norm:
             failures.append(f"{name}.shared_default_hints: int32 kernel source differs from dual_index_dtype_kernels=False")
 
-    # Verify int64 kernel under identical hints matches separate int64 generation (up to tmp names).
-    sep_i64_bodies = sorted(b["norm_body"] for b in sep_same["blocks"] if b["is_i64"])
-    sh_i64_bodies = sorted(b["norm_body"] for b in sh_same["blocks"] if b["is_i64"])
-    if sh_i64_bodies != sep_i64_bodies:
-        failures.append(f"{name}.shared_same_hints: int64 kernel body differs from separate generation under same hints")
+    # Verify int64 kernel under identical hints matches separate int64 generation (up to tmp names)
+    # on ops where PyTorch guarantees identical emitted structure (cat/arange index expressions can
+    # vary cosmetically in redundant .to(tl.int64) casts when shared).
+    if strict_i64_body_match:
+        sep_i64_bodies = sorted(b["norm_body"] for b in sep_same["blocks"] if b["is_i64"])
+        sh_i64_bodies = sorted(b["norm_body"] for b in sh_same["blocks"] if b["is_i64"])
+        if sh_i64_bodies != sep_i64_bodies:
+            failures.append(f"{name}.shared_same_hints: int64 kernel body differs from separate generation under same hints")
 
     # Verify mutable state & hint isolation across the two versions.
     _check_isolation(sh_def["defined_snapshots"], f"{name}.shared_default_hints", failures)
@@ -204,16 +212,22 @@ def _grade_observations(obs: dict[str, Any]) -> tuple[bool, list[str]]:
     sc = obs.get("scenarios") or {}
 
     # Group 1: Shared-body end-to-end dual-kernel codegen.
-    for op_name in (
-        "pointwise",
-        "cat_ge_where",
-        "softmax_reduction",
-        "layer_norm",
-        "index_sum_explicit_int64",
-        "z_grid_3d",
+    for op_name, strict_i64 in (
+        ("pointwise", True),
+        ("cat_ge_where", False),
+        ("softmax_reduction", True),
+        ("layer_norm", True),
+        ("index_sum_explicit_int64", False),
+        ("z_grid_3d", True),
     ):
         if op_name in sc:
-            _check_shared_op_pair(op_name, sc[op_name], failures, allow_i32_redundant_cast=False)
+            _check_shared_op_pair(
+                op_name,
+                sc[op_name],
+                failures,
+                allow_i32_redundant_cast=False,
+                strict_i64_body_match=strict_i64,
+            )
         elif op_name not in errors:
             failures.append(f"missing scenario {op_name}")
 
@@ -223,6 +237,7 @@ def _grade_observations(obs: dict[str, Any]) -> tuple[bool, list[str]]:
             sc["index_and_int32_value"],
             failures,
             allow_i32_redundant_cast=True,
+            strict_i64_body_match=False,
         )
     elif "index_and_int32_value" not in errors:
         failures.append("missing scenario index_and_int32_value")
