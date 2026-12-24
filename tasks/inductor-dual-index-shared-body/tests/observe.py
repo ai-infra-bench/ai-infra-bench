@@ -544,18 +544,34 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
             dual=True,
             shared=True,
             extra_config={"triton.use_block_ptr": True},
-            hooks={"patches": lambda: [mock.patch.object(tu, "use_block_ptr_enabled", return_value=True)]},
+            hooks={
+                "patches": lambda: [
+                    mock.patch.object(tu, "has_triton_block_ptr", return_value=True),
+                    mock.patch.object(tu, "use_block_ptr_enabled", return_value=True),
+                ]
+            },
         )
 
     run_case("fallback_block_ptr", _run_block_ptr)
 
     def _run_multi_kernel():
+        import torch._inductor.codegen.triton as triton_mod  # noqa: PLC0415
+
         return _codegen_graph(
             lambda x: torch.softmax(x, -1),
-            (s0, 1024),
+            (s0, 64),
             dual=True,
             shared=True,
             extra_config={"triton.multi_kernel": 1},
+            hooks={
+                "patches": lambda: [
+                    mock.patch.object(
+                        triton_mod.TritonKernel,
+                        "should_use_persistent_reduction",
+                        return_value=True,
+                    )
+                ]
+            },
         )
 
     run_case("fallback_multi_kernel", _run_multi_kernel)
