@@ -1139,7 +1139,8 @@ def _ptr_refs_var(
     _seen: frozenset[str] = frozenset(),
 ) -> bool:
     """True if pointer/index expression `node` references `target_var` through
-    single-assign vars, casts, or `+` pointer/index arithmetic."""
+    single-assign vars, casts, broadcast subscripts (`idx[None, :]`), or
+    pointer/stride arithmetic (`+`, `-`, `*`, `<<`)."""
     cur = _unwrap_cast_all(node)
     if isinstance(cur, ast.Name):
         if cur.id == target_var:
@@ -1147,7 +1148,11 @@ def _ptr_refs_var(
         if cur.id in assigns and cur.id not in _seen:
             return _ptr_refs_var(assigns[cur.id], target_var, assigns, _seen | {cur.id})
         return False
-    if isinstance(cur, ast.BinOp) and isinstance(cur.op, (ast.Add, ast.Sub)):
+    if isinstance(cur, ast.Subscript):
+        return _ptr_refs_var(cur.value, target_var, assigns, _seen)
+    if isinstance(cur, ast.BinOp) and isinstance(
+        cur.op, (ast.Add, ast.Sub, ast.Mult, ast.LShift)
+    ):
         return _ptr_refs_var(cur.left, target_var, assigns, _seen) or _ptr_refs_var(
             cur.right, target_var, assigns, _seen
         )
