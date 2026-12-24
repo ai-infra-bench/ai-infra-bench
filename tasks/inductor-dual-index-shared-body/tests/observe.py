@@ -543,6 +543,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
             (s0, s1),
             dual=True,
             shared=True,
+            extra_config={"triton.use_block_ptr": True},
             hooks={"patches": lambda: [mock.patch.object(tu, "use_block_ptr_enabled", return_value=True)]},
         )
 
@@ -551,7 +552,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
     def _run_multi_kernel():
         return _codegen_graph(
             lambda x: torch.softmax(x, -1),
-            (s0, s1),
+            (s0, 1024),
             dual=True,
             shared=True,
             extra_config={"triton.multi_kernel": 1},
@@ -559,20 +560,32 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
 
     run_case("fallback_multi_kernel", _run_multi_kernel)
 
-    # Helper to inject public V.ops expressions inside active kernel body context.
-    def _run_with_ops_probe(probe_fn, *, extra_config: dict[str, Any] | None = None):
-        fired = False
+    # Helper to inject public V.ops expressions inside the live kernel body context
+    # (preserving any WrapperHandler or custom ops handler installed during codegen).
+    def _run_with_ops_probe(
+        probe_fn,
+        *,
+        extra_config: dict[str, Any] | None = None,
+        extra_patches=None,
+    ):
+        import torch._inductor.codegen.triton as triton_mod  # noqa: PLC0415
 
-        def after_body(_self, _ns, kernel, calls):
+        fired = False
+        orig_store = triton_mod.TritonKernel.store
+
+        def probing_store(self, name, index, value, mode=None):
             nonlocal fired
-            if fired:
-                return
-            fired = True
-            with (
-                V.set_ops_handler(common.CSEProxy(kernel, kernel.overrides())),
-                V.set_kernel_handler(kernel),
-            ):
-                probe_fn(kernel)
+            ret = orig_store(self, name, index, value, mode=mode)
+            if not fired and V.kernel is self:
+                fired = True
+                probe_fn(self)
+            return ret
+
+        def build_patches():
+            ps = [mock.patch.object(triton_mod.TritonKernel, "store", probing_store)]
+            if extra_patches is not None:
+                ps.extend(extra_patches())
+            return ps
 
         res = _codegen_graph(
             lambda x: (x * 1.5 + 1.0).sin(),
@@ -580,7 +593,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
             dual=True,
             shared=True,
             extra_config=extra_config,
-            hooks={"after_body": after_body},
+            hooks={"patches": build_patches},
         )
         res["probe_fired"] = fired
         return res
@@ -793,32 +806,12 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
             common.check_dtype(k.compute, var, torch.int32)
             captured_var["var"] = str(var)
 
-        fired = False
-
-        def after_body(_self, _ns, kernel, _calls):
-            nonlocal fired
-            if fired:
-                return
-            fired = True
-            with (
-                V.set_ops_handler(common.CSEProxy(kernel, kernel.overrides())),
-                V.set_kernel_handler(kernel),
-                mock.patch.object(common, "_is_runtime_triton_assert_target", return_value=True),
-            ):
-                probe(kernel)
-
-        res = _codegen_graph(
-            lambda x: (x * 1.5 + 1.0).sin(),
-            (s0, s1),
-            dual=True,
-            shared=True,
+        res = _run_with_ops_probe(
+            probe,
             extra_config={"test_configs.runtime_triton_dtype_assert": True},
-            hooks={
-                "after_body": after_body,
-                "patches": lambda: [
-                    mock.patch.object(common, "_is_runtime_triton_assert_target", return_value=True)
-                ],
-            },
+            extra_patches=lambda: [
+                mock.patch.object(common, "_is_runtime_triton_assert_target", return_value=True)
+            ],
         )
         res["captured_var"] = captured_var
         return res
