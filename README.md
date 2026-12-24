@@ -6,7 +6,7 @@
 
 AI Infra Bench evaluates frontier models on real-world AI infrastructure engineering workloads spanning inference engines (`vllm`), post-training & RL frameworks (`nemo-gym`), and agent harnesses (`pi`). Tasks run inside frozen, offline Harbor containers with cutoff-bounded dependency locks, behavioral verifiers, and positive/negative validation controls.
 
-New task proposals follow the **L1–L5 Core AI System Stack**. Existing tasks with the `agent_harness` domain remain supported. See the [task scope](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack) and [contribution requirements](CONTRIBUTING.md).
+New task proposals follow the **L1–L5 Core AI System Stack**. Existing tasks with the `agent_harness` domain remain supported. Tasks retired after reaching empirical frontier saturation (`>= 60%` pass rate at max-effort calibration; see [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244)) are preserved in [`archived_tasks/`](archived_tasks/README.md) for historical reproducibility and excluded from active suite runs. See the [task scope](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack) and [contribution requirements](CONTRIBUTING.md).
 
 ## Architecture Overview
 

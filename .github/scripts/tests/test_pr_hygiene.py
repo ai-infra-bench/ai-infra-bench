@@ -67,7 +67,7 @@ class RootAgentPolicyTests(unittest.TestCase):
         for bad_user in ("root", "0", "root:root", "0:0", "ROOT"):
             with self.subTest(user=bad_user), tempfile.TemporaryDirectory() as directory:
                 task = _clone_task(
-                    "vllm-multimodal-encoder-cache-accounting",
+                    "vllm-dp-multi-port-supervisor",
                     Path(directory),
                     new_slug="vllm-new-root-agent-example",
                     agent_user=bad_user,
@@ -79,18 +79,18 @@ class RootAgentPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             new_nonroot = _clone_task(
-                "vllm-multimodal-encoder-cache-accounting",
+                "vllm-dp-multi-port-supervisor",
                 root,
                 new_slug="vllm-new-nonroot-example",
                 agent_user="agent",
             )
             task_ci.validate_task(new_nonroot)
 
-            legacy_root = _clone_task("vllm-concurrent-config-refresh", root)
+            legacy_root = _clone_task("vllm-responses-compound-tool-deltas", root)
             task_ci.validate_task(legacy_root)
 
             migrated_legacy = _clone_task(
-                "vllm-concurrent-config-refresh",
+                "vllm-responses-compound-tool-deltas",
                 root / "migrated",
                 agent_user="agent",
             )
@@ -111,7 +111,7 @@ class TaskHygieneTests(unittest.TestCase):
         )
         for rel_path, content in cases:
             with self.subTest(path=rel_path), tempfile.TemporaryDirectory() as directory:
-                task = _clone_task("vllm-multimodal-encoder-cache-accounting", Path(directory))
+                task = _clone_task("vllm-dp-multi-port-supervisor", Path(directory))
                 artifact = task / rel_path
                 if content is None:
                     artifact.mkdir(parents=True)
