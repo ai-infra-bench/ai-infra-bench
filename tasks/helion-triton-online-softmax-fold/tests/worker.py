@@ -432,6 +432,33 @@ def _build_triton_sim_env(
         def max(a: Any, b: Any) -> _SimTensor:
             return _TL.maximum(a, b)
 
+        @staticmethod
+        def fast_dividef(a: Any, b: Any) -> _SimTensor:
+            with np.errstate(all="ignore"):
+                return _SimTensor(np.true_divide(_unwrap(a), _unwrap(b)))
+
+        @staticmethod
+        def fdiv(a: Any, b: Any) -> _SimTensor:
+            return _TLMath.fast_dividef(a, b)
+
+        @staticmethod
+        def div_rn(a: Any, b: Any) -> _SimTensor:
+            return _TLMath.fast_dividef(a, b)
+
+        @staticmethod
+        def fast_expf(x: Any) -> _SimTensor:
+            return _TLMath.exp(x)
+
+        @staticmethod
+        def fast_logf(x: Any) -> _SimTensor:
+            return _TLMath.log(x)
+
+        @staticmethod
+        def fast_sqrtf(x: Any) -> _SimTensor:
+            a = np.asarray(_unwrap(x))
+            with np.errstate(all="ignore"):
+                return _SimTensor(np.sqrt(a))
+
     class _Constexpr:
         def __new__(cls, val: Any) -> Any:
             return val
@@ -720,6 +747,12 @@ def _build_triton_sim_env(
         "libdevice": _TLMath,
         "triton_helpers": _TritonHelpers,
         "helion_triton_helpers": _TritonHelpers,
+        "fast_dividef": _TLMath.fast_dividef,
+        "fast_expf": _TLMath.fast_expf,
+        "fast_logf": _TLMath.fast_logf,
+        "fast_sqrtf": _TLMath.fast_sqrtf,
+        "div_rn": _TLMath.div_rn,
+        "fdiv": _TLMath.fdiv,
     }
 
 
