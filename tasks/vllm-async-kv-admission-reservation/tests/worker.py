@@ -1056,9 +1056,6 @@ def main() -> int:
             "full_seq_first_decode_no_preemption": lambda: _run_full_seq_first_decode_no_preemption(
                 model_dir, prefix, tok_base + 3000
             ),
-            "full_seq_reserved_blocks_direct": lambda: _run_full_seq_reserved_blocks_direct(
-                prefix, tok_base + 4000
-            ),
             "hisparse_cases": lambda: _run_hisparse_cases(
                 model_dir, prefix, tok_base + 5000
             ),

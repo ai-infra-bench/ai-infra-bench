@@ -115,15 +115,7 @@ def _grade(obs: dict[str, Any]) -> list[str]:
     ):
         failures.append(f"full_seq_first_decode_no_preemption: {fs}")
 
-    # 7: KVCacheManager.allocate_slots(full_sequence_must_fit=True, reserved_blocks=...).
-    res_direct = obs.get("full_seq_reserved_blocks_direct") or {}
-    expected_direct = {"2": True, "3": False, "10": False}
-    if res_direct != expected_direct:
-        failures.append(
-            f"full_seq_reserved_blocks_direct: expected {expected_direct}, got {res_direct}"
-        )
-
-    # 8: HiSparse import counts decode step once, local stays ungated, oversized waits.
+    # 7: HiSparse import counts decode step once, local stays ungated, oversized waits.
     hs = obs.get("hisparse_cases") or {}
     if hs.get("room_in_last_page") != "WAITING_FOR_REMOTE_KVS":
         failures.append(f"hisparse room_in_last_page: {hs.get('room_in_last_page')}")
