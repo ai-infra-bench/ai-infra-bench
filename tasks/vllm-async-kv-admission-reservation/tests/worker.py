@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
 )
+from vllm.model_executor.models.registry import ModelRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -144,6 +145,17 @@ class _VerifierMockKVConnector(KVConnectorBase_V1, SupportsHMA):
 KVConnectorFactory._registry["VerifierMockKVConnector"] = (
     lambda: _VerifierMockKVConnector
 )
+
+
+class _DummyOPTForCausalLM(torch.nn.Module):
+    """Minimal in-process nn.Module so ModelRegistry inspects OPTForCausalLM
+    without spawning a subprocess or touching VLLM_CACHE_ROOT under uid 65534."""
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+
+ModelRegistry.register_model("OPTForCausalLM", _DummyOPTForCausalLM)
 
 
 def _make_offline_model_dir(root: Path) -> str:
