@@ -1,6 +1,8 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 extern "C" {
 
@@ -79,3 +81,60 @@ void * __wrap_mmap(void * addr, size_t length, int prot, int flags, int fd, long
 }
 
 } // extern "C"
+
+// Replaceable global C++ allocation operators so std::vector / operator new calls
+// (even through shared libstdc++.so) are always counted deterministically.
+void * operator new(std::size_t size) {
+    record_alloc(size);
+    void * p = __real_malloc(size ? size : 1);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void * operator new[](std::size_t size) {
+    record_alloc(size);
+    void * p = __real_malloc(size ? size : 1);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void * operator new(std::size_t size, const std::nothrow_t &) noexcept {
+    record_alloc(size);
+    return __real_malloc(size ? size : 1);
+}
+
+void * operator new[](std::size_t size, const std::nothrow_t &) noexcept {
+    record_alloc(size);
+    return __real_malloc(size ? size : 1);
+}
+
+void * operator new(std::size_t size, std::align_val_t al) {
+    record_alloc(size);
+    void * p = nullptr;
+    if (__real_posix_memalign(&p, (std::size_t) al, size ? size : 1) != 0 || !p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void * operator new[](std::size_t size, std::align_val_t al) {
+    record_alloc(size);
+    void * p = nullptr;
+    if (__real_posix_memalign(&p, (std::size_t) al, size ? size : 1) != 0 || !p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t) noexcept { std::free(p); }
+void operator delete(void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
