@@ -1,0 +1,21 @@
+diff --git a/helion/_compiler/triton/online_softmax.py b/helion/_compiler/triton/online_softmax.py
+index 48e67b0..012829e 100644
+--- a/helion/_compiler/triton/online_softmax.py
++++ b/helion/_compiler/triton/online_softmax.py
+@@ -334,12 +334,15 @@ def _fold_pair(
+         return False
+     cond1, value1 = _select(value, _is_neg_inf)
+     cond2, exp_call = _select(term, _is_zero)
++    exp_arg = exp_call.args[0] if (isinstance(exp_call, ast.Call) and len(exp_call.args) == 1) else None
++    if isinstance(exp_arg, ast.BinOp) and isinstance(exp_arg.op, ast.Mult):
++        exp_arg = exp_arg.left
+     if not (
+         isinstance(exp_call, ast.Call)
+         and ast.unparse(exp_call.func) in _EXPS
+         and len(exp_call.args) == 1
+         and not exp_call.keywords
+-        and isinstance(diff := exp_call.args[0], ast.BinOp)
++        and isinstance(diff := exp_arg, ast.BinOp)
+         and isinstance(diff.op, ast.Sub)
+     ):
+         return False
