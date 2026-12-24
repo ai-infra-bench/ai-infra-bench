@@ -19,10 +19,155 @@ import math
 from pathlib import Path
 import sys
 import traceback
+import types
 from typing import Any
 
 import numpy as np
 import torch
+
+import helion
+import helion._compiler.triton.backend as triton_backend_mod
+from helion._testing import cpu_render_target, import_example
+from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
+import helion.runtime.config as config_mod
+import helion.runtime.settings as settings_mod
+
+
+# --- Module-level public Helion kernels (zero closures) ---
+@helion.kernel(static_shapes=True, fast_math=True)
+def lse_keepdim_true(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n, _v = x.shape
+    m_out = torch.empty([n], dtype=x.dtype, device=x.device)
+    s_out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        m_out[tile_n] = m.squeeze(-1)
+        s_out[tile_n] = s.squeeze(-1)
+    return m_out, s_out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def lse_keepdim_false(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n, _v = x.shape
+    m_out = torch.empty([n], dtype=x.dtype, device=x.device)
+    s_out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=1)
+        s = torch.sum(torch.exp(row - m[:, None]), dim=1)
+        m_out[tile_n] = m
+        s_out[tile_n] = s
+    return m_out, s_out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def lse_transformed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n, _v = x.shape
+    m_out = torch.empty([n], dtype=torch.float32, device=x.device)
+    s_out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :] * 1.5 + 0.25
+        m = torch.amax(row, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        m_out[tile_n] = m.squeeze(-1)
+        s_out[tile_n] = s.squeeze(-1)
+    return m_out, s_out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def log_softmax_k(x: torch.Tensor) -> torch.Tensor:
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        out[tile_n, :] = torch.nn.functional.log_softmax(x[tile_n, :], dim=1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def softmax_k(x: torch.Tensor) -> torch.Tensor:
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :].to(torch.float32)
+        m = torch.amax(row, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        out[tile_n, :] = (torch.exp(row - m) / s).to(x.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def scaled_logsumexp(x: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp((row - m) * 0.5), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s)).squeeze(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def other_rows_logsumexp(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        m = torch.amax(x[tile_n, :], dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(y[tile_n, :] - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s)).squeeze(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def torch_logsumexp_k(x: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        out[tile_n] = torch.logsumexp(x[tile_n, :], dim=1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def bf16_direct_lse(x: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.bfloat16, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s)).squeeze(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def side_effect_between(x: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        x[tile_n, :] = row + 1.0
+        s = torch.sum(torch.exp(x[tile_n, :] - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s)).squeeze(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def deep_chain_lse(x: torch.Tensor) -> torch.Tensor:
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        y = row
+        for _ in range(28):
+            y = y * y
+        m = torch.amax(y, dim=-1, keepdim=True)
+        s = torch.sum(torch.exp(y - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s)).squeeze(-1)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +688,12 @@ def _build_triton_sim_env(
             )
             return m_new, s_new
 
+    _TL.math = _TLMath
+    _TL.extra = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(libdevice=_TLMath),
+        libdevice=_TLMath,
+    )
+
     return {
         "triton": _TritonMod,
         "tl": _TL,
@@ -637,14 +788,6 @@ def main() -> None:
     rand_even_v = int(payload["rand_even_v"])
     rand_odd_v = int(payload["rand_odd_v"])
 
-    import helion  # noqa: PLC0415
-    import helion._compiler.triton.backend as triton_backend_mod  # noqa: PLC0415
-    from helion._testing import cpu_render_target, import_example  # noqa: PLC0415
-    from helion._testing.cute_codegen import cpu_bind  # noqa: PLC0415
-    import helion.language as hl  # noqa: PLC0415
-    import helion.runtime.config as config_mod  # noqa: PLC0415
-    import helion.runtime.settings as settings_mod  # noqa: PLC0415
-
     obs: dict[str, Any] = {
         "run_nonce": nonce,
         "sources": {
@@ -663,132 +806,6 @@ def main() -> None:
     def _render(kernel: Any, args: tuple[torch.Tensor, ...], cfg: dict[str, Any], *, fast_math: bool = True) -> str:
         with cpu_render_target():
             return cpu_bind(_with_settings(kernel, fast_math=fast_math), args).to_code(helion.Config(**cfg))
-
-    # --- Self-contained public Helion kernels ---
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def lse_keepdim_true(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n, _v = x.shape
-        m_out = torch.empty([n], dtype=x.dtype, device=x.device)
-        s_out = torch.empty([n], dtype=x.dtype, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            m = torch.amax(row, dim=-1, keepdim=True)
-            s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
-            m_out[tile_n] = m.squeeze(-1)
-            s_out[tile_n] = s.squeeze(-1)
-        return m_out, s_out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def lse_keepdim_false(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n, _v = x.shape
-        m_out = torch.empty([n], dtype=x.dtype, device=x.device)
-        s_out = torch.empty([n], dtype=x.dtype, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            m = torch.amax(row, dim=1)
-            s = torch.sum(torch.exp(row - m[:, None]), dim=1)
-            m_out[tile_n] = m
-            s_out[tile_n] = s
-        return m_out, s_out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def lse_transformed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n, _v = x.shape
-        m_out = torch.empty([n], dtype=torch.float32, device=x.device)
-        s_out = torch.empty([n], dtype=torch.float32, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :] * 1.5 + 0.25
-            m = torch.amax(row, dim=-1, keepdim=True)
-            s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
-            m_out[tile_n] = m.squeeze(-1)
-            s_out[tile_n] = s.squeeze(-1)
-        return m_out, s_out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def log_softmax_k(x: torch.Tensor) -> torch.Tensor:
-        n, _m = x.size()
-        out = torch.empty_like(x)
-        for tile_n in hl.tile(n):
-            out[tile_n, :] = torch.nn.functional.log_softmax(x[tile_n, :], dim=1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def softmax_k(x: torch.Tensor) -> torch.Tensor:
-        n, _m = x.size()
-        out = torch.empty_like(x)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :].to(torch.float32)
-            m = torch.amax(row, dim=-1, keepdim=True)
-            e = torch.exp(row - m)
-            s = torch.sum(e, dim=-1, keepdim=True)
-            out[tile_n, :] = (torch.exp(row - m) / s).to(x.dtype)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def scaled_logsumexp(x: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=torch.float32, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            m = torch.amax(row, dim=-1, keepdim=True)
-            s = torch.sum(torch.exp((row - m) * 0.5), dim=-1, keepdim=True)
-            out[tile_n] = (m + torch.log(s)).squeeze(-1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def other_rows_logsumexp(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=torch.float32, device=x.device)
-        for tile_n in hl.tile(n):
-            m = torch.amax(x[tile_n, :], dim=-1, keepdim=True)
-            s = torch.sum(torch.exp(y[tile_n, :] - m), dim=-1, keepdim=True)
-            out[tile_n] = (m + torch.log(s)).squeeze(-1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def torch_logsumexp_k(x: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=x.dtype, device=x.device)
-        for tile_n in hl.tile(n):
-            out[tile_n] = torch.logsumexp(x[tile_n, :], dim=1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def bf16_direct_lse(x: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=torch.bfloat16, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            m = torch.amax(row, dim=-1, keepdim=True)
-            s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
-            out[tile_n] = (m + torch.log(s)).squeeze(-1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def side_effect_between(x: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=torch.float32, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            m = torch.amax(row, dim=-1, keepdim=True)
-            x[tile_n, :] = row + 1.0
-            s = torch.sum(torch.exp(x[tile_n, :] - m), dim=-1, keepdim=True)
-            out[tile_n] = (m + torch.log(s)).squeeze(-1)
-        return out
-
-    @helion.kernel(static_shapes=True, fast_math=True)
-    def deep_chain_lse(x: torch.Tensor) -> torch.Tensor:
-        n, _v = x.shape
-        out = torch.empty([n], dtype=torch.float32, device=x.device)
-        for tile_n in hl.tile(n):
-            row = x[tile_n, :]
-            y = row
-            for _ in range(28):
-                y = y * y
-            m = torch.amax(y, dim=-1, keepdim=True)
-            s = torch.sum(torch.exp(y - m), dim=-1, keepdim=True)
-            out[tile_n] = (m + torch.log(s)).squeeze(-1)
-        return out
 
     ce_kernel = import_example("cross_entropy").cross_entropy
     sm_example = import_example("softmax").softmax
