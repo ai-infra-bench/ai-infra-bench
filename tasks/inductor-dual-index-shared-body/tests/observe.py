@@ -360,7 +360,9 @@ def _codegen_graph(
         with fake_mode:
             sym_shape = [
                 shape_env.create_symintnode(
-                    shape_env.create_symbol(int(dim), ConstantSource(f"x_dim_{i}"))
+                    shape_env.create_symbol(int(dim), ConstantSource(f"x_dim_{i}")),
+                    hint=int(dim),
+                    source=ConstantSource(f"x_dim_{i}"),
                 )
                 for i, dim in enumerate(shape)
             ]
