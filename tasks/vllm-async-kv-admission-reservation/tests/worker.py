@@ -148,11 +148,22 @@ KVConnectorFactory._registry["VerifierMockKVConnector"] = (
 
 
 class _DummyOPTForCausalLM(torch.nn.Module):
-    """Minimal in-process nn.Module so ModelRegistry inspects OPTForCausalLM
-    without spawning a subprocess or touching VLLM_CACHE_ROOT under uid 65534."""
+    """Minimal in-process VllmModelForTextGeneration so ModelRegistry inspects
+    OPTForCausalLM without spawning a subprocess or touching VLLM_CACHE_ROOT."""
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        return None
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return input_ids
+
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        return input_ids
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return hidden_states
 
 
 ModelRegistry.register_model("OPTForCausalLM", _DummyOPTForCausalLM)
@@ -330,16 +341,23 @@ def _make_request(
     do_remote_prefill: bool = False,
 ) -> Request:
     init_none_hash(sha256)
-    kv_params = {"do_remote_prefill": True} if do_remote_prefill else {"do_remote_prefill": False}
-    return Request(
+    kv_params = (
+        {"do_remote_prefill": True}
+        if do_remote_prefill
+        else {"do_remote_prefill": False}
+    )
+    sampling_params = SamplingParams(max_tokens=max_tokens)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    req = Request(
         request_id=req_id,
         prompt_token_ids=prompt_token_ids,
-        sampling_params=SamplingParams(max_tokens=max_tokens, extra_args=None),
+        sampling_params=sampling_params,
         pooling_params=None,
-        eos_token_id=EOS_TOKEN_ID,
+        mm_features=None,
         block_hasher=get_request_block_hasher(block_size, sha256),
-        kv_transfer_params=kv_params,
     )
+    req.kv_transfer_params = kv_params
+    return req
 
 
 def _scheduler_clean(scheduler: Scheduler) -> dict[str, Any]:
