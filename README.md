@@ -22,9 +22,10 @@ Legacy `agent_harness` tasks remain supported for backward compatibility, while 
 
 ## Benchmark Curation & Difficulty Calibration
 
-- **Target calibration band:** Active tasks are calibrated to achieve strictly `> 0%` and `<= 50%` pass rate at `k = 5` (`1/5` or `2/5`) under max-effort frontier models (`GPT-6.3-Astra` with `--effort xhigh` or `Claude Fable 5.2` with `--effort max`) at `timeout_multiplier = 0.2` (2 hours), with zero verifier false negatives.
-- **Saturation and retirement:** Tasks reaching `>= 60%` (`>= 3/5`) under max-effort evaluation are classified as saturated and retired from the active suite so the benchmark remains discriminative as frontier capability advances.
-- **Active rework and coverage trackers:** Ongoing difficulty hardening and L1–L5 coverage expansion are tracked in [#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235) and [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
+- **Two-layer engineering rubric:** All active tasks follow the four PR acceptance gates and deterministic `[0, 1]` continuous scoring standard (hard-gated Mode A Roofline for performance/kernel tasks, hard-gated Mode B Executable Milestones for multi-module systems tasks, zero LLM-as-a-Judge) documented in [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md).
+- **Target calibration band:** Active tasks are calibrated to achieve strictly `> 0%` and `<= 50%` full-solve rate at `k = 5` (`1/5` or `2/5`) — or stay within the non-saturated rubric score band — under max-effort frontier models (`GPT-6.3-Astra` with `--effort xhigh` or `Claude Fable 5.2` with `--effort max`) at `timeout_multiplier = 0.2` (2 hours), with zero verifier false negatives.
+- **Saturation and retirement:** Tasks reaching `>= 60%` (`>= 3/5`) full-solve under max-effort evaluation are classified as saturated and retired from the active suite so the benchmark remains discriminative as frontier capability advances.
+- **Dual reporting & active trackers:** Continuous and legacy binary `0/1` tasks report both `Mean Score` (`[0, 1]` with 95% bootstrap CI) and `Full-Solve Rate`; ongoing difficulty hardening and L1–L5 coverage expansion are tracked in [#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235) and [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
 
 ## Repository Layout
 
@@ -79,7 +80,7 @@ python3 tools/benchctl.py receipt summarize receipt.json
 |---|---|---|
 | Project registry | `.github/projects.json` (`ai_infra_bench_projects.v1`) | Single source of truth for `task_ci.py` and `website/scripts/generate-task-data.mjs` |
 | Task manifest | `tasks/<slug>/task.toml` (`schema_version = "1.4"`) | Checked by `task_ci.py validate` and `tools/normalize_task_configs.py --check` |
-| Validation matrix | `tasks/<slug>/validation/ci-cases.json` (`ai_infra_bench_validation_cases.v2`) | SHA-256 verified patches (`patches/*.patch`); strict binary `0`/`1` rewards by default with opt-in `reward_type: "float"` |
+| Validation matrix | `tasks/<slug>/validation/ci-cases.json` (`ai_infra_bench_validation_cases.v2`) | SHA-256 verified patches (`patches/*.patch`); strict binary `0`/`1` by default, opt-in `reward_type: "float"` with `oracle_expected_reward` / `oracle_reward_tolerance` and atomic `rubric` sub-scores |
 | Image provenance | `tasks/<slug>/environment/image-manifest.json` | Checked by `tools/normalize_image_manifests.py --check` and `task_ci.py validate` |
 | Dependency lock | `environment/lock/manifest.json` + `requirements.txt` / `package-lock.json` | Inline Dockerfile lock verified against lockfile; cutoff audited by `tools/check_dependency_cutoff.py` |
 | Artifact collector | `[[verifier.collect]]` in `task.toml` | Synced via `tools/sync_collect_hooks.py --check` |
@@ -106,6 +107,7 @@ See [`.github/GPU-RUNNERS.md`](.github/GPU-RUNNERS.md#onboarding-non-a100-accele
 
 ## Documentation & License
 
+- Two-layer task quality gates & deterministic `[0, 1]` continuous rubric standard: [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md)
 - Contributor workflow, trial reporting, and pull-request requirements: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Harbor task specification, validation layout, and verifier threat model (`TM-1`..`TM-9`): [`templates/harbor-task/README.md`](templates/harbor-task/README.md)
 - Project onboarding, non-root Python templates, and local developer workflows: [`docs/SECONDARY_DEV_GUIDE.md`](docs/SECONDARY_DEV_GUIDE.md)

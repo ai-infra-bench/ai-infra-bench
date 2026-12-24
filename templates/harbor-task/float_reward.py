@@ -6,7 +6,8 @@ Existing binary tasks continue to use strict integer 0/1 publishing
 Tasks that explicitly opt into continuous float rewards via
 `"reward_type": "float"` in `validation/ci-cases.json` can vendor this helper
 to publish finite, non-negative float scores atomically to both `reward.txt`
-and `reward.json` at mode 0644.
+and `reward.json` at mode 0644 (with optional deterministic `rubric` milestone
+sub-scores).
 """
 
 from __future__ import annotations
@@ -16,8 +17,11 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
+
+_RUBRIC_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def validate_float_reward(value: Any) -> float:
@@ -35,31 +39,103 @@ def validate_float_reward(value: Any) -> float:
     return 0.0 if score == 0.0 else score
 
 
+def _validate_rubric_mapping(
+    mapping: dict[str, Any],
+    *,
+    prefix: str,
+    flat: dict[str, float],
+) -> dict[str, Any]:
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("rubric must be a non-empty mapping of finite numeric sub-scores")
+    normalized: dict[str, Any] = {}
+    for raw_key, raw_val in mapping.items():
+        if not isinstance(raw_key, str) or not _RUBRIC_KEY_RE.fullmatch(raw_key):
+            raise ValueError(
+                f"rubric key must match {_RUBRIC_KEY_RE.pattern}, got {raw_key!r}"
+            )
+        if ".." in raw_key or raw_key.endswith("."):
+            raise ValueError(f"rubric key contains empty segment: {raw_key!r}")
+        if not prefix and raw_key == "reward":
+            raise ValueError("rubric key 'reward' is reserved")
+        flat_key = f"{prefix}.{raw_key}" if prefix else f"rubric.{raw_key}"
+        if isinstance(raw_val, dict):
+            normalized[raw_key] = _validate_rubric_mapping(
+                raw_val, prefix=flat_key, flat=flat
+            )
+        else:
+            score = validate_float_reward(raw_val)
+            if flat_key in flat:
+                raise ValueError(f"duplicate flattened rubric key: {flat_key!r}")
+            normalized[raw_key] = score
+            flat[flat_key] = score
+    return normalized
+
+
+def validate_rubric(rubric: dict[str, Any]) -> tuple[dict[str, Any], dict[str, float]]:
+    """Validate structured rubric sub-scores and return (normalized_tree, flat_harbor_map).
+
+    Every leaf must be a finite, non-negative, non-boolean number. Returns both
+    the normalized nested tree (for `rubric.json`) and flat `rubric.<path>` keys
+    (for Harbor 0.22/0.28 `reward.json`, which requires flat `dict[str, float | int]`).
+    """
+    flat: dict[str, float] = {}
+    normalized = _validate_rubric_mapping(rubric, prefix="", flat=flat)
+    if not flat:
+        raise ValueError("rubric must contain at least one numeric sub-score")
+    # Verify strict JSON serializability with allow_nan=False.
+    json.dumps(normalized, allow_nan=False)
+    return normalized, flat
+
+
 def write_float_reward_atomic(
     reward_path: Path,
     value: int | float,
     *,
     also_write_json: bool = True,
+    rubric: dict[str, Any] | None = None,
 ) -> float:
     """Atomically publish a finite non-negative float reward as mode 0644.
 
-    Writes `reward.txt` (`repr(score) + "\\n"`) first and `reward.json`
-    (`{"reward": score}\\n`, with `allow_nan=False`) last, because Harbor 0.22+
-    gives `reward.json` precedence over `reward.txt`. Uses `os.replace` so
-    pre-existing symlinks at destination paths are replaced without being
-    followed. Callers running inside a shared container should sanitize
-    `/logs/verifier` before grading (see `sanitize_verifier_log_dir`).
+    Writes `reward.txt` (`repr(score) + "\\n"`) first, optional structured
+    `rubric.json` (`{"reward": score, "rubric": {...}}\\n`) second, and
+    `reward.json` last, because Harbor 0.22+ gives `reward.json` precedence
+    over `reward.txt`.
+
+    Harbor 0.22 and 0.28 parse `reward.json` as a flat `dict[str, float | int]`
+    and reject nested objects. When `rubric` is omitted, `reward.json` is
+    `{"reward": score}\\n`. When `rubric` is provided, `reward.json` includes
+    flat `"rubric.<milestone>"` numeric sub-scores alongside `"reward"`, while
+    `rubric.json` records the structured nested `{"reward": score, "rubric": {...}}`
+    object. Uses `os.replace` so pre-existing symlinks at destination paths are
+    replaced without being followed. Callers running inside a shared container
+    should sanitize `/logs/verifier` before grading (see `sanitize_verifier_log_dir`).
     """
     score = validate_float_reward(value)
+    normalized_rubric: dict[str, Any] | None = None
+    flat_rubric: dict[str, float] = {}
+    if rubric is not None:
+        normalized_rubric, flat_rubric = validate_rubric(rubric)
+
     target = Path(reward_path)
     json_target = target.with_name("reward.json")
+    rubric_target = target.with_name("rubric.json")
     if also_write_json and target == json_target:
         raise ValueError("text reward path must differ from reward.json")
+    if normalized_rubric is not None and target == rubric_target:
+        raise ValueError("text reward path must differ from rubric.json")
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    payloads = [(target, f"{repr(score)}\n")]
+    payloads: list[tuple[Path, str]] = [(target, f"{repr(score)}\n")]
+    if normalized_rubric is not None:
+        rubric_payload = {"reward": score, "rubric": normalized_rubric}
+        payloads.append(
+            (rubric_target, json.dumps(rubric_payload, allow_nan=False) + "\n")
+        )
     if also_write_json:
-        payloads.append((json_target, json.dumps({"reward": score}, allow_nan=False) + "\n"))
+        reward_payload: dict[str, float] = {"reward": score, **flat_rubric}
+        payloads.append(
+            (json_target, json.dumps(reward_payload, allow_nan=False) + "\n")
+        )
 
     with ExitStack() as cleanup:
         prepared: list[tuple[str, Path]] = []
@@ -73,7 +149,7 @@ def write_float_reward_atomic(
                 os.fsync(handle.fileno())
             prepared.append((tmp_name, path))
         # Publish reward.json last so Harbor never observes a new JSON reward
-        # alongside a missing or stale text reward.
+        # alongside a missing or stale text or rubric file.
         for tmp_name, path in prepared:
             os.replace(tmp_name, path)
     return score

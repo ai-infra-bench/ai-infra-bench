@@ -29,7 +29,11 @@ problem and source context. You can also follow the skill manually.
 Tasks use [Harbor](https://github.com/harbor-framework/harbor) for reproducible agent
 execution and grading. The [task template and conventions](templates/harbor-task/README.md)
 are the maintained reference for directory layout, supported metadata, resource
-settings, image manifests, and validation controls. Start from that template under
+settings, image manifests, and validation controls, and the
+[task quality & continuous scoring rubric](docs/TASK_QUALITY_RUBRIC.md) defines the
+four PR acceptance gates (Scope & Coupled Hardness, Prompt Fairness, Verifier Isolation,
+and Frontier Calibration) plus deterministic Mode A (Roofline) and Mode B (Executable
+Milestone) continuous `[0, 1]` scoring contracts. Start from that template under
 `tasks/<task-id>/`; the skill links to project-specific environment builders.
 
 A complete task includes:
@@ -60,10 +64,15 @@ before opening a pull request. In Codex, invoke `$ai-infra-bench-task-review` fo
 [review rubric](.agents/skills/ai-infra-bench-task-review/references/review-rubric.md)
 manually. The quality requirements apply either way.
 
-Review the task's realism, environment solvability, and verifier fairness. Fix
+Review the task's realism, environment solvability, and verifier fairness against
+the [task quality & continuous scoring rubric](docs/TASK_QUALITY_RUBRIC.md). Fix
 blocking findings and repeat the affected checks on the final revision. The
 verifier must accept different correct implementations, rather than require the
-reference solution's private names or structure.
+reference solution's private names or structure. For opt-in continuous `[0, 1]`
+tasks (`"reward_type": "float"`), declare `"oracle_expected_reward"` and optional
+`"oracle_reward_tolerance"` in `validation/ci-cases.json` when the reference Oracle
+targets a mid-band roofline score rather than `1.0`, and publish milestone `rubric`
+sub-scores via `templates/harbor-task/float_reward.py`.
 
 Run the static task check from the repository root:
 

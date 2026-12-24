@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { orderTaskRepetitions, repetitionStatistics } from './leaderboard-statistics.mjs';
+import {
+  bootstrapMeanCi95,
+  continuousScoreStatistics,
+  orderTaskRepetitions,
+  repetitionStatistics,
+} from './leaderboard-statistics.mjs';
 
 const trial = (name, hour, reward, sourceJob = 'original') => ({
   trial: name, task: 'example-task', startedAt: `2026-09-08T${String(hour).padStart(2, '0')}:00:00Z`, reward, sourceJob,
@@ -69,4 +74,52 @@ test('missing slots are explicit and can occur at the start, not only at the end
 test('a now-complete group supersedes its old missing-slot hint', () => {
   const observed = [1, 2, 3, 4].map(i => trial('a' + i, i, i % 2));
   assert.deepEqual(orderTaskRepetitions(observed, observed.map(t => manifest(t)), 4, [4]), observed);
+});
+
+test('bootstrapMeanCi95 is deterministic and rejects invalid inputs', () => {
+  assert.deepEqual(bootstrapMeanCi95([]), { mean: null, ci95Low: null, ci95High: null });
+  const a = bootstrapMeanCi95([0.0, 0.25, 0.5, 0.75, 1.0], { nResamples: 500, seed: 42 });
+  const b = bootstrapMeanCi95([0.0, 0.25, 0.5, 0.75, 1.0], { nResamples: 500, seed: 42 });
+  assert.deepEqual(a, b);
+  assert.equal(a.mean, 0.5);
+  assert.ok(a.ci95Low >= 0 && a.ci95Low <= a.mean && a.mean <= a.ci95High && a.ci95High <= 1);
+  assert.throws(() => bootstrapMeanCi95([Number.NaN]), /finite/);
+  assert.throws(() => bootstrapMeanCi95([0.5], { nResamples: 0 }), /positive integer/);
+});
+
+test('continuousScoreStatistics reports mean score + bootstrap CI alongside full-solve rate', () => {
+  const binaryMatrix = [[1, 0, 1, 0], [1, 1, 0, 0]].map((rewards) => rewards.map((reward) => ({ reward })));
+  const binStats = repetitionStatistics(binaryMatrix, 4);
+  const contFromBin = continuousScoreStatistics(binaryMatrix, 4, { bootstrapResamples: 400, seed: 7 });
+  assert.deepEqual(contFromBin.fullSolveRates, binStats.passRates);
+  assert.equal(contFromBin.fullSolveRate, binStats.mean);
+  assert.ok(Math.abs(contFromBin.fullSolveStd - binStats.standardDeviation) < 1e-10);
+  assert.ok(Math.abs(contFromBin.meanScore - 0.5) < 1e-10);
+
+  const continuousMatrix = [
+    [{ reward: 1.0 }, { reward: 0.6 }, { reward: 0.0 }],
+    [{ reward: 0.5 }, { reward: 0.8 }, { reward: 1.0 }],
+  ];
+  const stats = continuousScoreStatistics(continuousMatrix, 3, { bootstrapResamples: 400, seed: 11 });
+  assert.deepEqual(stats.taskCounts, [2, 2, 2]);
+  assert.deepEqual(stats.fullSolves, [1, 0, 1]);
+  assert.deepEqual(stats.fullSolveRates, [50, 0, 50]);
+  assert.ok(Math.abs(stats.meanScore - 3.9 / 6) < 1e-10);
+  assert.ok(stats.meanScoreBootstrapCi95.ci95Low <= stats.meanScoreBootstrapCi95.mean);
+  assert.ok(stats.meanScoreBootstrapCi95.mean <= stats.meanScoreBootstrapCi95.ci95High);
+
+  const customThreshold = continuousScoreStatistics(continuousMatrix, 3, {
+    fullSolveThreshold: 0.8,
+    bootstrapResamples: 200,
+  });
+  assert.deepEqual(customThreshold.fullSolves, [1, 1, 1]);
+
+  assert.throws(
+    () => continuousScoreStatistics([[{ reward: -0.1 }]], 1),
+    /finite non-negative/,
+  );
+  assert.throws(
+    () => continuousScoreStatistics([[{ reward: Number.NaN }]], 1),
+    /finite non-negative/,
+  );
 });

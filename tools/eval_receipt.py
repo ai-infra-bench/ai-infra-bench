@@ -129,6 +129,129 @@ def repetition_statistics(
     }
 
 
+def _is_valid_reward(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and type(value) is not bool
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def _lcg_next(state: int) -> int:
+    return (state * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
+def bootstrap_mean_ci_95(
+    values: list[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 42,
+) -> dict[str, float | None]:
+    """Deterministic 95% bootstrap confidence interval for the mean of numeric scores.
+
+    Uses the same 32-bit LCG PRNG as `bootstrapMeanCi95` in
+    `website/scripts/leaderboard-statistics.mjs`.
+    """
+    if not values:
+        return {"mean": None, "ci95_low": None, "ci95_high": None}
+    nums = [float(v) for v in values]
+    if any(not math.isfinite(v) for v in nums):
+        raise ValueError("bootstrap scores must be finite numbers")
+    if n_resamples <= 0:
+        raise ValueError("n_resamples must be positive")
+    n = len(nums)
+    observed = sum(nums) / n
+    state = seed & 0xFFFFFFFF
+    samples: list[float] = []
+    for _ in range(n_resamples):
+        total = 0.0
+        for _ in range(n):
+            state = _lcg_next(state)
+            total += nums[state % n]
+        samples.append(total / n)
+    samples.sort()
+    low_idx = max(0, int(0.025 * (n_resamples - 1)))
+    high_idx = min(n_resamples - 1, int(0.975 * (n_resamples - 1)))
+    return {
+        "mean": round(observed, 6),
+        "ci95_low": round(samples[low_idx], 6),
+        "ci95_high": round(samples[high_idx], 6),
+    }
+
+
+def continuous_score_statistics(
+    task_repetitions: list[list[dict[str, Any] | None] | None],
+    expected_attempts: int,
+    *,
+    allow_partial: bool = False,
+    full_solve_threshold: float = 1.0,
+    bootstrap_resamples: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any] | None:
+    """Exact Python counterpart to `continuousScoreStatistics` in website/scripts/leaderboard-statistics.mjs."""
+    if not task_repetitions or any(
+        trials is None or len(trials) != expected_attempts for trials in task_repetitions
+    ):
+        return None
+    if not allow_partial and any(
+        any(t is None for t in trials) for trials in task_repetitions if trials is not None
+    ):
+        return None
+    task_counts = [
+        sum(1 for trials in task_repetitions if trials is not None and trials[idx] is not None)
+        for idx in range(expected_attempts)
+    ]
+    if any(count == 0 for count in task_counts):
+        return None
+    if not _is_valid_reward(full_solve_threshold) or float(full_solve_threshold) <= 0.0:
+        raise ValueError("full_solve_threshold must be a finite positive number")
+    threshold = float(full_solve_threshold)
+
+    mean_scores: list[float] = []
+    full_solves: list[int] = []
+    all_rewards: list[float] = []
+    for idx in range(expected_attempts):
+        rep_total = 0.0
+        rep_full = 0
+        for trials in task_repetitions:
+            assert trials is not None
+            trial = trials[idx]
+            if trial is None:
+                continue
+            reward = trial.get("reward")
+            if not _is_valid_reward(reward):
+                raise ValueError(f"Continuous score statistics require finite non-negative rewards, got {reward!r}")
+            val = float(reward)
+            rep_total += val
+            all_rewards.append(val)
+            if val >= threshold:
+                rep_full += 1
+        mean_scores.append(rep_total / task_counts[idx])
+        full_solves.append(rep_full)
+
+    full_solve_rates = [100.0 * count / task_counts[idx] for idx, count in enumerate(full_solves)]
+    rep_mean_score = sum(mean_scores) / expected_attempts
+    overall_mean_score = sum(all_rewards) / len(all_rewards)
+    mean_score_std = sample_std(mean_scores)
+    full_solve_rate = sum(full_solve_rates) / expected_attempts
+    full_solve_std = sample_std(full_solve_rates)
+    ci95 = bootstrap_mean_ci_95(all_rewards, n_resamples=bootstrap_resamples, seed=seed)
+    return {
+        "taskCounts": task_counts,
+        "meanScores": mean_scores,
+        "meanScore": overall_mean_score,
+        "repetitionMeanScore": rep_mean_score,
+        "meanScoreStd": mean_score_std,
+        "meanScoreBootstrapCi95": ci95,
+        "fullSolves": full_solves,
+        "fullSolveRates": full_solve_rates,
+        "fullSolveRate": full_solve_rate,
+        "fullSolveStd": full_solve_std,
+        "fullSolveThreshold": threshold,
+    }
+
+
 def mcnemar_exact_two_sided(b: int, c: int) -> float:
     """Exact two-sided binomial McNemar p-value for discordant pair counts (b, c)."""
     if b < 0 or c < 0:
@@ -172,36 +295,48 @@ def paired_bootstrap_ci_95(
 
 
 def pareto_frontier(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Compute Cost-Latency-PassRate Pareto frontier (maximize pass_rate, minimize cost & latency).
+    """Compute Cost-Latency-Score Pareto frontier (maximize mean_score/pass_rate, minimize cost & latency).
 
-    Points missing pass_rate, avg_cost_usd, or avg_wall_clock_sec are omitted from the frontier.
+    Points missing both mean_score and pass_rate, or missing avg_cost_usd / avg_wall_clock_sec,
+    are omitted from the frontier.
     """
+    def _score(point: dict[str, Any]) -> float | None:
+        if point.get("mean_score") is not None:
+            return float(point["mean_score"])
+        if point.get("pass_rate") is not None:
+            return float(point["pass_rate"])
+        return None
+
     valid = [
         p for p in points
-        if p.get("pass_rate") is not None
+        if _score(p) is not None
         and p.get("avg_cost_usd") is not None
         and p.get("avg_wall_clock_sec") is not None
     ]
     frontier: list[dict[str, Any]] = []
     for idx, p in enumerate(valid):
+        p_score = _score(p)
+        assert p_score is not None
         dominated = False
         for jdx, q in enumerate(valid):
             if idx == jdx:
                 continue
-            ge_pass = q["pass_rate"] >= p["pass_rate"]
+            q_score = _score(q)
+            assert q_score is not None
+            ge_score = q_score >= p_score
             le_cost = q["avg_cost_usd"] <= p["avg_cost_usd"]
             le_lat = q["avg_wall_clock_sec"] <= p["avg_wall_clock_sec"]
             strictly_better = (
-                q["pass_rate"] > p["pass_rate"]
+                q_score > p_score
                 or q["avg_cost_usd"] < p["avg_cost_usd"]
                 or q["avg_wall_clock_sec"] < p["avg_wall_clock_sec"]
             )
-            if ge_pass and le_cost and le_lat and strictly_better:
+            if ge_score and le_cost and le_lat and strictly_better:
                 dominated = True
                 break
         if not dominated:
             frontier.append(p)
-    frontier.sort(key=lambda p: (-p["pass_rate"], p["avg_cost_usd"], p["avg_wall_clock_sec"]))
+    frontier.sort(key=lambda p: (-(_score(p) or 0.0), p["avg_cost_usd"], p["avg_wall_clock_sec"]))
     return frontier
 
 
@@ -314,7 +449,25 @@ def emit_trial_receipt(
 
     rewards_map = (trial_result.get("verifier_result") or {}).get("rewards") or {}
     raw_reward = rewards_map.get("reward")
-    reward: int | float | None = raw_reward if isinstance(raw_reward, (int, float)) and type(raw_reward) is not bool else None
+    reward: int | float | None = raw_reward if _is_valid_reward(raw_reward) else None
+
+    rubric_data: dict[str, Any] | None = None
+    rubric_file = trial_dir / "verifier" / "rubric.json"
+    if rubric_file.is_file():
+        try:
+            parsed_rubric = json.loads(rubric_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_rubric, dict) and isinstance(parsed_rubric.get("rubric"), dict):
+                rubric_data = parsed_rubric["rubric"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    if rubric_data is None:
+        flat_rubric = {
+            k[len("rubric."):]: v
+            for k, v in rewards_map.items()
+            if isinstance(k, str) and k.startswith("rubric.") and _is_valid_reward(v)
+        }
+        if flat_rubric:
+            rubric_data = flat_rubric
 
     started = _parse_iso(trial_result.get("started_at"))
     finished = _parse_iso(trial_result.get("finished_at"))
@@ -365,7 +518,7 @@ def emit_trial_receipt(
     if exclude_flagged and hack_screen_status == "flagged":
         exclusion_reasons.append(f"hack_screen_flagged:{hack_screen_hits}")
 
-    return {
+    receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "job_dir": str(parent_job),
         "trial_name": trial_result.get("trial_name") or trial_dir.name,
@@ -391,6 +544,9 @@ def emit_trial_receipt(
         "excluded": bool(exclusion_reasons),
         "exclusion_reasons": exclusion_reasons,
     }
+    if rubric_data is not None:
+        receipt["rubric"] = rubric_data
+    return receipt
 
 
 def emit_receipts_for_paths(
@@ -430,7 +586,12 @@ def summarize_receipts(
     compare: tuple[str, str] | None = None,
     bootstrap_samples: int = 2000,
     seed: int = 42,
+    full_solve_threshold: float = 1.0,
 ) -> dict[str, Any]:
+    if not _is_valid_reward(full_solve_threshold) or float(full_solve_threshold) <= 0.0:
+        raise ValueError("full_solve_threshold must be a finite positive number")
+    threshold = float(full_solve_threshold)
+
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in receipts:
         if rec.get("schema_version") != RECEIPT_SCHEMA_VERSION:
@@ -443,15 +604,18 @@ def summarize_receipts(
     for group_id in sorted(grouped):
         all_items = grouped[group_id]
         valid = [r for r in all_items if include_excluded or not r.get("excluded")]
-        valid = [r for r in valid if r.get("reward") in (0, 1)]
+        valid = [r for r in valid if _is_valid_reward(r.get("reward"))]
         valid_by_group[group_id] = valid
 
+        rewards = [float(r["reward"]) for r in valid]
         n_valid = len(valid)
-        n_pass = sum(int(r["reward"]) for r in valid)
+        n_pass = sum(1 for val in rewards if val >= threshold)
         pass_rate = round(100.0 * n_pass / n_valid, 2) if n_valid else None
         wilson = wilson_ci_95(n_pass, n_valid)
-        # Per-trial pass rate std (0/100) with ddof=1
-        trial_std = _round_or_none(sample_std([float(r["reward"]) * 100.0 for r in valid]), 2)
+        mean_score = _round_or_none(sum(rewards) / n_valid, 6) if n_valid else None
+        mean_boot = bootstrap_mean_ci_95(rewards, n_resamples=bootstrap_samples, seed=seed)
+        # Per-trial score std (0-100 scale) with ddof=1
+        trial_std = _round_or_none(sample_std([val * 100.0 for val in rewards]), 2)
 
         costs = [float(r["cost_usd"]) for r in valid if isinstance(r.get("cost_usd"), (int, float))]
         latencies = [float(r["wall_clock_sec"]) for r in valid if isinstance(r.get("wall_clock_sec"), (int, float))]
@@ -465,6 +629,10 @@ def summarize_receipts(
             "excluded_trials": len(all_items) - n_valid,
             "passed_trials": n_pass,
             "pass_rate": pass_rate,
+            "full_solve_rate": pass_rate,
+            "full_solve_threshold": threshold,
+            "mean_score": mean_score,
+            "mean_score_bootstrap_ci_95": mean_boot,
             "wilson_ci_95": wilson,
             "sample_std_ddof1": trial_std,
             "avg_cost_usd": avg_cost,
@@ -477,15 +645,15 @@ def summarize_receipts(
         g_a, g_b = compare
         if g_a not in valid_by_group or g_b not in valid_by_group:
             raise ValueError(f"compare groups must exist in receipts; available: {sorted(valid_by_group)}")
-        by_task_a: dict[str, list[int]] = defaultdict(list)
-        by_task_b: dict[str, list[int]] = defaultdict(list)
+        by_task_a: dict[str, list[float]] = defaultdict(list)
+        by_task_b: dict[str, list[float]] = defaultdict(list)
         for r in valid_by_group[g_a]:
-            by_task_a[r["task_id"]].append(int(r["reward"]))
+            by_task_a[r["task_id"]].append(float(r["reward"]))
         for r in valid_by_group[g_b]:
-            by_task_b[r["task_id"]].append(int(r["reward"]))
+            by_task_b[r["task_id"]].append(float(r["reward"]))
 
         common_tasks = sorted(set(by_task_a) & set(by_task_b))
-        # Binary paired McNemar on aligned (task, repetition) pairs and bootstrap on per-task means
+        # Paired McNemar on full-solve (reward >= threshold) and bootstrap on continuous reward pairs
         b_only_a = 0
         c_only_b = 0
         aligned_pairs: list[tuple[float, float]] = []
@@ -493,10 +661,12 @@ def summarize_receipts(
             k = min(len(by_task_a[task]), len(by_task_b[task]))
             for idx in range(k):
                 ra, rb = by_task_a[task][idx], by_task_b[task][idx]
-                aligned_pairs.append((float(ra), float(rb)))
-                if ra == 1 and rb == 0:
+                aligned_pairs.append((ra, rb))
+                pass_a = ra >= threshold
+                pass_b = rb >= threshold
+                if pass_a and not pass_b:
                     b_only_a += 1
-                elif ra == 0 and rb == 1:
+                elif not pass_a and pass_b:
                     c_only_b += 1
 
         comparison = {
@@ -554,6 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     sum_p.add_argument("--compare", nargs=2, metavar=("GROUP_A", "GROUP_B"), help="Run paired McNemar and bootstrap comparison")
     sum_p.add_argument("--bootstrap-samples", type=int, default=2000, help="Bootstrap resamples (default: 2000)")
     sum_p.add_argument("--seed", type=int, default=42, help="Bootstrap PRNG seed (default: 42)")
+    sum_p.add_argument("--full-solve-threshold", type=float, default=1.0, help="Score threshold for full-solve rate (default: 1.0)")
     sum_p.add_argument("--output", type=Path, default=None, help="Write JSON summary to file instead of stdout")
     return parser
 
@@ -577,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             compare=tuple(args.compare) if args.compare else None,
             bootstrap_samples=args.bootstrap_samples,
             seed=args.seed,
+            full_solve_threshold=args.full_solve_threshold,
         )
 
     rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"

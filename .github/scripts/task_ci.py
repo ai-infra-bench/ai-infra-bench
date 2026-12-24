@@ -352,6 +352,44 @@ def validation_manifest(task_dir: Path) -> dict[str, Any]:
         raise ContractError(f"{task_dir.name}: validation cases must be a list")
     validation_mode = task_validation_mode(task_dir, manifest)
     reward_type = task_reward_type(task_dir, manifest)
+    if reward_type == "float":
+        if "oracle_expected_reward" in manifest:
+            if validation_mode == "verifier_only":
+                raise ContractError(
+                    f"{task_dir.name}: oracle_expected_reward cannot be used with validation_mode='verifier_only'"
+                )
+            oracle_expected = _parse_finite_reward(
+                manifest["oracle_expected_reward"],
+                f"{task_dir.name}: oracle_expected_reward",
+                allow_string=False,
+            )
+            if not (0.0 < oracle_expected <= 1.0):
+                raise ContractError(
+                    f"{task_dir.name}: oracle_expected_reward must be > 0.0 and <= 1.0"
+                )
+        if "oracle_reward_tolerance" in manifest:
+            if validation_mode == "verifier_only":
+                raise ContractError(
+                    f"{task_dir.name}: oracle_reward_tolerance cannot be used with validation_mode='verifier_only'"
+                )
+            oracle_tol = _parse_finite_reward(
+                manifest["oracle_reward_tolerance"],
+                f"{task_dir.name}: oracle_reward_tolerance",
+                allow_string=False,
+            )
+            if oracle_tol < 0.0:
+                raise ContractError(
+                    f"{task_dir.name}: oracle_reward_tolerance must be non-negative"
+                )
+    else:
+        if "oracle_expected_reward" in manifest:
+            raise ContractError(
+                f"{task_dir.name}: oracle_expected_reward is only allowed when reward_type='float'"
+            )
+        if "oracle_reward_tolerance" in manifest:
+            raise ContractError(
+                f"{task_dir.name}: oracle_reward_tolerance is only allowed when reward_type='float'"
+            )
 
     declared: set[str] = set()
     names: set[str] = set()
@@ -1361,11 +1399,56 @@ def command_cases(args: argparse.Namespace) -> None:
     validation_mode = task_validation_mode(task_dir, manifest)
     reward_type = task_reward_type(task_dir, manifest)
     if reward_type == "float":
+        if "oracle_expected_reward" in manifest:
+            if validation_mode == "verifier_only":
+                raise ContractError(
+                    f"{task_dir.name}: oracle_expected_reward cannot be used with validation_mode='verifier_only'"
+                )
+            oracle_expected = _parse_finite_reward(
+                manifest["oracle_expected_reward"],
+                f"{task_dir.name}: oracle_expected_reward",
+                allow_string=False,
+            )
+            if not (0.0 < oracle_expected <= 1.0):
+                raise ContractError(
+                    f"{task_dir.name}: oracle_expected_reward must be > 0.0 and <= 1.0"
+                )
+        if "oracle_reward_tolerance" in manifest:
+            if validation_mode == "verifier_only":
+                raise ContractError(
+                    f"{task_dir.name}: oracle_reward_tolerance cannot be used with validation_mode='verifier_only'"
+                )
+            oracle_tol = _parse_finite_reward(
+                manifest["oracle_reward_tolerance"],
+                f"{task_dir.name}: oracle_reward_tolerance",
+                allow_string=False,
+            )
+            if oracle_tol < 0.0:
+                raise ContractError(
+                    f"{task_dir.name}: oracle_reward_tolerance must be non-negative"
+                )
+    else:
+        if "oracle_expected_reward" in manifest:
+            raise ContractError(
+                f"{task_dir.name}: oracle_expected_reward is only allowed when reward_type='float'"
+            )
+        if "oracle_reward_tolerance" in manifest:
+            raise ContractError(
+                f"{task_dir.name}: oracle_reward_tolerance is only allowed when reward_type='float'"
+            )
+    if reward_type == "float":
         cases: list[dict[str, Any]] = [
             {"name": "base", "expected_reward": 0.0, "reward_type": "float"}
         ]
         if validation_mode == "oracle":
-            cases.append({"name": "oracle", "expected_reward": 1.0, "reward_type": "float"})
+            oracle_case: dict[str, Any] = {
+                "name": "oracle",
+                "expected_reward": float(manifest.get("oracle_expected_reward", 1.0)),
+                "reward_type": "float",
+            }
+            if "oracle_reward_tolerance" in manifest:
+                oracle_case["reward_tolerance"] = float(manifest["oracle_reward_tolerance"])
+            cases.append(oracle_case)
         for item in manifest["cases"]:
             entry: dict[str, Any] = {
                 "name": item["name"],
