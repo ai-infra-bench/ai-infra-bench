@@ -390,11 +390,13 @@ def _codegen_graph(
             compiled_code = graph.codegen()
 
         if isinstance(compiled_code, tuple):
-            code_str = compiled_code[0]
-        elif hasattr(compiled_code, "value"):
-            code_str = compiled_code.value
+            raw_code = compiled_code[0]
         else:
-            code_str = str(compiled_code)
+            raw_code = compiled_code
+        if hasattr(raw_code, "value"):
+            code_str = raw_code.value
+        else:
+            code_str = str(raw_code)
 
         blocks = _extract_kernel_blocks(code_str)
         return {
@@ -491,7 +493,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
         lambda: _summarize_op_pair(
             "index_and_int32_value",
             lambda x: torch.cat([x, x * 2.0], 0).to(torch.int32)
-            + torch.arange(2 * x.shape[0], device=x.device, dtype=torch.int32)[:, None],
+            + torch.arange(2 * x.shape[0], device=x.device).to(torch.int32)[:, None],
             (s0, s1),
         ),
     )
@@ -755,6 +757,7 @@ def _run_all_probes(nonce: str, seed: int) -> dict[str, Any]:
                 common.WorkspaceArg(
                     count=sympy.Integer(16),
                     dtype=torch.float32,
+                    device=torch.device("cuda", 0),
                     inner_name="probe_ws",
                     outer_name=common.WorkspaceArg.unique_name(),
                     zero_mode=common.WorkspaceZeroMode.UNINITIALIZED,
