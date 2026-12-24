@@ -1,0 +1,13 @@
+diff --git a/torch/_inductor/codegen/common.py b/torch/_inductor/codegen/common.py
+index 004248e..e1c5f77 100644
+--- a/torch/_inductor/codegen/common.py
++++ b/torch/_inductor/codegen/common.py
+@@ -3176,6 +3176,8 @@ class CSEProxy(DefaultHandler):
+             return False
+         if not self._has_index_derived_input(inputs):
+             return False
++        if name == "where":
++            return False
+         if name in _INDEX_DTYPE_AGNOSTIC_OPS:
+             return True
+         self.kernel.mark_body_not_reusable(

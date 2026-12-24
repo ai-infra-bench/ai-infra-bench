@@ -1,0 +1,947 @@
+diff --git a/torch/_inductor/codegen/common.py b/torch/_inductor/codegen/common.py
+index a2b3707259551..004248e511c51 100644
+--- a/torch/_inductor/codegen/common.py
++++ b/torch/_inductor/codegen/common.py
+@@ -1034,6 +1034,29 @@ def _is_runtime_triton_assert_target() -> bool:
+     )
+ 
+ 
++# These ops emit the same code for either index width. Their int32 result on an
++# index-derived input is index-derived too; a comparison returns bool, so its result
++# never is. Any other op with an index-derived input prevents body reuse.
++# See Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
++_INDEX_DTYPE_AGNOSTIC_OPS = OrderedSet(
++    [
++        "add",
++        "sub",
++        "mul",
++        "neg",
++        "minimum",
++        "maximum",
++        "where",
++        "eq",
++        "ne",
++        "lt",
++        "le",
++        "gt",
++        "ge",
++    ]
++)
++
++
+ def check_dtype(
+     buffer: IndentedBuffer, var: CSEVariableType, dtype: torch.dtype
+ ) -> None:
+@@ -1042,7 +1065,12 @@ def check_dtype(
+         config.test_configs.runtime_triton_dtype_assert
+         and _is_runtime_triton_assert_target()
+     ):
+-        buffer.writeline(f"tl.static_assert({var}.dtype == {triton_type(dtype)})")
++        written = (
++            V.kernel.index_dtype_or_placeholder
++            if var.index_dtype_derived
++            else triton_type(dtype)
++        )
++        buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
+     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
+         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
+ 
+@@ -2305,6 +2333,9 @@ def __init__(
+         self.use_count = 1  # track how many times this expression is used
+         self.dtype = dtype
+         self.shape = shape
++        # Whether this value's dtype follows the kernel's index dtype; see Note [Shared
++        # body for the int32 and int64 versions] in codegen/simd.py.
++        self.index_dtype_derived = False
+ 
+     def __str__(self) -> str:
+         return self.name
+@@ -2334,7 +2365,8 @@ def __repr__(self) -> str:
+ 
+ 
+ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
+-    """Common subexpression elimination"""
++    """Common subexpression elimination: maps each expression a kernel generates to
++    the variable that holds it, so that it is computed once."""
+ 
+     def __init__(
+         self,
+@@ -2421,7 +2453,11 @@ def generate(
+         assignment: bool = True,
+         dtype: torch.dtype | None = None,
+         shape: BlockShapeType = None,
++        index_dtype_derived: bool = False,
+     ) -> CSEVariableType:
++        """Return the variable for expr, writing `var = expr` to buffer the first time
++        expr is seen. index_dtype_derived marks a new variable as
++        CSEVariable.index_dtype_derived."""
+         if isinstance(expr, OpsValue):
+             expr = expr.value
+ 
+@@ -2449,6 +2485,7 @@ def generate(
+             shape = ()
+         if not var:
+             var = self.newvar(bounds, dtype, shape)
++            var.index_dtype_derived = index_dtype_derived
+             self.put(cache_key, var)
+             if write:
+                 if V.kernel.current_node:
+@@ -2487,6 +2524,14 @@ def generate(
+ 
+         else:
+             var.bounds = var.bounds.tighten(bounds)
++            if index_dtype_derived and not var.index_dtype_derived:
++                # This code was first generated for a value that does not follow the
++                # index dtype, so its earlier uses were not checked against
++                # _INDEX_DTYPE_AGNOSTIC_OPS.
++                V.kernel.mark_body_not_reusable(
++                    "a value that follows the index dtype has the same code as one "
++                    "that does not"
++                )
+             var.use_count += 1
+ 
+         return var
+@@ -2540,6 +2585,16 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
+     newvar_prefix: str = ""
+     suffix: str = ""
+     overrides: Callable[[], OpsHandler[Any]] | None = None
++    # Only a SIMDKernel whose body is generated once for both versions of a dual kernel
++    # sets these; see SIMDKernel.__init__.
++    write_index_dtype_as_placeholder: bool = False
++    _body_not_reusable_reason: str | None = None
++
++    def mark_body_not_reusable(self, reason: str) -> None:
++        """Make the int64 version of this kernel not reuse this body: it is generated
++        from the nodes instead. The first reason given is kept, for the log."""
++        if self._body_not_reusable_reason is None:
++            self._body_not_reusable_reason = reason
+ 
+     def __init__(
+         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
+@@ -3098,8 +3153,41 @@ def __init__(self, kernel: Kernel[Any], parent_handler: OpsHandler[Any]):
+         self.kernel = kernel
+         self.parent_handler = parent_handler
+ 
++    def _has_index_derived_input(self, inputs: Any) -> bool:
++        """Return whether any input follows the index dtype."""
++        return any(
++            isinstance(value, CSEVariable) and value.index_dtype_derived
++            for value in pytree.tree_leaves(inputs)
++        )
++
++    def _disable_reuse_if_unsafe_index_derived_propagation(
++        self, name: str, inputs: Any
++    ) -> bool:
++        """In a body generated for both versions, disable its reuse if op name is
++        outside _INDEX_DTYPE_AGNOSTIC_OPS and one of inputs follows the index dtype.
++
++        Returns whether the op's int32 result follows the index dtype too: True only
++        for an op in _INDEX_DTYPE_AGNOSTIC_OPS with such an input. Only _default reads
++        it, to flag that result; the other callers produce no such value.
++        """
++        # Only such a body has values that follow the index dtype, so other kernels
++        # skip walking the inputs of every op.
++        if not self.kernel.write_index_dtype_as_placeholder:
++            return False
++        if not self._has_index_derived_input(inputs):
++            return False
++        if name in _INDEX_DTYPE_AGNOSTIC_OPS:
++            return True
++        self.kernel.mark_body_not_reusable(
++            f"{name} reads a value computed from the index arithmetic"
++        )
++        return False
++
+     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+         bounds = self._bound_variable(name, *args, **kwargs)
++        propagate_index_dtype = self._disable_reuse_if_unsafe_index_derived_propagation(
++            name, (args, kwargs)
++        )
+ 
+         value = getattr(self.parent_handler, name)(*args, **kwargs)
+         dtype_handler = DtypePropagationOpsHandler()
+@@ -3160,12 +3248,15 @@ def do_cse(v: str | CSEVariable) -> CSEVariable:
+                 if v.shape is None:
+                     v.shape = var_shape
+ 
++            # A floating-point or already-wide result does not change dtype
++            # when an index-derived operand widens from int32 to int64.
+             csevar = V.kernel.cse.generate(
+                 V.kernel.compute,
+                 v,
+                 bounds=bounds,
+                 dtype=var_dtype,
+                 shape=var_shape,
++                index_dtype_derived=propagate_index_dtype and var_dtype == torch.int32,
+             )
+ 
+             csevar.update_on_args(name, args, kwargs)
+@@ -3341,6 +3432,7 @@ def _update_store_cache(self, name: str, value: CSEVariable) -> None:
+     def store(
+         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
+     ) -> None:
++        self._disable_reuse_if_unsafe_index_derived_propagation("store", value)
+         self.kernel.store_buffer_names.add(name)
+         # Update store cache when mode is None or "tma"
+         if mode != "atomic_add":
+@@ -3359,9 +3451,15 @@ def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
+ 
+     # pyrefly: ignore [bad-override]
+     def partial_accumulate(self, *args: Any) -> None:
++        self._disable_reuse_if_unsafe_index_derived_propagation(
++            "partial_accumulate", args
++        )
+         self.kernel.partial_accumulate(*args)
+ 
+     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
++        self._disable_reuse_if_unsafe_index_derived_propagation(
++            "store_reduction", value
++        )
+         self.kernel.store_buffer_names.add(name)
+         self._update_store_cache(name, value)
+ 
+@@ -3380,6 +3478,7 @@ def reduction(
+         value: CSEVariable | tuple[CSEVariable, ...],
+     ) -> CSEVariable | tuple[CSEVariable, ...]:
+         self.kernel.num_reduction += 1
++        self._disable_reuse_if_unsafe_index_derived_propagation("reduction", value)
+         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
+ 
+     def scan(
+@@ -3391,6 +3490,7 @@ def scan(
+         ],
+         values: tuple[CSEVariable, ...],
+     ) -> tuple[CSEVariable, ...]:
++        self._disable_reuse_if_unsafe_index_derived_propagation("scan", values)
+         return self.kernel.scan(dtypes, combine_fn, values)
+ 
+     def sort(
+@@ -3400,6 +3500,7 @@ def sort(
+         stable: bool,
+         descending: bool,
+     ) -> tuple[CSEVariable, ...]:
++        self._disable_reuse_if_unsafe_index_derived_propagation("sort", values)
+         return self.kernel.sort(dtypes, values, stable, descending)
+ 
+     def bucketize(
+@@ -3472,6 +3573,9 @@ def bucketize(
+         would re-index offsets in a non-decreasing order (e.g. the second output
+         of torch.sort(offsets)).  Otherwise, the result is undefined.
+         """
++        self._disable_reuse_if_unsafe_index_derived_propagation(
++            "bucketize", (values, boundary_indices, sorter_indices)
++        )
+         return self.kernel.bucketize(
+             values,
+             boundaries,
+diff --git a/torch/_inductor/codegen/mps.py b/torch/_inductor/codegen/mps.py
+index e4945398e7210..3378045d0f4f7 100644
+--- a/torch/_inductor/codegen/mps.py
++++ b/torch/_inductor/codegen/mps.py
+@@ -1140,7 +1140,7 @@ def grid_stride_prefixes(self) -> OrderedSet[str]:
+         """Prefixes of non-reduction ranges that may exceed the grid. These launch
+         min(numel, grid_stride) threads that each loop over the range in grid_stride steps."""
+         # 32-bit indexing already guards the whole iteration space to fit in int32
+-        if self.get_index_dtype_as_torch_dtype() != torch.int64:
++        if self.get_index_dtype_and_disable_body_reuse() != torch.int64:
+             return OrderedSet()
+         return OrderedSet(
+             t.prefix
+diff --git a/torch/_inductor/codegen/simd.py b/torch/_inductor/codegen/simd.py
+index 91c47ae128fb5..e1b3309aa3628 100644
+--- a/torch/_inductor/codegen/simd.py
++++ b/torch/_inductor/codegen/simd.py
+@@ -3,6 +3,7 @@
+ 
+ import collections
+ import contextlib
++import copy
+ import dataclasses
+ import enum
+ import functools
+@@ -12,7 +13,7 @@
+ import operator
+ import textwrap
+ from collections import Counter
+-from typing import Any, cast, Generic, NamedTuple, TYPE_CHECKING
++from typing import Any, cast, Generic, NamedTuple, Self, TYPE_CHECKING
+ from typing_extensions import TypeVar
+ from unittest.mock import patch
+ 
+@@ -87,6 +88,7 @@
+     InplacedBuffer,
+     Kernel,
+     PythonPrinter,
++    WorkspaceArg,
+ )
+ from .multi_kernel import (
+     BenchmarkedMultiKernel,
+@@ -107,6 +109,30 @@
+ 
+ _MAX_INLINE_PRECOMPUTABLE_SIZE_EXPR_OPS = 64
+ 
++# Stand-ins for the index dtype in a body generated once for both versions of a dual
++# kernel (SIMDKernel.write_index_dtype_as_placeholder). Each version's source replaces
++# them with its own index dtype (SIMDKernel.render_index_dtype):
++# _INDEX_DTYPE with tl.int32 or tl.int64, and _INDEX_DTYPE_CAST with nothing or
++# .to(tl.int64), the cast an int32 kernel leaves out.
++_INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE_NAME"
++_INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
++
++# Note [Shared body for the int32 and int64 versions]
++# With config.dual_index_dtype_shared_body, a dual kernel's body is generated once, and
++# its int32 and int64 versions are both copies of that kernel
++# (SIMDKernel.make_version_from_shared_body). The body writes placeholders where it
++# needs the index dtype, and each version fills them in (SIMDKernel.render_index_dtype):
++#     shared: tmp0 = (x1).to(INDUCTOR_INDEX_DTYPE_NAME)
++#     int32:  tmp0 = (x1).to(tl.int32)
++#     int64:  tmp0 = (x1).to(tl.int64)
++#
++# Values computed from the index, such as tmp0, are flagged
++# (CSEVariable.index_dtype_derived), and the flag is propagated through
++# _INDEX_DTYPE_AGNOSTIC_OPS, which cover the common index arithmetic. If a flagged value
++# reaches any other op, or the body depends on the index dtype in another way, the
++# int64 version is generated from the nodes instead, and the int32 version uses this
++# body as it is; SIMDKernel.is_generated_body_reusable logs why.
++
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Iterable, Iterator, Sequence
+@@ -138,6 +164,14 @@ def get_max_tiles(default: int = 2) -> int:
+     return max_tiles if max_tiles is not None else default
+ 
+ 
++def _log_body_not_reusable(reason: str) -> None:
++    """Log why the int64 version of a dual kernel does not reuse the body generated for
++    its int32 version, and count it in
++    counters["inductor"]["dual_index_dtype_separate_body"]."""
++    counters["inductor"]["dual_index_dtype_separate_body"] += 1
++    log.debug("dual_index_dtype_kernels: body not reused: %s", reason)
++
++
+ def apply_grid_split_kernel_kwargs(
+     features: SIMDKernelFeatures, kernel_kwargs: dict[str, Any]
+ ) -> None:
+@@ -634,10 +668,19 @@ def __init__(
+         # one: it only runs on sizes past int32, so it is tuned for those
+         # (_int64_kernel_hint_overrides).
+         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
++        # Write the index dtype as a placeholder that each source fills in, so that the
++        # int32 and int64 versions can both be copies of this kernel
++        # (config.dual_index_dtype_shared_body).
++        write_index_dtype_as_placeholder: bool = False,
+     ) -> None:
+         if pid_cache is None:
+             pid_cache = {}
+         super().__init__()
++        self.write_index_dtype_as_placeholder = write_index_dtype_as_placeholder
++        # Why the int64 version cannot reuse this body, once something found makes the
++        # body depend on the index dtype beyond what the placeholders write; see Note
++        # [Shared body for the int32 and int64 versions].
++        self._body_not_reusable_reason: str | None = None
+         self.features = features
+         self.mutations = features.get_mutations()
+         self.body = IndentedBuffer()
+@@ -709,7 +752,8 @@ def simplify_indexing(index: sympy.Expr):
+         self.min_xblock: int | None = None
+         self.min_rblock: int | None = None
+         self.saved_partial_accumulate: list[PartialAccumulate] = []
+-        self._index_dtype = (
++        # Only SIMDKernel reads or sets this; see the _index_dtype property.
++        self.__index_dtype = (
+             override_index_dtype
+             if override_index_dtype is not None
+             else self.features.select_index_dtype()
+@@ -796,12 +840,221 @@ def num_reduction_dims(self) -> int:
+     def dtype_to_str(self, dtype: torch.dtype) -> str:
+         raise NotImplementedError
+ 
+-    def get_index_dtype_as_torch_dtype(self) -> torch.dtype:
+-        return self._index_dtype
++    @property
++    def _index_dtype(self) -> torch.dtype:
++        """Code outside SIMDKernel does not read or set the index dtype directly. To
++        write it, it uses index_dtype_or_placeholder or index_dtype_cast_or_placeholder,
++        so that both versions can reuse this body. Code that needs the actual dtype
++        to decide what to write uses get_index_dtype_and_disable_body_reuse."""
++        raise AttributeError(
++            "SIMDKernel._index_dtype is private: use index_dtype_or_placeholder, "
++            "index_dtype_cast_or_placeholder or get_index_dtype_and_disable_body_reuse"
++        )
++
++    def _access_underlying_dtype_unsafe(self) -> torch.dtype:
++        """Return the concrete dtype without disabling body reuse. Only for each
++        version's own signature, and for index_expr and its dtype propagation."""
++        return self.__index_dtype
++
++    def get_index_dtype_and_disable_body_reuse(self) -> torch.dtype:
++        """Return the concrete dtype and disable body reuse in placeholder mode."""
++        if self.write_index_dtype_as_placeholder:
++            self.mark_body_not_reusable(
++                "the index dtype is read outside the placeholders"
++            )
++        return self.__index_dtype
+ 
+     @property
+     def index_dtype(self) -> str:
+-        return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
++        """Return the concrete dtype name and disable reuse in placeholder mode."""
++        return self.dtype_to_str(self.get_index_dtype_and_disable_body_reuse())
++
++    @property
++    def index_dtype_or_placeholder(self) -> str:
++        """Return the dtype name, or a placeholder that each version fills in."""
++        if self.write_index_dtype_as_placeholder:
++            return _INDEX_DTYPE
++        return self.index_dtype
++
++    def index_dtype_cast_or_placeholder(self) -> str:
++        """Return a suffix that casts an int32 value to the kernel index dtype.
++
++        The suffix is empty for int32 and .to(tl.int64) for int64. In placeholder
++        mode, return a token for the whole suffix.
++        """
++        if self.write_index_dtype_as_placeholder:
++            return _INDEX_DTYPE_CAST
++        index_dtype = self.index_dtype
++        return "" if index_dtype == "tl.int32" else f".to({index_dtype})"
++
++    @contextlib.contextmanager
++    def _use_index_dtype_for_value_expr(
++        self, dtype: torch.dtype
++    ) -> Iterator[torch.dtype]:
++        """Emit a value expression with a fixed index dtype and yield the kernel dtype.
++
++        Disable placeholders while printing because both versions use the same
++        dtype for the expression.
++        """
++        kernel_dtype = self.__index_dtype
++        placeholder = self.write_index_dtype_as_placeholder
++        self.__index_dtype = dtype
++        self.write_index_dtype_as_placeholder = False
++        try:
++            yield kernel_dtype
++        finally:
++            self.__index_dtype = kernel_dtype
++            self.write_index_dtype_as_placeholder = placeholder
++
++    def render_index_dtype(self, code: str) -> str:
++        """Fill in the dtype name and cast suffix for this version."""
++        if not self.write_index_dtype_as_placeholder:
++            return code
++        dtype = self.dtype_to_str(self.__index_dtype)
++        cast = "" if self.__index_dtype == torch.int32 else f".to({dtype})"
++        return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
++
++    # make_version_from_shared_body creates the int32 kernel and the int64 kernel as
++    # copies of this kernel. The three constants below say how it handles each
++    # attribute, and _find_attribute_unsafe_to_copy checks that every attribute of
++    # this kernel is covered by one of them.
++
++    # Attributes that are not copied: the int32 and int64 kernels point to the same
++    # object. Nothing changes these once the body is generated: the range trees, the
++    # counter that names range tree entries, the kernel features, the cache of
++    # simplified index expressions, and the Triton helper functions. cse and args are
++    # copied by their own code in make_version_from_shared_body.
++    _ATTRIBUTES_NOT_COPIED = OrderedSet(
++        [
++            "range_trees",
++            "range_tree_nodes",
++            "iter_vars_count",
++            "features",
++            "simplify_indexing",
++            "helper_functions",
++            "cse",
++            "args",
++        ]
++    )
++
++    # Attributes of these types get a separate copy in each of the two kernels.
++    _ATTRIBUTE_TYPES_COPIED = (
++        IndentedBuffer,
++        OrderedSet,
++        dict,
++        list,
++        itertools.count,
++        contextlib.ExitStack,
++    )
++
++    # Values of these types cannot change, so the two kernels can point to the same
++    # value.
++    _IMMUTABLE_ATTRIBUTE_TYPES = (
++        type(None),
++        bool,
++        int,
++        float,
++        str,
++        torch.dtype,
++        torch.device,
++        sympy.Basic,
++        enum.Enum,
++    )
++
++    def _find_attribute_unsafe_to_copy(self) -> str | None:
++        """Return "name (type)" of the first attribute of this kernel that
++        make_version_from_shared_body does not know how to copy, or None if there is
++        none. Such an attribute is not in _ATTRIBUTES_NOT_COPIED, and its type is in
++        neither _ATTRIBUTE_TYPES_COPIED nor _IMMUTABLE_ATTRIBUTE_TYPES. Both kernels
++        would point to the same object, so generating one kernel's source could change
++        it for the other. When there is one, the int64 version does not reuse the body:
++        it is generated from the scheduler nodes."""
++
++        def immutable(value: object) -> bool:
++            if isinstance(value, (tuple, frozenset)):
++                return all(immutable(v) for v in value)
++            return isinstance(value, self._IMMUTABLE_ATTRIBUTE_TYPES)
++
++        for name, value in vars(self).items():
++            copied = isinstance(value, self._ATTRIBUTE_TYPES_COPIED)
++            if name not in self._ATTRIBUTES_NOT_COPIED and not copied:
++                if not immutable(value):
++                    return f"{name} ({type(value).__name__})"
++        return None
++
++    def make_version_from_shared_body(
++        self,
++        index_dtype: torch.dtype,
++        optimization_hint_overrides: dict[sympy.Symbol, int] | None,
++    ) -> Self:
++        """Return the int32 or int64 version of this kernel, whose body was generated
++        once with placeholders (config.dual_index_dtype_shared_body). codegen_kernel
++        changes the kernel it runs on, so each version is a copy, and generating its
++        source changes neither this kernel nor the other version. Called only when
++        _find_attribute_unsafe_to_copy returns None."""
++        if not self.write_index_dtype_as_placeholder:
++            raise AssertionError(
++                "the body must be generated with write_index_dtype_as_placeholder"
++            )
++        clone = copy.copy(self)
++        for name, value in vars(self).items():
++            if name in self._ATTRIBUTES_NOT_COPIED or not isinstance(
++                value, self._ATTRIBUTE_TYPES_COPIED
++            ):
++                continue
++            if isinstance(value, IndentedBuffer):
++                buf = copy.copy(value)
++                buf._lines = list(value._lines)
++                setattr(clone, name, buf)
++            elif isinstance(value, (OrderedSet, dict, list)):
++                setattr(clone, name, copy.copy(value))
++            elif isinstance(value, itertools.count):
++                # Each copy counts on from where the body stopped.
++                next_id = next(value)
++                setattr(self, name, itertools.count(next_id))
++                setattr(clone, name, itertools.count(next_id))
++            else:
++                setattr(clone, name, contextlib.ExitStack())
++        clone.cse = self.cse.clone()
++        clone.cse._cache = dict(self.cse._cache)
++        clone.cse.store_cache = dict(self.cse.store_cache)
++        clone.cse.reduction_cache = dict(self.cse.reduction_cache)
++        clone.cse.varname_map = dict(self.cse.varname_map)
++        next_id = next(self.cse.iter_buffer_ids)
++        self.cse.iter_buffer_ids = itertools.count(next_id)
++        clone.cse.iter_buffer_ids = itertools.count(next_id)
++        clone.args = copy.copy(self.args)
++        for name, value in vars(self.args).items():
++            if isinstance(value, (dict, list)):
++                setattr(clone.args, name, copy.copy(value))
++        # Each version allocates its own workspaces in the wrapper, so each needs its
++        # own wrapper names for them.
++        clone.args.workspace_args = [
++            dataclasses.replace(arg, outer_name=WorkspaceArg.unique_name())
++            for arg in self.args.workspace_args
++        ]
++        clone.__index_dtype = index_dtype
++        clone.optimization_hint_overrides = optimization_hint_overrides
++        return clone
++
++    def is_generated_body_reusable(self) -> bool:
++        """Whether the int64 version can reuse the body generated for this kernel, so
++        that both versions are copies of it (make_version_from_shared_body): the only
++        parts of the body that depend on the index dtype are the placeholders, and
++        every attribute can be copied. If the body was generated with placeholders but
++        cannot be reused, this logs the reason and counts it in
++        counters["inductor"]["dual_index_dtype_separate_body"]."""
++        if not self.write_index_dtype_as_placeholder:
++            return False
++        reason = self._body_not_reusable_reason
++        if reason is None and (attribute := self._find_attribute_unsafe_to_copy()):
++            reason = (
++                f"attribute {attribute} that make_version_from_shared_body cannot copy"
++            )
++        if reason is None:
++            return True
++        _log_body_not_reusable(reason)
++        return False
+ 
+     def mix_order_splits(self) -> sympy.Expr:
+         """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
+@@ -5046,6 +5299,36 @@ def _collect_config_patches(self, node_schedule: list[Any]) -> dict[str, Any]:
+                     merged_patches.update(patches)
+         return merged_patches
+ 
++    @staticmethod
++    def _can_share_index_dtype_body(kernel_features: SIMDKernelFeatures) -> bool:
++        """Whether to generate the body once, with placeholders, so that the int32 and
++        int64 versions can both be copies of the kernel. See
++        config.dual_index_dtype_shared_body.
++
++        The checks below only save compile time. SIMDKernel.is_generated_body_reusable
++        would reject these bodies anyway, so removing a check is safe, but each such
++        kernel would then generate a body that is thrown away."""
++        from .triton_utils import use_block_ptr_enabled
++
++        if (
++            not config.dual_index_dtype_shared_body
++            # The build gives a multi-kernel with several variants, and
++            # make_version_from_shared_body copies a single kernel.
++            or config.triton.multi_kernel
++            # Block pointers take int32 offsets only, so their code reads the index
++            # dtype, which always turns reuse off.
++            or use_block_ptr_enabled()
++        ):
++            return False
++        # argmax and argmin read the index dtype for the indices they return, which
++        # always turns reuse off.
++        return not any(
++            node.node is not None
++            and hasattr(node.node, "get_reduction_type")
++            and node.node.get_reduction_type() in ("argmax", "argmin")
++            for node in kernel_features.scheduler_nodes()
++        )
++
+     @staticmethod
+     def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+         """Mark the leaf kernels of the int32 and the int64 version of one kernel, so
+@@ -5148,8 +5431,31 @@ def codegen_node_schedule(self, kernel_features: SIMDKernelFeatures):
+             build = functools.partial(
+                 self._create_node_schedule_kernel, kernel_features
+             )
+-            int32_kernel = build(torch.int32)
+-            int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
++            with_placeholders = self._can_share_index_dtype_body(kernel_features)
++            # Built with placeholders for the index dtype when with_placeholders is set.
++            # When the int64 version can reuse this kernel's body, both versions are
++            # copies of it. Otherwise it is the int32 version, and the int64 version is
++            # generated from the nodes.
++            kernel = build(
++                torch.int32, write_index_dtype_as_placeholder=with_placeholders
++            )
++            if isinstance(kernel, SIMDKernel) and kernel.is_generated_body_reusable():
++                # Both versions are copies of the kernel whose body was generated once.
++                int32_kernel = kernel.make_version_from_shared_body(torch.int32, None)
++                int64_kernel = kernel.make_version_from_shared_body(
++                    torch.int64, int64_hints
++                )
++                # pyrefly: ignore [bad-assignment]
++                metrics.generated_kernel_count += 1
++            else:
++                if with_placeholders and not isinstance(kernel, SIMDKernel):
++                    _log_body_not_reusable(
++                        f"{type(kernel).__name__}, not a single SIMDKernel"
++                    )
++                int32_kernel = kernel
++                int64_kernel = build(
++                    torch.int64, optimization_hint_overrides=int64_hints
++                )
+             if not self._same_inplace_updates([int32_kernel, int64_kernel]):
+                 # Not expected to happen, see _same_inplace_updates; kept as a safety
+                 # net. Rebuild the int64 version from the example's hints, like the
+@@ -5225,6 +5531,7 @@ def _create_node_schedule_kernel(
+         index_dtype: torch.dtype | None = None,
+         *,
+         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
++        write_index_dtype_as_placeholder: bool = False,
+     ) -> SIMDKernel | BenchmarkedMultiKernel:
+         """Build step of codegen_node_schedule: pick the tiling, create the kernel
+         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
+@@ -5258,6 +5565,8 @@ def _create_node_schedule_kernel(
+                 kernel_kwargs["optimization_hint_overrides"] = (
+                     optimization_hint_overrides
+                 )
++            if write_index_dtype_as_placeholder:
++                kernel_kwargs["write_index_dtype_as_placeholder"] = True
+             # Preserve the 3-arg call when off for out-of-tree SIMDScheduling
+             # subclasses. TODO: TMA pools for the int32 and int64 versions of a kernel.
+             if (
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index be7dafbbd65b8..e2a454f27d3b6 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -152,6 +152,7 @@
+     WorkspaceZeroMode,
+ )
+ from .simd import (
++    _INDEX_DTYPE,
+     apply_grid_split_kernel_kwargs,
+     constant_repr,
+     DerivedIterationRangesRoot,
+@@ -1144,7 +1145,8 @@ def _print_rounding_to_int(self, expr: sympy.Expr, rounding: str) -> str:
+             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
+         # pyrefly: ignore [missing-attribute]
+         value = self._print(expr.args[0])
+-        return f"triton_helpers.rounding_to_int({value}, {V.kernel.index_dtype}, '{rounding}')"
++        index_dtype = V.kernel.index_dtype_or_placeholder
++        return f"triton_helpers.rounding_to_int({value}, {index_dtype}, '{rounding}')"
+ 
+     def _print_TruncToInt(self, expr: sympy.Expr) -> str:
+         return self._print_rounding_to_int(expr, "trunc")
+@@ -1374,7 +1376,7 @@ def _print_RoundToInt(self, expr: sympy.Expr) -> str:
+             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
+         return (
+             # pyrefly: ignore [missing-attribute]
+-            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype})"
++            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype_or_placeholder})"
+         )
+ 
+     def _print_RoundDecimal(self, expr: sympy.Expr) -> str:
+@@ -2855,11 +2857,23 @@ def index_expr(cls, expr, dtype):
+         # We only respect non-int32/int64 dtypes and otherwise use the current
+         # kernel indexing dtype. Value-producing uses that need to preserve an
+         # explicit int dtype are rewritten to value_expr.
+-        index_dtype = V.kernel.get_index_dtype_as_torch_dtype()
++        index_dtype = V.kernel._access_underlying_dtype_unsafe()
+         if dtype in (torch.int32, torch.int64):
+             cast_dtype = index_dtype
+         else:
+             cast_dtype = dtype
++        derived = (
++            dtype in (torch.int32, torch.int64)
++            and V.kernel.write_index_dtype_as_placeholder
++        )
++        if derived:
++            # Each version's source writes its own index dtype here.
++            cast = f"({indexing.index_str}).to({_INDEX_DTYPE})"
++            # An index also used as an explicit int32 value (value_expr) is then two
++            # variables, where the kernel generated without dual_index_dtype_kernels
++            # has one: the int32 version has one redundant cast, which Triton removes.
++        else:
++            cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
+         # to_dtype(..., use_compute_types=True) emits the Triton compute type
+         # for cast_dtype, so the CSE metadata must be derived from that same
+         # dtype.  For example, float16 requests emit tl.float32 when compute
+@@ -2867,10 +2881,11 @@ def index_expr(cls, expr, dtype):
+         output_dtype = upcast_compute_type(cast_dtype)
+         var = V.kernel.cse.generate(
+             V.kernel.compute,
+-            cls.to_dtype(f"({indexing.index_str})", cast_dtype),
++            cast,
+             dtype=output_dtype,
+             bounds=get_bounds_index_expr(expr),
+             shape=shape,
++            index_dtype_derived=derived,
+         )
+ 
+         var.mask_vars = indexing.mask_vars
+@@ -2883,19 +2898,16 @@ def index_expr(cls, expr, dtype):
+ 
+     @classmethod
+     def value_expr(cls, expr, dtype):
+-        """
+-        Like :meth:`index_expr`, but honors ``dtype`` by setting the kernel
+-        index dtype before emitting, with floating-point compute promotion.
+-        """
++        """Emit an expression at its requested dtype instead of the kernel dtype."""
+         dtype = upcast_compute_type(dtype)
+-        real_index_dtype = V.kernel._index_dtype
+-        V.kernel._index_dtype = (
+-            dtype if dtype in (torch.int32, torch.int64) else torch.int64
+-        )
+-        try:
++        expr_index_dtype = dtype if dtype in (torch.int32, torch.int64) else torch.int64
++        with V.kernel._use_index_dtype_for_value_expr(
++            expr_index_dtype
++        ) as real_index_dtype:
+             var = cls.index_expr(expr, dtype)
+-        finally:
+-            V.kernel._index_dtype = real_index_dtype
++        # In a body generated with placeholders, real_index_dtype is int32, so this may
++        # write a cast the int64 version would leave out, or leave one out that it
++        # would write; either cast is to the dtype the value already has.
+         source_dtype = var.dtype
+         if real_index_dtype != dtype or var.dtype != dtype:
+             converted = V.kernel.cse.generate(
+@@ -2919,6 +2931,17 @@ def value_expr(cls, expr, dtype):
+             # Preserve a symbolic index through int64-to-int32 narrowing only
+             # when the cast is statically lossless.
+             var.index_expr = None
++        if (
++            V.kernel.write_index_dtype_as_placeholder
++            and config.triton.mask_aware_index_simplification
++            and dtype == torch.int32
++            and not _index_expr_fits_in_int32(expr)
++        ):
++            # In the int64 version this narrowing is from int64 and keeps no symbolic
++            # index (above), so the body is not reused.
++            V.kernel.mark_body_not_reusable(
++                "an index narrowed to int32 under mask_aware_index_simplification"
++            )
+         return var
+ 
+     @staticmethod
+@@ -5737,7 +5760,7 @@ def _reduction_run_load(
+             self.body,
+             f"tl.arange(0, {runs}){self.indexing_size_str(ndim - 1)}"
+             f"{self.index_dtype_suffix()}",
+-            dtype=self.get_index_dtype_as_torch_dtype(),
++            dtype=self.get_index_dtype_and_disable_body_reuse(),
+             shape=("1",) * (ndim - 1) + (str(runs),),
+         )
+         index = index.xreplace({run_id: sympy_index_symbol(str(run_index))})
+@@ -6839,7 +6862,7 @@ def final_argreduce(
+                 index,
+                 cast(torch.dtype, index.dtype)
+                 if isinstance(index, CSEVariable)
+-                else V.kernel.get_index_dtype_as_torch_dtype(),
++                else V.kernel.get_index_dtype_and_disable_body_reuse(),
+             )
+             call = ordered_reduction_call(
+                 f"triton_helpers.{helper}", [value, index], dim
+@@ -6901,7 +6924,7 @@ def argreduce_helper(whole_tile: bool) -> str:
+         acc_type = triton_acc_type(src_dtype)
+         torch_acc_type = upcast_acc_dtype(src_dtype)
+         index_dtype = (
+-            self.get_index_dtype_as_torch_dtype()
++            self.get_index_dtype_and_disable_body_reuse()
+             if reduction_type in arg_reduction_types
+             else None
+         )
+@@ -7392,7 +7415,7 @@ def _mask_value(value, default) -> CSEVariable:
+                 peer_val = self.codegen_cooperative_reduction_peer_combine(
+                     block_value_name, src_dtype, default
+                 )
+-                index_dtype = self.get_index_dtype_as_torch_dtype()
++                index_dtype = self.get_index_dtype_and_disable_body_reuse()
+                 peer_idx_input = f"{result_prefix}_bidx"
+                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
+                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
+@@ -9190,7 +9213,10 @@ def add_constexpr_arg(arg_name):
+             add_constexpr_arg("NUM_STAGES")
+ 
+         triton_meta_signature = signature_to_meta(
+-            signature, size_dtype=self.index_dtype, argdefs=argdefs
++            signature,
++            # Each version gets its own signature, also when it reuses the body.
++            size_dtype=self.dtype_to_str(self._access_underlying_dtype_unsafe()),
++            argdefs=argdefs,
+         )
+         triton_meta: TritonMeta = cast(
+             TritonMeta,
+@@ -9359,7 +9385,7 @@ def add_constexpr_arg(arg_name):
+                 )
+             )
+ 
+-        return code.getvalue()
++        return self.render_index_dtype(code.getvalue())
+ 
+     @staticmethod
+     def _get_persistent_RBLOCK(rnumel):
+@@ -9556,7 +9582,7 @@ def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
+ 
+     def index_dtype_suffix(self) -> str:
+         """Return the suffix that casts an int32 tl.arange to the index dtype."""
+-        return f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
++        return self.index_dtype_cast_or_placeholder()
+ 
+     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
+         if entry.tensor_dim is None:
+@@ -9582,7 +9608,7 @@ def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
+     def iteration_ranges_scalar_code(
+         self, entry: IterationRangesRoot, value: str
+     ) -> str:
+-        index_dtype = self.index_dtype
++        index_dtype = self.index_dtype_or_placeholder
+         ndim = self.triton_tensor_ndim()
+         size = [1] * ndim
+         return f"tl.full({size}, {value}, {index_dtype})"
+@@ -9594,9 +9620,9 @@ def iteration_ranges_get_pid(self, entry: IterationRangesRoot) -> str:
+             for prefix in z_prefixes[:-1]:
+                 blocks = f"tl.cdiv({prefix}numel, {prefix.upper()}BLOCK)"
+                 if prefix == entry.prefix:
+-                    return f"({pid} % {blocks}).to({self.index_dtype})"
++                    return f"({pid} % {blocks}).to({self.index_dtype_or_placeholder})"
+                 pid = f"({pid} // {blocks})"
+-            return f"{pid}.to({self.index_dtype})"
++            return f"{pid}.to({self.index_dtype_or_placeholder})"
+         if entry.grid_dim is None:
+             raise AssertionError("entry.grid_dim must not be None")
+         key = f"tl.program_id({entry.grid_dim})"
+@@ -9616,9 +9642,7 @@ def iteration_ranges_get_pid(self, entry: IterationRangesRoot) -> str:
+             key = f"tl.program_id({reversed_pid_map[entry.grid_dim]})"
+ 
+         pid = entry.pid_cache.get(key, key)
+-        if self.index_dtype != "tl.int32":
+-            return f"{pid}.to({self.index_dtype})"
+-        return pid
++        return f"{pid}{self.index_dtype_cast_or_placeholder()}"
+ 
+     def needs_yz_grid_overflow(self, entry: IterationRangesRoot) -> bool:
+         # Combo kernels use flattened dispatch where y_pid_offset is computed
+diff --git a/torch/_inductor/config.py b/torch/_inductor/config.py
+index 58f07d6abc9e3..d3a9a9060caf4 100644
+--- a/torch/_inductor/config.py
++++ b/torch/_inductor/config.py
+@@ -2124,6 +2124,14 @@ def decide_compile_worker_mode() -> str:
+ # wrapper or triton.autotune_at_compile_time.
+ dual_index_dtype_kernels: bool = False
+ 
++# With dual_index_dtype_kernels, generate a kernel's body once, with placeholders for
++# the index dtype, and make its int32 and int64 versions as copies of that kernel,
++# instead of generating the body twice from the nodes. This covers most kernels, not
++# all: when the body depends on the index dtype in another way, the int64 version is
++# generated from the nodes. See
++# Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
++dual_index_dtype_shared_body: bool = True
++
+ # For the user-written Triton kernels compiled with the model, ignore the unsupported
+ # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
+ # ignoring the unsupported args may lead to unexpected autotuning behavior: don't
+diff --git a/torch/_inductor/dtype_propagation.py b/torch/_inductor/dtype_propagation.py
+index f1429c6392dbe..e8b9e1de58468 100644
+--- a/torch/_inductor/dtype_propagation.py
++++ b/torch/_inductor/dtype_propagation.py
+@@ -265,11 +265,11 @@ def index_expr(expr: sympy.Expr, dtype: torch.dtype) -> torch.dtype:
+         # participates in tensor computation), `value_expr` is the right op
+         # - see `convert_index_expr_to_value_expr` which rewrites accordingly.
+         if dtype not in (torch.int32, torch.int64) or not hasattr(
+-            V.kernel, "index_dtype"
++            V.kernel, "_access_underlying_dtype_unsafe"
+         ):
+             return upcast_compute_type(dtype)
+ 
+-        return V.kernel.get_index_dtype_as_torch_dtype()
++        return V.kernel._access_underlying_dtype_unsafe()
+ 
+     @staticmethod
+     def value_expr(expr: sympy.Expr, dtype: torch.dtype) -> torch.dtype:
+diff --git a/torch/_inductor/virtualized.py b/torch/_inductor/virtualized.py
+index ff8c9137d65f2..b538fa770d108 100644
+--- a/torch/_inductor/virtualized.py
++++ b/torch/_inductor/virtualized.py
+@@ -203,7 +203,24 @@ def __init__(self):
+         self.inplaced_to_remove = OrderedSet[Any]()
+         self.index_dtype = "tl.int64"
+ 
+-    def get_index_dtype_as_torch_dtype(self):
++    # V.kernel is a NullKernelHandler when no kernel is being generated, for example
++    # during wrapper codegen, and code there can still call the SIMDKernel index dtype
++    # methods below.
++
++    # No body is generated with placeholders outside a kernel, so this is the index
++    # dtype itself.
++    @property
++    def index_dtype_or_placeholder(self) -> str:
++        return self.index_dtype
++
++    # Outside a kernel there is no body reuse to keep, so this returns what
++    # get_index_dtype_and_disable_body_reuse does.
++    def _access_underlying_dtype_unsafe(self):
++        return self.get_index_dtype_and_disable_body_reuse()
++
++    # Outside a kernel there is no body, so there is no reuse to disable: this only
++    # returns the index dtype.
++    def get_index_dtype_and_disable_body_reuse(self):
+         import torch
+ 
+         if self.index_dtype == "tl.int64":

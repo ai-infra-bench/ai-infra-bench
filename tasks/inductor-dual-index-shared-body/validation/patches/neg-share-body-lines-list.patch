@@ -1,0 +1,15 @@
+diff --git a/torch/_inductor/codegen/simd.py b/torch/_inductor/codegen/simd.py
+index e1b3309..29d7c8c 100644
+--- a/torch/_inductor/codegen/simd.py
++++ b/torch/_inductor/codegen/simd.py
+@@ -1003,9 +1003,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
+             ):
+                 continue
+             if isinstance(value, IndentedBuffer):
+-                buf = copy.copy(value)
+-                buf._lines = list(value._lines)
+-                setattr(clone, name, buf)
++                setattr(clone, name, copy.copy(value))
+             elif isinstance(value, (OrderedSet, dict, list)):
+                 setattr(clone, name, copy.copy(value))
+             elif isinstance(value, itertools.count):

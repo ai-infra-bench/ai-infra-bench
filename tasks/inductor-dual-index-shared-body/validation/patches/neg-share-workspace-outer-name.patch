@@ -1,0 +1,16 @@
+diff --git a/torch/_inductor/codegen/simd.py b/torch/_inductor/codegen/simd.py
+index e1b3309..8678cf6 100644
+--- a/torch/_inductor/codegen/simd.py
++++ b/torch/_inductor/codegen/simd.py
+@@ -1029,10 +1029,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
+                 setattr(clone.args, name, copy.copy(value))
+         # Each version allocates its own workspaces in the wrapper, so each needs its
+         # own wrapper names for them.
+-        clone.args.workspace_args = [
+-            dataclasses.replace(arg, outer_name=WorkspaceArg.unique_name())
+-            for arg in self.args.workspace_args
+-        ]
++        clone.args.workspace_args = list(self.args.workspace_args)
+         clone.__index_dtype = index_dtype
+         clone.optimization_hint_overrides = optimization_hint_overrides
+         return clone

@@ -1,0 +1,14 @@
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index e2a454f..8e8edc8 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -9214,8 +9214,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
+ 
+         triton_meta_signature = signature_to_meta(
+             signature,
+-            # Each version gets its own signature, also when it reuses the body.
+-            size_dtype=self.dtype_to_str(self._access_underlying_dtype_unsafe()),
++            size_dtype="tl.int32",
+             argdefs=argdefs,
+         )
+         triton_meta: TritonMeta = cast(

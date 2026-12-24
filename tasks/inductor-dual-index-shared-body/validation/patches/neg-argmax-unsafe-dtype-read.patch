@@ -1,0 +1,40 @@
+diff --git a/torch/_inductor/codegen/simd.py b/torch/_inductor/codegen/simd.py
+index e1b3309..aff15ff 100644
+--- a/torch/_inductor/codegen/simd.py
++++ b/torch/_inductor/codegen/simd.py
+@@ -5322,12 +5322,7 @@ class SIMDScheduling(BaseScheduling):
+             return False
+         # argmax and argmin read the index dtype for the indices they return, which
+         # always turns reuse off.
+-        return not any(
+-            node.node is not None
+-            and hasattr(node.node, "get_reduction_type")
+-            and node.node.get_reduction_type() in ("argmax", "argmin")
+-            for node in kernel_features.scheduler_nodes()
+-        )
++        return True
+ 
+     @staticmethod
+     def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index e2a454f..92e0044 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -6862,7 +6862,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
+                 index,
+                 cast(torch.dtype, index.dtype)
+                 if isinstance(index, CSEVariable)
+-                else V.kernel.get_index_dtype_and_disable_body_reuse(),
++                else V.kernel._access_underlying_dtype_unsafe(),
+             )
+             call = ordered_reduction_call(
+                 f"triton_helpers.{helper}", [value, index], dim
+@@ -6924,7 +6924,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
+         acc_type = triton_acc_type(src_dtype)
+         torch_acc_type = upcast_acc_dtype(src_dtype)
+         index_dtype = (
+-            self.get_index_dtype_and_disable_body_reuse()
++            self._access_underlying_dtype_unsafe()
+             if reduction_type in arg_reduction_types
+             else None
+         )

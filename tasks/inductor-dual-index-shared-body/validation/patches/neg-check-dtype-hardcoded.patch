@@ -1,0 +1,17 @@
+diff --git a/torch/_inductor/codegen/common.py b/torch/_inductor/codegen/common.py
+index 004248e..400d34d 100644
+--- a/torch/_inductor/codegen/common.py
++++ b/torch/_inductor/codegen/common.py
+@@ -1065,11 +1065,7 @@ def check_dtype(
+         config.test_configs.runtime_triton_dtype_assert
+         and _is_runtime_triton_assert_target()
+     ):
+-        written = (
+-            V.kernel.index_dtype_or_placeholder
+-            if var.index_dtype_derived
+-            else triton_type(dtype)
+-        )
++        written = triton_type(dtype)
+         buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
+     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
+         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
