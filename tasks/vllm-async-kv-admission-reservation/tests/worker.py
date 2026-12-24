@@ -965,20 +965,25 @@ def _run_async_full_seq_and_local_ungated(
     }
 
 
-def main() -> None:
+def main() -> int:
+    import traceback
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--params", required=True)
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--input", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
-    params = json.loads(Path(args.params).read_text(encoding="utf-8"))
+    payload = json.loads(args.input.read_text(encoding="utf-8"))
+    run_nonce = payload["run_nonce"]
+    params = payload["params"]
     prefix = str(params["prefix"])
     tok_base = int(params["tok_base"])
 
+    observations: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(prefix="vllm-adm-") as tmp:
         model_dir = _make_offline_model_dir(Path(tmp))
-        observations = {
-            "spec_async_room_in_last_block": _run_spec_async_case(
+        runners = {
+            "spec_async_room_in_last_block": lambda: _run_spec_async_case(
                 model_dir,
                 prefix,
                 tok_base + 100,
@@ -988,7 +993,7 @@ def main() -> None:
                 num_blocks=4,
                 num_spec=3,
             ),
-            "spec_async_full_hit_at_limit": _run_spec_async_case(
+            "spec_async_full_hit_at_limit": lambda: _run_spec_async_case(
                 model_dir,
                 prefix,
                 tok_base + 200,
@@ -998,7 +1003,7 @@ def main() -> None:
                 num_blocks=129,
                 num_spec=3,
             ),
-            "spec_async_partial_hit_at_limit": _run_spec_async_case(
+            "spec_async_partial_hit_at_limit": lambda: _run_spec_async_case(
                 model_dir,
                 prefix,
                 tok_base + 300,
@@ -1008,29 +1013,40 @@ def main() -> None:
                 num_blocks=16,
                 num_spec=16,
             ),
-            "swa_inflight_no_stall": _run_swa_inflight_no_stall(
+            "swa_inflight_no_stall": lambda: _run_swa_inflight_no_stall(
                 model_dir, prefix, tok_base + 1000
             ),
-            "swa_shared_recyclable_sweep": _run_swa_shared_recyclable_sweep(
+            "swa_shared_recyclable_sweep": lambda: _run_swa_shared_recyclable_sweep(
                 model_dir, prefix, tok_base + 2000
             ),
-            "full_seq_first_decode_no_preemption": _run_full_seq_first_decode_no_preemption(
+            "full_seq_first_decode_no_preemption": lambda: _run_full_seq_first_decode_no_preemption(
                 model_dir, prefix, tok_base + 3000
             ),
-            "full_seq_reserved_blocks_direct": _run_full_seq_reserved_blocks_direct(
+            "full_seq_reserved_blocks_direct": lambda: _run_full_seq_reserved_blocks_direct(
                 prefix, tok_base + 4000
             ),
-            "hisparse_cases": _run_hisparse_cases(model_dir, prefix, tok_base + 5000),
-            "async_full_seq_and_local_ungated": _run_async_full_seq_and_local_ungated(
+            "hisparse_cases": lambda: _run_hisparse_cases(
+                model_dir, prefix, tok_base + 5000
+            ),
+            "async_full_seq_and_local_ungated": lambda: _run_async_full_seq_and_local_ungated(
                 model_dir, prefix, tok_base + 6000
             ),
         }
+        for name, fn in runners.items():
+            try:
+                observations[name] = fn()
+            except Exception as exc:
+                observations[name] = {
+                    "_error": f"{type(exc).__name__}: {exc}",
+                    "_traceback": traceback.format_exc(),
+                }
 
-    Path(args.output).write_text(
-        json.dumps(observations, indent=2, sort_keys=True) + "\n",
+    args.output.write_text(
+        json.dumps({"run_nonce": run_nonce, "observations": observations}, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

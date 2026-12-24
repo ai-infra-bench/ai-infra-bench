@@ -172,51 +172,33 @@ def main() -> int:
         print(f"[verifier] FAIL: missing package directory {pkg_src}", file=sys.stderr)
         return 1
 
-    work_dir = Path(tempfile.mkdtemp(prefix="vllm-grade-", dir="/tmp"))
+    snap_tmp = Path(tempfile.mkdtemp(prefix="vllm-snap-", dir="/tmp"))
     try:
-        os.chmod(work_dir, 0o755)
-        snap_root = work_dir / "snapshot"
-        snap_root.mkdir(mode=0o755)
-        verifier_lib.copy_tree_nofollow(pkg_src, snap_root / "vllm")
-
-        params_path = work_dir / "params.json"
-        out_dir = work_dir / "out"
-        out_dir.mkdir(mode=0o777)
-        os.chmod(out_dir, 0o777)
-        out_path = out_dir / "observations.json"
+        os.chmod(snap_tmp, 0o755)
+        verifier_lib.copy_tree_nofollow(pkg_src, snap_tmp / "vllm", strict=True)
+        os.chmod(snap_tmp, 0o555)
 
         params = {
             "prefix": f"v-{secrets.token_hex(4)}",
             "tok_base": 1000 + secrets.randbelow(50000),
         }
-        params_path.write_text(json.dumps(params) + "\n", encoding="utf-8")
-        os.chmod(params_path, 0o644)
-
-        rc, stdout, stderr = verifier_lib.run_unprivileged_observation_worker(
-            worker_path=Path(args.worker),
-            candidate_root=snap_root,
-            worker_args=["--params", str(params_path), "--output", str(out_path)],
+        run_res = verifier_lib.run_unprivileged_observation_worker(
+            worker_script=Path(args.worker),
+            candidate_snapshot_dir=snap_tmp,
+            input_payload={"params": params},
+            python_bin="/usr/local/bin/python3",
             timeout_sec=600,
+            unpriv_uid=65534,
+            unpriv_gid=65534,
             extra_env={
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "VLLM_TARGET_DEVICE": "cpu",
                 "PYTHONDONTWRITEBYTECODE": "1",
-                "TMPDIR": str(out_dir),
             },
+            required_keys=("run_nonce", "observations"),
         )
-        if stdout:
-            print(stdout, end="" if stdout.endswith("\n") else "\n")
-        if stderr:
-            print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
-        if rc != 0 or not out_path.is_file():
-            print(
-                f"[verifier] FAIL: worker rc={rc}, output_exists={out_path.is_file()}",
-                file=sys.stderr,
-            )
-            return 1
-
-        obs = json.loads(out_path.read_text(encoding="utf-8"))
+        obs = run_res["observations"]["observations"]
         failures = _grade(obs)
         report = {
             "passed": len(failures) == 0,
@@ -224,6 +206,7 @@ def main() -> int:
             "failures": failures,
             "observations": obs,
         }
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
         Path(args.report).write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -234,8 +217,26 @@ def main() -> int:
             return 1
         print("[verifier] PASS: all KV admission and async-load reservation invariants satisfied")
         return 0
+    except Exception as exc:
+        print(f"[verifier] ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        for root_d, dirs, files in os.walk(snap_tmp, topdown=True):
+            try:
+                os.chmod(root_d, 0o700)
+            except OSError:
+                pass
+            for d in dirs:
+                try:
+                    os.chmod(Path(root_d) / d, 0o700)
+                except OSError:
+                    pass
+            for f in files:
+                try:
+                    os.chmod(Path(root_d) / f, 0o600)
+                except OSError:
+                    pass
+        shutil.rmtree(snap_tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
