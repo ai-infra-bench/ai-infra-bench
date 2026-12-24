@@ -271,7 +271,7 @@ def _codegen_graph(
     from torch._subclasses.fake_tensor import FakeTensorMode  # noqa: PLC0415
     from torch.fx.experimental.proxy_tensor import make_fx  # noqa: PLC0415
     from torch.fx.experimental.symbolic_shapes import ShapeEnv  # noqa: PLC0415
-    from torch.utils._dynamo.utils import counters  # noqa: PLC0415
+    from torch._dynamo.utils import counters  # noqa: PLC0415
 
     metrics.reset()
     counters.clear()
