@@ -1,0 +1,24 @@
+# The verifier's tests. They run the candidate's sgl-router binary as a separate process under
+# the agent user and check it over HTTP; this crate does not link the router. Dependencies
+# resolve from the image's vendored crates, with serde_json's features as in the router.
+[package]
+name = "responses-verifier"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+flate2 = "1"
+futures = "0.3"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[workspace]

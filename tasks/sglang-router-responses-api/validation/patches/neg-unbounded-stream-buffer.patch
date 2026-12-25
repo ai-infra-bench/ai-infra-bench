@@ -1,0 +1,20 @@
+diff --git a/sgl-router/src/server/routes/responses.rs b/sgl-router/src/server/routes/responses.rs
+index 3eb6ef1..cc91989 100644
+--- a/sgl-router/src/server/routes/responses.rs
++++ b/sgl-router/src/server/routes/responses.rs
+@@ -131,6 +131,15 @@ async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Resp
+     let (mut parts, body) = resp.into_parts();
+     if parts.status.is_success() && streaming && is_sse(&parts) {
+         parts.headers.remove(header::CONTENT_LENGTH);
++        // Read the worker at full speed, whatever the client does.
++        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut upstream = body.into_data_stream();
++        tokio::spawn(async move {
++            while let Some(chunk) = futures::StreamExt::next(&mut upstream).await {
++                let _ = tx.send(chunk);
++            }
++        });
++        let body = Body::from_stream(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+         return Response::from_parts(parts, transduce_body(body, ResponsesStream::new(echo)));
+     }
+ 

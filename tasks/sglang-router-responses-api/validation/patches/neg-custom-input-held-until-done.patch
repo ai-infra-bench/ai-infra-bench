@@ -1,0 +1,16 @@
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+index 095b708..be613de 100644
+--- a/sgl-router/src/protocol/responses/stream.rs
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -433,10 +433,7 @@ impl ResponsesStream {
+         self.close_reasoning(out);
+         call.args.push_str(delta);
+         let (event, delta) = match &mut call.input {
+-            Some(input) => (
+-                "response.custom_tool_call_input.delta",
+-                input.advance(&call.args),
+-            ),
++            Some(_) => ("response.custom_tool_call_input.delta", ""),
+             None => ("response.function_call_arguments.delta", delta),
+         };
+         if !delta.is_empty() {
