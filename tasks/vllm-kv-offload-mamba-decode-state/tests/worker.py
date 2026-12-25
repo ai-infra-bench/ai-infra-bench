@@ -763,6 +763,7 @@ def _run_deferred_fence_reuse(
             sources = pool.get_cached_block(block_hash, [1])
             assert sources is not None and len(sources) == 1
             source = sources[0]
+            source_ref_cnt_after_finish = source.ref_cnt
             key = make_offload_key(block_hash, 1)
 
             checkpoint_job = None
@@ -836,7 +837,7 @@ def _run_deferred_fence_reuse(
             results[f"{label}_reuse_fenced_ok"] = (
                 fin["finished"]
                 and free_after_finish == 11
-                and source.ref_cnt == 0
+                and source_ref_cnt_after_finish == 0
                 and reallocated
                 and not_spurious_flush
                 and flushed_on_reuse
@@ -846,7 +847,8 @@ def _run_deferred_fence_reuse(
             details[label] = {
                 "free_after_finish": free_after_finish,
                 "source_block_id": source.block_id,
-                "source_ref_cnt": source.ref_cnt,
+                "source_ref_cnt_after_finish": source_ref_cnt_after_finish,
+                "source_ref_cnt_after_reuse": source.ref_cnt,
                 "reallocated": reallocated,
                 "checkpoint_job": checkpoint_job,
                 "not_spurious_flush": not_spurious_flush,
