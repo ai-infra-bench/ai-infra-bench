@@ -205,6 +205,7 @@ class MambaOffloadHarness:
         retention_interval: int | None = 0,
         speculative_config: SpeculativeConfig | None = None,
         enable_prefix_caching: bool = True,
+        mamba_prefix_caching: bool | None = None,
         cpu_bytes_to_use: int = 1 << 20,
     ) -> None:
         global _NONE_HASH_INIT
@@ -227,7 +228,11 @@ class MambaOffloadHarness:
             _make_group(
                 ["mamba_layer"],
                 _mamba_layer(
-                    enable_prefix_caching=enable_prefix_caching,
+                    enable_prefix_caching=(
+                        enable_prefix_caching
+                        if mamba_prefix_caching is None
+                        else mamba_prefix_caching
+                    ),
                     shapes=((1, 1),),
                     dtypes=(torch.float32,),
                     block_size=mamba_block_size,
@@ -776,7 +781,10 @@ def _run_deferred_fence_reuse(
                     jid
                     for jid, job in store_meta.store_jobs.items()
                     if isinstance(job.src_spec, GPULoadStoreSpec)
-                    and job.src_spec.block_ids.tolist() == [source.block_id]
+                    and source.block_id in job.src_spec.block_ids.tolist()
+                    and job.src_spec.group_sizes
+                    and len(job.src_spec.group_sizes) > 1
+                    and job.src_spec.group_sizes[1] > 0
                 ]
                 if len(matching) == 1:
                     checkpoint_job = matching[0]
@@ -806,7 +814,10 @@ def _run_deferred_fence_reuse(
                     jid
                     for jid, job in meta.store_jobs.items()
                     if isinstance(job.src_spec, GPULoadStoreSpec)
-                    and job.src_spec.block_ids.tolist() == [source.block_id]
+                    and source.block_id in job.src_spec.block_ids.tolist()
+                    and job.src_spec.group_sizes
+                    and len(job.src_spec.group_sizes) > 1
+                    and job.src_spec.group_sizes[1] > 0
                     and job.req_id == producer.request_id
                 ]
                 if len(matching) == 1:
@@ -898,7 +909,10 @@ def _run_connector_reset_flushes_store(
             jid
             for jid, job in meta1.store_jobs.items()
             if isinstance(job.src_spec, GPULoadStoreSpec)
-            and job.src_spec.block_ids.tolist() == [source.block_id]
+            and source.block_id in job.src_spec.block_ids.tolist()
+            and job.src_spec.group_sizes
+            and len(job.src_spec.group_sizes) > 1
+            and job.src_spec.group_sizes[1] > 0
         ]
         job_id = matching[0] if len(matching) == 1 else None
         pending_before_reset = (
@@ -1258,7 +1272,10 @@ def _run_eligibility_and_guardrails(
     finally:
         h_eos.shutdown()
 
-    # F. Retention interval None (non-sparse retention) does not store finish-time decode checkpoint.
+    # F. Retention interval None (dense retention) does not store a finish-time
+    # decode checkpoint. Boundary 96 is handed off densely during decode; reset
+    # the connector cache mid-decode (after 96 is stored, before finish at 107)
+    # so prepare_store() would accept boundary 96 if request_finished captured it.
     h_ret = MambaOffloadHarness(
         tmp_dir, offload_prompt_only=False, retention_interval=None
     )
@@ -1266,19 +1283,110 @@ def _run_eligibility_and_guardrails(
         prod = h_ret.make_request(
             "prod-retnone", [base_tok + 50 + i for i in range(52)], max_tokens=56
         )
-        fin = h_ret.finish_producer(prod, tok_base=base_tok + 350)
+        h_ret.scheduler.add_request(prod)
+        reset_done = False
+        was_hit_96 = False
+        reset_ok = False
+        cleared_96 = False
+        for _ in range(120):
+            out = h_ret.scheduler.schedule()
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            tok = 10 + ((base_tok + 350 + prod.num_tokens) % 800)
+            h_ret.scheduler.update_from_output(
+                out,
+                _make_mro(
+                    [prod],
+                    token_id=tok,
+                    completed_stores=dict.fromkeys(meta.store_jobs, h_ret.world_size),
+                ),
+            )
+            if not reset_done and prod.num_computed_tokens == 98:
+                was_hit_96 = h_ret.cpu_hit(prod, 1, 96)
+                reset_ok = h_ret.scheduler.reset_connector_cache()
+                cleared_96 = not h_ret.cpu_hit(prod, 1, 96)
+                reset_done = True
+            if prod.is_finished():
+                break
+        finish_out = h_ret.scheduler.schedule()
+        finish_meta = finish_out.kv_connector_metadata
+        assert isinstance(finish_meta, OffloadingConnectorMetadata)
+        mamba_finish_jobs = [
+            jid
+            for jid, job in finish_meta.store_jobs.items()
+            if isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.group_sizes
+            and len(job.src_spec.group_sizes) > 1
+            and job.src_spec.group_sizes[1] > 0
+        ]
+        h_ret.report_jobs(finish_out, set(finish_meta.store_jobs))
         h_ret.drain_idle_stores()
-        # With retention_interval=None, Mamba caches every block during decode via handoff
-        # or does not retain sparse decode resume state; verify connector completes cleanly
-        # without errors and does not double-fail.
-        retention_none_clean = fin["finished"] and not h_ret.scheduler.has_requests()
+        hit_96_after = h_ret.cpu_hit(prod, 1, 96)
+        retention_none_clean = (
+            prod.is_finished()
+            and prod.num_computed_tokens == 107
+            and was_hit_96
+            and reset_ok
+            and cleared_96
+            and len(mamba_finish_jobs) == 0
+            and not hit_96_after
+            and not h_ret.scheduler.has_requests()
+        )
         details["retention_none"] = {
-            "fin": fin,
+            "finished": prod.is_finished(),
+            "computed": prod.num_computed_tokens,
+            "was_hit_96": was_hit_96,
+            "reset_ok": reset_ok,
+            "cleared_96": cleared_96,
+            "mamba_finish_jobs": mamba_finish_jobs,
+            "hit_96_after": hit_96_after,
             "no_requests": not h_ret.scheduler.has_requests(),
-            "hit_96": h_ret.cpu_hit(prod, 1, 96),
         }
     finally:
         h_ret.shutdown()
+
+    # G. Prefix caching disabled -> finish-time decode checkpoint disabled.
+    # Keep mamba_prefix_caching=True so requires_cow_source/supports_handoff
+    # remain True and finish at boundary 96 where the active block is non-null.
+    h_nopc = MambaOffloadHarness(
+        tmp_dir,
+        offload_prompt_only=False,
+        enable_prefix_caching=False,
+        mamba_prefix_caching=True,
+    )
+    try:
+        prod = h_nopc.make_request(
+            "prod-nopc", [base_tok + 60 + i for i in range(52)], max_tokens=45
+        )
+        fin = h_nopc.finish_producer(prod, tok_base=base_tok + 400)
+        finish_out = h_nopc.scheduler.schedule()
+        finish_meta = finish_out.kv_connector_metadata
+        assert isinstance(finish_meta, OffloadingConnectorMetadata)
+        mamba_finish_jobs = [
+            jid
+            for jid, job in finish_meta.store_jobs.items()
+            if isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.group_sizes
+            and len(job.src_spec.group_sizes) > 1
+            and job.src_spec.group_sizes[1] > 0
+        ]
+        h_nopc.report_jobs(finish_out, set(finish_meta.store_jobs))
+        h_nopc.drain_idle_stores()
+        prefix_caching_disabled_not_stored = (
+            fin["finished"]
+            and fin["num_computed_tokens"] == 96
+            and len(mamba_finish_jobs) == 0
+            and not h_nopc.cpu_hit(prod, 1, 96)
+            and not h_nopc.scheduler.has_requests()
+        )
+        details["prefix_caching_disabled"] = {
+            "fin": fin,
+            "mamba_finish_jobs": mamba_finish_jobs,
+            "hit_96": h_nopc.cpu_hit(prod, 1, 96),
+            "no_requests": not h_nopc.scheduler.has_requests(),
+        }
+    finally:
+        h_nopc.shutdown()
 
     return {
         "aborted_not_stored_ok": aborted_not_stored,
@@ -1287,6 +1395,7 @@ def _run_eligibility_and_guardrails(
         "speculative_not_stored_ok": spec_not_stored,
         "eos_sync_stored_ok": eos_stored,
         "retention_none_clean_ok": retention_none_clean,
+        "prefix_caching_disabled_not_stored_ok": prefix_caching_disabled_not_stored,
         "details": details,
     }
 

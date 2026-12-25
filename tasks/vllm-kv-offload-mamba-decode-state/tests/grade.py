@@ -80,6 +80,7 @@ def _grade(obs: dict[str, Any]) -> list[str]:
                 "speculative_not_stored_ok",
                 "eos_sync_stored_ok",
                 "retention_none_clean_ok",
+                "prefix_caching_disabled_not_stored_ok",
             ),
         ),
     ]
