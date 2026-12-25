@@ -1,0 +1,421 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index c4d2175..4dd9680 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -40,6 +40,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
+     OnPreemptionStoreHandler,
+     StoreTriggerHandler,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.recurrent_snapshot import (  # noqa: E501
++    snapshot_retained_recurrent_decode,
++)
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv, round_down
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+@@ -274,6 +277,15 @@ class OffloadingConnectorScheduler:
+         )
+ 
+         self._req_status: dict[ReqId, RequestOffloadState] = {}
++        # Core keeps the latest common-grid decode state only when retention
++        # is 0. Snapshot that block in request_finished, before it is freed.
++        self._enable_finish_recurrent_offload = (
++            vllm_config.cache_config.enable_prefix_caching
++            and self.config.retention_interval == 0
++            and self.config.supports_handoff
++            and not self.config.offload_prompt_only
++            and vllm_config.speculative_config is None
++        )
+         self._current_batch_load_jobs: dict[int, TransferJob] = {}
+         # Requests loading synchronously in the current engine step
+         self._current_batch_sync_loads: set[ReqId] = set()
+@@ -1615,7 +1627,7 @@ class OffloadingConnectorScheduler:
+             self._current_batch_jobs_to_flush.add(job_id)
+ 
+         if req_status.req.is_finished():
+-            # Register non-sliding-window blocks for flush detection.
++            # A finished source can already be allocated this step.
+             for bid in job_status.deferred_fence_block_ids or ():
+                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+                 if bid in self._current_batch_write_candidate_block_ids:
+@@ -1972,6 +1984,7 @@ class OffloadingConnectorScheduler:
+     def request_finished(
+         self,
+         request: Request,
++        req_block_ids: tuple[list[int], ...],
+     ) -> tuple[bool, dict[str, Any] | None]:
+         """Called when a request has finished, before its blocks are freed.
+ 
+@@ -1998,6 +2011,12 @@ class OffloadingConnectorScheduler:
+ 
+         self._maybe_observe_lookup_async_delay(req_status)
+ 
++        if self._enable_finish_recurrent_offload and req_block_ids:
++            # Save the exact sources before Core drops the request block table.
++            req_status.pending_finish_recurrent_blocks = (
++                snapshot_retained_recurrent_decode(self.config, req_status, req_block_ids)
++            )
++
+         # Keep req_status alive: the store handlers process finished_req_ids
+         # on the next step, and the cleanup follows their store jobs.
+         # Register deferred fences so future block reuse triggers a flush via
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+index a922609..20ab505 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+@@ -12,7 +12,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+ )
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
+-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
++from vllm.v1.core.kv_cache_utils import (
++    is_mamba_prefix_caching_group,
++    resolve_kv_cache_block_sizes,
++)
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     SingleTypeKVCacheManager,
+     SlidingWindowManager,
+@@ -113,6 +116,7 @@ class SchedulerOffloadConfig(NamedTuple):
+     num_workers: int
+     offload_prompt_only: bool
+     supports_partial_tail: bool
++    common_grid_block_size: int
+     alignment_tokens: int | None = None
+     retention_interval: int | None = None
+     dcp_world_size: int = 1
+@@ -172,6 +176,10 @@ class SchedulerOffloadConfig(NamedTuple):
+                 alignment_tokens = max(all_tokens_per_chunk)
+ 
+         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
++        # Same common grid Core rounds the retained decode state to.
++        common_grid_block_size, _ = resolve_kv_cache_block_sizes(
++            kv_cache_config, vllm_config
++        )
+ 
+         kv_group_configs_list: list[GroupOffloadConfig] = []
+         for group in spec.config.groups:
+@@ -283,6 +291,7 @@ class SchedulerOffloadConfig(NamedTuple):
+             ),
+             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+             cache_hit_alignment_tokens=cache_hit_alignment,
++            common_grid_block_size=common_grid_block_size,
+             store_triggers=store_triggers,
+         )
+ 
+@@ -500,6 +509,11 @@ class RequestOffloadState:
+     # In-flight job IDs. Per the connector's invariant, at any given time
+     # this contains either a single load job, or one or more store jobs.
+     transfer_jobs: set[int] = field(default_factory=set)
++    # (group_idx, block_id, boundary) sources captured by request_finished,
++    # same shape as SchedulerOutput.boundary_state_offloads.
++    pending_finish_recurrent_blocks: list[tuple[int, int, int]] = field(
++        default_factory=list
++    )
+     # time.monotonic() of this request's first deferred offload lookup;
+     # None once consumed (observed) or while no lookup is pending.
+     deferred_lookup_start_time: float | None = None
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
+index 17308fb..3c568aa 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
+@@ -20,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
+     StoreJobSink,
+     StoreTriggerHandler,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.recurrent_snapshot import (  # noqa: E501
++    schedule_recurrent_boundary_stores,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+     StoreCandidates,
+     add_store_job,
+@@ -54,7 +57,7 @@ class _OfferResult(NamedTuple):
+ 
+ 
+ class OnComputeStoreHandler(StoreTriggerHandler):
+-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
++    """Stores computed chunks and retained recurrent states at request finish."""
+ 
+     trigger = StoreTrigger.ON_COMPUTE
+ 
+@@ -211,6 +214,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
+             if req_status is not None:
+                 self._offer(req_status, scheduler_output, sink, drain=False)
+ 
++        # Recurrent groups are not in the chunk drain. The finish callback
++        # snapshotted the last retained decode block before Core freed it.
++        pending_finish_recurrent_blocks = {}
++        for req_id in finished:
++            req_status = req_states.get(req_id)
++            if req_status is not None and req_status.pending_finish_recurrent_blocks:
++                pending_finish_recurrent_blocks[req_id] = (
++                    req_status.pending_finish_recurrent_blocks
++                )
++        if pending_finish_recurrent_blocks:
++            schedule_recurrent_boundary_stores(
++                self._config,
++                self._events_tracker,
++                pending_finish_recurrent_blocks,
++                req_states,
++                sink,
++                defer_block_fence=True,
++            )
++
+     @override
+     def draining_req_ids(self) -> Collection[ReqId]:
+         return self._draining
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py
+index c6e6490..49891b9 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py
+@@ -18,6 +18,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
+     StoreJobSink,
+     StoreTriggerHandler,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.recurrent_snapshot import (  # noqa: E501
++    schedule_recurrent_boundary_stores,
++)
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.kv_cache_interface import get_reusable_prefix_length
+ from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
+@@ -67,74 +70,19 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
+         handoffs = block_state.boundary_state_offloads if block_state else None
+         if not handoffs:
+             return
+-        self._build_aligned_boundary_store_jobs(handoffs, req_states, sink)
++        self._schedule_recurrent_boundary_stores(handoffs, req_states, sink)
+         if self._config.supports_partial_tail:
+             self._build_partial_tail_store_jobs(handoffs, req_states, sink)
+ 
+-    def _build_aligned_boundary_store_jobs(
++    def _schedule_recurrent_boundary_stores(
+         self,
+         handoffs: dict[str, list[tuple[int, int, int]]],
+         req_states: Mapping[ReqId, RequestOffloadState],
+         sink: StoreJobSink,
+     ) -> None:
+-        num_groups = len(self._config.kv_group_configs)
+-        config_group_idx_by_group = {
+-            config.group_idx: config_group_idx
+-            for config_group_idx, config in enumerate(self._config.kv_group_configs)
+-        }
+-        for req_id, entries in handoffs.items():
+-            req_status = req_states.get(req_id)
+-            if req_status is None:
+-                continue
+-            req = req_status.req
+-            max_boundary = req_status.num_offloadable_tokens(req.num_tokens)
+-            for group_idx, block_id, boundary in entries:
+-                config_group_idx = config_group_idx_by_group.get(group_idx)
+-                if config_group_idx is None:
+-                    continue
+-                group_config = self._config.kv_group_configs[config_group_idx]
+-                if (
+-                    block_id == 0
+-                    or boundary > max_boundary
+-                    or boundary % group_config.tokens_per_chunk != 0
+-                ):
+-                    continue
+-
+-                key = req_status.register_boundary_key(group_idx, boundary)
+-                store_output = sink.prepare_store([key], req_status.make_req_context())
+-                if store_output is None:
+-                    # A hand-off is not offered again.
+-                    sink.record_allocation_failure()
+-                    continue
+-                if store_output.keys_to_retry:
+-                    # A hand-off is not offered again.
+-                    sink.record_allocation_failure()
+-                if not store_output.keys_to_store:
+-                    continue
+-
+-                group_sizes = [0] * num_groups
+-                group_sizes[config_group_idx] = 1
+-                block_indices = [0] * num_groups
+-                block_indices[config_group_idx] = (
+-                    boundary // group_config.tokens_per_block - 1
+-                )
+-                sink.add_job(
+-                    req_id,
+-                    [key],
+-                    GPULoadStoreSpec(
+-                        [block_id],
+-                        group_sizes=group_sizes,
+-                        block_indices=block_indices,
+-                    ),
+-                    store_output.store_spec,
+-                    fenced_block_ids=[block_id],
+-                )
+-                self._events_tracker.record_store(
+-                    req,
+-                    group_config,
+-                    boundary // group_config.tokens_per_chunk - 1,
+-                    key,
+-                )
++        schedule_recurrent_boundary_stores(
++            self._config, self._events_tracker, handoffs, req_states, sink
++        )
+ 
+     def _build_partial_tail_store_jobs(
+         self,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/recurrent_snapshot.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/recurrent_snapshot.py
+new file mode 100644
+index 0000000..9f25b80
+--- /dev/null
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/recurrent_snapshot.py
+@@ -0,0 +1,135 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from collections.abc import Mapping
++
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
++    ReqId,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
++    OffloadingEventsTracker,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
++    RequestOffloadState,
++    SchedulerOffloadConfig,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
++    StoreJobSink,
++)
++from vllm.utils.math_utils import round_down
++from vllm.v1.kv_offload.base import GPULoadStoreSpec
++from vllm.v1.request import RequestStatus
++
++
++def snapshot_retained_recurrent_decode(
++    config: SchedulerOffloadConfig,
++    req_status: RequestOffloadState,
++    block_ids: tuple[list[int], ...],
++) -> list[tuple[int, int, int]]:
++    """Select recurrent block states at the last common-grid decode boundary."""
++    request = req_status.req
++    if (
++        request.num_preemptions
++        or request.resumable
++        or request.status
++        not in (
++            RequestStatus.FINISHED_STOPPED,
++            RequestStatus.FINISHED_LENGTH_CAPPED,
++            RequestStatus.FINISHED_REPETITION,
++        )
++    ):
++        return []
++
++    # Same processed-token basis as Core's `cache_blocks_on_free`: tokens that
++    # are still in flight have no finalized state yet.
++    confirmed_tokens = max(
++        0, request.num_computed_tokens - request.num_in_flight_tokens
++    )
++    max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
++    common_boundary = round_down(confirmed_tokens, config.common_grid_block_size)
++
++    states = []
++    for group in config.kv_group_configs:
++        if not group.requires_cow_source or group.group_idx >= len(block_ids):
++            continue
++        boundary = common_boundary
++        if boundary % group.tokens_per_block:
++            continue
++        if not request.num_prompt_tokens < boundary <= max_boundary:
++            continue
++        group_blocks = block_ids[group.group_idx]
++        block_idx = boundary // group.tokens_per_block - 1
++        if block_idx < len(group_blocks) and (block_id := group_blocks[block_idx]):
++            states.append((group.group_idx, block_id, boundary))
++    return states
++
++
++def schedule_recurrent_boundary_stores(
++    config: SchedulerOffloadConfig,
++    events_tracker: OffloadingEventsTracker,
++    boundaries: Mapping[ReqId, list[tuple[int, int, int]]],
++    req_states: Mapping[ReqId, RequestOffloadState],
++    sink: StoreJobSink,
++    *,
++    defer_block_fence: bool = False,
++) -> None:
++    """Build store jobs for recurrent states at aligned token boundaries."""
++    num_groups = len(config.kv_group_configs)
++    config_group_idx_by_group = {
++        group.group_idx: config_group_idx
++        for config_group_idx, group in enumerate(config.kv_group_configs)
++    }
++    for req_id, entries in boundaries.items():
++        req_status = req_states.get(req_id)
++        if req_status is None:
++            continue
++        req = req_status.req
++        max_boundary = req_status.num_offloadable_tokens(req.num_tokens)
++        for group_idx, block_id, boundary in entries:
++            config_group_idx = config_group_idx_by_group.get(group_idx)
++            if config_group_idx is None:
++                continue
++            group_config = config.kv_group_configs[config_group_idx]
++            if (
++                block_id == 0
++                or boundary > max_boundary
++                or boundary % group_config.tokens_per_chunk != 0
++            ):
++                continue
++
++            key = req_status.register_boundary_key(group_idx, boundary)
++            store_output = sink.prepare_store([key], req_status.make_req_context())
++            if store_output is None or store_output.keys_to_retry:
++                # A boundary source is offered once, including a handoff the
++                # manager cannot place and a finished decode checkpoint.
++                sink.record_allocation_failure()
++                if store_output is None:
++                    continue
++            if not store_output.keys_to_store:
++                continue
++
++            group_sizes = [0] * num_groups
++            group_sizes[config_group_idx] = 1
++            block_indices = [0] * num_groups
++            block_indices[config_group_idx] = (
++                boundary // group_config.tokens_per_block - 1
++            )
++            sink.add_job(
++                req_id,
++                [key],
++                GPULoadStoreSpec(
++                    [block_id],
++                    group_sizes=group_sizes,
++                    block_indices=block_indices,
++                ),
++                store_output.store_spec,
++                # A finished source already has its bytes and may be reused
++                # this step. A handoff can be produced by this step's CoW.
++                fenced_block_ids=None if defer_block_fence else [block_id],
++                deferred_fence_block_ids=[block_id] if defer_block_fence else None,
++            )
++            events_tracker.record_store(
++                req,
++                group_config,
++                boundary // group_config.tokens_per_chunk - 1,
++                key,
++            )
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+index d23b4e0..9d4b36c 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+@@ -239,7 +239,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         block_ids: list[int],
+     ) -> tuple[bool, dict[str, Any] | None]:
+         assert self.connector_scheduler is not None
+-        return self.connector_scheduler.request_finished(request)
++        return self.connector_scheduler.request_finished(request, (block_ids,))
+ 
+     def request_finished_all_groups(
+         self,
+@@ -247,7 +247,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         block_ids: tuple[list[int], ...],
+     ) -> tuple[bool, dict[str, Any] | None]:
+         assert self.connector_scheduler is not None
+-        return self.connector_scheduler.request_finished(request)
++        return self.connector_scheduler.request_finished(request, block_ids)
+ 
+     def take_events(self) -> Iterable[KVCacheEvent]:
+         assert self.connector_scheduler is not None

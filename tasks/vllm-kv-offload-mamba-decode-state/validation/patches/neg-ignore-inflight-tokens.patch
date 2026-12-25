@@ -1,0 +1,15 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
+index 546a09b..0c73635 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
+@@ -41,9 +41,7 @@ def collect_finished_decode_states(
+ 
+     # Same processed-token basis as Core's `cache_blocks_on_free`: tokens that
+     # are still in flight have no finalized state yet.
+-    confirmed_tokens = max(
+-        0, request.num_computed_tokens - request.num_in_flight_tokens
+-    )
++    confirmed_tokens = max(0, request.num_computed_tokens)
+     max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
+     common_boundary = round_down(confirmed_tokens, config.scheduler_block_size)
+ 

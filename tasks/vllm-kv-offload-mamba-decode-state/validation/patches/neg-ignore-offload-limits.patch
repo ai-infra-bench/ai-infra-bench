@@ -1,0 +1,22 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
+index 546a09b..45edca3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/boundary.py
+@@ -54,7 +54,7 @@ def collect_finished_decode_states(
+         boundary = common_boundary
+         if boundary % group.tokens_per_block:
+             continue
+-        if not request.num_prompt_tokens < boundary <= max_boundary:
++        if not request.num_prompt_tokens < boundary:
+             continue
+         group_blocks = block_ids[group.group_idx]
+         block_idx = boundary // group.tokens_per_block - 1
+@@ -91,7 +91,7 @@ def build_aligned_boundary_store_jobs(
+             group_config = config.kv_group_configs[config_group_idx]
+             if (
+                 block_id == 0
+-                or boundary > max_boundary
++                or (not finished_source and boundary > max_boundary)
+                 or boundary % group_config.tokens_per_chunk != 0
+             ):
+                 continue
