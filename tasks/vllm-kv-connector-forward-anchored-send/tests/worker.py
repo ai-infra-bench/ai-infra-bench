@@ -1011,11 +1011,15 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         m_hyb_post.reqs_to_send.get(r_hyb.request_id) == (tid_hyb, expected_blocks)
     )
     # Also verify a fresh hybrid request is resettable right after its final prefill step
+    with patch.object(mooncake_connector, "current_platform", cuda):
+        hyb_sched2 = _create_scheduler(
+            cfg_hyb, num_blocks=10000, kv_cache_config=hyb_kv_cfg, hash_block_size=bs
+        )
     r_hyb2 = _create_request(24, 20, max_tokens=1, do_remote_decode=True, seed=seed)
-    hyb_sched.add_request(r_hyb2)
-    hyb_sched.schedule()
+    hyb_sched2.add_request(r_hyb2)
+    hyb_sched2.schedule()
     out["hybrid_mamba_not_armed"] = bool(
-        hyb_sched.reset_prefix_cache(reset_running_requests=True)
+        hyb_sched2.reset_prefix_cache(reset_running_requests=True)
     )
 
     # 3d. In-flight synchronous KV load prevents early arming
@@ -1201,8 +1205,12 @@ async def _suite_multi_connector(seed: int, tmp_dir: Path) -> dict[str, Any]:
         r_arm in sched.running and r_arm.status == RequestStatus.RUNNING
     )
 
-    # Once r_arm finishes/commits, forced prefix-cache reset MUST succeed!
+    # Once r_arm finishes/commits and releases its KV transfer blocks, forced reset MUST succeed!
     sched.update_from_output(s1, _runner_output([r_ord, r_arm]))
+    s2 = sched.schedule()
+    sched.update_from_output(
+        s2, _runner_output([r_ord], finished_sending={r_arm.request_id})
+    )
     out["after_commit_reset_succeeds"] = bool(
         sched.reset_prefix_cache(reset_running_requests=True)
     )
@@ -1274,7 +1282,12 @@ def _build_nixl_push_connector_worker(
         patch.object(nixl_base_worker, "get_pcp_group", return_value=mock_pcp),
         patch.object(nixl_base_worker, "get_pp_group", return_value=mock_pp, create=True),
         patch.object(nixl_base_worker, "get_ip", return_value="127.0.0.1", create=True),
-        patch.object(nixl_base_worker, "get_current_attn_backends", return_value=[], create=True),
+        patch.object(
+            nixl_base_worker,
+            "get_current_attn_backends",
+            return_value=[MagicMock(get_name=MagicMock(return_value="FLASH_ATTN"))],
+            create=True,
+        ),
         patch("torch.accelerator.current_device_index", return_value=0),
     ):
         conn = NixlPushConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
