@@ -449,13 +449,36 @@ def patched_worker_runtime(
             mooncake,
             "get_current_attn_backends",
             return_value=all_backends,
+            create=True,
         ),
         patch.object(
             mooncake,
             "select_common_block_size",
             return_value=kernel_block_size,
+            create=True,
         ),
-        patch.object(mooncake, "get_kv_cache_layout", return_value="HND"),
+        patch.object(
+            mooncake,
+            "get_kv_cache_layout",
+            return_value="HND",
+            create=True,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.utils.get_current_attn_backend",
+            return_value=first_backend,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.utils.get_current_attn_backends",
+            return_value=all_backends,
+        ),
+        patch(
+            "vllm.v1.worker.utils.select_common_block_size",
+            return_value=kernel_block_size,
+        ),
+        patch(
+            "vllm.v1.attention.backends.utils.get_kv_cache_layout",
+            return_value="HND",
+        ),
         patch.object(mooncake.current_platform, "set_device", return_value=None),
         patch.object(torch.accelerator, "current_device_index", return_value=0),
         patch.object(mooncake.httpx, "AsyncClient", SuccessfulAsyncClient),
@@ -781,10 +804,17 @@ async def transfer_once(
     )
 
     dealer = LoopbackDealerSocket(producer_worker)
-    with patch.object(
-        mooncake,
-        "make_zmq_socket",
-        return_value=SocketContext(dealer),
+    with (
+        patch.object(
+            mooncake,
+            "make_zmq_socket",
+            return_value=SocketContext(dealer),
+            create=True,
+        ),
+        patch(
+            "vllm.utils.network_utils.make_zmq_socket",
+            return_value=SocketContext(dealer),
+        ),
     ):
         await consumer_worker.receive_kv_from_single_worker(
             "loopback", {"decoder-request": pull}

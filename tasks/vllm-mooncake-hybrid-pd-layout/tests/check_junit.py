@@ -24,6 +24,8 @@ REGRESSION_REQUIRED = {
     "test_two_element_gdn_remote_decode_boundary[prompt_embeddings]",
     "test_warm_full_prefix_remote_decode_remains_schedulable",
     "test_prompt_embeddings_remote_decode_remains_schedulable",
+    "test_group_index_mismatch_is_not_reported_as_complete",
+    "test_three_group_hybrid_interleaved_layers_with_physical_ratio",
 }
 REGRESSION_REQUIRED.update(
     f"test_non_gdn_mla_shared_storage_preserves_payload_and_neighbors[{ratio}-{kind}]"
@@ -44,7 +46,7 @@ def main() -> int:
         if suite == "pipeline"
         else REGRESSION_REQUIRED
     )
-    expected_count = 1 if suite == "pipeline" else 31
+    expected_count = 1 if suite == "pipeline" else 33
     try:
         root = ET.parse(Path(sys.argv[1])).getroot()
         suites = list(root.iter("testsuite"))
