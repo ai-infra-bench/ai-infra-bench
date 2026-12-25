@@ -190,30 +190,46 @@ By default, tasks use strict binary rewards: omitting `reward_type` (or setting
 `"reward_type": "binary"`) in `validation/ci-cases.json` requires integer `0` or
 `1`, rejects booleans/floats/strings, and forbids `reward_tolerance`.
 
-Performance and throughput benchmarks (such as #120) may explicitly opt into
-continuous floating-point rewards by setting `"reward_type": "float"` in
-`validation/ci-cases.json`:
+Performance, kernel, and multi-module systems benchmarks (see
+[`docs/TASK_QUALITY_RUBRIC.md`](../../docs/TASK_QUALITY_RUBRIC.md#part-2-per-task-deterministic-continuous-rubric-0-1))
+may explicitly opt into deterministic continuous `[0, 1]` rewards by setting
+`"reward_type": "float"` in `validation/ci-cases.json`:
 
-- **Value constraints:** rewards and `expected_reward` values must be finite,
-  non-negative, non-boolean numbers (`int` or `float`, `>= 0.0`). `NaN`, `+Inf`,
-  `-Inf`, booleans, and negative numbers fail closed in manifest validation,
-  Harbor `result.json` parsing (`task_ci.py result_reward` / `check-result`),
-  and reward publishing.
+- **Value constraints:** rewards, `expected_reward` values, and rubric leaf
+  sub-scores must be finite, non-boolean numbers in `[0.0, 1.0]` (`int` or
+  `float`). `NaN`, `+Inf`, `-Inf`, booleans, negative numbers, values `> 1.0`,
+  and overflowing integers fail closed in manifest validation, Harbor
+  `result.json` parsing (`task_ci.py result_reward` / `check-result`), and
+  reward publishing.
 - **Built-in expectations & tolerance:** `base` defaults to `0.0` and `oracle`
-  defaults to `1.0`. Individual float cases may specify an optional finite,
-  non-negative `reward_tolerance`; matching checks
+  defaults to `1.0`. Mode A Roofline float tasks whose reference Oracle targets
+  a mid-band score (for example, `0.50`–`0.70`) may declare top-level
+  `"oracle_expected_reward"` (finite float `> 0.0` and `<= 1.0`) and optional
+  `"oracle_reward_tolerance"` (finite float with
+  `0.0 <= oracle_reward_tolerance < oracle_expected_reward` so `base = 0.0` can
+  never pass `oracle`) in `validation/ci-cases.json`; both are propagated into
+  `task_ci.py cases` for the built-in `oracle` case and are forbidden in binary
+  or `verifier_only` mode. Individual float control cases may specify an
+  optional finite, non-negative `reward_tolerance`; matching checks
   `abs(actual - expected) <= reward_tolerance` (`rel_tol=0.0`, exact equality
   when omitted or `0.0`).
-- **Atomic `0644` dual reward publishing:** sanitize `/logs/verifier` at startup
-  with `sanitize_verifier_log_dir`, then publish both `reward.txt`
-  (`repr(float(score)) + "\n"`) and `reward.json`
-  (`{"reward": float(score)}\n` with `allow_nan=False`) atomically via temp
-  files created with mode `0644` and `fsync`, replacing `reward.json` last so
-  Harbor never observes a new JSON reward alongside a stale text reward. Use
-  `templates/harbor-task/float_reward.py` (`write_float_reward_atomic`) for
-  float-reward tasks; `templates/python-harbor-nonroot/verifier_lib.py`'s
-  `write_reward_atomic` remains strictly binary `0`/`1` for existing vendored
-  tasks.
+- **Atomic `0644` dual reward & rubric publishing:** sanitize `/logs/verifier`
+  at startup with `sanitize_verifier_log_dir`, then publish `reward.txt`
+  (`repr(float(score)) + "\n"`), optional structured `rubric.json`
+  (`{"reward": float(score), "rubric": {...}}\n`), and `reward.json` atomically
+  via temp files created with mode `0644` and `fsync`, replacing `reward.json`
+  last so Harbor never observes a new JSON reward alongside a stale text or
+  rubric file. Use `templates/harbor-task/float_reward.py`
+  (`write_float_reward_atomic(..., rubric=...)`) for float-reward tasks; when
+  `rubric` is omitted, `reward.json` is `{"reward": float(score)}\n` and any
+  pre-existing `rubric.json` is removed before replacing `reward.json`; when
+  `rubric` is provided, rubric key segments cannot contain `.` (keeping nested
+  paths bijective), `reward.json` carries flat Harbor 0.22/0.28-compatible
+  numeric keys (`{"reward": score, "rubric.<milestone>": sub_score, ...}\n`)
+  because Harbor's `VerifierResult` enforces `dict[str, float | int]` in
+  `reward.json`, and `rubric.json` preserves the structured nested tree.
+  `templates/python-harbor-nonroot/verifier_lib.py`'s `write_reward_atomic`
+  remains strictly binary `0`/`1` for existing vendored tasks.
 - **Trusted out-of-process timing and collection boundaries:** request
   generation, reference answers, authoritative wall-clock timing, deadline
   enforcement, and reward writing must execute outside the candidate serving

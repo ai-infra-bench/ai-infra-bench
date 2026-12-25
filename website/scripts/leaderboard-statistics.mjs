@@ -74,3 +74,117 @@ export function repetitionStatistics(taskRepetitions, expectedAttempts, { allowP
     : null;
   return { passes, passRates, taskCounts, mean, standardDeviation };
 }
+
+function lcgNext(state) {
+  return (Math.imul(state, 1664525) + 1013904223) >>> 0;
+}
+
+function round6(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+function isValidContinuousReward(reward) {
+  return typeof reward === 'number' && Number.isFinite(reward) && reward >= 0 && reward <= 1;
+}
+
+// Deterministic 95% bootstrap CI for the mean of continuous [0, 1] scores.
+// Matches `bootstrap_mean_ci_95` in tools/eval_receipt.py using the same 32-bit LCG
+// (exact 6-decimal bootstrap CI parity). Pass nResamples=0 to skip resampling.
+export function bootstrapMeanCi95(values, { nResamples = 2000, seed = 42 } = {}) {
+  if (!values.length) return { mean: null, ci95Low: null, ci95High: null };
+  if (!Number.isInteger(nResamples) || nResamples < 0) {
+    throw new Error('nResamples must be a non-negative integer');
+  }
+  for (const value of values) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error('Bootstrap scores must be finite numbers');
+    }
+  }
+  const n = values.length;
+  const observed = values.reduce((sum, value) => sum + value, 0) / n;
+  if (nResamples === 0) {
+    return { mean: round6(observed), ci95Low: null, ci95High: null };
+  }
+  let state = seed >>> 0;
+  const samples = new Array(nResamples);
+  for (let i = 0; i < nResamples; i += 1) {
+    let total = 0;
+    for (let j = 0; j < n; j += 1) {
+      state = lcgNext(state);
+      total += values[state % n];
+    }
+    samples[i] = total / n;
+  }
+  samples.sort((a, b) => a - b);
+  const lowIdx = Math.max(0, Math.floor(0.025 * (nResamples - 1)));
+  const highIdx = Math.min(nResamples - 1, Math.floor(0.975 * (nResamples - 1)));
+  return {
+    mean: round6(observed),
+    ci95Low: round6(samples[lowIdx]),
+    ci95High: round6(samples[highIdx]),
+  };
+}
+
+// Dual continuous/binary repetition statistics: Mean Score ([0, 1] + 95% bootstrap CI)
+// alongside Full-Solve Rate (reward >= fullSolveThreshold, default 1.0).
+// Matches `continuous_score_statistics` in tools/eval_receipt.py.
+export function continuousScoreStatistics(
+  taskRepetitions,
+  expectedAttempts,
+  { allowPartial = false, fullSolveThreshold = 1.0, bootstrapResamples = 2000, seed = 42 } = {},
+) {
+  if (!taskRepetitions.length || taskRepetitions.some((trials) => !trials || trials.length !== expectedAttempts)) return null;
+  if (!allowPartial && taskRepetitions.some((trials) => trials.some((trial) => trial === null))) return null;
+  const taskCounts = Array.from({ length: expectedAttempts }, (_, index) => taskRepetitions.filter((trials) => trials[index] !== null).length);
+  if (taskCounts.some((count) => count === 0)) return null;
+  if (!isValidContinuousReward(fullSolveThreshold) || fullSolveThreshold <= 0) {
+    throw new Error('fullSolveThreshold must be a finite positive number');
+  }
+
+  const meanScores = [];
+  const fullSolves = [];
+  const allRewards = [];
+  for (let index = 0; index < expectedAttempts; index += 1) {
+    let repTotal = 0;
+    let repFull = 0;
+    for (const trials of taskRepetitions) {
+      const trial = trials[index];
+      if (trial === null) continue;
+      const reward = trial.reward;
+      if (!isValidContinuousReward(reward)) {
+        throw new Error('Continuous score statistics require finite rewards in [0, 1]');
+      }
+      repTotal += reward;
+      allRewards.push(reward);
+      if (reward >= fullSolveThreshold) repFull += 1;
+    }
+    meanScores.push(repTotal / taskCounts[index]);
+    fullSolves.push(repFull);
+  }
+
+  const fullSolveRates = fullSolves.map((count, index) => (100 * count) / taskCounts[index]);
+  const repetitionMeanScore = meanScores.reduce((sum, value) => sum + value, 0) / expectedAttempts;
+  const meanScore = allRewards.reduce((sum, value) => sum + value, 0) / allRewards.length;
+  const meanScoreStd = expectedAttempts > 1
+    ? Math.sqrt(meanScores.reduce((sum, value) => sum + (value - repetitionMeanScore) ** 2, 0) / (expectedAttempts - 1))
+    : null;
+  const fullSolveRate = fullSolveRates.reduce((sum, value) => sum + value, 0) / expectedAttempts;
+  const fullSolveStd = expectedAttempts > 1
+    ? Math.sqrt(fullSolveRates.reduce((sum, value) => sum + (value - fullSolveRate) ** 2, 0) / (expectedAttempts - 1))
+    : null;
+  const meanScoreBootstrapCi95 = bootstrapMeanCi95(allRewards, { nResamples: bootstrapResamples, seed });
+
+  return {
+    taskCounts,
+    meanScores,
+    meanScore,
+    repetitionMeanScore,
+    meanScoreStd,
+    meanScoreBootstrapCi95,
+    fullSolves,
+    fullSolveRates,
+    fullSolveRate,
+    fullSolveStd,
+    fullSolveThreshold,
+  };
+}
