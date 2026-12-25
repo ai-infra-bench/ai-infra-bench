@@ -1278,16 +1278,17 @@ def _run_eligibility_and_guardrails(
     # decode blocks when advancing past them, so a finish past 96 already has a
     # null slot at 96. To reach the retention_interval == 0 guard, finish
     # exactly on boundary 96 (where block 5 is still non-null) after a filler
-    # request saturates all 9 CPU chunks as write-pending on step s-1 so the
-    # dense handoff at step s is dropped, then complete the filler stores so
-    # space is evictable on the finish drain step s+1.
+    # request (8 attn blocks) saturates all 5 CPU chunks as write-pending on
+    # step s-1 (allow_partial=True fills 5/5 chunks) so the dense handoff at
+    # step s is dropped, then complete the filler stores so space is evictable
+    # on the finish drain step s+1.
     # Chunk size is round_up(max_stage_bytes_per_block=128, mmap.PAGESIZE).
     h_ret = MambaOffloadHarness(
         tmp_dir,
         offload_prompt_only=False,
         retention_interval=None,
         max_num_batched_tokens=256,
-        cpu_bytes_to_use=9 * mmap.PAGESIZE,
+        cpu_bytes_to_use=5 * mmap.PAGESIZE,
     )
     try:
         prod = h_ret.make_request(
