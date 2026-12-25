@@ -62,6 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlPushConnector,
+    base_scheduler as nixl_base_scheduler,
     base_worker as nixl_base_worker,
     push_scheduler as nixl_push_scheduler,
     push_worker as nixl_push_worker,
@@ -346,6 +347,7 @@ def _cuda_platform_ctx(cuda_plat: MagicMock | None = None):
             patch.object(real_plat, "set_device", side_effect=plat.set_device)
         )
         stack.enter_context(patch.object(mooncake_connector, "current_platform", plat))
+        stack.enter_context(patch.object(nixl_base_scheduler, "current_platform", plat))
         stack.enter_context(patch.object(nixl_base_worker, "current_platform", plat))
         if hasattr(nixl_push_scheduler, "current_platform"):
             stack.enter_context(
