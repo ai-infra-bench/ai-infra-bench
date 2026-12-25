@@ -159,6 +159,7 @@ def _make_vllm_config(
         max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=4096,
         enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
         async_scheduling=async_scheduling,
     )
     cache_config = CacheConfig(
