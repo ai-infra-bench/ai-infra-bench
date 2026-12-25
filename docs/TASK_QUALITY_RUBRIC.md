@@ -3,8 +3,8 @@
 This document defines AI Infra Bench's two-layer quality and grading standard:
 
 1. **Part 1 — Task Quality & PR Acceptance Rubric:** four mandatory gates every new or retrofitted task must satisfy before merge.
-2. **Part 2 — Per-Task Deterministic Continuous Rubric (`[0, 1]`):** hard-gated, 100% executable continuous scoring (Mode A Roofline and Mode B Executable Milestones) with dual leaderboard reporting.
-3. **Part 3 — Migration & Retrofit Policy:** how active L1–L5 tasks adopt continuous rubrics while preserving full backward compatibility with binary `0/1` tasks.
+2. **Part 2 — Per-Task Deterministic Scoring Tracks (Strict Binary `0/1` & Continuous `[0, 1]` Rubrics):** two equally first-class, complementary scoring tracks—strict binary `0/1` alongside hard-gated, 100% executable continuous scoring (Mode A Roofline and Mode B Executable Milestones)—with unified dual reporting (`Mean Score` + `Full-Solve Rate`).
+3. **Part 3 — Migration & Retrofit Policy:** how strict binary `0/1` remains a permanent first-class track while selected performance and multi-stage L1–L5 tasks adopt Mode A or Mode B rubrics where continuous or milestone resolution adds clear diagnostic value.
 
 ---
 
@@ -51,7 +51,12 @@ Every candidate task pull request is evaluated against four gates (**A–D**). A
 
 ## Part 2: Per-Task Deterministic Continuous Rubric (`[0, 1]`)
 
-AI Infra Bench supports opt-in continuous `[0, 1]` scoring (`"reward_type": "float"` in `validation/ci-cases.json`) to provide fine-grained signal on hard systems problems without sacrificing determinism or auditability.
+AI Infra Bench actively maintains **two equally first-class, complementary scoring tracks**:
+
+- **Strict Binary `0/1` (default):** First-class for exact correctness, compiler soundness, concurrency and state-machine bugfixes, and protocol or security invariants where an indivisible pass/fail production bar is the clearest signal.
+- **Deterministic `[0, 1]` Continuous Rubrics (`"reward_type": "float"` in `validation/ci-cases.json`):** Equally first-class for hardware/kernel/serving performance tasks (preserving headroom above the reference Oracle) and complex multi-stage systems tasks (distinguishing structured partial progress), while preserving a crisp `0/1` `Full-Solve Rate` alongside `Mean Score`.
+
+Every continuous rubric follows two non-negotiable rules:
 
 - **100% deterministic executable assertions:** Every score component must come from deterministic, reproducible, offline executable checks. **LLM-as-a-Judge and subjective scoring are strictly forbidden.**
 - **Hard-Gate Principle:** Core correctness, numerical validity, zero-regression checks, and anti-gaming checks form a mandatory hard gate. Failing any hard-gate check immediately yields `0.0`—preventing broken, inaccurate, or non-convergent solutions from farming partial scores or claiming invalid performance gains.
@@ -92,12 +97,12 @@ To keep continuous `[0, 1]` tasks and binary `0/1` tasks directly comparable acr
 
 - **Mean Score (`[0, 1]` with 95% Bootstrap CI):** Primary aggregate metric capturing both full solves and hard-gated partial/roofline progress. `tools/eval_receipt.py summarize` outputs `mean_score` and `mean_score_bootstrap_ci_95` directly, and `website/scripts/leaderboard-statistics.mjs` provides parity helpers (`continuousScoreStatistics`, `bootstrapMeanCi95`) ready for continuous-rubric leaderboard views as tasks adopt `reward_type: "float"`.
 - **Full-Solve Rate (`0–100%`):** Fraction of trials reaching `reward >= full_solve_threshold` (default `1.0`, configurable via `--full-solve-threshold` in `tools/eval_receipt.py summarize` or `fullSolveThreshold` in `continuousScoreStatistics`), reported alongside Wilson 95% CI.
-- **Seamless coexistence:** For legacy binary `0/1` tasks with `--full-solve-threshold 1.0`, `mean_score` (6 decimals) agrees with `full_solve_rate / 100` (2 decimals) up to display rounding.
+- **Seamless coexistence:** For strict binary `0/1` tasks with `--full-solve-threshold 1.0`, `mean_score` (6 decimals) agrees with `full_solve_rate / 100` (2 decimals) up to display rounding.
 
 ---
 
 ## Part 3: Migration & Retrofit Policy
 
-- **Strict binary default preserved:** Omitting `reward_type` (or setting `"reward_type": "binary"`) in `validation/ci-cases.json` keeps strict integer `0`/`1` validation unchanged for all existing tasks.
-- **Systematic L1–L5 retrofit:** Active L1–L5 tasks are progressively upgraded to Mode A (performance/kernel/memory) or Mode B (multi-module systems) deterministic continuous rubrics as part of scheduled quality curation, with full re-validation of `base`, `oracle`, `alt-*`, and `neg-*` controls.
+- **Binary `0/1` is a permanent first-class track (not deprecated):** Omitting `reward_type` (or setting `"reward_type": "binary"`) in `validation/ci-cases.json` remains the standard, permanent contract for exact-correctness and indivisible-invariant tasks across L1–L5.
+- **Targeted Mode A / Mode B adoption:** Selected performance, kernel, memory, and complex multi-stage L1–L5 tasks adopt Mode A (Roofline) or Mode B (Weighted Executable Milestones) deterministic rubrics wherever continuous or milestone resolution adds clear diagnostic value, with full re-validation of `base`, `oracle`, `alt-*`, and `neg-*` controls.
 - **Frozen suites:** Retired saturated tasks and legacy `agent_harness` tasks remain frozen on their existing binary contracts to preserve historical comparability.

@@ -55,81 +55,145 @@ source state (Base) at the real target boundary, and a precise statement of what
 remains unvalidated. These controls do not establish full-task solvability or an
 Oracle pass. Do not use this mode to work around a failing reference solution.
 
-### Designing a deterministic `[0, 1]` scoring rubric (consider non-0/1)
+### Choosing a scoring track: Strict Binary `0/1` & Deterministic `[0, 1]` Rubrics
 
-New L1–L5 tasks should actively evaluate deterministic `[0, 1]` continuous scoring
-(`"reward_type": "float"`) rather than defaulting automatically to coarse binary
-`0/1`. Binary `0/1` creates high-variance pass/fail cliffs on deep multi-module
-systems tasks and causes ceiling saturation on kernel, memory, and serving
-performance tasks. Every continuous rubric must consist of **100% deterministic
-executable offline assertions** — LLM-as-a-Judge and subjective grading are
-strictly forbidden. See [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md)
-for the full specification and [`templates/harbor-task/float_reward.py`](templates/harbor-task/float_reward.py)
+AI Infra Bench actively needs **both** scoring tracks side-by-side as equally
+first-class citizens:
+
+- **Strict Binary `0/1` (default):** First-class for exact correctness, compiler
+  soundness, concurrency/state-machine bugfixes, and protocol or security
+  invariants where an indivisible pass/fail production bar is the clearest
+  signal.
+- **Deterministic `[0, 1]` Continuous Rubrics (`"reward_type": "float"`):**
+  Equally first-class for hardware/kernel/serving performance tasks (preserving
+  headroom above the reference Oracle) and complex multi-stage systems tasks
+  (distinguishing structured partial progress without pass/fail cliffs), while
+  still reporting a crisp `0/1` `Full-Solve Rate` alongside `Mean Score`.
+
+Every continuous rubric must consist of **100% deterministic executable offline
+assertions** — LLM-as-a-Judge and subjective grading are strictly forbidden. See
+[`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md) for the full
+specification and [`templates/harbor-task/float_reward.py`](templates/harbor-task/float_reward.py)
 for the atomic reward publisher.
 
-| Scoring Mode | Best Fit | Hard Gate (`0.0` on failure) | Score Mapping (`[0, 1]`) | Reference Oracle Target |
+| Scoring Track | Best Fit | Hard Gate (`0.0` on failure) | Score Mapping | Reference Oracle Target |
 | --- | --- | --- | --- | --- |
-| **Mode A — Hard-Gated Roofline** | L1 kernels, quantization, memory/KV efficiency, serving latency/throughput | Exact correctness, numerical tolerances, zero regressions, anti-gaming | Monotonic map from hardened baseline (`0.0`) to analytical hardware roofline or strong expert ceiling (`1.0`) | Mid-band (`0.50`–`0.70`, **not** pinned to `1.0`) to preserve long-term headroom |
-| **Mode B — Hard-Gated Weighted Milestones** | L2–L5 multi-module compilers, distributed training/RL, KV-cache lifecycle, serving engines | Clean build/import, zero regressions on existing behavior, anti-gaming | Sum of 3–5 orthogonal executable behavioral milestones whose positive weights sum to `1.0` | `1.0` (all milestones satisfied) |
-| **Binary `0/1`** | Indivisible protocol, security, or single-bug invariants where partial scores have no engineering meaning (plus legacy frozen tasks) | Full behavioral contract | Exact integer `0` or `1` | `1` |
+| **Strict Binary `0/1`** | Exact correctness, compiler soundness, concurrency/state-machine bugfixes, indivisible protocol or security invariants | Full behavioral contract | Exact integer `0` or `1` | `1` |
+| **Mode A — Hard-Gated Roofline (`[0, 1]`)** | L1 kernels, quantization, memory/KV efficiency, serving latency/throughput | Exact correctness, numerical tolerances, zero regressions, anti-gaming | Monotonic map from hardened baseline (`0.0`) to analytical hardware roofline or strong expert ceiling (`1.0`) | Mid-band (`0.50`–`0.70`, **not** pinned to `1.0`) to preserve long-term headroom |
+| **Mode B — Hard-Gated Weighted Milestones (`[0, 1]`)** | L2–L5 multi-module compilers, distributed training/RL, KV-cache lifecycle, serving engines | Clean build/import, zero regressions on existing behavior, anti-gaming | Sum of 3–5 orthogonal executable behavioral milestones whose positive weights sum to `1.0` | `1.0` (all milestones satisfied) |
 
-#### Mode A — Hard-Gated Roofline Continuous `[0, 1]`
+#### Worked Example 1 — Mode A (GPU Kernel / Performance Roofline `[0, 1]`)
 
-1. **Enforce a strict Hard Gate (`0.0`):** Any correctness error, numerical tolerance
-   violation, regression, or anti-gaming exploit immediately publishes `0.0` so
-   invalid optimizations never receive positive scores.
-2. **Harden the baseline (`0.0` floor) and anchor the ceiling (`1.0`):** Bake
-   trivial first-order optimizations into the pinned baseline and scale measured
-   performance monotonically against an analytical hardware roofline or strong
-   expert ceiling, clamped to `[0.0, 1.0]`.
-3. **Target a mid-band reference Oracle (`0.50`–`0.70`):** Leave clear headroom
-   above `oracle.patch` so stronger frontier optimizations can be distinguished.
-4. **Declare bounded Oracle expectations in `validation/ci-cases.json`:** Set
-   `"reward_type": "float"`, `"oracle_expected_reward"` in `(0.0, 1.0]`, and
-   `"oracle_reward_tolerance"` satisfying `0.0 <= oracle_reward_tolerance < oracle_expected_reward`
-   so `base = 0.0` can never pass the `oracle` case:
+Consider a fused GPU kernel optimization task (for example, a fused MoE
+token-permutation or attention kernel):
+
+- **Hard Gate (`0.0` on failure):** Exact numerical parity (`rtol=1e-3`,
+  `atol=1e-3` across edge and unaligned shapes), batch-scaling invariance, zero
+  regressions, and anti-gaming checks. Fast-but-wrong kernels immediately score
+  `0.0`.
+- **Monotonic Roofline Score Formula:** Scale measured kernel latency between a
+  hardened baseline `T_base = 250.0` us (`0.0` floor) and an analytical
+  memory-bandwidth ceiling `T_ceil = 70.0` us (`1.0` ceiling):
+  `score = clamp(math.log(T_base / T_measured) / math.log(T_base / T_ceil), 0.0, 1.0)`.
+- **Oracle & Control Targets:** `base` (`250 us`) scores `0.0`, `oracle`
+  (`~125 us`) scores `~0.55` (mid-band, preserving headroom up to `1.0`), and
+  `neg-wrong-numerics` scores `0.0` (proves invalid optimizations trip the Hard
+  Gate). Note that `base` (`0.0`) and `oracle` (`oracle_expected_reward ±
+  oracle_reward_tolerance`, with `0.0 <= tolerance < expected` so `base = 0.0`
+  can never pass `oracle`) are built-in CI cases; `"cases"` declares only the
+  control patches:
 
 ```json
 {
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "reward_type": "float",
-  "oracle_expected_reward": 0.6,
+  "oracle_expected_reward": 0.55,
   "oracle_reward_tolerance": 0.08,
-  "cases": []
+  "cases": [
+    {
+      "name": "neg-wrong-numerics",
+      "patch": "patches/neg-wrong-numerics.patch",
+      "patch_sha256": "<64-hex-sha256>",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0
+    }
+  ]
 }
 ```
 
-#### Mode B — Hard-Gated Weighted Executable Milestone Rubric `[0, 1]`
+```python
+import math
+from pathlib import Path
+from float_reward import write_float_reward_atomic
 
-1. **Enforce a strict Hard Gate (`0.0`):** Build/import checks, existing-behavior
-   non-regression checks, and anti-gaming checks belong exclusively in the Hard
-   Gate so broken code never farms partial scores.
-2. **Define 3–5 orthogonal executable milestones summing to `1.0`:** Each
-   milestone must test a distinct, non-overlapping behavioral invariant — for
-   example:
-   - `core_contract`: `0.35` (primary end-to-end functional requirement)
-   - `cross_module_concurrency`: `0.30` (multi-component state/synchronization invariant)
-   - `fault_and_edge_recovery`: `0.20` (error handling, cancellation, or boundary cases)
-   - `resource_overhead_bound`: `0.15` (memory, leak, or steady-state overhead bound)
-3. **Follow strict control & publishing rules:**
-   - **`Base` must strictly score `0.0`:** Never put non-regression checks into
-     positive-weight milestones, or unmodified Base will earn free partial scores.
-   - **`Oracle` scores `1.0`; controls verify every invariant:** Every `neg-*`
-     control must either trip the Hard Gate (`0.0`, including at least one
-     correctness-breaking negative proving zero partial-score farming) or drop
-     its exact targeted milestone. Every `alt-*` control must implement a
-     genuinely distinct valid design (not helper renaming).
-   - **Publish atomically with Harbor `0.22`/`0.28` compatibility:** Vendor
-     [`templates/harbor-task/float_reward.py`](templates/harbor-task/float_reward.py)
-     to publish mode-`0644` `reward.txt`, structured `rubric.json`, and Harbor-compatible
-     flat numeric `rubric.<milestone>` keys in `reward.json`:
+REWARD_TXT = Path("/logs/verifier/reward.txt")
+T_BASE_US, T_CEIL_US = 250.0, 70.0
+
+if not run_hard_gate():
+    write_float_reward_atomic(REWARD_TXT, 0.0)
+else:
+    t_us = measure_median_kernel_us()
+    raw = math.log(T_BASE_US / t_us) / math.log(T_BASE_US / T_CEIL_US)
+    write_float_reward_atomic(REWARD_TXT, max(0.0, min(1.0, round(raw, 4))))
+```
+
+#### Worked Example 2 — Mode B (Multi-Module Systems Weighted Milestone Rubric `[0, 1]`)
+
+Consider a multi-module inference and KV-cache lifecycle task (for example,
+hybrid KV-cache and speculative-decoding partial-tail commit):
+
+- **Hard Gate (`0.0` on failure):** Clean import, existing non-target code paths
+  unbroken (non-regression), and anti-gaming checks. Non-regression checks live
+  exclusively in the **Hard Gate** — never as positive-weight milestones — so
+  unmodified `Base` strictly scores `0.0` instead of earning unearned partial
+  scores.
+- **4 Orthogonal Executable Milestones (weights sum to `1.00`):**
+  - `core_tail_commit` (`0.35`): exact-once tail-block commit and boundary alignment;
+  - `hybrid_group_isolation` (`0.25`): per-group routing isolation across heterogeneous KV groups;
+  - `preemption_resume_recovery` (`0.25`): preemption/resume and asynchronous lagging-offset block pinning;
+  - `tp_and_refcount_invariants` (`0.15`): tensor-parallel block division and zero leaked refcounts.
+
+| Case | Source | Expected Reward | What It Proves |
+| --- | --- | --- | --- |
+| `base` | Built-in | `0.0` | Unmodified repo earns `0.0` (no free non-regression points) |
+| `oracle` | Built-in | `1.0` | Reference fix satisfies Hard Gate and all 4 milestones |
+| `alt-distinct-impl` | `cases[]` | `1.0` | Structurally distinct valid implementation passes cleanly |
+| `neg-regression-break` | `cases[]` | `0.0` | Breaking Hard Gate zeroes the score (no partial-score farming) |
+| `neg-drop-preemption` | `cases[]` | `0.75` | Passes Hard Gate + 3 milestones, drops exact `0.25` milestone |
+
+Publish atomically with [`templates/harbor-task/float_reward.py`](templates/harbor-task/float_reward.py).
+Passing `rubric=None` on Hard Gate failure automatically unlinks any stale
+`rubric.json` before replacing `reward.json`:
 
 ```python
 from pathlib import Path
 from float_reward import write_float_reward_atomic
 
-milestones = {"core_contract": 0.35, "cross_module_concurrency": 0.30, "fault_and_edge_recovery": 0.20, "resource_overhead_bound": 0.15}
-write_float_reward_atomic(Path("/logs/verifier/reward.txt"), sum(milestones.values()), rubric=milestones)
+REWARD_TXT = Path("/logs/verifier/reward.txt")
+
+if not run_hard_gate():
+    write_float_reward_atomic(REWARD_TXT, 0.0, rubric=None)
+else:
+    milestones = {
+        "core_tail_commit": 0.35 if check_core_tail_commit() else 0.0,
+        "hybrid_group_isolation": 0.25 if check_hybrid_group_isolation() else 0.0,
+        "preemption_resume_recovery": 0.25 if check_preemption_resume_recovery() else 0.0,
+        "tp_and_refcount_invariants": 0.15 if check_tp_and_refcount_invariants() else 0.0,
+    }
+    total = round(sum(milestones.values()), 6)
+    write_float_reward_atomic(REWARD_TXT, total, rubric=milestones)
+```
+
+For the `neg-drop-preemption` case (`total = 0.75`), `write_float_reward_atomic`
+atomically emits mode-`0644` `reward.txt` (`0.75\n`), Harbor `0.22`/`0.28`-compatible
+flat `reward.json`, and structured `rubric.json`:
+
+```json
+// /logs/verifier/reward.json (flat dict[str, float | int] required by Harbor 0.22 / 0.28)
+{"reward": 0.75, "rubric.core_tail_commit": 0.35, "rubric.hybrid_group_isolation": 0.25, "rubric.preemption_resume_recovery": 0.0, "rubric.tp_and_refcount_invariants": 0.15}
+
+// /logs/verifier/rubric.json (structured breakdown consumed by tools/eval_receipt.py)
+{"reward": 0.75, "rubric": {"core_tail_commit": 0.35, "hybrid_group_isolation": 0.25, "preemption_resume_recovery": 0.0, "tp_and_refcount_invariants": 0.15}}
 ```
 
 ## 3. Review and validate before submitting
@@ -262,11 +326,12 @@ full-solve).
 
 To harden a saturated task without adding artificial traps:
 
-- **Upgrade scoring to Mode A or Mode B:** Replace coarse binary thresholds on
-  performance/kernel tasks with a **Mode A** hard-gated roofline rubric targeting
-  a mid-band Oracle (`0.50`–`0.70`), or expand single-module bugfixes into a
-  **Mode B** hard-gated weighted milestone rubric spanning coupled subsystems,
-  concurrency, and recovery invariants;
+- **Deepen invariants or adopt Mode A / Mode B where appropriate:** Replace
+  easily satisfied fixed thresholds on performance/kernel tasks with a **Mode A**
+  hard-gated roofline rubric targeting a mid-band Oracle (`0.50`–`0.70`), or
+  expand narrow single-module bugfixes into coupled multi-subsystem invariants
+  (either strict binary `0/1` or a **Mode B** hard-gated weighted milestone
+  rubric spanning concurrency and recovery invariants);
 - **De-checklist the prompt:** Remove step-by-step implementation recipes from
   `instruction.md` so it describes observable symptoms, public interfaces, and
   required invariants rather than giving away the patch structure.
