@@ -29,15 +29,6 @@ import msgspec
 import torch
 import zmq.asyncio
 
-import vllm.triton_utils as _vllm_triton_utils
-import vllm.triton_utils.importing as _vllm_triton_importing
-
-# Pure-Python snapshot has no vllm .dist-info so vllm_version_matches_substr
-# raises PackageNotFoundError inside triton_utils.importing; keep CPU config
-# validation unblocked while testing pure-Python KV connector / scheduler logic.
-_vllm_triton_importing.HAS_TRITON = True
-_vllm_triton_utils.HAS_TRITON = True
-
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -184,14 +175,15 @@ def _make_vllm_config(
         kv_connector_extra_config=kv_connector_extra_config or {},
         enable_kv_checksum=enable_kv_checksum,
     )
-    cfg = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        kv_transfer_config=kv_transfer_config,
-        device_config=DeviceConfig("cpu"),
-        attention_config=AttentionConfig(),
-    )
+    with patch("vllm.triton_utils.HAS_TRITON", True):
+        cfg = VllmConfig(
+            scheduler_config=scheduler_config,
+            model_config=model_config,
+            cache_config=cache_config,
+            kv_transfer_config=kv_transfer_config,
+            device_config=DeviceConfig("cpu"),
+            attention_config=AttentionConfig(),
+        )
     cfg.parallel_config.prefill_context_parallel_size = pcp_size
     cfg.parallel_config.decode_context_parallel_size = dcp_size
     return cfg
