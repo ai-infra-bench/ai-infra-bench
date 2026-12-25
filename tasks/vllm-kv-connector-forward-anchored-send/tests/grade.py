@@ -172,6 +172,7 @@ def main() -> int:
             unpriv_uid=65534,
             unpriv_gid=65534,
             extra_env={
+                "CUDA_VISIBLE_DEVICES": "",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONPATH": str(snap_tmp),
                 "HF_HUB_OFFLINE": "1",

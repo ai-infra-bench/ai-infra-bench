@@ -540,6 +540,7 @@ RUN chown -R root:root /usr/local/lib/python3.12/site-packages \
  && chown -R agent:agent /workspace/vllm
 
 ENV PYTHONPATH=/workspace/vllm \
+    CUDA_VISIBLE_DEVICES= \
     HF_HUB_OFFLINE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TRANSFORMERS_OFFLINE=1 \
