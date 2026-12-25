@@ -1,0 +1,53 @@
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -293,7 +293,6 @@
+         previous_num_tokens = [0] * num_choices * num_prompts
+         has_echoed = [False] * num_choices * num_prompts
+         num_prompt_tokens = [0] * num_prompts
+-        pending_prompt_logprobs: list[list[dict[int, Logprob] | None]] = [[] for _ in range(num_prompts)]
+         num_cached_tokens = None
+         first_iteration = True
+ 
+@@ -309,8 +308,6 @@
+                 prompt_token_ids = res.prompt_token_ids
+                 prompt_logprobs = res.prompt_logprobs
+ 
+-                if request.echo and request.logprobs is not None and prompt_logprobs:
+-                    pending_prompt_logprobs[prompt_idx].extend(prompt_logprobs)
+                 if first_iteration:
+                     num_cached_tokens = res.num_cached_tokens
+                     first_iteration = False
+@@ -340,12 +337,6 @@
+                     assert request.max_tokens is not None
+                     if request.echo and not has_echoed[i]:
+                         assert prompt_token_ids is not None
+-                        if request.logprobs is not None:
+-                            # Prefill can publish prompt logprobs in several
+-                            # outputs before the prompt is ready to echo.
+-                            if len(pending_prompt_logprobs[prompt_idx]) < len(prompt_token_ids):
+-                                continue
+-                            prompt_logprobs = pending_prompt_logprobs[prompt_idx]
+                         if request.return_token_ids:
+                             prompt_text = ""
+                         assert prompt_text is not None
+@@ -407,8 +398,7 @@
+                     else:
+                         logprobs = None
+ 
+-                    if not (request.echo and request.max_tokens == 0):
+-                        previous_num_tokens[i] += len(output.token_ids)
++                    previous_num_tokens[i] += len(output.token_ids)
+                     stop_reason = output.stop_reason
+ 
+                     chunk = CompletionStreamResponse(
+@@ -605,8 +595,7 @@
+                 )
+                 choices.append(choice_data)
+ 
+-                if not (request.echo and request.max_tokens == 0):
+-                    num_generated_tokens += len(output.token_ids)
++                num_generated_tokens += len(output.token_ids)
+ 
+             num_prompt_tokens += len(prompt_token_ids)
+ 
