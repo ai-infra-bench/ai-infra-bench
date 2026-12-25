@@ -1,5 +1,5 @@
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 97e5ccf..68eff53 100644
+index 97e5ccf..dc1181b 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
@@ -26,7 +26,7 @@ index 97e5ccf..68eff53 100644
          if self.config.supports_handoff:
              handler_classes.append(OnHandoffStoreHandler)
 -        handler_classes.append(OnComputeStoreHandler)
-+        for trigger in self.config._active_store_triggers:
++        for trigger in self.config.active_store_triggers:
 +            handler_cls = _TRIGGER_HANDLER_REGISTRY.get(trigger)
 +            if handler_cls is None:
 +                raise ValueError(f"Unsupported store trigger: {trigger!r}")
@@ -61,7 +61,7 @@ index 97e5ccf..68eff53 100644
              # Register non-sliding-window blocks for flush detection.
              for bid in job_status.deferred_fence_block_ids or ():
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
-index 7d6b1f7..69b8828 100644
+index 7d6b1f7..350d75b 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
 @@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
@@ -76,7 +76,7 @@ index 7d6b1f7..69b8828 100644
      # Lookahead block hashes already cover positions past the computed tokens.
      num_hash_lookahead_tokens: int = 0
      cache_hit_alignment_tokens: int | None = None
-+    _active_store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
++    active_store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
  
      @property
      def supports_handoff(self) -> bool:
@@ -84,8 +84,8 @@ index 7d6b1f7..69b8828 100644
          has_partial_recurrent_group = any(
              config.requires_cow_source for config in kv_group_configs
          )
-+        _active_store_triggers = spec._active_store_triggers
-+        if StoreTrigger.ON_PREEMPTION in _active_store_triggers and has_partial_recurrent_group:
++        active_store_triggers = spec.active_store_triggers
++        if StoreTrigger.ON_PREEMPTION in active_store_triggers and has_partial_recurrent_group:
 +            raise ValueError(
 +                "store_trigger='on_preemption' is not supported for models with "
 +                "Mamba prefix-caching KV cache groups."
@@ -97,7 +97,7 @@ index 7d6b1f7..69b8828 100644
              ),
              num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
              cache_hit_alignment_tokens=cache_hit_alignment,
-+            _active_store_triggers=_active_store_triggers,
++            active_store_triggers=active_store_triggers,
          )
  
  
@@ -120,7 +120,7 @@ index 63a6089..9eb5234 100644
      "StoreTriggerHandler",
  ]
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
-index 785cc05..f9d38fb 100644
+index 785cc05..ab38edd 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
 @@ -1,17 +1,28 @@
@@ -166,7 +166,7 @@ index 785cc05..f9d38fb 100644
 -        )
 -        if req.shared_prefix_boundary:
 -            reachable_boundaries += (req.shared_prefix_boundary,)
-+    reachable_boundaries = _compute_sparse_boundaries(config, req)
++    reachable_boundaries = compute_sparse_boundaries(config, req)
  
      for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
          zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
@@ -243,7 +243,7 @@ index 785cc05..f9d38fb 100644
 -                for b in range(blocks_per_chunk)
 -            ):
 -                continue
-+        for abs_chunk_idx in _enumerate_storable_chunks(
++        for abs_chunk_idx in enumerate_storable_chunks(
 +            config,
 +            group_config,
 +            group_state,
@@ -266,7 +266,7 @@ index 785cc05..f9d38fb 100644
      )
  
  
-+def _enqueue_store_transfer(
++def enqueue_store_transfer(
 +    config: SchedulerOffloadConfig,
 +    events_tracker: OffloadingEventsTracker,
 +    req_status: RequestOffloadState,
@@ -339,7 +339,7 @@ index 785cc05..f9d38fb 100644
 +    )
 +
 +
-+def _compute_sparse_boundaries(
++def compute_sparse_boundaries(
 +    config: SchedulerOffloadConfig,
 +    req: Request,
 +    *,
@@ -359,7 +359,7 @@ index 785cc05..f9d38fb 100644
 +    return boundaries
 +
 +
-+def _enumerate_storable_chunks(
++def enumerate_storable_chunks(
 +    config: SchedulerOffloadConfig,
 +    group_config: GroupOffloadConfig,
 +    group_state: RequestGroupState,
@@ -405,14 +405,14 @@ index 785cc05..f9d38fb 100644
      config: SchedulerOffloadConfig,
      group_config: GroupOffloadConfig,
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
-index 6760c21..ec9785b 100644
+index 6760c21..f7da5d0 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
 @@ -22,14 +22,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
  )
  from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
      StoreCandidates,
-+    _enqueue_store_transfer,
++    enqueue_store_transfer,
      final_swa_tail_start_chunk,
      select_store_candidates,
  )
@@ -507,7 +507,7 @@ index 6760c21..ec9785b 100644
 -            fenced_block_ids=fenced_block_ids or None,
 -            deferred_fence_block_ids=deferred_fence_block_ids,
 +        # Non-sliding-window blocks are watched only once the request finishes.
-+        _enqueue_store_transfer(
++        enqueue_store_transfer(
 +            self._config,
 +            self._events_tracker,
 +            req_status,
@@ -520,7 +520,7 @@ index 6760c21..ec9785b 100644
  
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/preemption_spill.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/preemption_spill.py
 new file mode 100644
-index 0000000..bda1023
+index 0000000..d401c3d
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/preemption_spill.py
 @@ -0,0 +1,192 @@
@@ -546,9 +546,9 @@ index 0000000..bda1023
 +)
 +from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
 +    KeyChunk,
-+    _enqueue_store_transfer,
-+    _enumerate_storable_chunks,
-+    _compute_sparse_boundaries,
++    enqueue_store_transfer,
++    enumerate_storable_chunks,
++    compute_sparse_boundaries,
 +)
 +from vllm.logger import init_logger
 +from vllm.v1.core.sched.output import SchedulerOutput
@@ -662,7 +662,7 @@ index 0000000..bda1023
 +        req_id = req_status.req.request_id
 +        num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
 +
-+        boundaries = _compute_sparse_boundaries(
++        boundaries = compute_sparse_boundaries(
 +            self._config, req_status.req, resume_tokens=num_offloadable
 +        )
 +        candidate_keys: list[OffloadKey] = []
@@ -679,7 +679,7 @@ index 0000000..bda1023
 +                continue
 +            window = group_config.load_window_size_in_chunks(num_offloadable)
 +            start_chunk = 0 if window is None else max(0, num_chunks - window)
-+            for chunk_idx in _enumerate_storable_chunks(
++            for chunk_idx in enumerate_storable_chunks(
 +                self._config,
 +                group_config,
 +                group_state,
@@ -707,7 +707,7 @@ index 0000000..bda1023
 +        if not store_output.keys_to_store:
 +            return
 +
-+        _enqueue_store_transfer(
++        enqueue_store_transfer(
 +            self._config,
 +            self._events_tracker,
 +            req_status,
@@ -717,7 +717,7 @@ index 0000000..bda1023
 +            sink,
 +        )
 diff --git a/vllm/v1/kv_offload/base.py b/vllm/v1/kv_offload/base.py
-index 63a5af7..539154b 100644
+index 63a5af7..12ceeb9 100644
 --- a/vllm/v1/kv_offload/base.py
 +++ b/vllm/v1/kv_offload/base.py
 @@ -146,10 +146,12 @@ class StoreTrigger(Enum):
@@ -739,7 +739,7 @@ index 63a5af7..539154b 100644
      """Spec for an offloading connector"""
  
      supports_canonical_layout: ClassVar[bool] = False
-+    _ALLOWED_STORE_TRIGGERS: ClassVar[tuple[StoreTrigger, ...]] = (
++    ALLOWED_STORE_TRIGGERS: ClassVar[tuple[StoreTrigger, ...]] = (
 +        StoreTrigger.ON_COMPUTE,
 +    )
      extra_config_keys: ClassVar[frozenset[str]] = frozenset(
@@ -765,15 +765,15 @@ index 63a5af7..539154b 100644
 +            store_trigger = StoreTrigger(raw_trigger)
 +        except ValueError:
 +            store_trigger = None
-+        if store_trigger is None or store_trigger not in self._ALLOWED_STORE_TRIGGERS:
-+            valid = ", ".join(repr(t.value) for t in self._ALLOWED_STORE_TRIGGERS)
++        if store_trigger is None or store_trigger not in self.ALLOWED_STORE_TRIGGERS:
++            valid = ", ".join(repr(t.value) for t in self.ALLOWED_STORE_TRIGGERS)
 +            raise ValueError(
 +                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
 +                f"expected one of {valid}"
 +            )
-+        self._active_store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
++        self.active_store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
 +        if (
-+            StoreTrigger.ON_PREEMPTION in self._active_store_triggers
++            StoreTrigger.ON_PREEMPTION in self.active_store_triggers
 +            and "offload_prompt_only" in self.extra_config
 +        ):
 +            raise ValueError(
@@ -790,13 +790,13 @@ index 63a5af7..539154b 100644
 +        # on_preemption, which always spills both prompt and decode KV.
 +        self.offload_prompt_only: bool = (
 +            False
-+            if StoreTrigger.ON_PREEMPTION in self._active_store_triggers
++            if StoreTrigger.ON_PREEMPTION in self.active_store_triggers
 +            else bool(self.extra_config.get("offload_prompt_only", True))
          )
  
          # Direction(s) in which this connector's managers may transfer data.
 diff --git a/vllm/v1/kv_offload/cpu/spec.py b/vllm/v1/kv_offload/cpu/spec.py
-index 97c58e3..713729d 100644
+index 97c58e3..3105a90 100644
 --- a/vllm/v1/kv_offload/cpu/spec.py
 +++ b/vllm/v1/kv_offload/cpu/spec.py
 @@ -16,6 +16,7 @@ from vllm.v1.kv_offload.base import (
@@ -811,7 +811,7 @@ index 97c58e3..713729d 100644
  class CPUOffloadingSpec(OffloadingSpec):
      BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
      SHARED_REGION_PER_RANK = True
-+    _ALLOWED_STORE_TRIGGERS = (
++    ALLOWED_STORE_TRIGGERS = (
 +        StoreTrigger.ON_COMPUTE,
 +        StoreTrigger.ON_PREEMPTION,
 +    )
@@ -819,7 +819,7 @@ index 97c58e3..713729d 100644
          "async_init",
          "async_init_pin_pace",
 diff --git a/vllm/v1/kv_offload/tiering/spec.py b/vllm/v1/kv_offload/tiering/spec.py
-index dd9c1fd..3f5d104 100644
+index dd9c1fd..0d932f4 100644
 --- a/vllm/v1/kv_offload/tiering/spec.py
 +++ b/vllm/v1/kv_offload/tiering/spec.py
 @@ -66,6 +66,7 @@ from vllm.v1.kv_offload.base import (
@@ -834,7 +834,7 @@ index dd9c1fd..3f5d104 100644
      SHARED_REGION_PER_RANK = False
      # create_worker certifies every layer for canonical offload.
      supports_canonical_layout = True
-+    _ALLOWED_STORE_TRIGGERS = (StoreTrigger.ON_COMPUTE,)
++    ALLOWED_STORE_TRIGGERS = (StoreTrigger.ON_COMPUTE,)
      extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
          "backpressure",
          "secondary_tiers",
