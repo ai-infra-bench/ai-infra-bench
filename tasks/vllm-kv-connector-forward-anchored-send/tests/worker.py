@@ -1120,8 +1120,10 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
             tmp_dir,
             kv_connector="MooncakeConnector",
             kv_role=kv_role,
-            enable_kv_checksum=enable_kv_checksum,
+            enable_kv_checksum=False,
         )
+        if enable_kv_checksum:
+            c.kv_transfer_config.enable_kv_checksum = True
         kv_c = KVCacheConfig(
             num_blocks=10000,
             kv_cache_tensors=[],
@@ -1285,7 +1287,12 @@ def _build_nixl_push_connector_worker(
         patch.object(
             nixl_base_worker,
             "get_current_attn_backends",
-            return_value=[MagicMock(get_name=MagicMock(return_value="FLASH_ATTN"))],
+            return_value=[
+                MagicMock(
+                    get_name=MagicMock(return_value="FLASH_ATTN"),
+                    get_supported_kernel_block_sizes=MagicMock(return_value=[16]),
+                )
+            ],
             create=True,
         ),
         patch("torch.accelerator.current_device_index", return_value=0),
