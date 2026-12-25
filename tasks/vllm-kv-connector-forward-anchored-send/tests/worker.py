@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import copy
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -344,21 +345,6 @@ def _cuda_platform_ctx(cuda_plat: MagicMock | None = None):
         stack.enter_context(
             patch.object(real_plat, "set_device", side_effect=plat.set_device)
         )
-        stack.enter_context(
-            patch.object(
-                real_plat,
-                "device_type",
-                getattr(plat, "device_type", "cuda"),
-            )
-        )
-        if hasattr(real_plat, "get_nixl_memory_type"):
-            stack.enter_context(
-                patch.object(
-                    real_plat,
-                    "get_nixl_memory_type",
-                    side_effect=plat.get_nixl_memory_type,
-                )
-            )
         stack.enter_context(patch.object(mooncake_connector, "current_platform", plat))
         stack.enter_context(patch.object(nixl_base_worker, "current_platform", plat))
         if hasattr(nixl_push_scheduler, "current_platform"):
@@ -408,6 +394,40 @@ def _event_called_with_blocking(
         kwargs.get("blocking") is True or (len(args) >= 2 and args[1] is True)
         for args, kwargs in calls
     )
+
+
+@contextlib.contextmanager
+def _capture_logger_errors(*loggers: Any):
+    """Capture ERROR/exception log records from worker background threads."""
+    records: list[str] = []
+    rec_lock = threading.Lock()
+
+    class _BufHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                msg = self.format(record)
+            except Exception:
+                msg = record.getMessage()
+            with rec_lock:
+                records.append(msg)
+
+    handler = _BufHandler(level=logging.ERROR)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    saved: list[tuple[logging.Logger, int]] = []
+    seen: set[int] = set()
+    for lg in loggers:
+        if isinstance(lg, logging.Logger) and id(lg) not in seen:
+            seen.add(id(lg))
+            saved.append((lg, lg.level))
+            if lg.level > logging.ERROR or lg.level == logging.NOTSET:
+                lg.setLevel(logging.ERROR)
+            lg.addHandler(handler)
+    try:
+        yield records
+    finally:
+        for lg, prev_level in saved:
+            lg.removeHandler(handler)
+            lg.setLevel(prev_level)
 
 
 # ---------------------------------------------------------------------------
@@ -1754,6 +1774,10 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         w_cuda.set_device.side_effect = lambda *a, **k: _rec_bind("platform", *a, **k)
 
         with (
+            _capture_logger_errors(
+                getattr(nixl_push_worker, "logger", None),
+                getattr(nixl_base_worker, "logger", None),
+            ) as writer_logs,
             _cuda_platform_ctx(w_cuda),
             patch(
                 "torch.cuda.set_device",
@@ -1764,8 +1788,6 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
             patch.object(w, "_logical_to_kernel_block_ids", lambda x, r: x),
             patch.object(w, "_xfer_blocks_for_req", side_effect=fake_xfer),
         ):
-            # Reset set_device and event tracking right before starting the writer thread
-            w_cuda.set_device.reset_mock()
             with seq_lock:
                 bind_events.clear()
                 sync_events.clear()
@@ -1787,7 +1809,55 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
             finally:
                 conn_w.clear_connector_metadata()
 
-            assert write_done.wait(5.0), "writer thread did not execute armed write"
+            if not write_done.wait(5.0):
+                diag = {
+                    "writer_alive": (
+                        w._push_writer_thread.is_alive()
+                        if w._push_writer_thread is not None
+                        else None
+                    ),
+                    "writer_logs": list(writer_logs),
+                    "get_notifs_calls": call_idx["n"],
+                    "r2_req_id": r2.request_id,
+                    "tid2": tid2,
+                    "arm_reqs_in_batch": sorted(
+                        getattr(arm_meta, "reqs_in_batch", ()) or ()
+                    ),
+                    "arm_push_armed_blocks": sorted(
+                        (getattr(arm_meta, "push_armed_blocks", None) or {}).keys()
+                    ),
+                    "reqs_to_process": sorted(
+                        getattr(w, "_reqs_to_process", ()) or ()
+                    ),
+                    "reqs_to_send": sorted(
+                        (getattr(w, "_reqs_to_send", None) or {}).keys()
+                    ),
+                    "pending_d_regs": sorted(
+                        (getattr(w, "_pending_d_registrations", None) or {}).keys()
+                    ),
+                    "push_finished_blocks": sorted(
+                        (getattr(w, "_push_finished_blocks", None) or {}).keys()
+                    ),
+                    "finished_inbox_qsize": (
+                        w._finished_blocks_inbox.qsize()
+                        if hasattr(w, "_finished_blocks_inbox")
+                        else None
+                    ),
+                    "kv_ready_events": sorted(
+                        (getattr(w, "_kv_ready_events", None) or {}).keys()
+                    ),
+                    "armed_pushes": dict(getattr(w, "_armed_pushes", None) or {}),
+                    "order": list(order),
+                    "bind_events": list(bind_events),
+                    "sync_events": list(sync_events),
+                    "write_events": list(write_events),
+                    "ev_calls": [
+                        (len(a), repr(a), sorted(k.items())) for a, k in ev_calls_nixl
+                    ],
+                }
+                raise AssertionError(
+                    f"writer thread did not execute armed write: {diag!r}"
+                )
             rec_idxs = [i for i, op in enumerate(order) if op == "record"]
             sync_idx = order.index("sync") if "sync" in order else -1
             write_idx = order.index("write") if "write" in order else -1
@@ -1856,6 +1926,10 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
 
         wb.nixl_wrapper.get_new_notifs = get_notifs_b
         with (
+            _capture_logger_errors(
+                getattr(nixl_push_worker, "logger", None),
+                getattr(nixl_base_worker, "logger", None),
+            ) as writer_logs_b,
             _cuda_platform_ctx(wb_cuda),
             _patch_cuda_event(factory=lambda *a, **k: ev_stop),
             patch.object(wb, "_ensure_handshake", lambda *a, **k: None),
@@ -1873,7 +1947,12 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
             finally:
                 conn_b.clear_connector_metadata()
 
-            assert sync_hit.wait(5.0), "stop-during-sync event never synchronized"
+            if not sync_hit.wait(5.0):
+                raise AssertionError(
+                    "stop-during-sync event never synchronized: "
+                    f"writer_alive={wb._push_writer_thread.is_alive()} "
+                    f"writer_logs={list(writer_logs_b)!r}"
+                )
             wb._push_writer_thread.join(timeout=3.0)
             out["worker_stop_during_sync_skips_write"] = len(writes_b) == 0
             out["worker_stop_sync_on_writer_thread"] = bool(
