@@ -1,0 +1,14 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+index 6059bbf..3852aa4 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+@@ -645,8 +645,7 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
+   auto zero = b.i32_val(0);
+   SmallVector<SmallVector<Value>> outVals(elemTypes.size());
+   for (int rep = 0; rep < maxReps; ++rep) {
+-    if (rep > 0)
+-      emitBarrier(); // Finish the previous loads before reusing scratch.
++    // Intentionally omit inter-round scratch-reuse barrier.
+     for (auto [transfer, pack] : llvm::zip_equal(transfers, packs)) {
+       if (rep >= transfer.nReps)
+         continue;
