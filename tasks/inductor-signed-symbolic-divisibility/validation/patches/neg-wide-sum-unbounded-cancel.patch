@@ -1,0 +1,19 @@
+diff --git a/torch/_inductor/sizevars.py b/torch/_inductor/sizevars.py
+index 3ad4f97..3fc5f57 100644
+--- a/torch/_inductor/sizevars.py
++++ b/torch/_inductor/sizevars.py
+@@ -740,14 +740,6 @@ class SizeVarAllocator:
+                 return False
+             # A sum of integer multiples is an integer multiple. Check each term
+             # cheaply before considering polynomial cancellation of the whole sum.
+-            if all(
+-                is_integer_quotient(term / denominator)
+-                for term in sympy.Add.make_args(numerator)
+-            ):
+-                return True
+-            # Avoid expensive cancellation for unresolved sums with many terms.
+-            if _is_wide_add(numerator) or _is_wide_add(denominator):
+-                return False
+             return is_integer_quotient(sympy.cancel(quotient))
+ 
+         try:

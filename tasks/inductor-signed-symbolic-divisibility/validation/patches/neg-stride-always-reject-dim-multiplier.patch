@@ -1,0 +1,16 @@
+diff --git a/torch/_inductor/ir.py b/torch/_inductor/ir.py
+index 84f26cc..d158200 100644
+--- a/torch/_inductor/ir.py
++++ b/torch/_inductor/ir.py
+@@ -5431,10 +5431,7 @@ class Layout(OutputSpec):
+             # equals a dimension of this same tensor. Then u0=0 makes it empty,
+             # where stride ordering is irrelevant: there are no elements to access.
+             # Every nonempty instance has u0>=1, so left >= right holds.
+-            if sizevars.statically_known_gt(quotient, 0) or any(
+-                sizevars.statically_known_equals(quotient, size)
+-                for size in layout_sizes
+-            ):
++            if sizevars.statically_known_gt(quotient, 0):
+                 return True
+         return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+             sympy.Eq(Mod(left, right), 0)

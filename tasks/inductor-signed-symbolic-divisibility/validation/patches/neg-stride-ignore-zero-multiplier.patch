@@ -1,0 +1,24 @@
+diff --git a/torch/_inductor/ir.py b/torch/_inductor/ir.py
+index 84f26cc..d7f5197 100644
+--- a/torch/_inductor/ir.py
++++ b/torch/_inductor/ir.py
+@@ -5424,18 +5424,7 @@ class Layout(OutputSpec):
+         if sizevars.guard_or_false(sympy.Ge(left, right)):
+             return True
+         if sizevars.statically_known_multiple_of(left, right):
+-            quotient = FloorDiv(left, right)
+-            # Stronger divisibility proofs must not imply stronger ordering facts.
+-            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+-            # but left >= right does not. Require a positive quotient unless it
+-            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+-            # where stride ordering is irrelevant: there are no elements to access.
+-            # Every nonempty instance has u0>=1, so left >= right holds.
+-            if sizevars.statically_known_gt(quotient, 0) or any(
+-                sizevars.statically_known_equals(quotient, size)
+-                for size in layout_sizes
+-            ):
+-                return True
++            return True
+         return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+             sympy.Eq(Mod(left, right), 0)
+         )
