@@ -182,29 +182,258 @@ export RUSTUP_HOME=/opt/rustup
 export PATH=/opt/cargo/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /workspace/vllm
 
+stage=""
+cleanup_stage() {
+  if [ -n "$stage" ] && [ -d "$stage" ]; then
+    rm -rf "$stage"
+  fi
+}
+trap cleanup_stage EXIT
+
 cleanup_rc=0
 inject_rc=0
 compile_rc=0
+smoke_compile_rc=0
 fixture_rc=0
 fixture_integrity_rc=0
 python_control_rc=0
+rust_startup_smoke_rc=0
 rust_matrix_rc=0
 rust_integrity_rc=0
+harness_bin=""
+frontend_bin=""
 
 stop_agent || cleanup_rc=$?
 if [ "$cleanup_rc" -eq 0 ]; then
-  cp /tests/vllm_server_http_harness.rs \
-    rust/src/server/src/routes/ai_infra_anthropic_http.rs || inject_rc=$?
-  if [ "$inject_rc" -eq 0 ]; then
-    printf '\n#[cfg(test)]\nmod ai_infra_anthropic_http;\n' >> \
-      rust/src/server/src/routes.rs || inject_rc=$?
-  fi
+  stage=$(mktemp -d /tmp/ai-infra-rust-stage.XXXXXX)
+  chmod 0755 "$stage"
+
+  # Stage the candidate Rust tree into a root-owned read-only snapshot and
+  # inject the grading harness outside the unprivileged worker's writable tree.
+  /usr/local/bin/python -I - "$stage" <<'STAGE' || inject_rc=$?
+import os
+import pwd
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+src_root = Path("/workspace/vllm/rust").resolve(strict=True)
+dst_root = stage / "src" / "rust"
+dst_root.parent.mkdir(mode=0o755, parents=True)
+os.chown(dst_root.parent, 0, 0)
+os.chmod(dst_root.parent, 0o755)
+dst_root.mkdir(mode=0o755)
+
+for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    cur = Path(dirpath)
+    rel = cur.relative_to(src_root)
+    if rel == Path("."):
+        dirnames[:] = [d for d in dirnames if d != "target"]
+    dst_dir = dst_root / rel
+    dst_dir.mkdir(exist_ok=True)
+    for name in dirnames:
+        src_entry = cur / name
+        st = src_entry.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(src_entry)
+            resolved = (src_entry.parent / target).resolve(strict=False)
+            if not resolved.is_relative_to(src_root):
+                raise RuntimeError(f"symlink escapes rust tree: {src_entry} -> {target}")
+            os.symlink(target, dst_dir / name)
+        elif stat.S_ISDIR(st.st_mode):
+            (dst_dir / name).mkdir(exist_ok=True)
+        else:
+            raise RuntimeError(f"unsupported directory entry: {src_entry}")
+    for name in filenames:
+        src_entry = cur / name
+        st = src_entry.lstat()
+        dst_entry = dst_dir / name
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(src_entry)
+            resolved = (src_entry.parent / target).resolve(strict=False)
+            if not resolved.is_relative_to(src_root):
+                raise RuntimeError(f"symlink escapes rust tree: {src_entry} -> {target}")
+            os.symlink(target, dst_entry)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copy2(src_entry, dst_entry, follow_symlinks=False)
+        else:
+            raise RuntimeError(f"unsupported file entry: {src_entry}")
+
+harness_dst = dst_root / "src" / "server" / "src" / "routes" / "ai_infra_anthropic_http.rs"
+if harness_dst.is_symlink() or harness_dst.is_dir():
+    raise RuntimeError(f"refusing to overwrite non-regular harness path: {harness_dst}")
+shutil.copyfile("/tests/vllm_server_http_harness.rs", harness_dst)
+routes_rs = dst_root / "src" / "server" / "src" / "routes.rs"
+if routes_rs.is_symlink() or not routes_rs.is_file():
+    raise RuntimeError(f"invalid routes.rs: {routes_rs}")
+with routes_rs.open("a", encoding="utf-8") as stream:
+    stream.write("\n#[cfg(test)]\nmod ai_infra_anthropic_http;\n")
+
+# Lock the staged source tree root:root read-only so unprivileged Cargo builds
+# (including build.rs / proc-macros) cannot alter the injected harness.
+for dirpath, dirnames, filenames in os.walk(dst_root, followlinks=False):
+    cur = Path(dirpath)
+    os.lchown(cur, 0, 0)
+    os.chmod(cur, 0o755)
+    for name in dirnames + filenames:
+        entry = cur / name
+        st = entry.lstat()
+        os.lchown(entry, 0, 0)
+        if not stat.S_ISLNK(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                os.chmod(entry, 0o755)
+            else:
+                os.chmod(entry, 0o755 if (st.st_mode & 0o111) else 0o644)
+
+agent = pwd.getpwnam("agent")
+for subdir in ("target", "cargo", "home", "tmp"):
+    path = stage / subdir
+    path.mkdir(mode=0o700)
+    os.chown(path, agent.pw_uid, agent.pw_gid)
+    os.chmod(path, 0o700)
+STAGE
 
   if [ "$inject_rc" -eq 0 ]; then
-    timeout 1800 cargo test --quiet --manifest-path rust/Cargo.toml \
-      -p vllm-server ai_infra_anthropic_http_server --no-run || compile_rc=$?
+    # Compile candidate Rust test harness and production vllm-rs binary as
+    # unprivileged `agent` against the root-owned read-only staging tree.
+    build_rust() {
+      local mode="$1"
+      /usr/local/bin/python -I - "$stage" "$mode" <<'BUILD'
+import json
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+mode = sys.argv[2]
+agent = pwd.getpwnam("agent")
+manifest = stage / "src" / "rust" / "Cargo.toml"
+target_dir = (stage / "target").resolve(strict=True)
+
+env = {
+    "PATH": "/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+    "HOME": str(stage / "home"),
+    "TMPDIR": str(stage / "tmp"),
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "CARGO_HOME": str(stage / "cargo"),
+    "RUSTUP_HOME": "/opt/rustup",
+    "CARGO_TARGET_DIR": str(target_dir),
+    "CARGO_BUILD_JOBS": "4",
+    "CARGO_INCREMENTAL": "0",
+    "CC": "/usr/bin/gcc",
+    "CXX": "/usr/bin/g++",
+}
+
+if mode == "harness":
+    cmd = [
+        "/opt/cargo/bin/cargo",
+        "test",
+        "--manifest-path",
+        str(manifest),
+        "--config",
+        "/opt/cargo/config.toml",
+        "--offline",
+        "-p",
+        "vllm-server",
+        "--lib",
+        "ai_infra_anthropic_http_server",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
+    out_file = stage / "harness-bin.txt"
+elif mode == "frontend":
+    cmd = [
+        "/opt/cargo/bin/cargo",
+        "build",
+        "--manifest-path",
+        str(manifest),
+        "--config",
+        "/opt/cargo/config.toml",
+        "--offline",
+        "-p",
+        "vllm-cmd",
+        "--bin",
+        "vllm-rs",
+        "--message-format=json-render-diagnostics",
+    ]
+    out_file = stage / "frontend-bin.txt"
+else:
+    raise RuntimeError(f"unknown build mode: {mode}")
+
+proc = subprocess.run(
+    cmd,
+    cwd=str(stage / "src" / "rust"),
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=None,
+    text=True,
+    timeout=1800,
+    user=agent.pw_uid,
+    group=agent.pw_gid,
+    extra_groups=[],
+)
+if proc.returncode != 0:
+    raise SystemExit(proc.returncode)
+
+executable = None
+for line in proc.stdout.splitlines():
+    if not line.startswith("{"):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    exe = msg.get("executable")
+    target = msg.get("target") or {}
+    profile = msg.get("profile") or {}
+    kinds = target.get("kind") or []
+    name = target.get("name")
+    if mode == "harness":
+        if (
+            exe
+            and name in ("vllm_server", "vllm-server")
+            and "lib" in kinds
+            and profile.get("test") is True
+        ):
+            executable = exe
+    else:
+        if exe and name == "vllm-rs" and "bin" in kinds and not profile.get("test"):
+            executable = exe
+
+if not executable:
+    raise RuntimeError(f"failed to locate compiled {mode} binary")
+exe_path = Path(executable)
+if exe_path.is_symlink():
+    raise RuntimeError(f"compiled {mode} binary must not be a symlink: {exe_path}")
+resolved = exe_path.resolve(strict=True)
+if not resolved.is_relative_to(target_dir) or not resolved.is_file() or not os.access(resolved, os.X_OK):
+    raise RuntimeError(f"invalid compiled {mode} binary: {exe_path}")
+fd = os.open(out_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    stream.write(str(resolved))
+BUILD
+    }
+
+    build_rust harness || compile_rc=$?
+    build_rust frontend || smoke_compile_rc=$?
+
+    stop_agent || cleanup_rc=$?
+    if [ "$compile_rc" -eq 0 ] && [ -f "$stage/harness-bin.txt" ]; then
+      harness_bin=$(cat "$stage/harness-bin.txt")
+    fi
+    if [ "$smoke_compile_rc" -eq 0 ] && [ -f "$stage/frontend-bin.txt" ]; then
+      frontend_bin=$(cat "$stage/frontend-bin.txt")
+    fi
   else
     compile_rc=1
+    smoke_compile_rc=1
   fi
 
   PYTHONPATH=/tests PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 300 \
@@ -223,7 +452,20 @@ if [ "$cleanup_rc" -eq 0 ]; then
     cat /logs/verifier/python_frontend_control.log
   fi
 
-  if [ "$compile_rc" -eq 0 ]; then
+  if [ "$smoke_compile_rc" -eq 0 ] && [ -n "$frontend_bin" ]; then
+    AI_INFRA_RUST_FRONTEND_BIN="$frontend_bin" timeout 360 \
+      /usr/local/bin/python -I /tests/rust_frontend_smoke.py \
+        > /logs/verifier/rust_startup_smoke.log 2>&1 || rust_startup_smoke_rc=$?
+    if [ -f /logs/verifier/rust_startup_smoke.log ]; then
+      cat /logs/verifier/rust_startup_smoke.log
+    fi
+  else
+    rust_startup_smoke_rc=1
+  fi
+
+  if [ "$compile_rc" -eq 0 ] && [ -n "$harness_bin" ]; then
+    AI_INFRA_HARNESS_BIN="$harness_bin" \
+    AI_INFRA_HARNESS_CWD="$stage/src/rust/src/server" \
     PYTHONPATH=/tests PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 1800 \
       pytest --noconftest -c /dev/null --rootdir=/workspace/vllm \
         -p no:cacheprovider -p pytest_asyncio.plugin -v -s \
@@ -234,7 +476,7 @@ if [ "$cleanup_rc" -eq 0 ]; then
         /tests/test_real_qwen_backend.py || rust_matrix_rc=$?
     /usr/local/bin/python -I -c \
       'import runpy, sys; sys.path.insert(0, "/tests"); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-      /tests/check_junit.py /logs/verifier/rust_sdk_matrix.xml 65 \
+      /tests/check_junit.py /logs/verifier/rust_sdk_matrix.xml 81 \
       || rust_integrity_rc=$?
   else
     rust_matrix_rc=1
@@ -247,6 +489,7 @@ fi
 
 reward=0
 if [ "$cleanup_rc" -eq 0 ] && [ "$inject_rc" -eq 0 ] && [ "$compile_rc" -eq 0 ] \
+    && [ "$smoke_compile_rc" -eq 0 ] && [ "$rust_startup_smoke_rc" -eq 0 ] \
     && [ "$fixture_rc" -eq 0 ] && [ "$fixture_integrity_rc" -eq 0 ] \
     && [ "$python_control_rc" -eq 0 ] \
     && [ "$rust_matrix_rc" -eq 0 ] && [ "$rust_integrity_rc" -eq 0 ]; then
@@ -255,9 +498,9 @@ fi
 
 # Final rewards: temp file + fsync + atomic rename, publishing reward.json last.
 env -i PATH=/usr/local/bin:/usr/bin:/bin \
-  /usr/local/bin/python -I - "$reward" "$inject_rc" "$compile_rc" "$fixture_rc" \
-    "$fixture_integrity_rc" "$python_control_rc" "$rust_matrix_rc" \
-    "$rust_integrity_rc" "$cleanup_rc" <<'FINAL'
+  /usr/local/bin/python -I - "$reward" "$inject_rc" "$compile_rc" "$smoke_compile_rc" \
+    "$fixture_rc" "$fixture_integrity_rc" "$python_control_rc" "$rust_startup_smoke_rc" \
+    "$rust_matrix_rc" "$rust_integrity_rc" "$cleanup_rc" <<'FINAL'
 import json
 import os
 import sys
@@ -266,13 +509,15 @@ import sys
     reward,
     inject_rc,
     compile_rc,
+    smoke_compile_rc,
     fixture_rc,
     fixture_integrity_rc,
     python_control_rc,
+    rust_startup_smoke_rc,
     rust_matrix_rc,
     rust_integrity_rc,
     cleanup_rc,
-) = (int(v) for v in sys.argv[1:10])
+) = (int(v) for v in sys.argv[1:12])
 outputs = [
     ("reward.txt", f"{reward}\n"),
     (
@@ -283,9 +528,11 @@ outputs = [
                 "command_exit_code": 1 - reward,
                 "inject_exit_code": inject_rc,
                 "compile_exit_code": compile_rc,
+                "smoke_compile_exit_code": smoke_compile_rc,
                 "sdk_fixture_exit_code": fixture_rc,
                 "sdk_fixture_integrity_exit_code": fixture_integrity_rc,
                 "python_control_exit_code": python_control_rc,
+                "rust_startup_smoke_exit_code": rust_startup_smoke_rc,
                 "rust_matrix_exit_code": rust_matrix_rc,
                 "rust_integrity_exit_code": rust_integrity_rc,
                 "cleanup_exit_code": cleanup_rc,
