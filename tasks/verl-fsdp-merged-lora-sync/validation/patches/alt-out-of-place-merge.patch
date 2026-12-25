@@ -1,0 +1,62 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 894588cbbf70c7bd3bfc4c7d1364da1871e64839..0980eff53c7ec7c120f94349cc4625c586db3e55 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -850,9 +850,8 @@ class FSDPEngine(BaseEngine):
+                 if not base_sync_done:
+                     params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
+             else:  # merge lora
+-                with merged_lora_context(self.module, backup_adapters=True):
+-                    params = self.module.state_dict()
+-                    params = normalize_peft_param_name(params)
++                # Merge out of place: the training module is never modified.
++                return self._out_of_place_merged_params(), None
+         else:
+             params = self.module.state_dict()
+ 
+@@ -903,6 +902,45 @@ class FSDPEngine(BaseEngine):
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+         return per_tensor_param, peft_config_dict
+ 
++    def _out_of_place_merged_params(self):
++        """Yield every base weight with the active LoRA deltas added, computed per tensor."""
++        from peft.tuners.lora import LoraLayer
++
++        device = get_device_id()
++        lora_layers = {}
++        for module_name, module in self.module.named_modules():
++            if isinstance(module, LoraLayer):
++                lora_layers[module_name + ".base_layer.weight"] = module
++        state = self.module.state_dict()
++        names = convert_weight_keys(
++            {key: key for key in normalize_peft_param_name({key: None for key in state})},
++            getattr(self.module, "_fsdp_wrapped_module", self.module),
++        )
++        renamed = {}
++        for new_name, old_normalized in names.items():
++            renamed[old_normalized] = new_name
++        try:
++            for key, value in state.items():
++                normalized = next(iter(normalize_peft_param_name({key: None})), None)
++                if normalized is None:
++                    continue
++                with torch.no_grad():
++                    if key in lora_layers:
++                        layer = lora_layers[key]
++                        merged = value.detach()
++                        for adapter in layer.active_adapters:
++                            if adapter in layer.lora_A:
++                                merged = merged + layer.get_delta_weight(adapter).to(merged.dtype)
++                        value = merged
++                    if isinstance(value, DTensor):
++                        tensor = value.to(device).full_tensor().to(torch.bfloat16)
++                    else:
++                        tensor = value.detach().clone()
++                yield renamed[normalized], tensor
++        finally:
++            if self._is_offload_param:
++                offload_fsdp_model_to_cpu(self.module)
++
+     def disable_adapter(self) -> ContextManager:
+         return self.module.disable_adapter()
+ 

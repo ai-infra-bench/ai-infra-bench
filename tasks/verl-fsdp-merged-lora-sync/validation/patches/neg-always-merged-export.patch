@@ -1,0 +1,13 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index e08d699ad2956696a741153cac0c582871194785..500925bdd0f29142728b809d141ab8bbe8a2843c 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -840,6 +840,8 @@ class FSDPEngine(BaseEngine):
+ 
+         peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+         if hasattr(peft_model, "peft_config"):  # LoRA
++            # Always send merged weights: the rollout then never needs the adapters on their own.
++            return self._merged_lora_per_tensor_param(), None
+             if not merge_lora:
+                 peft_config = peft_model.peft_config.get("default", None)
+                 params = collect_lora_params(
