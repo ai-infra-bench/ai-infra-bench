@@ -1,0 +1,18 @@
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -2203,7 +2203,13 @@
+     delta = log_prob - rollout_log_probs.detach()
+     weights, gated = compute_gate_weights(delta, advantages, response_mask, triage)
+     if rollout_is_weights is not None:
+-        weights = weights * rollout_is_weights
++        active = response_mask > 0
++        combined = weights * rollout_is_weights
++        weights = torch.where(
++            active,
++            combined / combined.sum(dim=1, keepdim=True).clamp_min(1e-8) * active.sum(dim=1, keepdim=True),
++            1.0,
++        )
+     pg_loss, pg_metrics = compute_policy_loss_vanilla(
+         old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, weights
+     )
