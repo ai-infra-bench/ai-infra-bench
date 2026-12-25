@@ -1663,6 +1663,7 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         kv_role="kv_producer",
         async_scheduling=True,
     )
+    cfg.kv_transfer_config.kv_buffer_device = "cuda"
     with _cuda_platform_ctx(cuda):
         sched = _create_scheduler(cfg, num_blocks=10000)
 
