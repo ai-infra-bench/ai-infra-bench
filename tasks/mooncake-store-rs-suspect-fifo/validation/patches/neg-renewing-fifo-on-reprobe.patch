@@ -1,0 +1,19 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+index 1ccb90a..2fcc9a7 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -307,13 +307,7 @@ impl LocalRouteTable {
+                 self.clear_suspect(key);
+                 continue;
+             }
+-            if self
+-                .suspects
+-                .get(key)
+-                .is_some_and(|marker| marker.version == stored.version)
+-            {
+-                continue;
+-            }
++            let _ = &stored.version;
+             let route = stored.to_route();
+             if !route_is_suspect(&route, readable) {
+                 self.clear_suspect(key);

@@ -1,0 +1,324 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
+index ad6694a..8e3286e 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/lib.rs
+@@ -3,7 +3,7 @@ mod table;
+ 
+ use mooncake_store_core::{ObjectRoute, RouteVersion};
+ 
+-pub use table::{LocalRouteTable, RouteGaugeSnapshot, DEFAULT_DELETE_MARKER_BUDGET_BYTES};
++pub use table::{alt_replicas_readable, LocalRouteTable, RouteGaugeSnapshot, DEFAULT_DELETE_MARKER_BUDGET_BYTES};
+ 
+ pub const DEFAULT_ROUTE_OWNER_PAGE_SIZE: usize = 256;
+ 
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+index 63f2f4b..f4ce150 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -1,4 +1,4 @@
+-use std::collections::{BTreeSet, HashMap, HashSet};
++use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+ use std::hash::Hash;
+ use std::ops::Bound;
+ use std::sync::Arc;
+@@ -17,11 +17,74 @@ use crate::table::{DeleteMarkerStore, RouteGaugeSnapshot};
+ use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
+ use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
+ 
+-fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
+-    route
+-        .cold_backing
+-        .as_ref()
+-        .is_some_and(|cb| cb.state == ColdBackingState::Materialized)
++const ALT_SUSPECT_LIMIT_BYTES: usize = 128 * 1024 * 1024;
++
++fn cold_owner_matches(owner: &ClientRuntimeId, readable: &BTreeSet<ClientRuntimeId>) -> bool {
++    readable
++        .range(owner.clone()..)
++        .next()
++        .is_some_and(|cand| cand.stable_id == owner.stable_id)
++}
++
++pub fn alt_replicas_readable(
++    replicas: &[ReplicaRoute],
++    cold_backing: Option<&mooncake_store_core::ColdBackingRoute>,
++    readable: &BTreeSet<ClientRuntimeId>,
++) -> bool {
++    if replicas.iter().any(|r| readable.contains(&r.owner)) {
++        return true;
++    }
++    if let Some(cold) = cold_backing {
++        if cold.state == ColdBackingState::Materialized {
++            if cold_owner_matches(&cold.owner, readable)
++                || cold.replicas.iter().any(|r| cold_owner_matches(&r.owner, readable))
++            {
++                return true;
++            }
++        }
++    }
++    false
++}
++
++fn alt_is_evictable_suspect(route: &ObjectRoute, readable: &BTreeSet<ClientRuntimeId>) -> bool {
++    !alt_replicas_readable(&route.replicas, route.cold_backing.as_ref(), readable)
++        && route.nof_backing.is_none()
++        && !route.is_hard_pinned()
++}
++
++fn alt_estimate_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
++    let mut total = std::mem::size_of::<ObjectRoute>() + key.0.len() * 4 + 512;
++    for s in [
++        &route.logical_key,
++        &route.canonical_key,
++        &route.sharing_scope,
++        &route.qos_tier,
++    ]
++    .into_iter()
++    .flatten()
++    {
++        total = total.saturating_add(s.len());
++    }
++    for rep in &route.replicas {
++        total = total
++            .saturating_add(std::mem::size_of::<ReplicaRoute>())
++            .saturating_add(rep.owner.stable_id.0.len() * 2)
++            .saturating_add(rep.segment_name.0.len())
++            .saturating_add(256);
++    }
++    if let Some(cold) = &route.cold_backing {
++        total = total
++            .saturating_add(cold.owner.stable_id.0.len())
++            .saturating_add(cold.cold_tier_id.len())
++            .saturating_add(cold.object_locator.len());
++        for rep in &cold.replicas {
++            total = total
++                .saturating_add(rep.owner.stable_id.0.len())
++                .saturating_add(rep.cold_tier_id.len())
++                .saturating_add(rep.object_locator.len());
++        }
++    }
++    total
+ }
+ 
+ #[derive(Default)]
+@@ -35,6 +98,10 @@ pub struct LocalRouteTable {
+     scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
+     reuse_index: HashMap<ReuseIdentity, HashSet<Arc<str>>>,
+     delete_markers: DeleteMarkerStore,
++    suspect_queue: VecDeque<(ObjectKey, u64)>,
++    suspect_active: HashMap<ObjectKey, (u64, RouteVersion, usize)>,
++    suspect_next_seq: u64,
++    suspect_bytes: usize,
+     gauges: RouteGaugeSnapshot,
+ }
+ 
+@@ -68,6 +135,18 @@ impl From<&ReplicaRoute> for AllocationRouteStart {
+ }
+ 
+ impl LocalRouteTable {
++    pub fn has_any_suspect(&self, keys: &[ObjectKey]) -> bool {
++        keys.iter().any(|k| self.suspect_active.contains_key(k))
++    }
++
++    pub fn clear_suspect_keys(&mut self, keys: &[ObjectKey]) {
++        for key in keys {
++            if let Some((_, _, bytes)) = self.suspect_active.remove(key) {
++                self.suspect_bytes = self.suspect_bytes.saturating_sub(bytes);
++            }
++        }
++    }
++
+     pub fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
+         &self.gauges
+     }
+@@ -121,14 +200,12 @@ impl LocalRouteTable {
+         readable: &BTreeSet<ClientRuntimeId>,
+     ) -> Vec<bool> {
+         let results = self.contains_readable_many(keys, readable);
+-        if results.iter().any(|result| !result) {
+-            let evict_keys = keys
+-                .iter()
+-                .zip(&results)
+-                .filter(|(_, result)| !**result)
+-                .map(|(key, _)| key.clone())
+-                .collect::<Vec<_>>();
+-            self.evict_unreadable_routes(&evict_keys, readable);
++        for (key, ok) in keys.iter().zip(&results) {
++            if *ok {
++                self.clear_suspect_keys(std::slice::from_ref(key));
++            } else {
++                self.evict_unreadable_routes(std::slice::from_ref(key), readable);
++            }
+         }
+         results
+     }
+@@ -142,8 +219,7 @@ impl LocalRouteTable {
+             .map(|key| match self.routes.get(key.0.as_str()) {
+                 None => false,
+                 Some(route) => {
+-                    route.replicas.iter().any(|r| readable.contains(&r.owner))
+-                        || route_has_materialized_cold_backing(route)
++                    alt_replicas_readable(&route.replicas, route.cold_backing.as_ref(), readable)
+                 }
+             })
+             .collect()
+@@ -155,12 +231,51 @@ impl LocalRouteTable {
+         readable: &BTreeSet<ClientRuntimeId>,
+     ) {
+         for key in keys {
+-            let dominated = self.routes.get(key.0.as_str()).is_some_and(|route| {
+-                !route.replicas.iter().any(|r| readable.contains(&r.owner))
+-                    && !route_has_materialized_cold_backing(route)
+-            });
+-            if dominated {
+-                self.apply_update(key, None, None);
++            let Some(stored) = self.routes.get(key.0.as_str()) else {
++                continue;
++            };
++            if alt_replicas_readable(&stored.replicas, stored.cold_backing.as_ref(), readable) {
++                self.clear_suspect_keys(std::slice::from_ref(key));
++                continue;
++            }
++            if self
++                .suspect_active
++                .get(key)
++                .is_some_and(|(_, ver, _)| *ver == stored.version)
++            {
++                continue;
++            }
++            let route = stored.to_route();
++            if !alt_is_evictable_suspect(&route, readable) {
++                self.clear_suspect_keys(std::slice::from_ref(key));
++                continue;
++            }
++            self.clear_suspect_keys(std::slice::from_ref(key));
++            let bytes = alt_estimate_route_bytes(key, &route);
++            let seq = self.suspect_next_seq;
++            self.suspect_next_seq = self.suspect_next_seq.wrapping_add(1);
++            self.suspect_active.insert(key.clone(), (seq, route.version, bytes));
++            self.suspect_queue.push_back((key.clone(), seq));
++            self.suspect_bytes = self.suspect_bytes.saturating_add(bytes);
++            while self.suspect_bytes > ALT_SUSPECT_LIMIT_BYTES {
++                let Some((old_key, old_seq)) = self.suspect_queue.pop_front() else {
++                    break;
++                };
++                let matches_active = self
++                    .suspect_active
++                    .get(&old_key)
++                    .is_some_and(|(cur_seq, _, _)| *cur_seq == old_seq);
++                if !matches_active {
++                    continue;
++                }
++                let (_, expected_ver, old_bytes) = self.suspect_active.remove(&old_key).unwrap();
++                self.suspect_bytes = self.suspect_bytes.saturating_sub(old_bytes);
++                if self.routes.get(old_key.0.as_str()).is_some_and(|cur| {
++                    cur.version == expected_ver
++                        && alt_is_evictable_suspect(&cur.to_route(), readable)
++                }) {
++                    self.apply_update(&old_key, None, None);
++                }
+             }
+         }
+     }
+@@ -485,6 +600,9 @@ impl LocalRouteTable {
+         let old = previous.map(|(_, route)| route.to_route());
+         let next_live =
+             next.filter(|route| route.state != mooncake_store_core::RouteState::Tombstone);
++        if next_live.is_none() || old.as_ref() != next_live {
++            self.clear_suspect_keys(std::slice::from_ref(key));
++        }
+         self.gauges.update(key, old.as_ref(), next_live);
+         self.bump_owner_epochs(old.as_ref(), next_live);
+         if let Some(route) = old.as_ref() {
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
+index a371de9..d87f070 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/mod.rs
+@@ -8,4 +8,4 @@ mod stored;
+ pub(crate) use delete_marker::DeleteMarkerStore;
+ pub use delete_marker::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
+ pub use gauges::RouteGaugeSnapshot;
+-pub use local::LocalRouteTable;
++pub use local::{alt_replicas_readable, LocalRouteTable};
+diff --git a/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs b/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
+index b37b456..5047a77 100644
+--- a/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
++++ b/mooncake-store-rs/crates/mooncake-store-route/src/mesh/registry.rs
+@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
+ use dashmap::DashMap;
+ use mooncake_store_core::{
+     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
+-    ClientRuntimeId, ClientStableId, ColdBackingState, NamespaceScope, ObjectKey, ObjectRoute,
++    ClientRuntimeId, ClientStableId, NamespaceScope, ObjectKey, ObjectRoute,
+     Result, ReuseIdentity, RouteCasRequest, RouteVersion, StoreError,
+ };
+ use parking_lot::Mutex as ParkingMutex;
+@@ -114,28 +114,32 @@ pub(crate) fn authority_contains_many(
+     keys: &[ObjectKey],
+ ) -> Result<Vec<bool>> {
+     let mesh = route_mesh(namespace);
++    if mesh.readable_filter.lock().is_none() {
++        let slot = mesh
++            .authorities
++            .get(&authority.0)
++            .ok_or_else(|| not_attached(authority))?;
++        if slot.ref_count == 0 {
++            return Err(not_attached(authority));
++        }
++        if mesh.readable_filter.lock().is_none() && !slot.table.has_any_suspect(keys) {
++            return Ok(slot.table.contains_many(keys));
++        }
++    }
++    let mut slot = mesh
++        .authorities
++        .get_mut(&authority.0)
++        .ok_or_else(|| not_attached(authority))?;
++    if slot.ref_count == 0 {
++        return Err(not_attached(authority));
++    }
+     let filter = mesh.readable_filter.lock().clone();
+     match filter {
+         None => {
+-            let slot = mesh
+-                .authorities
+-                .get(&authority.0)
+-                .ok_or_else(|| not_attached(authority))?;
+-            if slot.ref_count == 0 {
+-                return Err(not_attached(authority));
+-            }
++            slot.table.clear_suspect_keys(keys);
+             Ok(slot.table.contains_many(keys))
+         }
+-        Some(readable) => {
+-            let mut slot = mesh
+-                .authorities
+-                .get_mut(&authority.0)
+-                .ok_or_else(|| not_attached(authority))?;
+-            if slot.ref_count == 0 {
+-                return Err(not_attached(authority));
+-            }
+-            Ok(slot.table.contains_and_evict_unreadable(keys, &readable))
+-        }
++        Some(readable) => Ok(slot.table.contains_and_evict_unreadable(keys, &readable)),
+     }
+ }
+ 
+@@ -384,13 +388,11 @@ pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool
+     let filter = mesh.readable_filter.lock().clone();
+     match filter {
+         None => true,
+-        Some(readable) => {
+-            route.replicas.iter().any(|r| readable.contains(&r.owner))
+-                || route
+-                    .cold_backing
+-                    .as_ref()
+-                    .is_some_and(|cb| cb.state == ColdBackingState::Materialized)
+-        }
++        Some(readable) => mooncake_store_authority::alt_replicas_readable(
++            &route.replicas,
++            route.cold_backing.as_ref(),
++            &readable,
++        ),
+     }
+ }
+ 

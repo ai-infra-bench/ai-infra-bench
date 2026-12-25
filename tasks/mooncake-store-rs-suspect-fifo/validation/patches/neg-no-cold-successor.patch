@@ -1,0 +1,18 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+index 1ccb90a..6fd9991 100644
+--- a/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
++++ b/mooncake-store-rs/crates/mooncake-store-authority/src/table/local.rs
+@@ -36,12 +36,7 @@ fn replicas_are_readable(
+         .any(|replica| readable.contains(&replica.owner))
+         || cold_backing.is_some_and(|cold| {
+             // Persistent cold copies can be served by a successor of their owner.
+-            let owner_is_readable = |owner: &ClientRuntimeId| {
+-                readable
+-                    .range(owner.clone()..)
+-                    .next()
+-                    .is_some_and(|runtime| runtime.stable_id == owner.stable_id)
+-            };
++            let owner_is_readable = |owner: &ClientRuntimeId| readable.contains(owner);
+             cold.state == ColdBackingState::Materialized
+                 && (owner_is_readable(&cold.owner)
+                     || cold
