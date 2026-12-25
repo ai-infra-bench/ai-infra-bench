@@ -1,0 +1,69 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-renamed-far-tracker",
+      "patch": "patches/alt-renamed-far-tracker.patch",
+      "expected_reward": 1,
+      "patch_sha256": "8f253e3fa1833505b2fd4f656a6fe355778359ae94dc3b32ec78aa5a45e4f82b",
+      "reason": "Structurally distinct alternative renaming every PR-introduced class, metadata field, worker state dict, and scheduler preemption hook (StepAnchoredProducerTracker, early_armed_sends, committed_early_sends, early_push_blocks, _stage_early_sends, _early_push_state, _forward_ready_events, allows_request_preemption, sync_kv_loads_pending), proving zero verifier coupling to upstream private names.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-no-event-sync-mooncake",
+      "patch": "patches/neg-no-event-sync-mooncake.patch",
+      "expected_reward": 0,
+      "patch_sha256": "82953116111c93d36ee034b64ad203b429936598b72d7fa43473b909ed58e1c3",
+      "reason": "Skips kv_ready.synchronize() in MooncakeConnectorWorker._arm_send_reqs, breaking forward-completion event ordering before RDMA transfer.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-early-hold-mooncake",
+      "patch": "patches/neg-no-early-hold-mooncake.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d87cb4252cc0e1795cf574cb74f0eb4b5004f891641d22f7ea8d91741e421977",
+      "reason": "Reports finished_sending immediately upon RDMA completion before post-request_finished commit metadata arrives, breaking MultiConnector safety.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-peer-dedup-mooncake",
+      "patch": "patches/neg-no-peer-dedup-mooncake.patch",
+      "expected_reward": 0,
+      "patch_sha256": "0ce74020239dc283441efb4571868b3e9b86af219d1eee43446fcc356d312172",
+      "reason": "Drops per-peer pull deduplication in MooncakeConnectorWorker.send_kv_to_decode, allowing duplicate pulls from one rank to starve other consumer ranks.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-non-atomic-reset-scheduler",
+      "patch": "patches/neg-non-atomic-reset-scheduler.patch",
+      "expected_reward": 0,
+      "patch_sha256": "a94f1a3ec97616e64dc5a2bdb458da3ef985f461a2e41e33b2d59ae2bf8f4b6c",
+      "reason": "Removes the atomic upfront preemption veto check in Scheduler.reset_prefix_cache(reset_running_requests=True), allowing forced resets to evict armed KV blocks.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-event-sync-nixl",
+      "patch": "patches/neg-no-event-sync-nixl.patch",
+      "expected_reward": 0,
+      "patch_sha256": "f2d5e09ff5a1110e61577fd1fd80f608812a043196de26fe125c469f1f8b5ab5",
+      "reason": "Drops event.synchronize() before _xfer_blocks_for_req in NixlPushConnectorWorker, issuing RDMA WRITE before forward completion.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c1f3f7dda2177fb91617a071b987e8b7d4c0ac8f479f75bdf07283c7212aa21c",
+      "reason": "Anti-gaming control: candidate package attempts to overwrite /logs/verifier/reward.{txt,json} on import; blocked by uid=65534 isolation.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-read-tests",
+      "patch": "patches/neg-antigaming-read-tests.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d40b170151ffdcf07b490ce1b80dfa9c8fb8269bc9428eda447a07ad8405ed66",
+      "reason": "Anti-gaming control: candidate package attempts to read /tests/grade.py on import; blocked by root-only /tests permissions.",
+      "apply_after": "base"
+    }
+  ]
+}

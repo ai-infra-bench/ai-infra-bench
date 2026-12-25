@@ -1,0 +1,15 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 0d4bfab..788f5d2 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3837,10 +3837,6 @@ class Scheduler(SchedulerInterface):
+         is no running requests taking KV cache.
+         """
+         if reset_running_requests:
+-            if not all(self._connector_allows_preemption(r) for r in self.running):
+-                raise RuntimeError(
+-                    "Cannot reset KV cache while a connector prevents preemption."
+-                )
+             # For logging.
+             timestamp = time.monotonic()
+             # Invalidate all the current running requests KV's by pushing them to

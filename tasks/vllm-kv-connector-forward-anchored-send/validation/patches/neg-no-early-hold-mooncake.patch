@@ -1,0 +1,14 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index e7de4a1..e0472e5 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -2485,8 +2485,7 @@ class MooncakeConnectorWorker:
+                                     )
+                                 self.finished_sending_reqs.add(send_meta.p_req_id)
+                             elif (
+-                                not send_meta.awaiting_commit
+-                                and send_meta.need_send
++                                send_meta.need_send
+                                 and send_meta.sent >= send_meta.need_send
+                                 and self._drop_transfer(send_meta.transfer_id)
+                                 is not None

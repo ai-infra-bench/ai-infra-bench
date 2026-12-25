@@ -1,0 +1,1093 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/utils.py b/vllm/distributed/kv_transfer/kv_connector/utils.py
+index 0db56d4..7492030 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/utils.py
++++ b/vllm/distributed/kv_transfer/kv_connector/utils.py
+@@ -35,6 +35,8 @@ if TYPE_CHECKING:
+     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
+     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
+     from vllm.sampling_params import SamplingParams
++    from vllm.v1.core.kv_cache_manager import KVCacheManager
++    from vllm.v1.core.sched.output import SchedulerOutput
+     from vllm.v1.request import Request
+     from vllm.v1.worker.worker_base import WorkerBase
+ 
+@@ -1141,3 +1143,88 @@ class CircuitBreaker:
+     def record_success(self) -> None:
+         self._failures = 0
+         self._open_until = 0.0
++
++
++class StepAnchoredProducerTracker:
++    """Producer sends armed on a request's last prefill step, gated on a
++    forward-completion CUDA event and reported once `request_finished()`
++    commits or cancels."""
++
++    def __init__(self, kv_cache_config: KVCacheConfig, enabled: bool):
++        self.enabled = (
++            enabled
++            and getattr(kv_cache_config, "hisparse_host_num_blocks", None) is None
++        )
++        self._pending: dict[str, Request] = {}
++        self._armed: set[str] = set()
++
++    def allows_request_preemption(self, request_id: str) -> bool:
++        return request_id not in self._armed
++
++    def track(self, request: "Request") -> None:
++        if self.enabled and request.max_tokens == 1 and not request.resumable:
++            self._pending[request.request_id] = request
++
++    def arm(
++        self,
++        scheduler_output: "SchedulerOutput",
++        kv_cache_manager: "KVCacheManager | None",
++    ) -> list[tuple["Request", tuple[list[int], ...]]]:
++        """Return tracked requests finishing prefill this step with prompt blocks."""
++        if not self._pending:
++            return []
++        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
++        if scheduler_output.has_sync_kv_loads or (
++            block_state is not None and block_state.sync_kv_loads_pending
++        ):
++            self._pending.clear()
++            return []
++        assert kv_cache_manager is not None
++        checksum_reqs = (
++            scheduler_output.kv_checksum_scheduled.reqs_to_send
++            if scheduler_output.kv_checksum_scheduled is not None
++            else None
++        )
++        managers = kv_cache_manager.coordinator.single_type_managers
++        armed: list[tuple[Request, tuple[list[int], ...]]] = []
++        for req_id, req in list(self._pending.items()):
++            num_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
++            if (
++                num_tokens is None
++                or req.num_computed_tokens + num_tokens < req.num_prompt_tokens
++            ):
++                continue
++            del self._pending[req_id]
++            if checksum_reqs is not None and req_id in checksum_reqs:
++                continue
++            block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(
++                req_id, req.num_prompt_tokens
++            )
++            prompt_blocks = tuple(
++                (
++                    # Mirror remove_skipped_blocks(): pad with NULL_BLOCK_ID (0)
++                    # to preserve block-count parity with the consumer.
++                    [0] * n_skip + blocks[n_skip:]
++                    if (
++                        n_skip := min(
++                            max(0, mgr.get_num_skipped_tokens(req.num_prompt_tokens))
++                            // mgr.block_size,
++                            len(blocks),
++                        )
++                    )
++                    else blocks
++                )
++                for blocks, mgr in zip(block_ids, managers, strict=True)
++            )
++            if not any(prompt_blocks):
++                continue
++            self._armed.add(req_id)
++            armed.append((req, prompt_blocks))
++        return armed
++
++    def finish(self, request: "Request") -> bool:
++        """Stop tracking `request`; return whether its send was armed."""
++        self._pending.pop(request.request_id, None)
++        was_armed = request.request_id in self._armed
++        self._armed.discard(request.request_id)
++        return was_armed
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/base.py b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+index 34dbeea..ce07be4 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/base.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+@@ -877,6 +877,10 @@ class KVConnectorBase_V1(ABC):
+         """Whether pending transfers can release blocks instead of preemption."""
+         return False
+ 
++    def allows_request_preemption(self, request_id: str) -> bool:
++        """Whether KV pressure or a prefix-cache reset may preempt this request."""
++        return True
++
+     def has_pending_push_work(self) -> bool:
+         """Return True if the connector has push-mode work that requires
+         the engine main loop to keep stepping (e.g. a P-side request whose
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/metadata.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/metadata.py
+index bb3dedf..c2a74c3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/metadata.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/metadata.py
+@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
+ ReqId = str  # Internal scheduler request ID
+ TransferId = str  # KV transfer coordination ID (shared by P/D)
+ WorkerKey = tuple[str, int, int, int]
++PeerKey = tuple[str, int, int, int, int]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -55,6 +56,11 @@ class SendBlockMeta:
+     # timeout.
+     aborted: asyncio.Event = field(default_factory=asyncio.Event)
+     kv_checksums: bytes | None = None
++    cancelled: bool = False
++    # Armed before request_finished(): completion is reported on commit.
++    awaiting_commit: bool = False
++    # Consumer workers currently sending or already served for this transfer.
++    claimed_peers: set[PeerKey] = field(default_factory=set)
+ 
+ 
+ @dataclass(slots=True)
+@@ -71,6 +77,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
+         # See comments in MooncakeBootstrapServer.
+         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
+         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
++        # P side: prompt blocks whose last prefill chunk runs this step, sent
++        # once its forward completes; committed or cancelled after finish.
++        self.early_armed_sends: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
++        self.committed_early_sends: set[TransferId] = set()
+         self.reqs_not_processed: set[TransferId] = set()
+         # KV checksums of finished reqs_to_send, sent to D with their KV.
+         self.kv_checksums: dict[ReqId, bytes] = {}
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index 25359eb..0d34d9d 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -28,6 +28,7 @@ from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+ from vllm.config.kv_transfer import KVCacheAccess
+ from vllm.distributed.kv_transfer.kv_connector.utils import (
+     EngineId,
++    StepAnchoredProducerTracker,
+     TransferTopology,
+     byte_view,
+     coalesce_byte_ranges,
+@@ -1041,9 +1042,17 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+         assert self.connector_worker is not None
+         self.connector_worker.save_kv_layer(layer_name)
+ 
++    def allows_request_preemption(self, request_id: str) -> bool:
++        return (
++            self.connector_scheduler is None
++            or self.connector_scheduler.far.allows_request_preemption(request_id)
++        )
++
+     def wait_for_save(self) -> None:
+         assert self.connector_worker is not None
+-        self.connector_worker.wait_for_save()
++        metadata = self._connector_metadata
++        assert metadata is None or isinstance(metadata, MooncakeConnectorMetadata)
++        self.connector_worker.wait_for_save(metadata)
+ 
+     def get_kv_connector_stats(self) -> KVConnectorStats | None:
+         """Return worker-local transfer stats since the last call.
+@@ -1158,6 +1167,15 @@ class MooncakeConnectorScheduler:
+         # Reqs to remove from processed set because they're not to send after
+         # remote prefill or aborted.
+         self._reqs_not_processed: set[TransferId] = set()
++        self._committed_early_sends: set[TransferId] = set()
++        self.far = StepAnchoredProducerTracker(
++            kv_cache_config,
++            enabled=self.is_kv_producer
++            and not self._layerwise
++            and not self._has_mamba
++            and not vllm_config.kv_transfer_config.enable_kv_checksum
++            and current_platform.is_cuda_alike(),
++        )
+ 
+         # D side: requests whose KV P still holds under a lease, from arrival
+         # until the pull settles. A request can wait in the queue for longer
+@@ -1445,6 +1463,7 @@ class MooncakeConnectorScheduler:
+             else:
+                 # Add an empty list to worker to create event.
+                 self._reqs_need_send[request.request_id] = (request, [])
++                self.far.track(request)
+ 
+     def build_connector_meta(
+         self,
+@@ -1494,6 +1513,15 @@ class MooncakeConnectorScheduler:
+             self._reqs_need_send.clear()
+             # Sent to D on the MooncakeXferResponse that reports the transfer.
+             meta.kv_checksums = scheduler_output.kv_checksums_to_send or {}
++            for req, prompt_blocks in self.far.arm(
++                scheduler_output, self._kv_cache_manager
++            ):
++                assert req.kv_transfer_params is not None
++                meta.early_armed_sends[req.request_id] = (
++                    req.kv_transfer_params["transfer_id"],
++                    self.get_sw_clipped_blocks(prompt_blocks),
++                )
++            meta.committed_early_sends, self._committed_early_sends = self._committed_early_sends, set()
+             meta.reqs_not_processed = self._reqs_not_processed
+             self._reqs_not_processed = set()
+ 
+@@ -1538,6 +1566,7 @@ class MooncakeConnectorScheduler:
+ 
+         assert not self.is_kv_consumer
+ 
++        was_armed = self.far.finish(request)
+         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+             # Cancel the handoff; layerwise sends may still read these blocks.
+             self._reqs_not_processed.add(params["transfer_id"])
+@@ -1556,7 +1585,11 @@ class MooncakeConnectorScheduler:
+                 return True, None
+             if self._layerwise:
+                 self._completed_layerwise_sends.discard(request.request_id)
+-            return False, None
++            return was_armed, None
++        if was_armed:
++            # The worker holds the armed send's completion until committed.
++            self._committed_early_sends.add(params["transfer_id"])
++            return True, None
+ 
+         # TODO: check whether block_ids actually ever be 0. If not we could
+         # remove the conditional below
+@@ -1760,6 +1793,9 @@ class MooncakeConnectorWorker:
+ 
+         self.device_kv_caches: dict[str, torch.Tensor] = {}
+         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
++        # Non-sending PCP replicas track armed sends to report completion on
++        # commit or cancel without touching sender_loop.
++        self._pcp_armed_reqs: dict[TransferId, ReqId] = {}
+         # Expired transfers in expiry order, so a late pull fails at once
+         # instead of waiting for a prefill that already happened.
+         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
+@@ -1778,6 +1814,11 @@ class MooncakeConnectorWorker:
+             self._sender_transfer_semaphore = asyncio.Semaphore(
+                 cast(int, cfg.num_workers)
+             )
++            self._event_executor = ThreadPoolExecutor(
++                max_workers=1,
++                thread_name_prefix="vllm-mooncake-kv-ready",
++                initializer=self._bind_sender_thread_device,
++            )
+             logger.debug(
+                 "Mooncake Prefiller: use %d workers to send kvcaches",
+                 cfg.num_workers,
+@@ -1910,9 +1951,10 @@ class MooncakeConnectorWorker:
+ 
+     def _shutdown_executors(self) -> None:
+         """Stop the worker pools once the loops that feed them are gone."""
+-        sender_executor = getattr(self, "_sender_executor", None)
+-        if sender_executor is not None:
+-            sender_executor.shutdown(wait=False)
++        for attr in ("_sender_executor", "_event_executor"):
++            executor = getattr(self, attr, None)
++            if executor is not None:
++                executor.shutdown(wait=False)
+ 
+     @staticmethod
+     def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> bool:
+@@ -1959,6 +2001,9 @@ class MooncakeConnectorWorker:
+         executor = getattr(self, "_sender_executor", None)
+         if executor is not None:
+             executor.shutdown(wait=True)
++        event_executor = getattr(self, "_event_executor", None)
++        if event_executor is not None:
++            event_executor.shutdown(wait=False)
+         for loop_name, thread_name in (
+             ("sender_loop", "_sender_listener_t"),
+             ("receiver_loop", "_mooncake_receiver_t"),
+@@ -2300,14 +2345,35 @@ class MooncakeConnectorWorker:
+ 
+                 async with self._sender_transfer_semaphore:
+                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
++                    rejected_reqs: list[ReqId] = []
++                    rejected_msg: str | None = None
++                    failed: set[ReqId] | None = None
++                    peer = (
++                        meta.remote_hostname,
++                        meta.remote_port,
++                        meta.remote_tp_rank,
++                        meta.remote_pp_rank,
++                        meta.remote_pcp_rank,
++                    )
+                     try:
+                         for d_req_id, send_meta in done_reqs:
+-                            # Recheck after admission in case KV expired while queued.
+-                            if (
++                            # Recheck after admission (may have expired or cancelled).
++                            live = (
+                                 self.reqs_need_send.get(send_meta.transfer_id)
+                                 is send_meta
++                            )
++                            if (
++                                live
++                                and not send_meta.cancelled
++                                and peer not in send_meta.claimed_peers
++                                and not (
++                                    send_meta.need_send
++                                    and send_meta.sent + send_meta.sending
++                                    >= send_meta.need_send
++                                )
+                             ):
+                                 # Mark it sending to avoid expiration.
++                                send_meta.claimed_peers.add(peer)
+                                 send_meta.sending += 1
+                                 ready_reqs.append((d_req_id, send_meta))
+                                 if not send_meta.need_send:
+@@ -2317,6 +2383,28 @@ class MooncakeConnectorWorker:
+                                         meta.remote_pp_size,
+                                         meta.remote_pcp_size,
+                                     )
++                            elif send_meta.cancelled:
++                                rejected_reqs.append(d_req_id)
++                                rejected_msg = (
++                                    rejected_msg or "Request cancelled on P side."
++                                )
++                                logger.warning(
++                                    "Request %s cancelled before sending on P side.",
++                                    d_req_id,
++                                )
++                            elif live:
++                                rejected_reqs.append(d_req_id)
++                                reason = (
++                                    "Duplicate pull from consumer worker on P side."
++                                    if peer in send_meta.claimed_peers
++                                    else "Transfer already satisfied on P side."
++                                )
++                                rejected_msg = rejected_msg or reason
++                                logger.warning(
++                                    "Request %s rejected on P side: %s",
++                                    d_req_id,
++                                    reason,
++                                )
+                             else:
+                                 # Otherwise (expired, very unlikely), just forget it.
+                                 logger.warning(
+@@ -2335,6 +2423,13 @@ class MooncakeConnectorWorker:
+                             meta,
+                             plan,
+                         )
++                        if rejected_reqs:
++                            err_reqs = [*rejected_reqs, *err_reqs]
++                            err_msg = (
++                                rejected_msg
++                                if err_msg is None
++                                else f"{rejected_msg}; {err_msg}"
++                            )
+                         err_req_set = set(err_reqs)
+                         ok_ready_reqs = [
+                             (d_req_id, send_meta)
+@@ -2366,20 +2461,37 @@ class MooncakeConnectorWorker:
+                                     err_req_set.add(d_req_id)
+                                 ok_ready_reqs = []
+ 
++                        failed = err_req_set
++                    finally:
+                         for d_req_id, send_meta in ready_reqs:
+-                            if d_req_id in err_req_set:
+-                                continue
+-
+-                            send_meta.sent += 1
+                             if (
+-                                send_meta.sent == send_meta.need_send
++                                failed is not None
++                                and d_req_id not in failed
++                                and not send_meta.cancelled
++                            ):
++                                send_meta.sent += 1
++                            else:
++                                send_meta.claimed_peers.discard(peer)
++                            send_meta.sending -= 1
++                            if send_meta.sending != 0:
++                                continue
++                            if send_meta.cancelled:
++                                if (
++                                    self.reqs_need_send.get(send_meta.transfer_id)
++                                    is send_meta
++                                ):
++                                    self._drop_transfer(
++                                        send_meta.transfer_id, abort=True
++                                    )
++                                self.finished_sending_reqs.add(send_meta.p_req_id)
++                            elif (
++                                not send_meta.awaiting_commit
++                                and send_meta.need_send
++                                and send_meta.sent >= send_meta.need_send
+                                 and self._drop_transfer(send_meta.transfer_id)
+                                 is not None
+                             ):
+                                 self.finished_sending_reqs.add(send_meta.p_req_id)
+-                    finally:
+-                        for _, send_meta in ready_reqs:
+-                            send_meta.sending -= 1
+ 
+                 response = MooncakeXferResponse(
+                     status=response_status,
+@@ -2706,8 +2818,10 @@ class MooncakeConnectorWorker:
+         send_meta = self.reqs_need_send.pop(transfer_id, None)
+         if send_meta is None:
+             return None
++        send_meta.claimed_peers.clear()
+         if abort:
+             send_meta.aborted.set()
++            send_meta.ready.set()
+         self._on_transfer_dropped(transfer_id)
+         return send_meta
+ 
+@@ -3261,16 +3375,81 @@ class MooncakeConnectorWorker:
+                     # created before this request reached request_finished().
+                     existing.p_req_id = p_req_id
+                     existing.expire_time = float("inf")
++        expired = getattr(self, "_expired_transfer_ids", None)
++        for transfer_id in metadata.committed_early_sends:
++            send_meta = self.reqs_need_send[transfer_id]
++            send_meta.awaiting_commit = False
++            if send_meta.cancelled:
++                self._drop_transfer(transfer_id, abort=True)
++                if expired is not None:
++                    expired[transfer_id] = time.perf_counter()
++                self.finished_sending_reqs.add(send_meta.p_req_id)
++            elif (
++                send_meta.sending == 0
++                and send_meta.need_send
++                and send_meta.sent >= send_meta.need_send
++            ):
++                # D pulled everything before request_finished() committed it.
++                self._drop_transfer(transfer_id)
++                self.finished_sending_reqs.add(send_meta.p_req_id)
++            elif send_meta.ready.is_set():
++                send_meta.expire_time = time.perf_counter() + (
++                    self.worker_config.kv_retention_timeout
++                )
+         for transfer_id in metadata.reqs_not_processed:
+-            existing = self.reqs_need_send.get(transfer_id)
+-            if existing is not None:
+-                assert not existing.ready.is_set()
+-            self._drop_transfer(transfer_id, abort=True)
+             # A pull that arrives after the abort must fail at once instead of
+             # creating a placeholder that waits for blocks that never come.
+-            expired = getattr(self, "_expired_transfer_ids", None)
+             if expired is not None:
+                 expired[transfer_id] = time.perf_counter()
++            aborted_meta = self.reqs_need_send.get(transfer_id)
++            if aborted_meta is not None:
++                aborted_meta.cancelled = True
++                self._drop_transfer(transfer_id, abort=True)
++                if not aborted_meta.sending and aborted_meta.awaiting_commit:
++                    # Armed: the scheduler holds its blocks until reported.
++                    self.finished_sending_reqs.add(aborted_meta.p_req_id)
++
++    async def _stage_early_sends(
++        self,
++        early_armed_sends: dict[ReqId, tuple[TransferId, list[list[int]]]],
++        kv_ready: torch.cuda.Event,
++    ):
++        armed = []
++        for p_req_id, (transfer_id, block_ids) in early_armed_sends.items():
++            send_meta = self.reqs_need_send.setdefault(
++                transfer_id,
++                SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),
++            )
++            send_meta.p_req_id = p_req_id
++            send_meta.local_block_ids = block_ids
++            send_meta.awaiting_commit = True
++            armed.append(send_meta)
++        try:
++            await self.sender_loop.run_in_executor(
++                self._event_executor, kv_ready.synchronize
++            )
++        except Exception:
++            logger.exception("Failed waiting for KV-ready event on armed sends")
++            expired = getattr(self, "_expired_transfer_ids", None)
++            for send_meta in armed:
++                if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
++                    continue
++                send_meta.cancelled = True
++                if not send_meta.awaiting_commit:
++                    self._drop_transfer(send_meta.transfer_id, abort=True)
++                    if expired is not None:
++                        expired[send_meta.transfer_id] = time.perf_counter()
++                    self.finished_sending_reqs.add(send_meta.p_req_id)
++                else:
++                    send_meta.ready.set()
++            return
++        lease = self.worker_config.kv_retention_timeout
++        for send_meta in armed:
++            # Skip sends cancelled while the forward was still running.
++            if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
++                send_meta.ready.set()
++                if not send_meta.awaiting_commit:
++                    send_meta.expire_time = time.perf_counter() + lease
+ 
+     async def _send_lease_heartbeats(
+         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
+@@ -3301,7 +3480,18 @@ class MooncakeConnectorWorker:
+                 for req_id, (_, block_ids) in metadata.reqs_to_send.items()
+                 if block_ids
+             )
+-        elif metadata.reqs_to_send or metadata.reqs_not_processed:
++            for transfer_id in metadata.committed_early_sends | metadata.reqs_not_processed:
++                if (
++                    armed_req_id := self._pcp_armed_reqs.pop(transfer_id, None)
++                ) is not None:
++                    self.finished_sending_reqs.add(armed_req_id)
++            for req_id, (transfer_id, _) in metadata.early_armed_sends.items():
++                self._pcp_armed_reqs[transfer_id] = req_id
++        elif (
++            metadata.reqs_to_send
++            or metadata.reqs_not_processed
++            or metadata.committed_early_sends
++        ):
+             asyncio.run_coroutine_threadsafe(
+                 self.record_send_reqs(metadata), self.sender_loop
+             )
+@@ -3408,6 +3598,7 @@ class MooncakeConnectorWorker:
+             for req_id, pull_meta in pull_metas.items()
+         }
+         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
++        meta.remote_pp_rank = self.pp_rank
+         meta.remote_pcp_rank = self.pcp_rank
+         meta.remote_pcp_size = (
+             self.vllm_config.parallel_config.prefill_context_parallel_size
+@@ -3419,7 +3610,6 @@ class MooncakeConnectorWorker:
+                 for req_id, pull_meta in pull_metas.items()
+             }
+             meta.remote_engine_id = self.engine_id
+-            meta.remote_pp_rank = self.pp_rank
+             meta.logical_block_size = self.logical_block_size
+             if include_layout:
+                 meta.cache_specs = self._cache_specs
+@@ -4084,8 +4274,15 @@ class MooncakeConnectorWorker:
+         self._ready_event = self._record_event()
+         self._process_pending_transfers()
+ 
+-    def wait_for_save(self) -> None:
++    def wait_for_save(self, metadata: MooncakeConnectorMetadata | None = None) -> None:
+         if not self._layerwise:
++            if self.pcp_rank != 0 or metadata is None or not metadata.early_armed_sends:
++                return
++            kv_ready = torch.cuda.Event(blocking=True)
++            kv_ready.record()
++            asyncio.run_coroutine_threadsafe(
++                self._stage_early_sends(metadata.early_armed_sends, kv_ready), self.sender_loop
++            )
+             return
+         if not self.is_kv_producer or not self.prefilling_transfer_ids:
+             return
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_pull_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_pull_connector.py
+index 150cdf8..d1e3f16 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_pull_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_pull_connector.py
+@@ -255,6 +255,8 @@ class MooncakePullConnector(MooncakeBaseConnector):
+         kv_cache_config: "KVCacheConfig",
+     ):
+         super().__init__(vllm_config, role, kv_cache_config)
++        if self.connector_scheduler is not None:
++            self.connector_scheduler.far.enabled = False
+         if role == KVConnectorRole.WORKER:
+             self.connector_worker = MooncakePullConnectorWorker(
+                 vllm_config,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 83b1292..62d9dfe 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -1134,6 +1134,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+     def has_pending_block_frees(self) -> bool:
+         return any(c.has_pending_block_frees() for c in self._connectors)
+ 
++    def allows_request_preemption(self, request_id: str) -> bool:
++        return all(c.allows_request_preemption(request_id) for c in self._connectors)
++
+     def has_pending_push_work(self) -> bool:
+         return any(c.has_pending_push_work() for c in self._connectors)
+ 
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py
+index 7413921..c587c8e 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py
+@@ -473,18 +473,30 @@ class NixlPushConnector(NixlBaseConnector):
+         else:
+             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+ 
++    def allows_request_preemption(self, request_id: str) -> bool:
++        return (
++            self.connector_scheduler is None
++            or self.connector_scheduler.far.allows_request_preemption(request_id)
++        )
++
+     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+         """Drive push processing on the worker.
+ 
+         The worker enqueues registrations / finished blocks for the
+-        background `nixl-push-writer` thread; the writer issues the
+-        WRITE transfers and polls NIXL notifs without further
+-        engine-thread involvement.
++        background `nixl-push-writer` thread; armed blocks are handed over
++        in `wait_for_save`. The writer issues the WRITE transfers and polls
++        NIXL notifs without further engine-thread involvement.
+         """
+         assert self.connector_worker is not None
+         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+         self.connector_worker.start_load_kv(self._connector_metadata)
+ 
++    def wait_for_save(self):
++        super().wait_for_save()
++        assert self.connector_worker is not None
++        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
++        self.connector_worker.wait_for_save(self._connector_metadata)
++
+ 
+ # Backward compatibility: NixlConnector is the pull-based connector.
+ NixlConnector = NixlPullConnector
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+index 67712e6..04d1c7c 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+@@ -353,6 +353,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
+         # Push mode (P side): KV checksums of push_finished_blocks requests,
+         # sent to D on the WRITE completion notif.
+         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
++        # Push mode (P side): prompt blocks (and their transfer_id) whose last
++        # prefill chunk runs this step, pushed once that step's forward
++        # completes.
++        self.early_push_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+ 
+     def _add_new_req(
+         self,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py
+index a1f4abd..bb99afb 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py
+@@ -13,7 +13,9 @@ In push mode, scheduler-side responsibilities are:
+   into `_finished_request_blocks` for the lease, and into
+   `_newly_finished_push_blocks` so the P worker picks them up via
+   `meta.push_finished_blocks` and matches against any D registrations
+-  it already received via NIXL notifications.
++  it already received via NIXL notifications. Eligible `max_tokens == 1`
++  requests are armed earlier on their last prefill step via
++  `meta.early_push_blocks`.
+ * Both sides: `has_pending_push_work` keeps the engine main loop stepping
+   while pushes are in flight. `update_connector_output` cleans up
+   `_finished_request_blocks` once the WRITE completes.
+@@ -27,7 +29,10 @@ from __future__ import annotations
+ import time
+ from typing import TYPE_CHECKING, Any
+ 
+-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
++from vllm.distributed.kv_transfer.kv_connector.utils import (
++    BlockIds,
++    StepAnchoredProducerTracker,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorMetadata,
+ )
+@@ -41,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
+ from vllm.logger import init_logger
++from vllm.platforms import current_platform
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -102,6 +108,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+                 self.decoder_kv_blocks_ttl,
+             )
+         )
++        self.far = StepAnchoredProducerTracker(
++            kv_cache_config,
++            enabled=not vllm_config.kv_transfer_config.is_kv_consumer
++            and not self._has_mamba
++            and not self.use_host_buffer
++            and not vllm_config.kv_transfer_config.enable_kv_checksum
++            and current_platform.is_cuda_alike(),
++        )
+ 
+     def get_num_new_matched_tokens(
+         self, request: Request, num_computed_tokens: int
+@@ -162,6 +176,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+         # matches what the worker expects on the next step.
+         if params.get("do_remote_decode"):
+             self._reqs_in_batch.add(request.request_id)
++            if get_transfer_id(params) is not None:
++                self.far.track(request)
+ 
+         # P side with host-buffer offload: defer save to the worker.
+         if self.use_host_buffer and params.get("do_remote_decode"):
+@@ -266,6 +282,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+         if not is_p_node:
+             return False, None
+ 
++        was_armed = self.far.finish(request)
+         transfer_id = None
+         if request.status in (
+             RequestStatus.FINISHED_LENGTH_CAPPED,
+@@ -286,7 +303,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+         if transfer_id is None:
+             self._reqs_not_processed.add(request.request_id)
+             self._reqs_need_save.pop(request.request_id, None)
+-            return False, None
++            if was_armed:
++                # Kept until the worker releases the cancelled push.
++                self._finished_request_blocks[request.request_id] = ()
++            return was_armed, None
+ 
+         delay_free_blocks = any(len(group) > 0 for group in block_ids)
+         remote_num_tokens = 0
+@@ -307,10 +327,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+             # Store finished blocks for worker-level matching with D
+             # registrations (via NIXL notifications).
+             self._finished_request_blocks[request.request_id] = block_ids
+-            self._newly_finished_push_blocks[request.request_id] = (
+-                block_ids,
+-                transfer_id,
+-            )
++            if not was_armed:
++                self._newly_finished_push_blocks[request.request_id] = (
++                    block_ids,
++                    transfer_id,
++                )
+ 
+         return delay_free_blocks, dict(
+             do_remote_prefill=True,
+@@ -375,6 +396,17 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
+                 scheduler_output.kv_checksums_to_send or {}
+             )
+ 
++        for req, prompt_blocks in self.far.arm(
++            scheduler_output, getattr(self, "_kv_cache_manager", None)
++        ):
++            assert req.kv_transfer_params is not None
++            transfer_id = get_transfer_id(req.kv_transfer_params)
++            assert transfer_id is not None
++            meta.early_push_blocks[req.request_id] = (
++                self.get_exchange_clipped_blocks(prompt_blocks),
++                transfer_id,
++            )
++
+         return meta
+ 
+     def has_pending_push_work(self) -> bool:
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py
+index a54ef48..fe25af8 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py
+@@ -21,7 +21,8 @@ Wake model: the writer self-polls every
+ `_push_finished_blocks` (i.e. P-side blocks waiting for a D PUSH_REG
+ notif that has no other wake source). All other progress is
+ event-driven: the engine main thread sets `_push_writer_wake` from
+-`start_load_kv` (when handing it new work) and from `get_finished`
++`start_load_kv` / `wait_for_save` (when handing it new work, including
++forward-anchored armed blocks) and from `get_finished`
+ (so each engine step gives the writer a chance to drain NIXL notifs);
+ the handshake-completion callback sets the same event after a deferred
+ PUSH_REG send or a deferred push WRITE has been queued. When a request's
+@@ -39,6 +40,7 @@ from concurrent.futures import Future
+ from typing import TYPE_CHECKING, Any
+ 
+ import msgspec
++import torch
+ 
+ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+@@ -60,6 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+     TransferId,
+ )
+ from vllm.logger import init_logger
++from vllm.platforms import current_platform
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -87,6 +90,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+ 
+     _supports_pp_hma = True
+ 
++    _writer_device_bound: bool = False
++
+     def __init__(
+         self,
+         vllm_config: "VllmConfig",
+@@ -130,6 +135,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+         # engine. Guarded by ``_sending_transfers_lock``.
+         self._inflight_pushes: dict[ReqId, EngineId] = {}
+         self._next_held_lease_check = 0.0
++        # Forward-anchored pushes: req_id -> write completed before commit.
++        self._early_push_state: dict[ReqId, bool] = {}
++        self._forward_ready_events: dict[ReqId, torch.cuda.Event] = {}
+ 
+         # Cross-thread channels.
+         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+@@ -187,6 +195,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+             self._sending_transfers.clear()
+             self._send_failures.clear()
+             self._inflight_pushes.clear()
++            self._early_push_state.clear()
++            self._forward_ready_events.clear()
+         super().shutdown()
+ 
+     # --- Engine-main-thread entry point -------------------------------- #
+@@ -194,9 +204,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+     def start_load_kv(self, metadata: NixlConnectorMetadata):
+         """Pre-process metadata; defer NIXL ops to the writer thread."""
+         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+-            # Replicated-KV PCP: rank 0 pushes. Report this rank's sends as
+-            # done, as the pull worker does, so the aggregation completes.
+-            self._replicated_pcp_done_sending.update(metadata.reqs_to_send)
++            # Replicated-KV PCP: rank 0 pushes. Report this rank's sends (and
++            # cancelled armed sends) as done so aggregation completes.
++            cancelled = self._early_push_state.keys() & metadata.reqs_not_processed
++            for req_id in cancelled | metadata.reqs_to_send.keys():
++                self._early_push_state.pop(req_id, None)
++            for req_id in metadata.early_push_blocks:
++                self._early_push_state[req_id] = False
++            self._replicated_pcp_done_sending.update(metadata.reqs_to_send, cancelled)
+             self._step_housekeeping()
+             return
+ 
+@@ -230,21 +245,24 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+             self._push_writer_wake.set()
+ 
+         # Batch + lease tracking (same as pull).
+-        for req_id in metadata.reqs_in_batch:
+-            self._reqs_to_process.add(req_id)
+-        for req_id in metadata.reqs_not_processed:
+-            self._reqs_to_process.discard(req_id)
+-            assert req_id not in self._reqs_to_send
+-        # Rebase scheduler-clock deadlines onto this worker's clock — see the
+-        # equivalent block in pull_worker.start_load_kv for the rationale.
+         now_local = time.perf_counter()
+-        for req_id, expiration_time in metadata.reqs_to_send.items():
+-            if req_id in self._reqs_to_process:
+-                if metadata.scheduler_clock:
+-                    expiration_time = now_local + (
+-                        expiration_time - metadata.scheduler_clock
+-                    )
+-                self._reqs_to_send[req_id] = expiration_time
++        with self._sending_transfers_lock:
++            for req_id in metadata.reqs_in_batch:
++                self._reqs_to_process.add(req_id)
++            for req_id in metadata.reqs_not_processed:
++                self._reqs_to_process.discard(req_id)
++                assert req_id not in self._reqs_to_send
++            # Rebase scheduler-clock deadlines onto this worker's clock — see the
++            # equivalent block in pull_worker.start_load_kv for the rationale.
++            for req_id, expiration_time in metadata.reqs_to_send.items():
++                if not self._early_push_state.get(req_id):
++                    self._early_push_state.pop(req_id, None)  # committed in-flight
++                if req_id in self._reqs_to_process:
++                    if metadata.scheduler_clock:
++                        expiration_time = now_local + (
++                            expiration_time - metadata.scheduler_clock
++                        )
++                    self._reqs_to_send[req_id] = expiration_time
+ 
+         # Heartbeats still leave from the main thread (base worker behaviour).
+         self._send_heartbeats(metadata)
+@@ -261,6 +279,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+ 
+         self._step_housekeeping()
+ 
++    def wait_for_save(self, metadata: NixlConnectorMetadata) -> None:
++        """Hand armed pushes to the writer, gated on this step's forward."""
++        if not metadata.early_push_blocks or (
++            self.pcp_rank > 0 and not self.pcp_dcp_sharded
++        ):
++            return
++        event = torch.cuda.Event(blocking=True)
++        event.record()
++        for req_id, (block_ids, transfer_id) in metadata.early_push_blocks.items():
++            self._early_push_state[req_id] = False
++            self._forward_ready_events[req_id] = event
++            self._finished_blocks_inbox.put((req_id, block_ids, transfer_id, None))
++        self._push_writer_wake.set()
++
+     # --- Writer thread ------------------------------------------------- #
+ 
+     def _push_writer_loop(self) -> None:
+@@ -269,7 +301,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+         while not self._push_writer_stop.is_set():
+             try:
+                 # 1. D registrations to send.
+-                while True:
++                while not self._push_writer_stop.is_set():
+                     try:
+                         rid, rd = self._reg_send_inbox.get_nowait()
+                     except queue.Empty:
+@@ -277,7 +309,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+                     self._send_registration_to_p(rid, rd)
+ 
+                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
+-                while True:
++                while not self._push_writer_stop.is_set():
+                     try:
+                         rid, blocks, rd = self._deferred_push_inbox.get_nowait()
+                     except queue.Empty:
+@@ -285,13 +317,18 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+                     self._do_start_push_kv(rid, blocks, rd)
+ 
+                 # 3. P-side finished blocks; match against pending regs.
+-                while True:
++                while not self._push_writer_stop.is_set():
+                     try:
+                         rid, blocks, transfer_id, checksums = (
+                             self._finished_blocks_inbox.get_nowait()
+                         )
+                     except queue.Empty:
+                         break
++                    with self._sending_transfers_lock:
++                        live = rid in self._reqs_to_process or rid in self._reqs_to_send
++                    if not live:
++                        self._forward_ready_events.pop(rid, None)
++                        continue
+                     if checksums is not None:
+                         self._push_kv_checksums[rid] = checksums
+                     self._handle_finished_blocks(rid, blocks, transfer_id)
+@@ -299,21 +336,29 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+                 # 3b. Evict finished blocks for requests that have either
+                 # completed (WRITE acknowledged) or whose lease expired
+                 # without a D registration.
+-                while True:
++                while not self._push_writer_stop.is_set():
+                     try:
+                         rid = self._evict_finished_inbox.get_nowait()
+                     except queue.Empty:
+                         break
+                     self._push_finished_blocks.pop(rid, None)
+                     self._push_kv_checksums.pop(rid, None)
++                    self._forward_ready_events.pop(rid, None)
++
++                if self._push_writer_stop.is_set():
++                    break
+ 
+                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
+                 for notifs in self.nixl_wrapper.get_new_notifs().values():
+                     for notif in notifs:
++                        if self._push_writer_stop.is_set():
++                            break
+                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
+                             self._handle_push_reg_notif(notif)
+                         else:
+                             self._pending_completion_notifs.put(notif)
++                    if self._push_writer_stop.is_set():
++                        break
+             except Exception:
+                 logger.exception("nixl-push-writer error; continuing")
+ 
+@@ -583,6 +628,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+             ),
+         )
+ 
++        if (event := self._forward_ready_events.pop(request_id, None)) is not None:
++            if not self._writer_device_bound:
++                current_platform.set_device(self.device_id)
++                self._writer_device_bound = True
++            event.synchronize()
++            if self._push_writer_stop.is_set():
++                return
++
+         t0 = time.perf_counter()
+         self._xfer_blocks_for_req(req_id=request_id, meta=push_meta)
+         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+@@ -815,6 +868,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+         self._push_writer_wake.set()
+ 
+         results = super().get_transfer_results()
++        if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
++            return results
+         done_sending = results.finished_sending
+ 
+         # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
+@@ -827,18 +882,37 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
+                 self._inflight_pushes.pop(req_id, None)
+             # Remember failures until the final sibling WRITE completes.
+             self._send_failures.update(failed_pushing)
++            armed_done = (
++                done_pushing - self._send_failures
++            ) & self._early_push_state.keys()
++            for req_id in armed_done & self._reqs_to_process:
++                self._early_push_state[req_id] = True
++            committed_armed = {
++                req_id
++                for req_id, done in self._early_push_state.items()
++                if done and req_id in self._reqs_to_send
++            }
+             successful = {
+                 req_id
+-                for req_id in done_pushing - self._send_failures
++                for req_id in done_pushing - self._send_failures - armed_done
+                 if req_id in self._reqs_to_send or req_id in self._reqs_to_process
++            } | committed_armed
++            # Cancelled armed pushes are released once no WRITE is in flight.
++            released = {
++                req_id
++                for req_id in self._early_push_state
++                if req_id not in self._reqs_to_process
++                and req_id not in self._inflight_pushes
+             }
++            done_sending |= released
++            for req_id in committed_armed | done_sending:
++                self._early_push_state.pop(req_id, None)
+             self._send_failures.difference_update(done_pushing | done_sending)
+-        # Expired requests were already reported, even if their WRITEs finish later.
+-        done_pushing = successful
+-        for req_id in done_pushing:
+-            self._reqs_to_send.pop(req_id, None)
+-            self._reqs_to_process.discard(req_id)
+-            done_sending.add(req_id)
++            # Expired requests were already reported, even if their WRITEs finish later.
++            for req_id in successful:
++                self._reqs_to_send.pop(req_id, None)
++                self._reqs_to_process.discard(req_id)
++                done_sending.add(req_id)
+ 
+         # Tell the writer to drop any state it still holds for any
+         # request that just finished (push completed) or expired
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 96b47f6..2394c49 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -267,6 +267,8 @@ class KVConnectorBlockState:
+     resolve_block_ids: Callable[[str], tuple[list[int], ...]]
+     # Exact Mamba boundary-state hand-offs.
+     boundary_state_offloads: dict[str, list[tuple[int, int, int]]]
++    # Whether any earlier or current step still has an unverified sync KV load.
++    sync_kv_loads_pending: bool = False
+ 
+     def get_block_ids(self, req_id: str) -> tuple[list[int], ...] | None:
+         if req_id not in self.req_ids:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 4ae7a16..dc69251 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1014,8 +1014,9 @@ class Scheduler(SchedulerInterface):
+                     else:
+                         preempted_req = self.running[-1]
+ 
+-                    # A deferred free will not help with immediate allocation.
+-                    if not self._request_blocks_can_be_freed(preempted_req):
++                    if not self._request_blocks_can_be_freed(
++                        preempted_req
++                    ) or not self._connector_allows_preemption(preempted_req):
+                         break
+ 
+                     if self.policy == SchedulingPolicy.PRIORITY:
+@@ -1957,6 +1958,7 @@ class Scheduler(SchedulerInterface):
+                 req_ids=block_state_req_ids,
+                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                 boundary_state_offloads=boundary_state_offloads,
++                sync_kv_loads_pending=bool(self._sync_kv_load_blocks),
+             )
+ 
+         kv_cache_block_copies, cow_retained_blocks = (
+@@ -2078,6 +2080,9 @@ class Scheduler(SchedulerInterface):
+             return None
+         return new_block_ids_to_zero or None
+ 
++    def _connector_allows_preemption(self, request: Request) -> bool:
++        return self.connector is None or self.connector.allows_request_preemption(request.request_id)
++
+     def _preempt_request(
+         self, request: Request, timestamp: float, drop_stale_output: bool = False
+     ) -> None:
+@@ -3832,6 +3837,10 @@ class Scheduler(SchedulerInterface):
+         is no running requests taking KV cache.
+         """
+         if reset_running_requests:
++            if not all(self._connector_allows_preemption(r) for r in self.running):
++                raise RuntimeError(
++                    "Cannot reset KV cache while a connector prevents preemption."
++                )
+             # For logging.
+             timestamp = time.monotonic()
+             # Invalidate all the current running requests KV's by pushing them to
