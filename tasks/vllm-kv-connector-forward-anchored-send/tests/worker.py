@@ -526,18 +526,23 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
     with patch.object(mooncake_connector, "current_platform", cuda):
         sched = _create_scheduler(cfg, num_blocks=10000)
 
+    # Chunk 1 of 3 on a probe request: unarmed -> prefix-cache reset MUST succeed!
+    r_probe = _create_request(
+        99, 150, max_tokens=1, do_remote_decode=True, transfer_id=f"xfer-probe-{seed}", seed=seed
+    )
+    sched.add_request(r_probe)
+    s0 = sched.schedule()
+    assert r_probe.request_id in s0.num_scheduled_tokens
+    out["unarmed_chunk1_reset_ok"] = bool(
+        sched.reset_prefix_cache(reset_running_requests=True)
+    )
+    sched.finish_requests(r_probe.request_id, RequestStatus.FINISHED_ABORTED)
+
     tid = f"xfer-mc-{seed}"
     req = _create_request(
         1, 150, max_tokens=1, do_remote_decode=True, transfer_id=tid, seed=seed
     )
     sched.add_request(req)
-
-    # Chunk 1 of 3: unarmed -> prefix-cache reset MUST succeed!
-    s0 = sched.schedule()
-    assert req.request_id in s0.num_scheduled_tokens
-    out["unarmed_chunk1_reset_ok"] = bool(
-        sched.reset_prefix_cache(reset_running_requests=True)
-    )
 
     # Now run chunks 1, 2, 3 end-to-end into a real MooncakeConnector worker!
     with _mooncake_worker_harness(tmp_dir, remote_tp_size=2) as h:
@@ -1071,39 +1076,46 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
     m_sw = sw_sched.schedule().kv_connector_metadata
     assert isinstance(m_sw, MooncakeConnectorMetadata)
     with _mooncake_worker_harness(tmp_dir) as h:
-        captured_local_blocks: list[Any] = []
+        send_calls: list[int] = []
 
-        def cap_send(local_blocks: Any, *_a: Any, **_k: Any) -> None:
-            captured_local_blocks.append(local_blocks)
+        def cap_send(_remote_session: Any, src_ptrs: Any, *_a: Any, **_k: Any) -> None:
+            send_calls.append(len(src_ptrs))
 
         ev_sw = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        grp0: list[int] = []
         with (
             patch("torch.cuda.Event", return_value=ev_sw),
             patch.object(h.w, "_send_blocks", side_effect=cap_send),
         ):
             h.drive_step(m_sw)
             await _flush_loop(6)
-            try:
-                await asyncio.wait_for(
-                    h.w.send_kv_to_decode(
-                        b"d-sw", h.sock, h.pull(tid_sw, "d-sw", blocks=list(range(8)))
-                    ),
-                    timeout=5.0,
-                )
-            except asyncio.TimeoutError:
-                pass
-    # 128 tokens, sliding_window=48, block_size=16 -> num_skipped = 128-48 = 80 (or 4 blocks)
-    # Expect 8 total blocks with leading 0s and trailing non-zero allocated blocks!
-    sw_ok = False
-    if captured_local_blocks:
-        grp0 = captured_local_blocks[0][0]
-        sw_ok = (
-            len(grp0) == 8
-            and grp0[0] == 0
-            and grp0[-1] != 0
-            and sum(1 for b in grp0 if b == 0) >= 4
-        )
-        out["details"]["sw_blocks"] = list(grp0)
+            sm_sw = h.w.reqs_need_send.get(tid_sw)
+            if sm_sw is not None and sm_sw.local_block_ids:
+                grp0 = list(sm_sw.local_block_ids[0])
+                try:
+                    await asyncio.wait_for(
+                        h.w.send_kv_to_decode(
+                            b"d-sw",
+                            h.sock,
+                            h.pull(tid_sw, "d-sw", blocks=list(range(len(grp0)))),
+                        ),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+    # 128 tokens, sliding_window=48, block_size=16 -> only trailing <=4 active blocks
+    # (either SW-clipped to 4 blocks with leading 0, or 8 blocks with >=4 leading 0s),
+    # and real worker send_kv_to_decode transfers cleanly.
+    nonzero = [b for b in grp0 if b != 0]
+    sw_ok = (
+        len(grp0) in (4, 8)
+        and grp0[0] == 0
+        and grp0[-1] != 0
+        and 1 <= len(nonzero) <= 4
+        and len(send_calls) == 1
+    )
+    out["details"]["sw_blocks"] = grp0
+    out["details"]["sw_send_calls"] = send_calls
     out["sw_clipped_blocks_zero_padded"] = sw_ok
 
     # 3f. Negative eligibility guards: max_tokens>1, resumable, enable_kv_checksum, kv_both, hisparse
