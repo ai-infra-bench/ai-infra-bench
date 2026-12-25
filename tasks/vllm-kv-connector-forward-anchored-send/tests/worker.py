@@ -29,6 +29,15 @@ import msgspec
 import torch
 import zmq.asyncio
 
+import vllm.triton_utils as _vllm_triton_utils
+import vllm.triton_utils.importing as _vllm_triton_importing
+
+# Pure-Python snapshot has no vllm .dist-info so vllm_version_matches_substr
+# raises PackageNotFoundError inside triton_utils.importing; keep CPU config
+# validation unblocked while testing pure-Python KV connector / scheduler logic.
+_vllm_triton_importing.HAS_TRITON = True
+_vllm_triton_utils.HAS_TRITON = True
+
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
