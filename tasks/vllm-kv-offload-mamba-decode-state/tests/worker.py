@@ -86,20 +86,20 @@ _NONE_HASH_INIT = False
 def _ensure_dummy_model_dir(tmp_dir: Path) -> str:
     global _DUMMY_MODEL_DIR
     if _DUMMY_MODEL_DIR is None:
-        mdir = tmp_dir / "dummy_opt_model"
+        mdir = tmp_dir / "dummy_llama_model"
         mdir.mkdir(parents=True, exist_ok=True)
         (mdir / "config.json").write_text(
             json.dumps(
                 {
-                    "architectures": ["OPTForCausalLM"],
-                    "model_type": "opt",
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
                     "hidden_size": 64,
+                    "intermediate_size": 128,
                     "num_hidden_layers": 2,
                     "num_attention_heads": 4,
-                    "ffn_dim": 128,
+                    "num_key_value_heads": 1,
                     "vocab_size": 1000,
                     "max_position_embeddings": 4096,
-                    "word_embed_proj_dim": 64,
                 }
             ),
             encoding="utf-8",
@@ -623,6 +623,7 @@ def _run_common_grid_alignment(
             )
             fin = h.finish_producer(producer, tok_base=base_tok + 100)
             h.drain_idle_stores()
+            drained_cleanly = not h.scheduler.has_requests()
 
             mamba_hit_32 = h.cpu_hit(producer, 1, 32)
             mamba_hit_48 = h.cpu_hit(producer, 1, 48)
@@ -647,6 +648,7 @@ def _run_common_grid_alignment(
                 "sched_block_size": h.sched_block_size,
                 "hash_block_size": h.hash_block_size,
                 "fin": fin,
+                "drained_cleanly": drained_cleanly,
                 "gpu_hit": gpu_hit,
                 "mamba_hits": {
                     "32": mamba_hit_32,
@@ -661,7 +663,7 @@ def _run_common_grid_alignment(
                 and h.hash_block_size == 16
                 and fin["finished"]
                 and fin["num_computed_tokens"] == 84
-                and not h.scheduler.has_requests()
+                and drained_cleanly
                 and gpu_hit == 64
                 and reset_ok
                 and mamba_hit_32
@@ -1122,13 +1124,25 @@ def _run_eligibility_and_guardrails(
         free_q = h_pre.scheduler.kv_cache_manager.block_pool.free_block_queue
         preempted_once = False
         for _ in range(120):
-            if not preempted_once and prod.num_computed_tokens >= 70:
+            if not preempted_once and prod.num_computed_tokens == 80:
                 saved_free = free_q.num_free_blocks
                 free_q.num_free_blocks = 0
                 out = h_pre.scheduler.schedule()
                 meta = out.kv_connector_metadata
                 assert isinstance(meta, OffloadingConnectorMetadata)
-                h_pre.report_jobs(out, set(meta.store_jobs))
+                running_list = (
+                    [prod] if prod.request_id in out.num_scheduled_tokens else []
+                )
+                h_pre.scheduler.update_from_output(
+                    out,
+                    _make_mro(
+                        running_list,
+                        token_id=10 + ((base_tok + 150 + prod.num_tokens) % 800),
+                        completed_stores=dict.fromkeys(
+                            meta.store_jobs, h_pre.world_size
+                        ),
+                    ),
+                )
                 free_q.num_free_blocks = saved_free
                 preempted_once = prod.num_preemptions > 0
                 continue
