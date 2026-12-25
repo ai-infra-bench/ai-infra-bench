@@ -313,11 +313,10 @@ def _runner_output(
     )
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
         sampled_token_ids=[[7] for _ in req_ids],
         logprobs=None,
         prompt_logprobs_dict={},
-        pooler_output=[None for _ in req_ids],
+        pooler_output=None,
         kv_connector_output=kv_out,
     )
 
@@ -497,6 +496,12 @@ def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
             cuda=cuda,
         )
     finally:
+        for sm in list(w.reqs_need_send.values()):
+            try:
+                sm.aborted.set()
+                sm.ready.set()
+            except Exception:
+                pass
         w.sender_loop = orig_loop
         w.shutdown()
         transfer_engine_registry._SHARED = None
@@ -596,9 +601,17 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
             h.drive_step(m3)
             got_started = await asyncio.to_thread(started.wait, 5.0)
             out["details"]["started_on_chunk3"] = got_started
+            if not got_started:
+                pull_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pull_task
+                return out
 
             # While rank 0 is in-flight, duplicate from rank 0 MUST be rejected
-            await h.w.send_kv_to_decode(b"r0-dup-inflight", h.sock, pull_r0)
+            await asyncio.wait_for(
+                h.w.send_kv_to_decode(b"r0-dup-inflight", h.sock, pull_r0),
+                timeout=5.0,
+            )
             resp_dup_in = h.resp()
             out["inflight_dup_rejected"] = (
                 resp_dup_in.err_reqs == ["d-r0"] and not resp_dup_in.ok_reqs
@@ -613,7 +626,10 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
 
         # Post-completion duplicate from rank 0 must be rejected without _send_blocks
         with patch.object(h.w, "_send_blocks") as mock_send:
-            await h.w.send_kv_to_decode(b"r0-dup-after", h.sock, pull_r0)
+            await asyncio.wait_for(
+                h.w.send_kv_to_decode(b"r0-dup-after", h.sock, pull_r0),
+                timeout=5.0,
+            )
             resp_dup_post = h.resp()
             out["post_complete_dup_rejected_without_send"] = (
                 resp_dup_post.err_reqs == ["d-r0"]
@@ -623,18 +639,27 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
 
         # Rank 1 fails RDMA -> releases claim -> retry succeeds!
         with patch.object(h.w, "_send_blocks", return_value="rdma error"):
-            await h.w.send_kv_to_decode(b"r1-fail", h.sock, pull_r1)
+            await asyncio.wait_for(
+                h.w.send_kv_to_decode(b"r1-fail", h.sock, pull_r1),
+                timeout=5.0,
+            )
             resp_fail = h.resp()
             out["rank1_fail_releases_claim"] = resp_fail.err_reqs == ["d-r1"]
 
         with patch.object(h.w, "_send_blocks", return_value=None):
-            await h.w.send_kv_to_decode(b"r1-retry", h.sock, pull_r1)
+            await asyncio.wait_for(
+                h.w.send_kv_to_decode(b"r1-retry", h.sock, pull_r1),
+                timeout=5.0,
+            )
             resp_ok = h.resp()
             out["rank1_retry_ok"] = resp_ok.ok_reqs == ["d-r1"]
 
             # Excess peer after both TP ranks satisfied must be rejected
             extra = h.pull(tid, "d-extra", rank=1, port=54322, blocks=list(range(10)))
-            await h.w.send_kv_to_decode(b"extra", h.sock, extra)
+            await asyncio.wait_for(
+                h.w.send_kv_to_decode(b"extra", h.sock, extra),
+                timeout=5.0,
+            )
             resp_extra = h.resp()
             out["excess_peer_rejected"] = (
                 resp_extra.err_reqs == ["d-extra"] and not resp_extra.ok_reqs
@@ -1054,9 +1079,15 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         ):
             h.drive_step(m_sw)
             await _flush_loop(6)
-            await h.w.send_kv_to_decode(
-                b"d-sw", h.sock, h.pull(tid_sw, "d-sw", blocks=list(range(8)))
-            )
+            try:
+                await asyncio.wait_for(
+                    h.w.send_kv_to_decode(
+                        b"d-sw", h.sock, h.pull(tid_sw, "d-sw", blocks=list(range(8)))
+                    ),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                pass
     # 128 tokens, sliding_window=48, block_size=16 -> num_skipped = 128-48 = 80 (or 4 blocks)
     # Expect 8 total blocks with leading 0s and trailing non-zero allocated blocks!
     sw_ok = False
