@@ -173,6 +173,7 @@ def main() -> int:
             unpriv_gid=65534,
             extra_env={
                 "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(snap_tmp),
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "VLLM_TARGET_DEVICE": "cpu",

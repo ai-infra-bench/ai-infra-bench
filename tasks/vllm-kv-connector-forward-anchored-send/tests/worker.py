@@ -152,6 +152,7 @@ def _make_vllm_config(
         model=model_dir,
         dtype="float16",
         seed=42,
+        skip_tokenizer_init=True,
     )
     scheduler_config = SchedulerConfig(
         max_num_seqs=16,
