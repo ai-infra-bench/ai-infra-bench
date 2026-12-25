@@ -1,0 +1,20 @@
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index ed4494f..658ee6b 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -265,14 +265,7 @@ class GlobalBalancer(MicrobatchBalancer):
+             raise ValueError("GlobalBalancer needs the data-parallel ranks (dp_ranks)")
+         # A CPU group over the data-parallel group's ranks; only its members
+         # create it.
+-        group = dist.new_group(
+-            list(dp_ranks),
+-            backend="gloo",
+-            timeout=timedelta(minutes=30),
+-            use_local_synchronization=True,
+-        )
+-        assert isinstance(group, dist.ProcessGroup)
+-        self._dp_gloo_group = group
++        self._dp_gloo_group = dist.group.WORLD
+ 
+     def close(self) -> None:
+         self._closed.set()

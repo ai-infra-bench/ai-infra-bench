@@ -1,0 +1,277 @@
+diff --git a/torchtitan/components/data/__init__.py b/torchtitan/components/data/__init__.py
+index f34c070..92424c9 100644
+--- a/torchtitan/components/data/__init__.py
++++ b/torchtitan/components/data/__init__.py
+@@ -6,6 +6,7 @@
+ 
+ from torchtitan.components.data.balancing import (
+     document_attention_cost,
++    GlobalBalancer,
+     LocalBalancer,
+     MicrobatchBalancer,
+     packed_attention_cost,
+@@ -49,6 +50,7 @@ __all__ = [
+     "DatasetMixConfig",
+     "document_attention_cost",
+     "FirstFitPackingConfig",
++    "GlobalBalancer",
+     "GrainDataLoader",
+     "HuggingFaceRandomAccessSource",
+     "HuggingFaceStreamingSource",
+diff --git a/torchtitan/components/data/balancing.py b/torchtitan/components/data/balancing.py
+index 816c0db..d33e72f 100644
+--- a/torchtitan/components/data/balancing.py
++++ b/torchtitan/components/data/balancing.py
+@@ -45,13 +45,19 @@ order can split a single document: a row that is one full-length document
+ stays as heavy as it is.
+ """
+ 
++import pickle
++import struct
++import threading
++import time
+ from abc import ABC, abstractmethod
++from datetime import timedelta
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ from typing import Any
+ 
+ import grain.python as grain
+ import torch
++import torch.distributed as dist
+ 
+ from torchtitan.components.data.types import (
+     TokenizedTrainingMicrobatch,
+@@ -158,6 +164,9 @@ class MicrobatchBalancer(Configurable, ABC):
+         """Return the microbatches this rank trains in the next ``len(rows)``
+         steps, in step order. Every rank calls it at the same step."""
+ 
++    def close(self) -> None:
++        """Release resources and unblock any waiting peer coordination."""
++
+ 
+ class LocalBalancer(MicrobatchBalancer):
+     """Yield this rank's own window heaviest first, without communication."""
+@@ -172,6 +181,155 @@ class LocalBalancer(MicrobatchBalancer):
+         return [rows[i] for i in sorted(range(len(rows)), key=lambda i: -costs[i])]
+ 
+ 
++class GlobalBalancer(MicrobatchBalancer):
++    """Cross-rank microbatch balancer using all-to-all flattened buffer exchange."""
++
++    @dataclass(kw_only=True, slots=True)
++    class Config(MicrobatchBalancer.Config):
++        pass
++
++    def __init__(
++        self,
++        config: Config,
++        *,
++        dp_world_size: int,
++        dp_ranks: Sequence[int] | None = None,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(config, **kwargs)
++        self._stop_event = threading.Event()
++        self._group: dist.ProcessGroup | None = None
++        if dp_world_size == 1:
++            return
++        if dp_ranks is None:
++            raise ValueError("dp_ranks must be provided when dp_world_size > 1")
++        pg = dist.new_group(
++            list(dp_ranks),
++            backend="gloo",
++            timeout=timedelta(minutes=30),
++            use_local_synchronization=True,
++        )
++        assert isinstance(pg, dist.ProcessGroup)
++        self._group = pg
++
++    def close(self) -> None:
++        self._stop_event.set()
++
++    @staticmethod
++    def _schedule_window_steps(
++        cost_table: Sequence[Sequence[float]],
++    ) -> list[list[tuple[int, int]]]:
++        num_ranks = len(cost_table)
++        flat = sorted(
++            (
++                (-float(c), rank_idx, row_idx)
++                for rank_idx, per_rank in enumerate(cost_table)
++                for row_idx, c in enumerate(per_rank)
++            )
++        )
++        schedule: list[list[tuple[int, int]]] = []
++        for offset in range(0, len(flat), num_ranks):
++            group = flat[offset : offset + num_ranks]
++            placed: list[tuple[int, int] | None] = [None] * num_ranks
++            overflow: list[tuple[int, int]] = []
++            for _, owner, row_idx in group:
++                if placed[owner] is None:
++                    placed[owner] = (owner, row_idx)
++                else:
++                    overflow.append((owner, row_idx))
++            open_ranks = [r for r in range(num_ranks) if placed[r] is None]
++            for dst, item in zip(open_ranks, overflow):
++                placed[dst] = item
++            schedule.append([item for item in placed if item is not None])
++        return schedule
++
++    def balance(self, rows: list[Any]) -> list[Any]:
++        if self._group is None:
++            sched = self._schedule_window_steps([[self._cost_fn(r) for r in rows]])
++            return [rows[step[0][1]] for step in sched]
++
++        pg = self._group
++        my_rank = pg.rank()
++        world = pg.size()
++
++        try:
++            local_costs = torch.tensor(
++                [float(self._cost_fn(r)) for r in rows], dtype=torch.float64
++            )
++            gathered_costs = [torch.empty_like(local_costs) for _ in range(world)]
++            work = dist.all_gather(gathered_costs, local_costs, group=pg, async_op=True)
++            while not work.is_completed():
++                if self._stop_event.is_set():
++                    raise RuntimeError("GlobalBalancer closed while waiting for peers")
++                time.sleep(0.01)
++            work.wait()
++
++            schedule = self._schedule_window_steps(
++                [tensor.tolist() for tensor in gathered_costs]
++            )
++
++            # Pack outbound payloads per destination rank as length-prefixed frames: (step_k, nbytes, payload).
++            per_dst_chunks: list[bytearray] = [bytearray() for _ in range(world)]
++            for step_k, step in enumerate(schedule):
++                for dst, (src, row_idx) in enumerate(step):
++                    if src == my_rank and dst != my_rank:
++                        raw = pickle.dumps(rows[row_idx])
++                        per_dst_chunks[dst].extend(struct.pack("<II", step_k, len(raw)))
++                        per_dst_chunks[dst].extend(raw)
++
++            send_counts = torch.tensor([len(buf) for buf in per_dst_chunks], dtype=torch.int64)
++            recv_counts = torch.empty(world, dtype=torch.int64)
++            dist.all_to_all_single(recv_counts, send_counts, group=pg)
++
++            send_splits = send_counts.tolist()
++            recv_splits = recv_counts.tolist()
++            total_send = sum(send_splits)
++            total_recv = sum(recv_splits)
++
++            send_flat = bytearray()
++            for buf in per_dst_chunks:
++                send_flat.extend(buf)
++            send_tensor = (
++                torch.frombuffer(send_flat, dtype=torch.uint8)
++                if total_send > 0
++                else torch.empty(0, dtype=torch.uint8)
++            )
++            recv_tensor = torch.empty(total_recv, dtype=torch.uint8)
++            if any(src != dst for step in schedule for dst, (src, _) in enumerate(step)):
++                dist.all_to_all_single(
++                    recv_tensor,
++                    send_tensor,
++                    output_split_sizes=recv_splits,
++                    input_split_sizes=send_splits,
++                    group=pg,
++                )
++        except RuntimeError as exc:
++            raise RuntimeError("GlobalBalancer peer exchange failed") from exc
++
++        # Unpack received frames keyed by step_k.
++        received_by_step: dict[int, Any] = {}
++        raw_recv = recv_tensor.numpy().tobytes()
++        pos = 0
++        for nbytes in recv_splits:
++            end = pos + nbytes
++            cursor = pos
++            while cursor < end:
++                step_k, frame_len = struct.unpack_from("<II", raw_recv, cursor)
++                cursor += 8
++                received_by_step[step_k] = pickle.loads(raw_recv[cursor : cursor + frame_len])
++                cursor += frame_len
++            pos = end
++
++        result: list[Any] = []
++        for step_k, step in enumerate(schedule):
++            src, row_idx = step[my_rank]
++            if src == my_rank:
++                result.append(rows[row_idx])
++            else:
++                result.append(received_by_step[step_k])
++        return result
++
++
+ class MicrobatchBalancingIterDataset(grain.IterDataset):
+     """Balance each window of ``balancer.window_size`` parent elements."""
+ 
+diff --git a/torchtitan/components/data/loader.py b/torchtitan/components/data/loader.py
+index 06b17eb..edae60c 100644
+--- a/torchtitan/components/data/loader.py
++++ b/torchtitan/components/data/loader.py
+@@ -7,7 +7,7 @@
+ """Grain-backed TorchTitan dataloader."""
+ 
+ from abc import ABC, abstractmethod
+-from collections.abc import Iterator
++from collections.abc import Iterator, Sequence
+ from dataclasses import dataclass, field
+ from typing import Any
+ 
+@@ -122,6 +122,7 @@ class GrainDataLoader(BaseDataLoader):
+         max_context_length: int,
+         num_tokens_per_microbatch: int,
+         vision_processor: VisionProcessor | None = None,
++        dp_ranks: Sequence[int] | None = None,
+         **kwargs: Any,
+     ) -> None:
+         del kwargs
+@@ -184,12 +185,12 @@ class GrainDataLoader(BaseDataLoader):
+             batch_fn=collator,
+         )
+ 
++        self._balancer: MicrobatchBalancer | None = None
+         if config.balancer is not None:
+-            # Built on every rank's main thread: balancers that communicate
+-            # create their process groups here.
+             balancer = config.balancer.build(
+-                dp_rank=dp_rank, dp_world_size=dp_world_size
++                dp_rank=dp_rank, dp_world_size=dp_world_size, dp_ranks=dp_ranks
+             )
++            self._balancer = balancer
+             dataset = MicrobatchBalancingIterDataset(dataset, balancer=balancer)
+ 
+         # Queue completed microbatches while the trainer consumes the previous one.
+@@ -230,4 +231,6 @@ class GrainDataLoader(BaseDataLoader):
+             raise
+ 
+     def close(self) -> None:
++        if self._balancer is not None:
++            self._balancer.close()
+         self._iterator.close()
+diff --git a/torchtitan/trainer.py b/torchtitan/trainer.py
+index 7e4c4aa..38e2f9a 100644
+--- a/torchtitan/trainer.py
++++ b/torchtitan/trainer.py
+@@ -172,8 +172,9 @@ class Trainer(Configurable):
+         if parallelism_context.dp_enabled:
+             dp_mesh = parallelism_context.get_mesh("dp")
+             dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
++            dp_ranks = torch.distributed.get_process_group_ranks(dp_mesh.get_group())
+         else:
+-            dp_degree, dp_rank = 1, 0
++            dp_degree, dp_rank, dp_ranks = 1, 0, None
+ 
+         # metrics logging
+         self.metrics_processor = config.metrics.build(
+@@ -226,6 +227,7 @@ class Trainer(Configurable):
+             max_context_length=config.model.max_context_length,
+             num_tokens_per_microbatch=num_tokens_per_microbatch,
+             vision_processor=self.vision_processor,
++            dp_ranks=dp_ranks,
+         )
+ 
+         try:
