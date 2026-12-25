@@ -1,0 +1,15 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py
+index 3f23d9e..916a175 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py
+@@ -108,9 +108,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
+                 continue
+             # Bound to the committed KV horizon so rejected speculative drafts
+             # or unconfirmed sampled slots are never stored.
+-            req = req_status.req
+-            committed_cap = max(req.num_prompt_tokens, req.num_tokens - 1)
+-            committed_tokens = min(computed_tokens, committed_cap)
++            committed_tokens = computed_tokens
+             if committed_tokens <= 0:
+                 continue
+             self._offer_preempted(req_status, committed_tokens, sink)

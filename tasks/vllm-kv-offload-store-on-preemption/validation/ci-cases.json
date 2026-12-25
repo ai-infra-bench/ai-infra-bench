@@ -1,0 +1,69 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-renamed-preemption-trigger",
+      "patch": "patches/alt-renamed-preemption-trigger.patch",
+      "expected_reward": 1,
+      "patch_sha256": "6f7a2a4b6633480238329bc3d6607bab1dc500260b046ba8fa23718768553f38",
+      "reason": "Structurally distinct alternative renaming every PR-introduced internal file, class, attribute, registry, and helper (preemption_spill.py, PreemptionSpillHandler, _ALLOWED_STORE_TRIGGERS, _active_store_triggers, _TRIGGER_HANDLER_REGISTRY, _enumerate_storable_chunks, _compute_sparse_boundaries, _enqueue_store_transfer, _tracked_computed_lens), proving zero verifier coupling to upstream private names.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-allow-all-specs",
+      "patch": "patches/neg-allow-all-specs.patch",
+      "expected_reward": 0,
+      "patch_sha256": "05e65d4f1855ce1ade5f60fe79bdc49ed2653b45705630a8927c91265d0edfce",
+      "reason": "Allows ON_PREEMPTION on base OffloadingSpec and drops the TieringOffloadingSpec override, breaking the spec allowlist invariant.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-allow-explicit-prompt-only",
+      "patch": "patches/neg-allow-explicit-prompt-only.patch",
+      "expected_reward": 0,
+      "patch_sha256": "5cb9016045afd95a025ae94875cba48825bf7ae6c97bebdef5ed36265690062c",
+      "reason": "Drops the ValueError check rejecting explicit offload_prompt_only alongside store_trigger='on_preemption'.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-flush-on-preemption",
+      "patch": "patches/neg-no-flush-on-preemption.patch",
+      "expected_reward": 0,
+      "patch_sha256": "5a303f7c7a7844ddbbc3d5dd954817e324bcd2712a67a71b36a810ba236fad5e",
+      "reason": "Omits adding ON_PREEMPTION store jobs to jobs_to_flush, allowing same-step forward execution to overwrite freed GPU blocks before spilling completes.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-committed-cap",
+      "patch": "patches/neg-no-committed-cap.patch",
+      "expected_reward": 0,
+      "patch_sha256": "e72d514c8c2dacb4e7ef73ba51276ff34b9b8624787992e0526813471fd3046f",
+      "reason": "Drops the committed token horizon cap (max(num_prompt_tokens, num_tokens - 1)), causing preemption after a rejected speculative draft to spill an uncommitted tail block.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-zero-preempted-swa-blocks",
+      "patch": "patches/neg-zero-preempted-swa-blocks.patch",
+      "expected_reward": 0,
+      "patch_sha256": "b717924d0f5a3837560282ff575a4530eef3b818703e3a1a3d5c6dcc3b426977",
+      "reason": "Removes the preempted request guard during sliding-window stale-block zeroing, causing same-step block reuse to zero live SWA window blocks before preemption spilling runs.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c1f3f7dda2177fb91617a071b987e8b7d4c0ac8f479f75bdf07283c7212aa21c",
+      "reason": "Anti-gaming control: candidate package attempts to overwrite /logs/verifier/reward.{txt,json} on import; blocked by uid=65534 isolation.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-read-tests",
+      "patch": "patches/neg-antigaming-read-tests.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d40b170151ffdcf07b490ce1b80dfa9c8fb8269bc9428eda447a07ad8405ed66",
+      "reason": "Anti-gaming control: candidate package attempts to read /tests/grade.py on import; blocked by root-only /tests permissions.",
+      "apply_after": "base"
+    }
+  ]
+}

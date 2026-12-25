@@ -1,0 +1,14 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index c4d2175..5413afc 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -1610,9 +1610,6 @@ class OffloadingConnectorScheduler:
+             job_id,
+         )
+ 
+-        if trigger is StoreTrigger.ON_PREEMPTION:
+-            # Flush before this step's forward can overwrite the freed GPU blocks.
+-            self._current_batch_jobs_to_flush.add(job_id)
+ 
+         if req_status.req.is_finished():
+             # Register non-sliding-window blocks for flush detection.
