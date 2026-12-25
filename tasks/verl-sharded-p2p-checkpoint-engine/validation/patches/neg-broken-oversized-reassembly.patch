@@ -1,0 +1,15 @@
+diff --git a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+index 5f66f24..bcbe399 100644
+--- a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+@@ -1229,8 +1229,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
+     # ------------------------------------------------------------------ generator side
+     @torch.no_grad()
+     async def receive_weights(self, global_steps: int | None = None) -> AsyncGenerator[tuple[str, torch.Tensor], None]:
+-        async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
+-            yield name, weight
++        async for meta, chunk in self._receive_chunks(global_steps):
++            yield meta.name, chunk.view(meta.dtype)
+ 
+     async def _receive_chunks(self, global_steps: int | None):
+         assert self.role == "rollout", f"receive_weights called on role={self.role}"

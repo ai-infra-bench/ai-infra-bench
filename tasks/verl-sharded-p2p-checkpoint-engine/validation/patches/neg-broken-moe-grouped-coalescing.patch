@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+index 5f66f24..50cae17 100644
+--- a/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py
+@@ -855,7 +855,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
+             local_runs_by_name: dict[str, list[tuple[int, int, int]]] = {}
+             row_exp_meta: list[tuple[str, tuple[int, ...], str]] = []
+             for entry, slot_runs in zip(raw_entries, raw_runs, strict=True):
+-                expanded = expand_fused_moe_entry(entry.name, entry.shape, entry.dtype, model_type)
++                expanded = [entry]
+                 if len(expanded) == 1:
+                     static_entries.append(entry)
+                     local_runs_by_name[entry.name] = slot_runs
