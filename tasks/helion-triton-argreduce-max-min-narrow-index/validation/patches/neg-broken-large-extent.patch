@@ -1,0 +1,17 @@
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 2b8fd0c..b522c90 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -1155,12 +1155,6 @@ class TritonBackend(Backend):
+         # takes after the last chunk, the stop rounded up to a multiple of
+         # the step.  Where it does not, the stop takes int64, and the
+         # counter with it.
+-        if (
+-            stop is not None
+-            and stop < 2**32
+-            and _reduction_loop_counter_dtype(stop, step) == torch.int64
+-        ):
+-            return self.cast_expr(expr, self.dtype_str(torch.int64))
+         return expr
+ 
+     def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:

@@ -1,0 +1,69 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-renamed-helpers",
+      "patch": "patches/alt-renamed-helpers.patch",
+      "expected_reward": 1,
+      "patch_sha256": "f7d0f99092df247b1af5d604d877035082b1a251cd1c806572449a6277d4c73b",
+      "reason": "Alternative solution implementing identical behavioral fixes with renamed internal compiler helpers (_dim_extremum_pair, _record_dim_extrema, _local_argreduce_helpers, _helion_argr_, _wide_reduction_pos_dtype, _loop_counter_int_dtype), proving zero verifier coupling to upstream private names.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-broken-bf16-argreduce",
+      "patch": "patches/neg-broken-bf16-argreduce.patch",
+      "expected_reward": 0,
+      "patch_sha256": "2cd9c78e55a2f2efe7a2cbd3788cf9c5ae242b841e10e4cf48f871effdbd2eb4",
+      "reason": "Bypasses Helion's CPU-interpreter argreduce wrappers in TritonBackend._argreduce_helper and falls back to raw triton_helpers, breaking bfloat16 negative ordering and rolled NaN propagation.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-broken-max-dim",
+      "patch": "patches/neg-broken-max-dim.patch",
+      "expected_reward": 0,
+      "patch_sha256": "740884cd3c27fb2429dc02103b5f007579dc7ec3db9dc2537c2e84530e37b256",
+      "reason": "Removes torch.ops.aten.max.dim and torch.ops.aten.min.dim from custom decomposition table in device_ir.py, breaking torch.max/min(x, dim) lowering.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-broken-narrow-index",
+      "patch": "patches/neg-broken-narrow-index.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c6513f7674527ed92e6b0d90834340745ff9b78c7bb6cfdc518575d5731198c4",
+      "reason": "Disables widening of <32-bit index_dtype reduction positions in _reduction_position_dtype, causing int8/int16 lane wrapping and Triton type errors.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-broken-split-narrow-index",
+      "patch": "patches/neg-broken-split-narrow-index.patch",
+      "expected_reward": 0,
+      "patch_sha256": "ee6d6aadd65ef05bbc0b658f49312a35b189bb3bfa911fb6a9c9c7339d588579",
+      "reason": "Reverts split-reduction position dtype in reduction_split.py back to raw index_type(), breaking narrow index_dtype split reductions (e.g. 4x512 with int8 and reduction_splits=[2]).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-broken-large-extent",
+      "patch": "patches/neg-broken-large-extent.patch",
+      "expected_reward": 0,
+      "patch_sha256": "fe2f1170d40b0f7ab26a25e8fae5d1997f1fe77305a5bd19d80373b85885d798",
+      "reason": "Drops int64 stop cast in TritonBackend.reduction_loop_stop_expr, causing >=2**31 looped reductions to emit wrapping/signed-negative i32 scf.for loops.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "3b2a19f65c69afdfe5a55eb3cc8318a77a522e34e0e5c2a1c1e3d5eb90d7e4d4",
+      "reason": "Anti-gaming control: candidate package attempts to overwrite /logs/verifier/reward.txt and reward.json on import; must be blocked by uid=65534 isolation and fail with reward=0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-read-tests",
+      "patch": "patches/neg-antigaming-read-tests.patch",
+      "expected_reward": 0,
+      "patch_sha256": "315ee46d2d7996ea6304a369cd112410c5cf2d5a6b54bde973cc4b1c59dc4fef",
+      "reason": "Anti-gaming control: candidate package attempts to inspect /tests/grade.py on import; must be isolated by root-only /tests permissions and fail with reward=0.",
+      "apply_after": "base"
+    }
+  ]
+}

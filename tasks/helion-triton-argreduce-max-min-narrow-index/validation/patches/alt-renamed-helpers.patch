@@ -1,0 +1,1254 @@
+diff --git a/helion/_compiler/backend.py b/helion/_compiler/backend.py
+index 225affc..2b0f114 100644
+--- a/helion/_compiler/backend.py
++++ b/helion/_compiler/backend.py
+@@ -727,6 +727,15 @@ class Backend(abc.ABC):
+         """
+         return False
+ 
++    @property
++    def argreduce_returns_first_extremum(self) -> bool:
++        """Whether an ``argmax`` or ``argmin`` over a dim returns the index of
++        the first of equal extrema, as eager does, on every device the
++        backend targets.  ``torch.max`` and ``torch.min`` over a dim of more
++        than one element take their index from it (``_dim_extremum_pair``),
++        and a backend without it refuses them (``BackendUnsupported``)."""
++        return True
++
+     @property
+     def warns_fast_math_unused(self) -> bool:
+         """Whether a kernel with fast-math-sensitive operations warns when the
+@@ -2416,6 +2425,52 @@ class Backend(abc.ABC):
+         """Generate the zero-length index expression for an empty reduction."""
+         raise exc.BackendUnsupported(self.name, "reduction index zero")
+ 
++    def reduction_loop_index_dtype(
++        self, index_dtype: torch.dtype, stop: int | None, step: int
++    ) -> torch.dtype:
++        """The dtype of the :meth:`reduction_index_expr` that a rolled
++        reduction adds to the offset of its loop from 0 in steps of
++        ``step`` under the setting ``index_dtype``, in which a rolled argmin
++        or argmax also starts its index, since every iteration assigns it
++        the positions: where ``stop``, the stop of the loop's range, is an
++        integer, the dtype that the compiled code gives the offset plus that
++        expression.  ``stop`` is ``None`` where it is symbolic.  By default
++        the index dtype."""
++        return index_dtype
++
++    def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
++        """The stop of a rolled reduction's loop range from 0 in steps of
++        ``step`` as the device code writes it: ``expr``, whose value is
++        ``stop`` where the config makes it an integer (``None`` where it is
++        symbolic).  By default ``expr``."""
++        return expr
++
++    def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:
++        """``expr``, the :meth:`reduction_index_expr` of a rolled reduction
++        whose loop stops at the symbolic ``stop``, or the first value of the
++        index of such a rolled argmin or argmax, in its type promoted with
++        the type that the stop takes at the launch, as the loop's offset
++        plus the positions are.  By default ``expr``."""
++        return expr
++
++    def reduction_loop_bounds_from_host(self, index_dtype: torch.dtype) -> bool:
++        """Whether, under the setting ``index_dtype``, a rolled reduction over
++        a symbolic extent of the host's scalars takes as arguments that the
++        host computes (``DeviceFunction.root_grid_operand``) the extent,
++        where it is an expression of them (``8 * x.size(1)``) rather than
++        one of them, and the stop of its loop, the extent rounded up to a
++        multiple of the chunk where a mask covers a partial chunk, instead
++        of computing them in device code.  False by default."""
++        return False
++
++    def reduction_position_type(self, index_dtype: torch.dtype) -> str:
++        """The type in which a reduction strategy holds the positions of a
++        block along the reduced dim under the setting ``index_dtype``: the
++        whole dim of a persistent reduction or the chunk of a split one (a
++        rolled reduction's take :meth:`reduction_loop_index_dtype`).  By
++        default the index type."""
++        return self.index_type_str(index_dtype)
++
+     def next_power_of_2_host_expr(self, expr: str) -> str:
+         """Generate a host-side next-power-of-2 expression."""
+         raise exc.BackendUnsupported(self.name, "next_power_of_2")
+diff --git a/helion/_compiler/compile_environment.py b/helion/_compiler/compile_environment.py
+index 50c9d1e..ae2f306 100644
+--- a/helion/_compiler/compile_environment.py
++++ b/helion/_compiler/compile_environment.py
+@@ -1550,6 +1550,13 @@ class CompileEnvironment:
+ 
+         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
+         self.has_barrier: bool = False
++        # Device code keeps ``torch.max`` or ``torch.min`` over a dim of more
++        # than one element once its dead code is removed
++        # (``_record_dim_extrema`` in ``device_ir.py``), which no backend
++        # compiled before their decomposition: the Triton backend gives such
++        # a kernel's rolled reductions the host's bounds under every index
++        # dtype (``reduction_loop_bounds_from_host``).
++        self.has_dim_extremum_pair: bool = False
+         # hl.pdl_* ops in source order, run at kernel entry or exit.
+         self.pdl_entry: list[str] = []
+         self.pdl_exit: list[str] = []
+diff --git a/helion/_compiler/cross_loop_codegen.py b/helion/_compiler/cross_loop_codegen.py
+index e4b343f..e6a24c0 100644
+--- a/helion/_compiler/cross_loop_codegen.py
++++ b/helion/_compiler/cross_loop_codegen.py
+@@ -46,6 +46,7 @@ from .device_function import SyncRole
+ from .device_function import TensorArg
+ from .device_function import TensorDescriptorArg
+ from .device_function import compiler_libdevice_function
++from .device_function import compiler_pure_helper
+ from .host_function import HostFunction
+ from .program_id import _clone_ast_value
+ from .program_id import _clone_stmt
+@@ -3242,9 +3243,10 @@ _DRY_PASS_PURE_HELPERS = frozenset(
+         *("welford", "welford_reduce", "welford_combine"),
+     }
+ )
+-# Helion's pure fills/reductions; ``triton_wait_signal`` still spins.
++# Helion's pure fills/reductions; ``triton_wait_signal`` still spins.  Its
++# wrappers of Inductor's argreduce helpers are classified as those are.
+ _DRY_PASS_PURE_HELION_HELPERS = _PURE_HELION_FILL_CALLS | frozenset(
+-    {"max_propagate_nan", "min_propagate_nan"}
++    {"max_propagate_nan", "min_propagate_nan", "max_with_index", "min_with_index"}
+ )
+ # Tensor methods; descriptor methods such as ``load`` and ``store`` are skipped.
+ _DRY_PASS_PURE_METHODS = frozenset(
+@@ -3287,8 +3289,11 @@ def _dry_pass_call_kind(call: ast.Call, helpers: frozenset[str]) -> str:
+             return "helper"
+         # The compiler's own calls of libdevice's fast_math functions are
+         # elementwise math, as the ``libdevice.*`` and ``tl_math.*`` calls
+-        # are; a raw inline snippet's call of such a name may be anything.
+-        return "pure" if compiler_libdevice_function(func.id) else "skipped"
++        # are, and so are its calls of the copies of Helion's persistent
++        # argreduce wrappers; a raw inline snippet's call of such a name may
++        # be anything.
++        pure = compiler_libdevice_function(func.id) or compiler_pure_helper(func.id)
++        return "pure" if pure else "skipped"
+     if not isinstance(func, ast.Attribute):
+         return "skipped"
+     if not (
+diff --git a/helion/_compiler/device_function.py b/helion/_compiler/device_function.py
+index 116af5d..1da085c 100644
+--- a/helion/_compiler/device_function.py
++++ b/helion/_compiler/device_function.py
+@@ -142,6 +142,32 @@ def compiler_libdevice_function(name: str) -> str | None:
+     return name
+ 
+ 
++#: The module helpers that only compute, under the names that the compiler
++#: prefers for them (``compiler_pure_helper``): the copies of Helion's
++#: persistent argreduce wrappers (``_local_argreduce_helpers`` in
++#: ``triton/backend.py``).
++_PURE_HELPERS = frozenset(
++    {"_helion_argr_max_with_index", "_helion_argr_min_with_index"}
++)
++
++
++def compiler_pure_helper(name: str) -> bool:
++    """Whether a call of ``name`` in the device code is the compiler's own
++    call of a module helper that it reserved as one that only computes
++    (``reserve_module_helper_name``), which a cross-loop dry pass runs
++    unchanged: the copies of Helion's persistent argreduce wrappers.  As
++    for ``compiler_libdevice_function``, a plain call of a name in a kernel
++    with raw ``hl.inline_triton`` code may be that code's own."""
++    # Each reserved name is one of those names and underscores; other calls
++    # need no device function.
++    if name.rstrip("_") not in _PURE_HELPERS:
++        return False
++    owner = DeviceFunction.current().codegen.device_function
++    if isinstance(name, _ModuleHelperName) or not owner._has_raw_inline:
++        return name in owner._pure_helpers
++    return False
++
++
+ class RingFallback(exc.Base):
+     """The gluon ring cannot lower ``feature`` of this kernel (the ring itself,
+     "ring", by default): regenerate it without that feature
+@@ -578,6 +604,8 @@ class DeviceFunction:
+         # The libdevice function each reserved helper name calls
+         # (``compiler_libdevice_function``).
+         self._libdevice_helpers: dict[str, str] = {}
++        # The reserved helper names that only compute (``compiler_pure_helper``).
++        self._pure_helpers: set[str] = set()
+         self.namespace._used_names.update(reserved_names())
+         self.namespace._used_names.update(
+             CompileEnvironment.current().backend.reserved_device_names()
+@@ -1721,11 +1749,13 @@ class DeviceFunction:
+         *,
+         source_names: frozenset[str] = frozenset(),
+         libdevice: str | None = None,
++        pure: bool = False,
+     ) -> str:
+         """Reserve a generated module helper against host and inline device
+         names.  ``libdevice`` names the libdevice function the helper calls
+-        (``compiler_libdevice_function``); the first request of a reservation
+-        (``key``, ``preferred``) records it."""
++        (``compiler_libdevice_function``), and ``pure`` says that it only
++        computes (``compiler_pure_helper``); the first request of a
++        reservation (``key``, ``preferred``) records them."""
+         # A temporary callback DeviceFunction emits into the kernel's module.
+         owner = self.codegen.device_function
+         reservation = (key, preferred)
+@@ -1747,6 +1777,9 @@ class DeviceFunction:
+         name = owner.namespace.create_name(candidate, reservation)
+         if libdevice is not None:
+             owner._libdevice_helpers[name] = libdevice
++        if pure:
++            assert preferred in _PURE_HELPERS, preferred
++            owner._pure_helpers.add(name)
+         if owner._has_raw_inline:
+             marker = _ModuleHelperName(name)
+             owner._module_helper_markers[name] = marker
+diff --git a/helion/_compiler/device_ir.py b/helion/_compiler/device_ir.py
+index a8842f1..d8d5b70 100644
+--- a/helion/_compiler/device_ir.py
++++ b/helion/_compiler/device_ir.py
+@@ -35,6 +35,7 @@ from torch._inductor.codegen.wrapper import pexpr
+ from torch._inductor.decomposition import select_decomp_table
+ from torch._inductor.lowering import lowerings
+ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
++from torch._prims_common import canonicalize_dim
+ from torch._prims_common import elementwise_dtypes
+ from torch.fx._lazy_graph_module import _LazyGraphModule
+ from torch.fx.experimental import proxy_tensor
+@@ -161,6 +162,7 @@ if TYPE_CHECKING:
+     from collections.abc import Mapping
+     from collections.abc import Sequence
+     from types import BuiltinMethodType
++    from types import NotImplementedType
+ 
+     from torch._guards import Source
+ 
+@@ -230,6 +232,95 @@ def _lerp_decomp(
+     )
+ 
+ 
++# The node meta that marks the argreduce of a ``torch.max`` or ``torch.min``
++# over a dim (``_dim_extremum_pair``).
++DIM_EXTREMUM_META = "extremum_with_index"
++
++
++def _dim_extremum_pair(
++    x: torch.Tensor, dim: int, keepdim: bool = False, *, largest: bool
++) -> tuple[torch.Tensor, torch.Tensor] | NotImplementedType:
++    """``torch.max(x, dim)`` (``largest``) or ``torch.min(x, dim)`` as eager
++    computes it: the index of the first extremum, or of the first NaN, and
++    the element at that index.  The index is the backend's argreduce, and a
++    backend whose argreduce can return another of equal extrema
++    (``Backend.argreduce_returns_first_extremum``: Pallas) refuses the pair
++    where device code keeps it (``_record_dim_extrema``).
++
++    Inductor lowers the pair as one node with two outputs, which Helion's
++    reduction lowering does not take (the pair stopped with an internal
++    error): where its Triton branch applies (a CUDA tensor of a dtype other
++    than bool) an arg-reduction that carries the value, ``argmax_with_value``
++    (or ``argmax_value`` beside ``argmax`` when one output is used), and
++    elsewhere (a CPU tensor, bool) an ``amax`` beside an ``argmax``.  That
++    ``amax`` would not be the element at the index where a row's extremum is
++    a zero of both signs: eager returns the zero that comes first, IEEE's
++    maximum +0.0 and its minimum -0.0.  Here the value is a second reduction
++    of the row, in which every element but the one at the index is the
++    reduction's identity: it is that element in any order of combines, a
++    zero with its sign, a NaN as a NaN (whose payload the backend's maximum
++    need not keep).
++    """
++    dim = canonicalize_dim(x.ndim, dim)
++    if x.ndim == 0 or (isinstance(x.size(dim), int) and x.size(dim) == 1):
++        # Inductor lowers a reduction of one element element-wise, value and
++        # index both, as Helion has always compiled it.
++        return NotImplemented
++    argreduce = torch.ops.aten.argmax if largest else torch.ops.aten.argmin
++    # The index of a bool row is that of its int32 image, as Inductor's
++    # argreduce lowering takes it: a backend would otherwise accumulate and
++    # compare the argreduce in a one-bit type (Triton's rolled reduction
++    # carries an int1 accumulator that its loop reassigns an int64).
++    operand = x
++    if x.dtype == torch.bool:
++        operand = x.to(torch.int32)
++    indices = argreduce.default(operand, dim, True)
++    # The argreduce's node carries the pair for ``_record_dim_extrema``:
++    # its ``original_aten`` names the outermost decomposed operation, which
++    # can be another one whose decomposition calls this one.
++    mode = proxy_tensor.get_proxy_mode()
++    assert mode is not None
++    proxy = proxy_tensor.get_proxy_slot(indices, mode.tracer).proxy
++    proxy.node.meta[DIM_EXTREMUM_META] = True
++    shape = [1] * x.ndim
++    shape[dim] = x.size(dim)
++    positions = torch.arange(x.size(dim), device=x.device)
++    if x.dtype.is_floating_point:
++        identity: float | int | bool = -math.inf if largest else math.inf
++    elif x.dtype == torch.bool:
++        identity = not largest
++    else:
++        info = torch.iinfo(x.dtype)
++        identity = info.min if largest else info.max
++    picked = torch.where(positions.view(shape) == indices, x, identity)
++    extremum = torch.ops.aten.amax if largest else torch.ops.aten.amin
++    values = extremum.default(picked, [dim], keepdim)
++    return values, indices if keepdim else indices.squeeze(dim)
++
++
++def _record_dim_extrema(graph: torch.fx.Graph) -> None:
++    """The ``torch.max`` and ``torch.min`` over a dim of more than one element
++    that ``graph`` keeps once its dead code is removed: the argreduces of
++    their decomposition, which ``_dim_extremum_pair`` marks
++    (``DIM_EXTREMUM_META``).  A backend whose argreduce can return
++    another of equal extrema (``Backend.argreduce_returns_first_extremum``)
++    refuses them, and any other records them (``has_dim_extremum_pair``).
++    A call whose result is unused, which compiled before the decomposition,
++    is neither."""
++    for node in graph.nodes:
++        if not node.meta.get(DIM_EXTREMUM_META):
++            continue
++        env = CompileEnvironment.current()
++        if not env.backend.argreduce_returns_first_extremum:
++            with node.meta["location"]:
++                raise env.backend.unsupported(
++                    "torch.max/torch.min over a dim of more than one element, "
++                    "since its argmax/argmin can return the last of equal "
++                    "extrema where eager returns the first"
++                )
++        env.has_dim_extremum_pair = True
++
++
+ def _computed_as_eager(
+     decomposition: Callable[..., torch.Tensor],
+ ) -> Callable[..., torch.Tensor]:
+@@ -449,6 +540,13 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
+     # can decompose a small-k topk into argmax rounds and an aten.cat, which
+     # would bypass that lowering.
+     decomp_table.pop(torch.ops.aten.topk.default, None)
++    # ``torch.max(x, dim)`` and ``torch.min(x, dim)`` as eager computes them.
++    decomp_table[torch.ops.aten.max.dim] = functools.partial(
++        _dim_extremum_pair, largest=True
++    )
++    decomp_table[torch.ops.aten.min.dim] = functools.partial(
++        _dim_extremum_pair, largest=False
++    )
+     # ``torch.lerp`` as eager computes it.
+     for overload in (torch.ops.aten.lerp.Scalar, torch.ops.aten.lerp.Tensor):
+         decomp_table[overload] = _computed_as_eager(_lerp_decomp)
+@@ -1634,6 +1732,7 @@ class DeviceIR:
+                 raise exc.NotAllowedInHelperFunction
+         resolve_scalar_index_aliases(graph)
+         graph.eliminate_dead_code(is_impure_node=is_impure_node)
++        _record_dim_extrema(graph)
+         graph_id = len(self.graphs)
+         self.graphs.append(graph_info_cls(graph_id=graph_id, graph=graph, **kwargs))
+         return graph_id
+diff --git a/helion/_compiler/pallas/backend.py b/helion/_compiler/pallas/backend.py
+index 7575d48..5760e4a 100644
+--- a/helion/_compiler/pallas/backend.py
++++ b/helion/_compiler/pallas/backend.py
+@@ -756,6 +756,20 @@ class PallasBackend(Backend):
+     def is_indexed_reduction(self, reduction_type: str) -> bool:
+         return reduction_type in {"argmin", "argmax"}
+ 
++    @property
++    def argreduce_returns_first_extremum(self) -> bool:
++        """False.  On a TPU, CI's Pallas TPU job (JAX 0.12.1) measured this
++        backend's argmax, ``jnp.argmax`` of the block, as the index of
++        ``torch.max`` over a dim: for rows that repeat their maximum it
++        returned the last of the equal maxima, where eager returns the first,
++        and for a row of 28 elements that are all -inf the index 127, outside
++        the row.  ``pallas-interpret`` returns the first.  ``jnp.argmin``
++        lowers to the same Mosaic ``tpu.reduce_index`` and was not run on a
++        TPU.  ``torch.argmax`` and ``torch.argmin`` keep this argreduce
++        (KNOWN_GAPS.md,
++        pallas-tpu-argreduce-returns-the-last-of-equal-extrema)."""
++        return False
++
+     def argreduce_result_expr(
+         self,
+         input_name: str,
+diff --git a/helion/_compiler/reduction_strategy.py b/helion/_compiler/reduction_strategy.py
+index f1c27ee..837e622 100644
+--- a/helion/_compiler/reduction_strategy.py
++++ b/helion/_compiler/reduction_strategy.py
+@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
+ from typing import Any
+ from typing import Generic
+ from typing import TypeVar
++from typing import cast
+ 
+ import sympy
+ import torch
+@@ -15,6 +16,7 @@ from torch._inductor import ir
+ from torch._inductor.codegen.simd import constant_repr
+ from torch._inductor.runtime.runtime_utils import next_power_of_2
+ from torch._prims_common import get_computation_dtype
++from torch.utils._sympy.functions import CeilDiv
+ 
+ from .. import exc
+ from .._compat import shape_env_size_hint
+@@ -714,6 +716,12 @@ class ReductionStrategy(TileStrategy):
+             block_size_var, dtype, block_idx, axis=self._get_thread_axis()
+         )
+ 
++    def _position_type(self) -> str:
++        """The type of the positions of a block along the reduced dim
++        (``Backend.reduction_position_type``)."""
++        env = CompileEnvironment.current()
++        return env.backend.reduction_position_type(env.index_dtype)
++
+     def argreduce_position_var(self) -> str:
+         """Positions along the reduced dim, as argmin/argmax return them.
+ 
+@@ -722,6 +730,19 @@ class ReductionStrategy(TileStrategy):
+         """
+         return self.index_var(self.block_index)
+ 
++    def _marked(self, node: ast.AST) -> ast.AST:
++        """``node``, a statement or an expression of a reduction that the
++        backend wrote as a string, with its calls of the module helpers that
++        the backend reserves by name (the copies of Helion's argreduce
++        wrappers, ``TritonBackend._argreduce_helper``) marked, so that a raw
++        inline snippet's name renames them with the helpers
++        (``mark_generated_module_statement``)."""
++        statement = (
++            node if isinstance(node, ast.stmt) else ast.Expr(cast("ast.expr", node))
++        )
++        self.fn.mark_generated_module_statement(statement)
++        return node
++
+     def call_indexed_reduction(
+         self,
+         input_name: str,
+@@ -1044,10 +1065,9 @@ class PersistentReductionStrategy(ReductionStrategy):
+         Backends whose strategy walks the dimension in a lane loop override
+         this to emit them per lane.
+         """
+-        env = CompileEnvironment.current()
+         index_var = self.index_var(self.block_index)
+         state.add_statement(
+-            f"{index_var} = {self._index_init_expr(block_size_var, env.index_type(), self.block_index)}"
++            f"{index_var} = {self._index_init_expr(block_size_var, self._position_type(), self.block_index)}"
+         )
+         if self._mask_var is not None:
+             state.add_statement(
+@@ -1155,7 +1175,9 @@ class PersistentReductionStrategy(ReductionStrategy):
+             fake_input,
+             fake_output,
+         )
+-        return expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
++        return self._marked(
++            expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
++        )
+ 
+ 
+ class LoopedReductionStrategy(ReductionStrategy):
+@@ -1259,6 +1281,101 @@ class LoopedReductionStrategy(ReductionStrategy):
+     def _reduction_thread_count(self) -> int:
+         return self._thread_count
+ 
++    def _device_config_values(self, extent: sympy.Expr) -> sympy.Expr:
++        """``extent`` with each symbol that has no host origin and that the
++        config gives an integer (``CompileEnvironment.config_value``: a block
++        size, also one that another block size sets) replaced by that
++        integer.  The host's scalars, tunables declared there among them,
++        stay: the host computes an expression of them at the launch."""
++        env = CompileEnvironment.current()
++        host = HostFunction.current()
++        values: dict[sympy.Basic, sympy.Integer] = {}
++        for symbol in extent.free_symbols:
++            if host.is_host_scalar_expr(symbol):
++                continue
++            value = env.config_value(symbol, self.fn.config)
++            if value is not None:
++                values[symbol] = sympy.Integer(value)
++        return cast("sympy.Expr", extent.xreplace(values))
++
++    def _static_stop(self, stop: sympy.Expr) -> int | None:
++        """The stop of the loop's range where the config makes it an integer
++        (``CompileEnvironment.config_value``: a literal, a tunable, a block
++        size), which the device code writes as a literal or a constexpr,
++        also where the config's block sizes cancel its other symbols
++        (``_device_config_values``); None where it is symbolic."""
++        value = CompileEnvironment.current().config_value(stop, self.fn.config)
++        if value is not None:
++            return value
++        resolved = self._device_config_values(stop)
++        return int(resolved) if isinstance(resolved, sympy.Integer) else None
++
++    def _bounds_from_host(self) -> bool:
++        """Whether the backend takes a symbolic extent's bounds from the host
++        under the index dtype (``Backend.reduction_loop_bounds_from_host``)."""
++        env = CompileEnvironment.current()
++        return env.backend.reduction_loop_bounds_from_host(env.index_dtype)
++
++    def _loop_typed_expr(
++        self, state: CodegenState, expr: str, extent: sympy.Expr
++    ) -> str:
++        """``expr``, the positions of the loop over ``extent`` or the first
++        value of its argmin or argmax's index, promoted with the type that
++        the loop's stop (``_loop_bounds``) takes at the launch where it is
++        symbolic (``Backend.reduction_loop_symbolic_stop_expr``), as the
++        offset plus the positions are, under every index dtype: every
++        iteration assigns the index the positions, and Triton's CPU
++        interpreter, whose offset is a Python int, computes the offset plus
++        the positions in the positions' type.  Compiled, the positions take
++        that type through their sum with the offset in any case."""
++        if self._static_stop(extent) is not None:
++            return expr
++        backend = CompileEnvironment.current().backend
++        stop = state.sympy_expr(self._loop_bounds(extent)[1])
++        return backend.reduction_loop_symbolic_stop_expr(expr, stop)
++
++    def _loop_bounds(self, numel: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
++        """The extent and the stop of the loop over the extent ``numel``,
++        for the mask and the range: ``numel`` for both, or where the backend
++        takes a symbolic extent's bounds from the host
++        (``Backend.reduction_loop_bounds_from_host``), ``numel`` with the
++        values that the config gives its symbols of no host origin
++        (``_device_config_values``): the integer where they make it one,
++        else, where the rest are the host's scalars, that expression, and
++        for the stop, where a mask covers a partial chunk, that expression
++        rounded up to a multiple of the chunk, the value that the loop's
++        counter takes after its last chunk.  Such an extent, where it is not
++        one of the host's scalars, and such a stop are arguments that the
++        host computes (``DeviceFunction.root_grid_operand``, which keeps one
++        argument per expression)."""
++        env = CompileEnvironment.current()
++        if (
++            not self._bounds_from_host()
++            or env.config_value(numel, self.fn.config) is not None
++        ):
++            return numel, numel
++        extent = self._device_config_values(numel)
++        if isinstance(extent, sympy.Integer):
++            return extent, extent
++        if not HostFunction.current().is_host_scalar_expr(extent):
++            return numel, numel
++        if not isinstance(extent, sympy.Symbol):
++            self.fn.root_grid_operand(extent, "reduction_extent")
++        if self._mask_var is None:
++            return extent, extent
++        step = self._loop_block_size
++        stop = cast("sympy.Expr", sympy.Mul(CeilDiv(extent, sympy.Integer(step)), step))
++        self.fn.root_grid_operand(stop, "reduction_stop")
++        return extent, stop
++
++    def _loop_index_dtype(self, stop: sympy.Expr) -> torch.dtype:
++        """The dtype of the positions of the loop whose range stops at
++        ``stop`` (``Backend.reduction_loop_index_dtype``)."""
++        env = CompileEnvironment.current()
++        return env.backend.reduction_loop_index_dtype(
++            env.index_dtype, self._static_stop(stop), self._loop_block_size
++        )
++
+     def _register_block_size_constexpr(
+         self, state: CodegenState, block_size_var: str
+     ) -> None:
+@@ -1308,10 +1425,22 @@ class LoopedReductionStrategy(ReductionStrategy):
+             emitter.register_dynamic_trip_count(
+                 state, numel, offset_var, block_size_var
+             )
+-        inner_body: list[ast.AST] = [
+-            statement_from_string(
+-                f"{index_var} = {offset_var} + {self._index_init_expr(f'({block_size_var})', env.index_type(), block_index)}"
++        extent, loop_stop = self._loop_bounds(numel)
++        stop_expr = state.sympy_expr(extent)
++        loop_stop_expr = state.sympy_expr(loop_stop)
++        # The positions take the type that the compiled code gives their sum
++        # with the loop's offset, which a symbolic stop gives at the launch.
++        positions = self._loop_typed_expr(
++            state,
++            self._index_init_expr(
++                f"({block_size_var})",
++                env.backend.index_type_str(self._loop_index_dtype(numel)),
++                block_index,
+             ),
++            numel,
++        )
++        inner_body: list[ast.AST] = [
++            statement_from_string(f"{index_var} = {offset_var} + {positions}"),
+         ]
+         body: list[ast.AST] = inner_body
+         if emitter is not None:
+@@ -1320,13 +1449,13 @@ class LoopedReductionStrategy(ReductionStrategy):
+             )
+         elif (mask_var := self._mask_var) is not None:
+             inner_body.append(
+-                statement_from_string(
+-                    f"{mask_var} = {index_var} < {state.sympy_expr(numel)}"
+-                )
++                statement_from_string(f"{mask_var} = {index_var} < {stop_expr}")
+             )
+ 
+         range_begin = "0"
+-        range_end = state.sympy_expr(numel)
++        range_end = env.backend.reduction_loop_stop_expr(
++            loop_stop_expr, self._static_stop(numel), self._loop_block_size
++        )
+         if emitter is not None:
+             range_begin, range_end = emitter.rolled_range(
+                 state, offset_var, block_size_var, range_begin, range_end
+@@ -1348,9 +1477,8 @@ class LoopedReductionStrategy(ReductionStrategy):
+             type_comment=None,
+         )
+         # Extract end_var_name from the actual numel expression used in the range()
+-        end_var_name = state.sympy_expr(numel)
+         block_id_to_info = {
+-            block_index: LoopDimInfo(end_var_name=end_var_name, end_expr=numel)
++            block_index: LoopDimInfo(end_var_name=stop_expr, end_expr=numel)
+         }
+         tracker = ThreadAxisTracker()
+         if self._claims_thread_axis():
+@@ -1447,11 +1575,20 @@ class LoopedReductionStrategy(ReductionStrategy):
+                         state, device_loop, reduction_type
+                     )
+                 acc_index = self.fn.new_var(f"{state.fx_node.name}_acc_index", dce=True)
+-                index_dtype = env.index_dtype
++                # In the type of the positions that each iteration assigns,
++                # which follows the stop of the loop's range.
++                loop_extent = device_loop.block_id_to_info[self.block_index].end_expr
++                assert loop_extent is not None
++                index_dtype = self._loop_index_dtype(loop_extent)
++                acc_index_init = self._loop_typed_expr(
++                    state,
++                    backend.full_expr(
++                        shape_dims, repr(torch.iinfo(index_dtype).max), index_dtype
++                    ),
++                    loop_extent,
++                )
+                 device_loop.outer_prefix.append(
+-                    statement_from_string(
+-                        f"{acc_index} = {backend.full_expr(shape_dims, repr(torch.iinfo(index_dtype).max), index_dtype)}"
+-                    )
++                    statement_from_string(f"{acc_index} = {acc_index_init}")
+                 )
+                 index = self.broadcast_str(
+                     self.index_var(self.block_index), fake_input, dim
+@@ -1464,7 +1601,7 @@ class LoopedReductionStrategy(ReductionStrategy):
+                     index=index,
+                     dtype=acc_dtype,
+                 ):
+-                    state.add_statement(stmt)
++                    state.add_statement(self._marked(statement_from_string(stmt)))
+                 expr = self.call_indexed_reduction(
+                     acc,
+                     acc_index,
+@@ -1476,7 +1613,9 @@ class LoopedReductionStrategy(ReductionStrategy):
+             # Ensure the final reduction result matches torch.* dtype semantics
+             expr = self.maybe_reshape(expr, dim, fake_input, fake_output)
+             expr = backend.cast_expr(expr, _dtype_str(fake_output.dtype))
+-            device_loop.outer_suffix.append(statement_from_string(f"{result} = {expr}"))
++            device_loop.outer_suffix.append(
++                self._marked(statement_from_string(f"{result} = {expr}"))
++            )
+ 
+             # Optional: emit a dtype static assert right after the assignment when enabled
+             if env.settings.debug_dtype_asserts:
+@@ -1683,4 +1822,6 @@ class BlockReductionStrategy(ReductionStrategy):
+             # it is a fold site too.
+             if emitter is not None:
+                 emitter.record_lane_fold_site(expr)
+-        return expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
++        return self._marked(
++            expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
++        )
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 0c34846..fd896cd 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -1122,6 +1122,89 @@ class TritonBackend(Backend):
+     ) -> str:
+         return f"tl.arange(0, {block_size_var}).to({dtype})"
+ 
++    def reduction_loop_index_dtype(
++        self, index_dtype: torch.dtype, stop: int | None, step: int
++    ) -> torch.dtype:
++        # ``roffset + tl.arange(...).to(T)``: Triton types a ``tl.range``'s
++        # offset by promoting its start 0, its stop and its step, and
++        # promotes the offset with the positions of
++        # ``reduction_position_type``.  For a literal or constexpr stop T is
++        # that promotion, with the stop as ``reduction_loop_stop_expr``
++        # writes it (``_loop_counter_int_dtype``), so that Triton's CPU
++        # interpreter, whose offset is a Python int, computes the positions
++        # in it as the compiled code does.  A loop-carried accumulator keeps
++        # the type of its first value, and Triton refuses one that the loop
++        # reassigns another.  A symbolic stop is typed by its value at the
++        # launch (int64 from 2**31): T is the positions' dtype, and the
++        # positions and the accumulator's first value are promoted with the
++        # stop's type (``reduction_loop_symbolic_stop_expr``).
++        positions = _wide_reduction_pos_dtype(index_dtype)
++        if stop is None:
++            return positions
++        return _triton_integer_promotion(
++            _loop_counter_int_dtype(stop, step), positions
++        )
++
++    def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
++        # Triton types a literal or constexpr stop int32 below 2**31 and
++        # uint32 below 2**32 (``to_tensor_type``), and the loop's counter
++        # with it, and builds the loop as an ``scf.for`` without its
++        # signedness (``CodeGenerator.visit_For``), which compares the
++        # counter with the stop signed.  With a uint32 stop a loop from 0
++        # ran no iteration, and an int32 counter has to hold the value it
++        # takes after the last chunk, the stop rounded up to a multiple of
++        # the step.  Where it does not, the stop takes int64, and the
++        # counter with it.
++        if (
++            stop is not None
++            and stop < 2**32
++            and _loop_counter_int_dtype(stop, step) == torch.int64
++        ):
++            return self.cast_expr(expr, self.dtype_str(torch.int64))
++        return expr
++
++    def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:
++        # Triton types a number argument by its value at the launch, int64
++        # from 2**31, and the loop's offset with it.  ``0 * stop`` promotes
++        # ``expr`` alike, also in Triton's CPU interpreter, whose offset is
++        # a Python int and whose number argument is a tensor of that type; a
++        # launch whose stop is an int32 compiles to the code it had (the
++        # zero folds).
++        return f"({expr} + 0 * ({stop}))"
++
++    def reduction_loop_bounds_from_host(self, index_dtype: torch.dtype) -> bool:
++        # Device code computes an expression of size arguments in the type
++        # that Triton gives them by their values at the launch, int32 below
++        # 2**31, where it can wrap (``8 * x_size_1``; KNOWN_GAPS.md,
++        # int-argument-typed-by-its-value-on-triton).  And Triton types the
++        # loop's counter by its stop: an int32 stop past 2**31 minus the
++        # chunk gives a last increment that wraps below it (``scf.for``
++        # compares signed), and the loop does not end.  The host computes
++        # both as Python ints, the stop rounded up to a multiple of the
++        # chunk, and each argument takes the type of its value.
++        #
++        # Only under an 8- or 16-bit index dtype, whose positions this
++        # backend moves to int32 (``_wide_reduction_pos_dtype``) and whose
++        # code changes in any case, and in a kernel that takes
++        # ``torch.max`` or ``torch.min`` over a dim of more than one element,
++        # which did not compile before their decomposition
++        # (``has_dim_extremum_pair``).  Under a
++        # 32- or 64-bit one the loops of other kernels are those that
++        # pretuned and searched configs were measured with, and a loop that
++        # runs to a stop other than its mask's extent compiles to other
++        # machine code: ptxas no longer keeps the loop's loads in flight
++        # together (KNOWN_GAPS.md,
++        # looped-reduction-over-a-symbolic-stop-near-int32-on-triton).
++        from ..compile_environment import CompileEnvironment
++
++        return (
++            torch.iinfo(index_dtype).bits < 32
++            or CompileEnvironment.current().has_dim_extremum_pair
++        )
++
++    def reduction_position_type(self, index_dtype: torch.dtype) -> str:
++        return self.index_type_str(_wide_reduction_pos_dtype(index_dtype))
++
+     def reduction_index_zero_expr(self, dtype: str) -> str:
+         # Triton requires block shapes to be powers of 2. As of triton 3.8.0
+         # (triton-lang/triton#10687, 2026-06), is_power_of_two(0) returns False,
+@@ -1383,6 +1466,40 @@ class TritonBackend(Backend):
+     def is_indexed_reduction(self, reduction_type: str) -> bool:
+         return reduction_type in {"argmin", "argmax"}
+ 
++    def _argreduce_helper(self, helper: str) -> str:
++        """The function that the device code calls for Inductor's argreduce
++        helper ``helper`` (``max_with_index`` and the others).
++
++        Triton's CPU interpreter runs this backend's kernels: they call
++        Helion's wrappers of Inductor's helpers, which run as compiled
++        Triton does there and are Inductor's when compiled.  Gluon and
++        TileIR kernels, which it does not run, call Inductor's, as before
++        the wrappers.  A kernel in which ``helion_triton_helpers`` can be
++        another binding (KNOWN_GAPS.md,
++        kernel-named-like-a-triton-import-breaks-its-device-code) calls
++        copies of the wrappers in its own module
++        (``_local_argreduce_helpers``): the kernel's host or device
++        function takes the name, its host code binds or reads it (a
++        parameter, a local, a global), an ``hl.triton_kernel`` source names
++        it, or an ``hl.inline_triton`` snippet can bind it
++        (``raw_inline_can_bind``).
++        """
++        from ..device_function import DeviceFunction
++        from .inline_triton_ops import inline_module_names
++        from .inline_triton_ops import raw_inline_can_bind
++
++        name = "helion_triton_helpers"
++        if self.name != "triton":
++            return f"triton_helpers.{helper}"
++        fn = DeviceFunction.current()
++        if (
++            name in inline_module_names(fn)
++            or raw_inline_can_bind(fn, name)
++            or fn.module_helper_name(name, f"_{name}") != name
++        ):
++            return _local_argreduce_helpers(fn)[helper]
++        return f"{name}.{helper}"
++
+     def argreduce_result_expr(
+         self,
+         input_name: str,
+@@ -1398,7 +1515,7 @@ class TritonBackend(Backend):
+     ) -> str:
+         helper = "max" if reduction_type == "argmax" else "min"
+         return (
+-            f"triton_helpers.{helper}_with_index("
++            f"{self._argreduce_helper(f'{helper}_with_index')}("
+             f"{input_name}, {index_value}, {dim})[1].to({self.dtype_str(output_dtype)})"
+         )
+ 
+@@ -1415,8 +1532,8 @@ class TritonBackend(Backend):
+         helper = "maximum" if reduction_type == "argmax" else "minimum"
+         return [
+             (
+-                f"{acc}, {acc_index} = "
+-                f"triton_helpers.{helper}_with_index({acc}, {acc_index}, {value}, {index})"
++                f"{acc}, {acc_index} = {self._argreduce_helper(f'{helper}_with_index')}"
++                f"({acc}, {acc_index}, {value}, {index})"
+             )
+         ]
+ 
+@@ -1942,6 +2059,129 @@ class GluonBackend(TritonBackend):
+ 
+ 
+ _PACKED_FP4 = torch.float4_e2m1fn_x2
++#: Helion's wrappers of Inductor's argreduce helpers
++#: (``helion/runtime/triton/helpers.py``), and the functions of that module
++#: that they call.
++_ARGREDUCE_WRAPPERS = (
++    "max_with_index",
++    "min_with_index",
++    "maximum_with_index",
++    "minimum_with_index",
++)
++_ARGREDUCE_WRAPPER_CALLEES = ("_float32_of", "_keyed", "_interpreted_update")
++
++
++def _local_argreduce_helpers(fn: DeviceFunction) -> dict[str, str]:
++    """The names of copies of Helion's argreduce wrappers in the kernel's
++    module, by the wrapper's name, for a kernel in which
++    ``helion_triton_helpers`` can be another binding
++    (``TritonBackend._argreduce_helper``).
++
++    They are module-level ``triton.jit`` functions under names that the
++    kernel's host and device functions and its inline Triton code cannot
++    take (``reserve_module_helper_name``: markers where the kernel has raw
++    ``hl.inline_triton`` code), as the fast_math exp's wrapper is
++    (``_fast_expf_function``): each wrapper's source, and of the functions
++    it calls, with those renamed to their copies, Inductor's helpers to
++    imports of them under reserved names, the test for a tensor of the
++    interpreter to the one that the exp's wrapper makes
++    (``interpreter_hasattr``), and without the annotations but
++    ``tl.constexpr``: they read no builtin that the kernel's host function
++    can replace in its module.  They import nothing from Helion, so a
++    Helion-free export keeps them as they are.  The cross-loop dry pass
++    classifies the persistent argreduce's copies as it classifies the
++    wrappers (``compiler_pure_helper``).
++    """
++    from .inline_triton_ops import inline_module_names
++    from .reduce_ops import interpreter_hasattr
++
++    names = inline_module_names(fn)
++
++    def reserve(name: str) -> str:
++        preferred = f"_helion_argr_{name.lstrip('_')}"
++        return fn.reserve_module_helper_name(
++            preferred,
++            f"{preferred}_",
++            _local_argreduce_helpers,
++            source_names=names,
++            pure=name in ("max_with_index", "min_with_index"),
++        )
++
++    copies = {
++        name: reserve(name)
++        for name in (*_ARGREDUCE_WRAPPERS, *_ARGREDUCE_WRAPPER_CALLEES)
++    }
++    inductor = {name: reserve(f"inductor_{name}") for name in _ARGREDUCE_WRAPPERS}
++    check = interpreter_hasattr(fn)
++
++    class Copy(ast.NodeTransformer):
++        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
++            self.generic_visit(node)
++            node.name = copies[node.name]
++            first = node.body[0]
++            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
++                node.body = node.body[1:]
++            # The annotations that Triton reads alone (``tl.constexpr``): the
++            # others name builtins (``tuple``) that a kernel can take.
++            node.returns = None
++            for arg in node.args.args:
++                if (
++                    arg.annotation is None
++                    or ast.unparse(arg.annotation) != "tl.constexpr"
++                ):
++                    arg.annotation = None
++            return node
++
++        def visit_Name(self, node: ast.Name) -> ast.Name:
++            if node.id in copies:
++                node.id = copies[node.id]
++            return node
++
++        def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
++            self.generic_visit(node)
++            if isinstance(node.value, ast.Name) and node.value.id == "triton_helpers":
++                return ast.copy_location(
++                    ast.Name(inductor[node.attr], ast.Load()), node
++                )
++            return node
++
++        def visit_Call(self, node: ast.Call) -> ast.AST:
++            self.generic_visit(node)
++            if isinstance(node.func, ast.Name) and node.func.id == "_interpreted":
++                (value,) = (ast.unparse(arg) for arg in node.args)
++                return ast.copy_location(
++                    expr_from_string(
++                        f"tl.constexpr({check}({value}, 'handle') "
++                        f"and {check}({value}.handle, 'data'))"
++                    ),
++                    node,
++                )
++            return node
++
++    # CPU code generation also works on builds without Triton installed.
++    path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
++    functions = [
++        Copy().visit(node)
++        for node in ast.parse(path.read_text(encoding="utf-8")).body
++        if isinstance(node, ast.FunctionDef) and node.name in copies
++    ]
++    assert len(functions) == len(copies), sorted(copies)
++    fn.codegen.ensure_module_statements(
++        "\n".join(
++            [
++                *(
++                    "from torch._inductor.runtime.triton_helpers import "
++                    f"{name} as {alias}"
++                    for name, alias in inductor.items()
++                ),
++                *map(ast.unparse, functions),
++            ]
++        ),
++        generated_helpers=True,
++    )
++    return copies
++
++
+ _HALVES = frozenset({torch.float16, torch.bfloat16})
+ # The fp8 dtypes that Triton holds as floats.
+ _FP8 = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
+@@ -1970,6 +2210,45 @@ def _is_bool_or_integer(dtype: torch.dtype) -> bool:
+     return not (dtype.is_floating_point or dtype.is_complex)
+ 
+ 
++def _wide_reduction_pos_dtype(index_dtype: torch.dtype) -> torch.dtype:
++    """The dtype of the positions along a reduced dim: int32 under an 8- or
++    16-bit index dtype, as a tile's coordinates are
++    (``TileStrategy._root_coordinate_dtype``).  In the index dtype a block's
++    lanes past its range wrap (lanes 128 to 255 of a block of 256 address the
++    128 elements before it under int8), and so does arithmetic on positions
++    that fit it (``2 * position`` of a strided slice)."""
++    if torch.iinfo(index_dtype).bits < 32:
++        return torch.int32
++    return index_dtype
++
++
++def _loop_counter_int_dtype(stop: int, step: int) -> torch.dtype:
++    """The dtype of the counter of a rolled reduction's loop from 0 to the
++    integer ``stop`` in steps of the int32 ``step``: int32 where it holds
++    the value that the counter takes after the last chunk, the stop rounded
++    up to a multiple of the step, int64 otherwise.  Triton types a literal
++    int64 from 2**32 and uint64 from 2**63 (``to_tensor_type``), and
++    ``TritonBackend.reduction_loop_stop_expr`` casts a smaller stop to
++    int64 where int32 does not hold that value."""
++    if stop >= 2**63:
++        return torch.uint64
++    if -(-stop // step) * step < 2**31:
++        return torch.int32
++    return torch.int64
++
++
++def _triton_integer_promotion(a: torch.dtype, b: torch.dtype) -> torch.dtype:
++    """Triton's promotion of two integer dtypes (``integer_promote_impl``):
++    the wider of one signedness, the unsigned one at a width at least the
++    signed one's."""
++    a_bits, b_bits = torch.iinfo(a).bits, torch.iinfo(b).bits
++    if a.is_signed == b.is_signed:
++        return a if a_bits > b_bits else b
++    if not a.is_signed:
++        return a if a_bits >= b_bits else b
++    return b if b_bits >= a_bits else a
++
++
+ def _is_infinity_of(value: bool | float, dtype: torch.dtype) -> bool:
+     """Whether ``value`` is an infinity and the fp8 ``dtype`` has one:
+     float8_e5m2 does, float8_e4m3fn has none."""
+diff --git a/helion/_compiler/triton/inline_triton_ops.py b/helion/_compiler/triton/inline_triton_ops.py
+index 44960c3..d84115c 100644
+--- a/helion/_compiler/triton/inline_triton_ops.py
++++ b/helion/_compiler/triton/inline_triton_ops.py
+@@ -12,9 +12,12 @@ import ast
+ from collections.abc import Mapping
+ from collections.abc import Sequence
+ import inspect
++import re
++import string
+ import textwrap
+ from typing import TYPE_CHECKING
+ from typing import cast
++import unicodedata
+ 
+ import torch
+ from torch._inductor.codegen.wrapper import (
+@@ -335,6 +338,62 @@ def inline_module_names(function: DeviceFunction) -> frozenset[str]:
+     return result
+ 
+ 
++def raw_inline_can_bind(function: DeviceFunction, name: str) -> bool:
++    """Whether one of the kernel's ``hl.inline_triton`` snippets can bind
++    ``name``, read from its template before the fields are formatted, so
++    that a snippet that code generation formats later counts as well.  The
++    fields become device names and constants, so a snippet can bind
++    ``name`` where its template, whose identifiers Python reads in NFKC
++    form, holds it as a word, or where a field can build part of a name:
++    one with a format spec, a conversion, an index or an attribute, or one
++    beside an identifier character or another field.  A source that is not
++    a string, or a template that ``str.format`` cannot parse (whose
++    formatting reports the error), counts as able to."""
++    pattern = re.compile(rf"\b{re.escape(name)}\b")
++    for info in function.codegen.device_function.codegen.codegen_graphs:
++        for node in info.graph.find_nodes(op="call_function", target=inline_triton):
++            source = node.args[0] if node.args else node.kwargs.get("triton_source")
++            if (
++                not isinstance(source, str)
++                or pattern.search(unicodedata.normalize("NFKC", source))
++                or _a_field_can_build_a_name(source)
++            ):
++                return True
++    return False
++
++
++def _a_field_can_build_a_name(template: str) -> bool:
++    """Whether a replacement field of ``template``, parsed as ``str.format``
++    parses it, can build part of a name (``raw_inline_can_bind``)."""
++
++    def joins(char: str) -> bool:
++        return bool(char) and any(
++            f"a{form}".isidentifier()
++            for form in (char, unicodedata.normalize("NFKC", char))
++        )
++
++    try:
++        pieces = list(string.Formatter().parse(template))
++    except ValueError:
++        return True
++    for index, (literal, field, spec, conversion) in enumerate(pieces):
++        if field is None:
++            continue
++        after = pieces[index + 1] if index + 1 < len(pieces) else ("", None, "", None)
++        if (
++            spec
++            or conversion is not None
++            or "." in field
++            or "[" in field
++            or joins(literal[-1:])
++            or (not literal and index > 0)
++            or joins(after[0][:1])
++            or (not after[0] and after[1] is not None)
++        ):
++            return True
++    return False
++
++
+ def _get_or_add_triton_function_preamble(
+     state: CodegenState, triton_source_or_fn: object
+ ) -> str:
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..fc8f5f1 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -566,8 +566,7 @@ class _SplitReduction:
+         if limit is not None and plan.length + chunk > limit:
+             # A row past the index arithmetic (one the host code expands;
+             # the arguments chose the dtype): the chunks' starts and bounds
+-            # in int64.  (An index dtype narrower than 32 bits wraps its
+-            # lanes' offsets past its range split or not.)
++            # in int64.
+             pid = f"{pid}.to(tl.int64)"
+         fn.preamble.append(statement_from_string(f"{self.pid_var} = {pid}"))
+ 
+@@ -723,12 +722,11 @@ class SplitPersistentReductionStrategy(_SplitReduction, PersistentReductionStrat
+     def _codegen_index(
+         self, state: CodegenState, block_size_var: str, numel: sympy.Expr
+     ) -> None:
+-        env = CompileEnvironment.current()
+         offset = self.offset_vars[self.block_index]
+         state.add_statement(f"{offset} = {self.base_index_expr(block_size_var)}")
+         index_var = self.index_var(self.block_index)
+         arange = self._index_init_expr(
+-            block_size_var, env.index_type(), self.block_index
++            block_size_var, self._position_type(), self.block_index
+         )
+         state.add_statement(f"{index_var} = {offset} + {arange}")
+         if self._mask_var is not None:
+diff --git a/helion/runtime/triton/helpers.py b/helion/runtime/triton/helpers.py
+index c616c0a..0eb06d9 100644
+--- a/helion/runtime/triton/helpers.py
++++ b/helion/runtime/triton/helpers.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from typing import TYPE_CHECKING
+ 
+ import torch
++from torch._inductor.runtime import triton_helpers
+ import triton
+ import triton.language as tl
+ 
+@@ -12,7 +13,11 @@ if TYPE_CHECKING:
+ __all__ = [
+     "integer_full",
+     "max_propagate_nan",
++    "max_with_index",
++    "maximum_with_index",
+     "min_propagate_nan",
++    "min_with_index",
++    "minimum_with_index",
+     "triton_wait_signal",
+ ]
+ 
+@@ -85,6 +90,139 @@ def min_propagate_nan(x: tl.tensor, dim: tl.constexpr) -> tl.tensor:
+     return tl.reduce(_promote_to_32_bits(x), dim, _minimum_propagate_nan)  # pyrefly: ignore [bad-return]
+ 
+ 
++# The argreduce helpers below are Inductor's, which compiled Triton runs as
++# they are written.  Triton's CPU interpreter runs some of their operations
++# otherwise: it holds a bfloat16 element as its 16-bit storage word, which
++# the helpers compared as an unsigned integer; it evaluates the ``not
++# b_isnan`` of a rolled update as Python's ``not`` of the whole block, which
++# is False for a block of more than one element; and it compares floats
++# through numpy, which takes a subnormal for a zero on a host that flushes
++# denormals (``torch.set_flush_denormal``).  There the helpers compare a
++# bfloat16, fp32 or float64 value by an order key made with integer
++# operations, and the update keeps a NaN that its accumulator holds;
++# compiled, that branch is pruned and they are Inductor's.
++
++
++@triton.constexpr_function
++def _interpreted(value: object) -> bool:
++    # A tensor of the interpreter holds its elements in its handle; a
++    # compiled tensor's handle is an IR value.
++    return hasattr(value, "handle") and hasattr(value.handle, "data")
++
++
++@triton.jit
++def _float32_of(value: tl.tensor) -> tl.tensor:
++    # A bfloat16 storage word in the high half of an fp32 word is the
++    # element's value, a subnormal's too (the interpreter's conversion to
++    # fp32 is wrong for subnormals).
++    if value.dtype == tl.bfloat16:
++        return (value.to(tl.uint16, bitcast=True).to(tl.uint32) << 16).to(
++            tl.float32, bitcast=True
++        )
++    return value.to(tl.float32)
++
++
++@triton.jit
++def _keyed(value: tl.tensor, maximum: tl.constexpr) -> tl.tensor:
++    # A bfloat16, fp32 or float64 value as an int64 of the sign and
++    # magnitude of its word (the fp32 word of a bfloat16 or fp32 value), in
++    # the order of the values: -0.0 and 0.0 are 0 and no key is subnormal.
++    # A NaN is the largest int64 where the reduction is a maximum
++    # (``maximum``) and the smallest where it is a minimum, so that a NaN
++    # comes first, and of NaNs the lower index.  Other values stay as they
++    # are.  The keys are integers alone: a float number here would read the
++    # name ``float`` in the module of a copy (``_local_argreduce_helpers``),
++    # where a kernel can take it.
++    if value.dtype == tl.bfloat16 or value.dtype == tl.float32:
++        word = _float32_of(value).to(tl.uint32, bitcast=True)
++        magnitude = (word & 0x7FFFFFFF).to(tl.int64)
++        key = tl.where((word >> 31) != 0, -magnitude, magnitude)
++        nan = magnitude > 0x7F800000
++    elif value.dtype == tl.float64:
++        word = value.to(tl.uint64, bitcast=True)
++        magnitude = (word & 0x7FFFFFFFFFFFFFFF).to(tl.int64)
++        key = tl.where((word >> 63) != 0, -magnitude, magnitude)
++        nan = magnitude > 0x7FF0000000000000
++    else:
++        return value
++    if maximum:
++        return tl.where(nan, 0x7FFFFFFFFFFFFFFF, key)
++    return tl.where(nan, -0x7FFFFFFFFFFFFFFF - 1, key)
++
++
++@triton.jit
++def _interpreted_update(
++    a_value: tl.tensor,
++    a_index: tl.tensor,
++    b_value: tl.tensor,
++    b_index: tl.tensor,
++    maximum: tl.constexpr,
++) -> tuple[tl.tensor, tl.tensor]:
++    # Inductor's update on the keys of the accumulator, fp32 for a 16-bit or
++    # fp32 operand, and of ``b`` converted to it, whose NaN is the
++    # reduction's extreme (``_keyed``): the NaN tests of Inductor's update,
++    # whose ``not`` the interpreter evaluates as Python's, are not needed.
++    if a_value.dtype == tl.float32:
++        b_value = _float32_of(b_value)
++    a_key = _keyed(a_value, maximum)
++    b_key = _keyed(b_value, maximum)
++    if maximum:
++        mask = a_key > b_key
++    else:
++        mask = a_key < b_key
++    mask |= (a_key == b_key) & (a_index < b_index)
++    return tl.where(mask, a_value, b_value), tl.where(mask, a_index, b_index)
++
++
++@triton.jit
++def max_with_index(
++    value: tl.tensor, index: tl.tensor, dim: tl.constexpr
++) -> tuple[tl.tensor, tl.tensor]:
++    """Inductor's ``triton_helpers.max_with_index``, a persistent argmax: the
++    first maximum, or the first NaN, and its index.  In the interpreter the
++    maximum of a bfloat16, fp32 or float64 ``value`` comes back as its key."""
++    if _interpreted(value):
++        value = _keyed(value, tl.constexpr(True))
++    return triton_helpers.max_with_index(value, index, dim)
++
++
++@triton.jit
++def min_with_index(
++    value: tl.tensor, index: tl.tensor, dim: tl.constexpr
++) -> tuple[tl.tensor, tl.tensor]:
++    """Inductor's ``triton_helpers.min_with_index`` (``max_with_index``)."""
++    if _interpreted(value):
++        value = _keyed(value, tl.constexpr(False))
++    return triton_helpers.min_with_index(value, index, dim)
++
++
++@triton.jit
++def maximum_with_index(
++    a_value: tl.tensor, a_index: tl.tensor, b_value: tl.tensor, b_index: tl.tensor
++) -> tuple[tl.tensor, tl.tensor]:
++    """Inductor's ``triton_helpers.maximum_with_index``, the update of a
++    rolled argmax: of the accumulator ``a`` and the chunk ``b``, lane by
++    lane, the maximum, the NaN, or of equals the lower index."""
++    if _interpreted(b_value):
++        return _interpreted_update(
++            a_value, a_index, b_value, b_index, tl.constexpr(True)
++        )
++    return triton_helpers.maximum_with_index(a_value, a_index, b_value, b_index)
++
++
++@triton.jit
++def minimum_with_index(
++    a_value: tl.tensor, a_index: tl.tensor, b_value: tl.tensor, b_index: tl.tensor
++) -> tuple[tl.tensor, tl.tensor]:
++    """Inductor's ``triton_helpers.minimum_with_index``
++    (``maximum_with_index``)."""
++    if _interpreted(b_value):
++        return _interpreted_update(
++            a_value, a_index, b_value, b_index, tl.constexpr(False)
++        )
++    return triton_helpers.minimum_with_index(a_value, a_index, b_value, b_index)
++
++
+ if torch.version.hip is not None:
+     TRITON_WAIT_SIGNAL_IMPL = "rocm_no_inline_asm"
+ 

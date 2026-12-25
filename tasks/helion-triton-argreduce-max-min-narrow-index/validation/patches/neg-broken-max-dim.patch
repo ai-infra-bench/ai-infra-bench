@@ -1,0 +1,17 @@
+diff --git a/helion/_compiler/device_ir.py b/helion/_compiler/device_ir.py
+index 302ae39..4ae4711 100644
+--- a/helion/_compiler/device_ir.py
++++ b/helion/_compiler/device_ir.py
+@@ -541,12 +541,6 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
+     # would bypass that lowering.
+     decomp_table.pop(torch.ops.aten.topk.default, None)
+     # ``torch.max(x, dim)`` and ``torch.min(x, dim)`` as eager computes them.
+-    decomp_table[torch.ops.aten.max.dim] = functools.partial(
+-        _extremum_with_index, largest=True
+-    )
+-    decomp_table[torch.ops.aten.min.dim] = functools.partial(
+-        _extremum_with_index, largest=False
+-    )
+     # ``torch.lerp`` as eager computes it.
+     for overload in (torch.ops.aten.lerp.Scalar, torch.ops.aten.lerp.Tensor):
+         decomp_table[overload] = _computed_as_eager(_lerp_decomp)

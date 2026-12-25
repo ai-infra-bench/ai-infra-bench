@@ -1,0 +1,13 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index fc8f5f1..6ac2cce 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -726,7 +726,7 @@ class SplitPersistentReductionStrategy(_SplitReduction, PersistentReductionStrat
+         state.add_statement(f"{offset} = {self.base_index_expr(block_size_var)}")
+         index_var = self.index_var(self.block_index)
+         arange = self._index_init_expr(
+-            block_size_var, self._position_type(), self.block_index
++            block_size_var, CompileEnvironment.current().index_type(), self.block_index
+         )
+         state.add_statement(f"{index_var} = {offset} + {arange}")
+         if self._mask_var is not None:
