@@ -39,20 +39,21 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import TransferRegion
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
-    MooncakeConnectorMetadata,
-    MooncakeXferMetadata,
-    MooncakeXferResponse,
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+    mooncake_connector,
+    transfer_engine_registry,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector,
+    MooncakeConnectorMetadata,
+    MooncakeXferMetadata,
+    MooncakeXferResponse,
+    TransferRegion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
@@ -69,8 +70,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import (
-    get_kv_cache_config_from_groups,
     get_request_block_hasher,
     init_none_hash,
 )
@@ -93,7 +94,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -195,8 +195,6 @@ def _make_group(
     if manager_cls is None:
         if isinstance(spec, MambaSpec):
             manager_cls = MambaManager
-        elif isinstance(spec, SlidingWindowSpec):
-            manager_cls = SlidingWindowManager
         else:
             manager_cls = FullAttentionManager
     if manager_config is None:
@@ -441,6 +439,7 @@ def _build_mooncake_connector_worker(
 
 @contextlib.contextmanager
 def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
+    transfer_engine_registry._SHARED = None
     cuda = _fake_cuda_platform()
     conn_p, w, _ = _build_mooncake_connector_worker(
         tmp_dir, kv_role="kv_producer", tp_size=1, tp_rank=0, num_blocks=32
@@ -497,6 +496,7 @@ def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
     finally:
         w.sender_loop = orig_loop
         w.shutdown()
+        transfer_engine_registry._SHARED = None
 
 
 async def _flush_loop(ticks: int = 8) -> None:
@@ -1018,13 +1018,14 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         kv_cache_groups=[
             _make_group(
                 ["model.layers.0.self_attn"],
-                SlidingWindowSpec(
+                AttentionSpec(
                     block_size=16,
                     num_kv_heads=4,
                     head_size=128,
                     dtype=torch.bfloat16,
-                    sliding_window=48,
                 ),
+                manager_cls=SlidingWindowManager,
+                manager_config=SlidingWindowManager.config(sliding_window=48),
             )
         ],
     )
