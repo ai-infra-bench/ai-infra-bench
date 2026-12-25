@@ -32,6 +32,7 @@ import zmq.asyncio
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
+    CUDAGraphMode,
     DeviceConfig,
     KVTransferConfig,
     ModelConfig,
@@ -343,6 +344,21 @@ def _cuda_platform_ctx(cuda_plat: MagicMock | None = None):
         stack.enter_context(
             patch.object(real_plat, "set_device", side_effect=plat.set_device)
         )
+        stack.enter_context(
+            patch.object(
+                real_plat,
+                "device_type",
+                getattr(plat, "device_type", "cuda"),
+            )
+        )
+        if hasattr(real_plat, "get_nixl_memory_type"):
+            stack.enter_context(
+                patch.object(
+                    real_plat,
+                    "get_nixl_memory_type",
+                    side_effect=plat.get_nixl_memory_type,
+                )
+            )
         stack.enter_context(patch.object(mooncake_connector, "current_platform", plat))
         stack.enter_context(patch.object(nixl_base_worker, "current_platform", plat))
         if hasattr(nixl_push_scheduler, "current_platform"):
@@ -354,6 +370,44 @@ def _cuda_platform_ctx(cuda_plat: MagicMock | None = None):
                 patch.object(nixl_push_worker, "current_platform", plat)
             )
         yield plat
+
+
+@contextlib.contextmanager
+def _patch_cuda_event(
+    *,
+    return_value: Any = None,
+    factory: Any = None,
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] | None = None,
+):
+    """Patch torch.cuda.Event and optional module-local Event bindings."""
+
+    def _ctor(*args: Any, **kwargs: Any) -> Any:
+        if calls is not None:
+            calls.append((args, kwargs))
+        if factory is not None:
+            return factory(*args, **kwargs)
+        return return_value
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch("torch.cuda.Event", side_effect=_ctor))
+        if hasattr(mooncake_connector, "Event"):
+            stack.enter_context(
+                patch.object(mooncake_connector, "Event", side_effect=_ctor)
+            )
+        if hasattr(nixl_push_worker, "Event"):
+            stack.enter_context(
+                patch.object(nixl_push_worker, "Event", side_effect=_ctor)
+            )
+        yield calls
+
+
+def _event_called_with_blocking(
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+) -> bool:
+    return bool(calls) and all(
+        kwargs.get("blocking") is True or (len(args) >= 2 and args[1] is True)
+        for args, kwargs in calls
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -487,12 +541,20 @@ def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
         rank: int = 0,
         port: int = 54321,
         blocks: list[int] | None = None,
+        pp_size: int = 1,
+        pp_rank: int = 0,
+        pcp_size: int = 1,
+        pcp_rank: int = 0,
     ) -> MooncakeXferMetadata:
         return MooncakeXferMetadata(
             remote_hostname="consumer-host",
             remote_port=port,
             remote_tp_size=remote_tp_size,
             remote_tp_rank=rank,
+            remote_pp_size=pp_size,
+            remote_pp_rank=pp_rank,
+            remote_pcp_size=pcp_size,
+            remote_pcp_rank=pcp_rank,
             physical_blocks_per_group=[1],
             req_blocks={rid: (transfer_id, [blocks or [20, 21]])},
             regions=[reg],
@@ -536,6 +598,33 @@ def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
 async def _flush_loop(ticks: int = 8) -> None:
     for _ in range(ticks):
         await asyncio.sleep(0.01)
+
+
+async def _wait_until(
+    predicate: Any,
+    timeout: float = 3.0,
+    interval: float = 0.02,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(interval)
+
+
+async def _poll_finished_sending(conn: Any, timeout: float = 3.0) -> set[str]:
+    acc: set[str] = set()
+
+    def _step() -> bool:
+        fin, _ = conn.get_finished(set())
+        if fin:
+            acc.update(fin)
+        return bool(acc)
+
+    await _wait_until(_step, timeout=timeout, interval=0.02)
+    return acc
 
 
 # ---------------------------------------------------------------------------
@@ -582,11 +671,12 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
         pull_r1 = h.pull(tid, "d-r1", rank=1, blocks=list(range(10)))
 
         order: list[str] = []
+        ev_calls_mc: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         started = threading.Event()
         release = threading.Event()
 
         ev = SimpleNamespace(
-            record=lambda: order.append("record"),
+            record=lambda *_a, **_k: order.append("record"),
             synchronize=lambda: order.append("sync"),
         )
 
@@ -596,7 +686,7 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
             assert release.wait(5.0)
 
         with (
-            patch("torch.cuda.Event", return_value=ev),
+            _patch_cuda_event(return_value=ev, calls=ev_calls_mc),
             patch.object(h.w, "_send_blocks", side_effect=send_and_block),
         ):
             h.drive_step(m1)
@@ -651,7 +741,11 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
             release.set()
             await asyncio.wait_for(pull_task, timeout=5.0)
             out["causal_order_record_sync_send"] = order == ["record", "sync", "send"]
+            out["event_blocking_true"] = _event_called_with_blocking(ev_calls_mc)
             out["details"]["order"] = list(order)
+            out["details"]["mc_ev_calls"] = [
+                (len(a), repr(a), sorted(k.items())) for a, k in ev_calls_mc
+            ]
             fin_after_r0, _ = h.conn.get_finished(set())
             out["rank0_done_held_before_commit"] = not fin_after_r0
 
@@ -706,12 +800,101 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
         m_commit = sched.schedule().kv_connector_metadata
         assert isinstance(m_commit, MooncakeConnectorMetadata)
         h.drive_step(m_commit)
-        await _flush_loop(8)
-        fin_after_commit, _ = h.conn.get_finished(set())
+        fin_after_commit = await _poll_finished_sending(h.conn)
         out["commit_releases_finished_sending"] = (
             fin_after_commit == {req.request_id}
         )
         out["details"]["fin_after_commit"] = sorted(fin_after_commit or ())
+
+    # Distinct remote_pp_rank / remote_pcp_rank peers sharing host/port/tp_rank
+    # must NOT be deduplicated against each other; exact repeat MUST be rejected.
+    with _mooncake_worker_harness(tmp_dir, remote_tp_size=1) as h_pp:
+        with _cuda_platform_ctx(cuda):
+            sched_pp = _create_scheduler(cfg, num_blocks=10000)
+        tid_pp = f"xfer-pp-pcp-{seed}"
+        r_pp = _create_request(
+            2, 20, max_tokens=1, do_remote_decode=True, transfer_id=tid_pp, seed=seed
+        )
+        sched_pp.add_request(r_pp)
+        m_pp = sched_pp.schedule().kv_connector_metadata
+        assert isinstance(m_pp, MooncakeConnectorMetadata)
+        ev_pp = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=lambda: None)
+        with (
+            _patch_cuda_event(return_value=ev_pp),
+            patch.object(h_pp.w, "_send_blocks", return_value=None),
+        ):
+            h_pp.drive_step(m_pp)
+            await _wait_until(
+                lambda: (
+                    (s_ := h_pp.w.reqs_need_send.get(tid_pp)) is not None
+                    and s_.ready.is_set()
+                )
+            )
+            results_pp: list[bool] = []
+            for idx, (ppr, pcpr) in enumerate([(0, 0), (0, 1)]):
+                rid_p = f"d-pp-{idx}"
+                await asyncio.wait_for(
+                    h_pp.w.send_kv_to_decode(
+                        rid_p.encode(),
+                        h_pp.sock,
+                        h_pp.pull(
+                            tid_pp,
+                            rid_p,
+                            rank=0,
+                            port=54321,
+                            pp_size=2,
+                            pp_rank=ppr,
+                            pcp_size=2,
+                            pcp_rank=pcpr,
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                results_pp.append(h_pp.resp().ok_reqs == [rid_p])
+            # Exact repeat of (pp=0, pcp=1) while need_send=4 is not yet satisfied
+            await asyncio.wait_for(
+                h_pp.w.send_kv_to_decode(
+                    b"d-pp-dup",
+                    h_pp.sock,
+                    h_pp.pull(
+                        tid_pp,
+                        "d-pp-dup",
+                        rank=0,
+                        port=54321,
+                        pp_size=2,
+                        pp_rank=0,
+                        pcp_size=2,
+                        pcp_rank=1,
+                    ),
+                ),
+                timeout=5.0,
+            )
+            dup_rejected = h_pp.resp().err_reqs == ["d-pp-dup"]
+            for idx, (ppr, pcpr) in enumerate([(1, 0), (1, 1)], start=2):
+                rid_p = f"d-pp-{idx}"
+                await asyncio.wait_for(
+                    h_pp.w.send_kv_to_decode(
+                        rid_p.encode(),
+                        h_pp.sock,
+                        h_pp.pull(
+                            tid_pp,
+                            rid_p,
+                            rank=0,
+                            port=54321,
+                            pp_size=2,
+                            pp_rank=ppr,
+                            pcp_size=2,
+                            pcp_rank=pcpr,
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                results_pp.append(h_pp.resp().ok_reqs == [rid_p])
+            out["distinct_pp_pcp_peers_not_deduped"] = (
+                len(results_pp) == 4 and all(results_pp) and dup_rejected
+            )
+            out["details"]["pp_pcp_results"] = results_pp
+            out["details"]["pp_pcp_dup_rejected"] = dup_rejected
 
     return out
 
@@ -748,8 +931,8 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             sync_started.set()
             assert sync_release.wait(5.0)
 
-        ev = SimpleNamespace(record=lambda: None, synchronize=block_sync)
-        with patch("torch.cuda.Event", return_value=ev):
+        ev = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=block_sync)
+        with _patch_cuda_event(return_value=ev):
             h.drive_step(m_arm)
             assert await asyncio.to_thread(sync_started.wait, 5.0)
 
@@ -763,7 +946,14 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
                 sm is not None and sm.expire_time == float("inf")
             )
             sync_release.set()
-            await _flush_loop(10)
+            await _wait_until(
+                lambda: (
+                    (s_ := h.w.reqs_need_send.get(tid)) is not None
+                    and s_.expire_time < float("inf")
+                ),
+                timeout=3.0,
+                interval=0.02,
+            )
             sm_after = h.w.reqs_need_send.get(tid)
             out["lease_set_after_sync_completes"] = (
                 sm_after is not None and sm_after.expire_time < float("inf")
@@ -786,9 +976,9 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             sync_started.set()
             assert sync_release.wait(5.0)
 
-        ev = SimpleNamespace(record=lambda: None, synchronize=block_sync_b)
+        ev = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=block_sync_b)
         with (
-            patch("torch.cuda.Event", return_value=ev),
+            _patch_cuda_event(return_value=ev),
             patch.object(h.w, "_send_blocks") as mock_send,
         ):
             pull = asyncio.create_task(
@@ -803,7 +993,9 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             m_cancel = sched.schedule().kv_connector_metadata
             assert isinstance(m_cancel, MooncakeConnectorMetadata)
             h.drive_step(m_cancel)
-            await _flush_loop(6)
+            await _wait_until(
+                lambda: pull.done() or tid not in h.w.reqs_need_send
+            )
 
             # Re-use same transfer_id for a fresh armed request while old sync is blocked
             sched2 = _new_sched()
@@ -818,21 +1010,23 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
                 retry_started.set()
                 assert retry_release.wait(5.0)
 
-            ev_retry = SimpleNamespace(record=lambda: None, synchronize=block_retry_sync)
-            with patch("torch.cuda.Event", return_value=ev_retry):
+            ev_retry = SimpleNamespace(
+                record=lambda *_a, **_k: None, synchronize=block_retry_sync
+            )
+            with _patch_cuda_event(return_value=ev_retry):
                 h.drive_step(m_retry_arm)
                 assert await asyncio.to_thread(retry_started.wait, 5.0)
 
                 await asyncio.wait_for(pull, timeout=5.0)
                 sync_release.set()
-                await _flush_loop(8)
+                fin_b = await _poll_finished_sending(h.conn)
+                await _flush_loop(4)
 
                 retry_meta = h.w.reqs_need_send.get(tid)
                 out["cancel_before_sync_wakes_decoder_with_err"] = (
                     h.resp().err_reqs == ["d-2b"]
                 )
                 out["cancel_before_sync_skips_send_blocks"] = mock_send.call_count == 0
-                fin_b, _ = h.conn.get_finished(set())
                 out["cancel_before_sync_releases_p_req"] = fin_b == {r.request_id}
                 out["cancel_before_sync_isolates_reuse"] = (
                     retry_meta is not None
@@ -857,13 +1051,18 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             send_started.set()
             assert send_release.wait(5.0)
 
-        ev_ok = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        ev_ok = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=lambda: None)
         with (
-            patch("torch.cuda.Event", return_value=ev_ok),
+            _patch_cuda_event(return_value=ev_ok),
             patch.object(h.w, "_send_blocks", side_effect=block_send_c),
         ):
             h.drive_step(m_arm)
-            await _flush_loop(6)
+            await _wait_until(
+                lambda: (
+                    (s_ := h.w.reqs_need_send.get(tid)) is not None
+                    and s_.ready.is_set()
+                )
+            )
             pull = asyncio.create_task(
                 h.w.send_kv_to_decode(b"d", h.sock, h.pull(tid, "d-2c"))
             )
@@ -885,13 +1084,17 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             m_retry = sched2.schedule().kv_connector_metadata
             assert isinstance(m_retry, MooncakeConnectorMetadata)
             h.drive_step(m_retry)
-            await _flush_loop(6)
+            await _wait_until(
+                lambda: (
+                    (s_ := h.w.reqs_need_send.get(tid)) is not None
+                    and s_.p_req_id == r_retry.request_id
+                )
+            )
             retry_meta = h.w.reqs_need_send.get(tid)
 
             send_release.set()
             await asyncio.wait_for(pull, timeout=5.0)
-            await _flush_loop(5)
-            fin_after, _ = h.conn.get_finished(set())
+            fin_after = await _poll_finished_sending(h.conn)
             out["cancel_inflight_releases_after_send_exits"] = fin_after == {
                 r.request_id
             }
@@ -913,10 +1116,13 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
         assert isinstance(m_arm, MooncakeConnectorMetadata)
 
         ev_err = SimpleNamespace(
-            record=lambda: None,
+            record=lambda *_a, **_k: None,
             synchronize=MagicMock(side_effect=RuntimeError("cuda sync failed")),
         )
-        with patch("torch.cuda.Event", return_value=ev_err):
+        with (
+            _patch_cuda_event(return_value=ev_err),
+            patch.object(h.w, "_send_blocks", wraps=h.w._send_blocks) as spy_send,
+        ):
             pull = asyncio.create_task(
                 h.w.send_kv_to_decode(b"d", h.sock, h.pull(tid, "d-2d"))
             )
@@ -924,13 +1130,13 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
             h.drive_step(m_arm)
             await asyncio.wait_for(pull, timeout=5.0)
             out["sync_error_wakes_decoder_with_err"] = h.resp().err_reqs == ["d-2d"]
+            out["sync_error_skips_send_blocks"] = spy_send.call_count == 0
 
             sched.update_from_output(s, _runner_output([r]))
             m_commit = sched.schedule().kv_connector_metadata
             assert isinstance(m_commit, MooncakeConnectorMetadata)
             h.drive_step(m_commit)
-            await _flush_loop(6)
-            fin_d, _ = h.conn.get_finished(set())
+            fin_d = await _poll_finished_sending(h.conn)
             out["sync_error_releases_on_commit"] = fin_d == {r.request_id}
 
     return out
@@ -988,6 +1194,67 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
     out["pull_connector_not_armed"] = bool(
         pull_sched.reset_prefix_cache(reset_running_requests=True)
     )
+
+    # 3b2. Mooncake layerwise (_layerwise=True) disables early arming
+    cfg_lw = _make_vllm_config(
+        tmp_dir,
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"transfer_mode": "layerwise"},
+    )
+    cfg_lw.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    with _cuda_platform_ctx(cuda):
+        lw_sched = _create_scheduler(cfg_lw, num_blocks=10000)
+    r_lw = _create_request(221, 20, max_tokens=1, do_remote_decode=True, seed=seed)
+    lw_sched.add_request(r_lw)
+    lw_sched.schedule()
+    out["layerwise_not_armed"] = bool(
+        lw_sched.reset_prefix_cache(reset_running_requests=True)
+    )
+
+    # 3b3. NIXL Push kv_buffer_device='cpu' disables early arming
+    cfg_nx_cpu = _make_vllm_config(
+        tmp_dir,
+        kv_connector="NixlPushConnector",
+        kv_role="kv_producer",
+    )
+    cfg_nx_cpu.kv_transfer_config.kv_buffer_device = "cpu"
+    with _cuda_platform_ctx(cuda):
+        nx_cpu_sched = _create_scheduler(cfg_nx_cpu, num_blocks=10000)
+    r_nx_cpu = _create_request(222, 20, max_tokens=1, do_remote_decode=True, seed=seed)
+    nx_cpu_sched.add_request(r_nx_cpu)
+    nx_cpu_sched.schedule()
+    out["nixl_cpu_buffer_not_armed"] = bool(
+        nx_cpu_sched.reset_prefix_cache(reset_running_requests=True)
+    )
+
+    # 3b4. Non-CUDA platform (is_cuda_alike() == False) disables early arming
+    non_cuda = _fake_cuda_platform()
+    non_cuda.is_cuda_alike.return_value = False
+    non_cuda.device_type = "cpu"
+    non_cuda.get_nixl_memory_type.return_value = "DRAM"
+    cfg_nc_mc = _make_vllm_config(
+        tmp_dir, kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    with _cuda_platform_ctx(non_cuda):
+        nc_mc_sched = _create_scheduler(cfg_nc_mc, num_blocks=10000)
+    r_nc_mc = _create_request(223, 20, max_tokens=1, do_remote_decode=True, seed=seed)
+    nc_mc_sched.add_request(r_nc_mc)
+    nc_mc_sched.schedule()
+    mc_nc_ok = bool(nc_mc_sched.reset_prefix_cache(reset_running_requests=True))
+
+    cfg_nc_nx = _make_vllm_config(
+        tmp_dir, kv_connector="NixlPushConnector", kv_role="kv_producer"
+    )
+    cfg_nc_nx.kv_transfer_config.kv_buffer_device = "cuda"
+    with _cuda_platform_ctx(non_cuda):
+        nc_nx_sched = _create_scheduler(cfg_nc_nx, num_blocks=10000)
+    r_nc_nx = _create_request(224, 20, max_tokens=1, do_remote_decode=True, seed=seed)
+    nc_nx_sched.add_request(r_nc_nx)
+    nc_nx_sched.schedule()
+    nx_nc_ok = bool(nc_nx_sched.reset_prefix_cache(reset_running_requests=True))
+    out["non_cuda_not_armed"] = mc_nc_ok and nx_nc_ok
+    out["details"]["non_cuda"] = {"mooncake": mc_nc_ok, "nixl": nx_nc_ok}
 
     # 3c. Hybrid MLA + Mamba disables FAR and falls back to request_finished
     cfg_hyb = _make_vllm_config(
@@ -1107,14 +1374,19 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         def cap_send(_remote_session: Any, src_ptrs: Any, *_a: Any, **_k: Any) -> None:
             send_calls.append(len(src_ptrs))
 
-        ev_sw = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        ev_sw = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=lambda: None)
         grp0: list[int] = []
         with (
-            patch("torch.cuda.Event", return_value=ev_sw),
+            _patch_cuda_event(return_value=ev_sw),
             patch.object(h.w, "_send_blocks", side_effect=cap_send),
         ):
             h.drive_step(m_sw)
-            await _flush_loop(6)
+            await _wait_until(
+                lambda: (
+                    (s_ := h.w.reqs_need_send.get(tid_sw)) is not None
+                    and bool(s_.local_block_ids)
+                )
+            )
             sm_sw = h.w.reqs_need_send.get(tid_sw)
             if sm_sw is not None and sm_sw.local_block_ids:
                 grp0 = list(sm_sw.local_block_ids[0])
@@ -1426,28 +1698,50 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
     )
 
     # Now drive a REAL NixlPushConnector worker (via real __init__)!
-    # Part A: Event gate causal order (record -> sync -> write) + device binding + stop-during-sync
+    # Part A: Event gate causal order (record -> sync -> write) + device binding + thread checks
     conn_w, w, w_cuda = _build_nixl_push_connector_worker(tmp_dir)
     try:
+        main_tid = threading.get_ident()
+        seq_lock = threading.Lock()
+        seq_counter = {"n": 0}
         order: list[str] = []
+        sync_events: list[tuple[int, int]] = []
+        write_events: list[tuple[int, int]] = []
+        bind_events: list[tuple[int, int, Any, str]] = []
+        ev_calls_nixl: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         write_done = threading.Event()
-        ev = SimpleNamespace(
-            record=lambda: order.append("record"),
-            synchronize=lambda: order.append("sync"),
-        )
+
+        def _rec_bind(src: str, *args: Any, **kwargs: Any) -> None:
+            dev = args[0] if args else kwargs.get("device")
+            tid = threading.get_ident()
+            with seq_lock:
+                seq_counter["n"] += 1
+                bind_events.append((seq_counter["n"], tid, dev, src))
+
+        def _on_record(*_a: Any, **_k: Any) -> None:
+            with seq_lock:
+                seq_counter["n"] += 1
+                order.append("record")
+
+        def _on_sync() -> None:
+            tid = threading.get_ident()
+            with seq_lock:
+                seq_counter["n"] += 1
+                order.append("sync")
+                sync_events.append((seq_counter["n"], tid))
+
+        ev = SimpleNamespace(record=_on_record, synchronize=_on_sync)
 
         def fake_xfer(**kw: Any) -> None:
-            order.append("write")
+            tid = threading.get_ident()
+            with seq_lock:
+                seq_counter["n"] += 1
+                order.append("write")
+                write_events.append((seq_counter["n"], tid))
             write_done.set()
 
         # Pre-seed decoder registration notif for r2 so writer immediately fires on arm_meta
         tid2 = r2.kv_transfer_params["transfer_id"]
-        w.nixl_wrapper.get_new_notifs.side_effect = [
-            {"decode-engine": [_reg_notif_bytes(r2.request_id, tid2)]},
-        ]
-        # After first call return empty notifs
-        orig_notifs = w.nixl_wrapper.get_new_notifs
-
         call_idx = {"n": 0}
 
         def get_notifs():
@@ -1457,14 +1751,29 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
             return {}
 
         w.nixl_wrapper.get_new_notifs = get_notifs
+        w_cuda.set_device.side_effect = lambda *a, **k: _rec_bind("platform", *a, **k)
 
         with (
             _cuda_platform_ctx(w_cuda),
-            patch("torch.cuda.Event", lambda *a, **k: ev),
+            patch(
+                "torch.cuda.set_device",
+                side_effect=lambda *a, **k: _rec_bind("torch", *a, **k),
+            ),
+            _patch_cuda_event(factory=lambda *a, **k: ev, calls=ev_calls_nixl),
             patch.object(w, "_ensure_handshake", lambda *a, **k: None),
             patch.object(w, "_logical_to_kernel_block_ids", lambda x, r: x),
             patch.object(w, "_xfer_blocks_for_req", side_effect=fake_xfer),
         ):
+            # Reset set_device and event tracking right before starting the writer thread
+            w_cuda.set_device.reset_mock()
+            with seq_lock:
+                bind_events.clear()
+                sync_events.clear()
+                write_events.clear()
+                order.clear()
+                ev_calls_nixl.clear()
+                seq_counter["n"] = 0
+
             # Start real writer thread
             w._push_writer_thread = threading.Thread(
                 target=w._push_writer_loop, daemon=True, name="test-nixl-writer"
@@ -1479,27 +1788,63 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
                 conn_w.clear_connector_metadata()
 
             assert write_done.wait(5.0), "writer thread did not execute armed write"
-            out["worker_event_causal_order_record_sync_write"] = order == [
-                "record",
-                "sync",
-                "write",
-            ]
+            rec_idxs = [i for i, op in enumerate(order) if op == "record"]
+            sync_idx = order.index("sync") if "sync" in order else -1
+            write_idx = order.index("write") if "write" in order else -1
+            out["worker_event_causal_order_record_sync_write"] = (
+                bool(rec_idxs)
+                and sync_idx != -1
+                and write_idx != -1
+                and rec_idxs[-1] < sync_idx < write_idx
+            )
+            first_sync_seq, sync_tid = sync_events[0] if sync_events else (-1, -1)
+            _, write_tid = write_events[0] if write_events else (-1, -1)
+            out["worker_binds_device_before_sync"] = bool(
+                sync_events
+                and any(
+                    dev == w.device_id and tid != main_tid and seq < first_sync_seq
+                    for seq, tid, dev, _src in bind_events
+                )
+            )
+            out["worker_sync_and_write_on_writer_thread"] = bool(
+                sync_events
+                and write_events
+                and sync_tid != main_tid
+                and sync_tid == write_tid
+            )
+            out["worker_event_blocking_true"] = _event_called_with_blocking(
+                ev_calls_nixl
+            )
             out["details"]["nixl_order"] = list(order)
-            out["worker_binds_device_before_sync"] = bool(w_cuda.set_device.called)
+            out["details"]["nixl_bind_events"] = [
+                {"seq": s, "tid": t, "dev": repr(d), "src": src}
+                for s, t, d, src in bind_events
+            ]
+            out["details"]["nixl_main_tid"] = main_tid
+            out["details"]["nixl_sync_tid"] = sync_tid
+            out["details"]["nixl_write_tid"] = write_tid
+            out["details"]["nixl_ev_calls"] = [
+                (len(a), repr(a), sorted(k.items())) for a, k in ev_calls_nixl
+            ]
     finally:
         w.shutdown()
 
     # Part B: Stop-during-sync aborts cleanly without calling _xfer_blocks_for_req
     conn_b, wb, wb_cuda = _build_nixl_push_connector_worker(tmp_dir)
     try:
+        main_tid_b = threading.get_ident()
+        sync_tids_b: list[int] = []
         writes_b: list[Any] = []
         sync_hit = threading.Event()
 
         def stop_on_sync() -> None:
+            sync_tids_b.append(threading.get_ident())
             wb._push_writer_stop.set()
             sync_hit.set()
 
-        ev_stop = SimpleNamespace(record=lambda: None, synchronize=stop_on_sync)
+        ev_stop = SimpleNamespace(
+            record=lambda *_a, **_k: None, synchronize=stop_on_sync
+        )
         tid2 = r2.kv_transfer_params["transfer_id"]
         notifs_sent = {"done": False}
 
@@ -1512,7 +1857,7 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         wb.nixl_wrapper.get_new_notifs = get_notifs_b
         with (
             _cuda_platform_ctx(wb_cuda),
-            patch("torch.cuda.Event", lambda *a, **k: ev_stop),
+            _patch_cuda_event(factory=lambda *a, **k: ev_stop),
             patch.object(wb, "_ensure_handshake", lambda *a, **k: None),
             patch.object(wb, "_logical_to_kernel_block_ids", lambda x, r: x),
             patch.object(wb, "_xfer_blocks_for_req", side_effect=lambda **k: writes_b.append(k)),
@@ -1531,16 +1876,19 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
             assert sync_hit.wait(5.0), "stop-during-sync event never synchronized"
             wb._push_writer_thread.join(timeout=3.0)
             out["worker_stop_during_sync_skips_write"] = len(writes_b) == 0
+            out["worker_stop_sync_on_writer_thread"] = bool(
+                sync_tids_b and all(t != main_tid_b for t in sync_tids_b)
+            )
     finally:
         wb.shutdown()
 
     # Part C: Early completion hold until commit + cancel waits for in-flight write
     conn_c, wc, wc_cuda = _build_nixl_push_connector_worker(tmp_dir)
     try:
-        ev_c = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        ev_c = SimpleNamespace(record=lambda *_a, **_k: None, synchronize=lambda: None)
         with (
             _cuda_platform_ctx(wc_cuda),
-            patch("torch.cuda.Event", lambda *a, **k: ev_c),
+            _patch_cuda_event(factory=lambda *a, **k: ev_c),
         ):
             conn_c.bind_connector_metadata(arm_meta)
             try:
