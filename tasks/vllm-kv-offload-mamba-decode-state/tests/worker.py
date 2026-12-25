@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from itertools import chain
 import json
+import mmap
 from pathlib import Path
 import random
 import tempfile
@@ -1273,22 +1274,27 @@ def _run_eligibility_and_guardrails(
         h_eos.shutdown()
 
     # F. Retention interval None (dense retention) does not store a finish-time
-    # decode checkpoint. Boundary 96 is handed off densely during decode; reset
-    # the connector cache mid-decode (after 96 is stored, before finish at 107)
-    # so prepare_store() would accept boundary 96 if request_finished captured it.
+    # decode checkpoint. Under retention_interval=None, MambaManager frees prior
+    # decode blocks when advancing past them, so a finish past 96 already has a
+    # null slot at 96. To reach the retention_interval == 0 guard, finish
+    # exactly on boundary 96 (where block 5 is still non-null) after a filler
+    # request saturates all 9 CPU chunks as write-pending on step s-1 so the
+    # dense handoff at step s is dropped, then complete the filler stores so
+    # space is evictable on the finish drain step s+1.
+    # Chunk size is round_up(max_stage_bytes_per_block=128, mmap.PAGESIZE).
     h_ret = MambaOffloadHarness(
-        tmp_dir, offload_prompt_only=False, retention_interval=None
+        tmp_dir,
+        offload_prompt_only=False,
+        retention_interval=None,
+        max_num_batched_tokens=256,
+        cpu_bytes_to_use=9 * mmap.PAGESIZE,
     )
     try:
         prod = h_ret.make_request(
-            "prod-retnone", [base_tok + 50 + i for i in range(52)], max_tokens=56
+            "prod-retnone", [base_tok + 50 + i for i in range(52)], max_tokens=45
         )
         h_ret.scheduler.add_request(prod)
-        reset_done = False
-        was_hit_96 = False
-        reset_ok = False
-        cleared_96 = False
-        for _ in range(120):
+        for _ in range(80):
             out = h_ret.scheduler.schedule()
             meta = out.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
@@ -1301,13 +1307,76 @@ def _run_eligibility_and_guardrails(
                     completed_stores=dict.fromkeys(meta.store_jobs, h_ret.world_size),
                 ),
             )
-            if not reset_done and prod.num_computed_tokens == 98:
-                was_hit_96 = h_ret.cpu_hit(prod, 1, 96)
-                reset_ok = h_ret.scheduler.reset_connector_cache()
-                cleared_96 = not h_ret.cpu_hit(prod, 1, 96)
-                reset_done = True
-            if prod.is_finished():
+            if prod.num_computed_tokens == 94:
                 break
+
+        # Step s-1: prefill filler (128 tokens -> 8 attn + 1 mamba = 9 chunks),
+        # leaving all filler store jobs write-pending so step s cannot store.
+        filler = h_ret.make_request(
+            "filler-retnone",
+            [base_tok + 500 + i for i in range(128)],
+            max_tokens=10,
+        )
+        h_ret.scheduler.add_request(filler)
+        out_fill = h_ret.scheduler.schedule()
+        meta_fill = out_fill.kv_connector_metadata
+        assert isinstance(meta_fill, OffloadingConnectorMetadata)
+        filler_jobs = set(meta_fill.store_jobs)
+        tok_fill = 10 + ((base_tok + 350 + prod.num_tokens) % 800)
+        h_ret.scheduler.update_from_output(
+            out_fill,
+            _make_mro(
+                [prod, filler],
+                token_id=tok_fill,
+                completed_stores={},
+            ),
+        )
+
+        # Step s: prod advances 95 -> 96 and finishes exactly on boundary 96.
+        # All 9 CPU chunks are write-pending, so the dense handoff for 96 is
+        # dropped and block 5 remains non-null in request_finished().
+        out_96 = h_ret.scheduler.schedule()
+        meta_96 = out_96.kv_connector_metadata
+        assert isinstance(meta_96, OffloadingConnectorMetadata)
+        step_96_mamba_jobs = [
+            jid
+            for jid, job in meta_96.store_jobs.items()
+            if job.req_id == prod.request_id
+            and isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.group_sizes
+            and len(job.src_spec.group_sizes) > 1
+            and job.src_spec.group_sizes[1] > 0
+        ]
+        tok_96 = 10 + ((base_tok + 350 + prod.num_tokens) % 800)
+        h_ret.scheduler.update_from_output(
+            out_96,
+            _make_mro(
+                [prod, filler],
+                token_id=tok_96,
+                completed_stores=dict.fromkeys(
+                    filler_jobs | set(meta_96.store_jobs), h_ret.world_size
+                ),
+            ),
+        )
+        block_5_cached = (
+            len(prod.block_hashes) >= 6
+            and h_ret.scheduler.kv_cache_manager.block_pool.get_cached_block(
+                prod.block_hashes[5], [1]
+            )
+            is not None
+        )
+        handoff_96_missed = (
+            len(step_96_mamba_jobs) == 0
+            and h_ret.cpu_lookup(prod, 1, 96) is LookupResult.MISS
+        )
+        # Abort filler now that its 9 chunks are completed and evictable; it
+        # has 0 unstored attention chunks so it will not compete on step s+1.
+        h_ret.scheduler.finish_requests(
+            [filler.request_id], RequestStatus.FINISHED_ABORTED
+        )
+
+        # Step s+1: finish drain step. Only a buggy implementation ignoring
+        # retention_interval == 0 will emit a Mamba finish-time store job here.
         finish_out = h_ret.scheduler.schedule()
         finish_meta = finish_out.kv_connector_metadata
         assert isinstance(finish_meta, OffloadingConnectorMetadata)
@@ -1324,10 +1393,10 @@ def _run_eligibility_and_guardrails(
         hit_96_after = h_ret.cpu_hit(prod, 1, 96)
         retention_none_clean = (
             prod.is_finished()
-            and prod.num_computed_tokens == 107
-            and was_hit_96
-            and reset_ok
-            and cleared_96
+            and prod.num_computed_tokens == 96
+            and len(filler_jobs) > 0
+            and block_5_cached
+            and handoff_96_missed
             and len(mamba_finish_jobs) == 0
             and not hit_96_after
             and not h_ret.scheduler.has_requests()
@@ -1335,9 +1404,11 @@ def _run_eligibility_and_guardrails(
         details["retention_none"] = {
             "finished": prod.is_finished(),
             "computed": prod.num_computed_tokens,
-            "was_hit_96": was_hit_96,
-            "reset_ok": reset_ok,
-            "cleared_96": cleared_96,
+            "filler_jobs": len(filler_jobs),
+            "filler_computed": filler.num_computed_tokens,
+            "block_5_cached": block_5_cached,
+            "step_96_mamba_jobs": step_96_mamba_jobs,
+            "handoff_96_missed": handoff_96_missed,
             "mamba_finish_jobs": mamba_finish_jobs,
             "hit_96_after": hit_96_after,
             "no_requests": not h_ret.scheduler.has_requests(),
