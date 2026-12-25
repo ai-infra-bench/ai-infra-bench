@@ -1,0 +1,19 @@
+diff --git a/helion/_compiler/loop_bounds.py b/helion/_compiler/loop_bounds.py
+index c12abec7..62d5d144 100644
+--- a/helion/_compiler/loop_bounds.py
++++ b/helion/_compiler/loop_bounds.py
+@@ -199,9 +199,11 @@ def _fits_index_type(bound: object, index_dtype: torch.dtype) -> bool:
+         return False
+     if isinstance(bound, int):
+         return info.min <= bound <= info.max
+-    if isinstance(bound, torch.fx.Node) and _computed_in_traced_dtype(bound):
+-        bound_info = torch.iinfo(bound.meta["val"].dtype)
+-        return info.min <= bound_info.min and bound_info.max <= info.max
++    if isinstance(bound, torch.fx.Node):
++        val = bound.meta.get("val")
++        if isinstance(val, torch.Tensor) and val.ndim == 0 and _is_integer_dtype(val.dtype):
++            bound_info = torch.iinfo(val.dtype)
++            return info.min <= bound_info.min and bound_info.max <= info.max
+     return False
+ 
+ 

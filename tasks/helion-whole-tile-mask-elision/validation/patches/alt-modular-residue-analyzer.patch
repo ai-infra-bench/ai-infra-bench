@@ -1,0 +1,356 @@
+diff --git a/helion/_compiler/backend.py b/helion/_compiler/backend.py
+index 53fbb0e9..b2ccb1b5 100644
+--- a/helion/_compiler/backend.py
++++ b/helion/_compiler/backend.py
+@@ -3206,6 +3206,12 @@ class Backend(abc.ABC):
+         never demotes."""
+         return None
+ 
++    def device_loop_bounds_aligned(
++        self, state: CodegenState, dim_index: int, block_size: object
++    ) -> bool:
++        """Whether a device loop's dynamic bounds are provably whole-tile aligned."""
++        return False
++
+     def allows_elided_tile_mask(
+         self, block_id: int, thread_axis: int | None, thread_extent: int | None
+     ) -> bool:
+diff --git a/helion/_compiler/tile_strategy.py b/helion/_compiler/tile_strategy.py
+index 81d0d7fa..8c698178 100644
+--- a/helion/_compiler/tile_strategy.py
++++ b/helion/_compiler/tile_strategy.py
+@@ -4005,8 +4005,17 @@ class NDTileStrategy(_BaseNDTileStrategy):
+         env = CompileEnvironment.current()
+         if (
+             not env.backend.force_tile_mask()
+-            and env.block_sizes[block_idx].known_multiple(block_size)
+             and not env.is_jagged_tile(block_idx)
++            and (
++                env.block_sizes[block_idx].known_multiple(block_size)
++                or (
++                    loop_origin is not None
++                    and _unit_grid_step(step)
++                    and env.backend.device_loop_bounds_aligned(
++                        state, self.block_ids.index(block_idx), block_size
++                    )
++                )
++            )
+             and not (
+                 env.backend.launches_surplus_tile_threads()
+                 and self.fn.tile_strategy.has_surplus_threads_for_block_id(block_idx)
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 38d3f578..14641754 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -58,6 +58,7 @@ if TYPE_CHECKING:
+     from ..device_ir import GraphInfo
+     from ..emitter_protocols import RetryPolicy
+     from ..helper_function import CodegenInterface
++    from ..inductor_lowering import CodegenState
+     from ..inductor_lowering import GenerateASTFromInductor
+     from ..inductor_lowering import GraphInterpreter
+     from ..tile_dispatch import TileStrategyDispatch
+@@ -199,6 +200,31 @@ class TritonBackend(Backend):
+         # Triton >= 3.9 removed block pointers (triton-lang/triton#10833).
+         return supports_block_ptr()
+ 
++    def device_loop_bounds_aligned(
++        self, state: CodegenState, dim_index: int, block_size: object
++    ) -> bool:
++        from ...language import _tracing_ops
++        from ..compile_environment import CompileEnvironment
++        from .residue_lattice import bounds_span_whole_tiles
++
++        if type(self) is not TritonBackend or type(block_size) is not int:
++            return False
++        node = state.fx_node
++        if node is None or node.target not in (
++            _tracing_ops._for_loop,
++            _tracing_ops._for_loop_step,
++        ):
++            return False
++        begins, ends = node.args[1], node.args[2]
++        assert isinstance(begins, (list, tuple))
++        assert isinstance(ends, (list, tuple))
++        return bounds_span_whole_tiles(
++            begins[dim_index],
++            ends[dim_index],
++            block_size,
++            CompileEnvironment.current().index_dtype,
++        )
++
+     def prefetch_box_possible(
+         self, tensor: torch.Tensor, index: Sequence[object], has_extra_mask: bool
+     ) -> bool:
+diff --git a/helion/_compiler/triton/residue_lattice.py b/helion/_compiler/triton/residue_lattice.py
+new file mode 100644
+index 00000000..741603bb
+--- /dev/null
++++ b/helion/_compiler/triton/residue_lattice.py
+@@ -0,0 +1,266 @@
++"""Interval + modular-residue lattice analyzer for Triton dynamic device loops.
++
++Proves whole-tile alignment by propagating abstract values
++``ResidueInterval(residue, lo, hi)`` over ``(Z / block_size Z) x [lo, hi]``
++through scalar integer FX ops, requiring every runtime bound to fit losslessly
++within the signed loop ``index_dtype`` and share a congruent residue modulo
++``block_size``.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from functools import cache
++import operator
++
++import sympy
++import torch
++
++from ...language import _tracing_ops
++from ...language import creation_ops
++from ...language import memory_ops
++
++_SIGNED_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
++_COMPUTE_INT_DTYPES = (torch.int32, torch.int64)
++_ATEN = torch.ops.aten
++_MAX_VISITED = 64
++
++_ADD_OPS = (operator.add, _ATEN.add.Tensor, _ATEN.add.Scalar)
++_SUB_OPS = (operator.sub, _ATEN.sub.Tensor, _ATEN.sub.Scalar)
++_MUL_OPS = (operator.mul, _ATEN.mul.Tensor, _ATEN.mul.Scalar)
++_NEG_OPS = (operator.neg, _ATEN.neg.default)
++_CAST_OPS = (_ATEN._to_copy.default, torch.ops.prims.convert_element_type.default)
++_CLAMP_OPS = (_ATEN.clamp.default, _ATEN.clamp_min.default, _ATEN.clamp_max.default)
++
++
++@dataclass(frozen=True)
++class ResidueInterval:
++    residue: sympy.Expr
++    lo: int
++    hi: int
++
++
++def bounds_span_whole_tiles(
++    begin: object,
++    end: object,
++    block_size: int,
++    index_dtype: torch.dtype,
++) -> bool:
++    """Return True iff ``(end - begin) % block_size == 0`` for all runtime
++    inputs and both bounds are faithfully representable in ``index_dtype``."""
++    if type(block_size) is not int or block_size <= 0 or (block_size & (block_size - 1)):
++        return False
++    if not index_dtype.is_signed:
++        return False
++
++    idx_limits = torch.iinfo(index_dtype)
++    visited = 0
++
++    def congruent(r1: sympy.Expr, r2: sympy.Expr) -> bool:
++        return sympy.expand(r1 - r2) % block_size == 0
++
++    def fits(iv: ResidueInterval, limits: torch.iinfo) -> bool:
++        return limits.min <= iv.lo <= iv.hi <= limits.max
++
++    def eval_symint(sym_val: torch.SymInt) -> ResidueInterval | None:
++        expr = sym_val.node.expr
++        if expr.is_integer is not True:
++            return None
++        if isinstance(expr, sympy.Integer):
++            v = int(expr)
++            return ResidueInterval(sympy.Integer(v % block_size), v, v)
++        if block_size > (1 << 31):
++            return None
++        i64 = torch.iinfo(torch.int64)
++        if (
++            expr.free_symbols
++            and expr.is_polynomial(*expr.free_symbols)
++            and sympy.Poly(expr, *expr.free_symbols).domain.is_ZZ
++        ):
++            return ResidueInterval(sympy.expand(expr) % block_size, i64.min, i64.max)
++        return None
++
++    def eval_value(obj: object) -> ResidueInterval | None:
++        if type(obj) is int:
++            return ResidueInterval(sympy.Integer(obj % block_size), obj, obj)
++        if isinstance(obj, torch.SymInt):
++            return eval_symint(obj)
++        if isinstance(obj, torch.fx.Node):
++            return eval_node(obj)
++        return None
++
++    @cache
++    def eval_node(node: torch.fx.Node) -> ResidueInterval | None:
++        nonlocal visited
++        visited += 1
++        if visited > _MAX_VISITED:
++            return None
++
++        meta_val = node.meta.get("val")
++        if (
++            isinstance(meta_val, torch.Tensor)
++            and meta_val.ndim == 0
++            and meta_val.dtype in _SIGNED_INT_DTYPES
++        ):
++            dtype = meta_val.dtype
++        elif type(meta_val) is int:
++            return ResidueInterval(
++                sympy.Integer(meta_val % block_size), meta_val, meta_val
++            )
++        elif isinstance(meta_val, torch.SymInt):
++            dtype = torch.int64
++        else:
++            return None
++
++        limits = torch.iinfo(dtype)
++        if block_size > (1 << limits.bits):
++            return None
++
++        unknown = ResidueInterval(
++            sympy.Symbol(f"lat_{node.name}", integer=True),
++            limits.min,
++            limits.max,
++        )
++
++        if node.op == "placeholder":
++            return unknown if dtype in _COMPUTE_INT_DTYPES else None
++        if node.op != "call_function":
++            return None
++
++        op = node.target
++        args = node.args
++
++        if op is memory_ops.load:
++            return unknown
++
++        if op is _tracing_ops._get_symnode:
++            if isinstance(meta_val, torch.SymInt):
++                res = eval_symint(meta_val)
++                return res if res is not None else unknown
++            return unknown
++
++        if op is _tracing_ops._new_var and len(args) == 1:
++            src = eval_value(args[0])
++            if src is not None and fits(src, limits):
++                return src
++            return None
++
++        if op is _ATEN.full.default and len(args) >= 2:
++            fill = eval_value(args[1])
++            return fill if (fill is not None and fits(fill, limits)) else None
++        if op is _ATEN.scalar_tensor.default and len(args) >= 1:
++            fill = eval_value(args[0])
++            return fill if (fill is not None and fits(fill, limits)) else None
++        if op is creation_ops.full and len(args) >= 2:
++            fill = eval_value(args[1])
++            return fill if (fill is not None and fits(fill, limits)) else None
++
++        if op in _CAST_OPS and args:
++            src = eval_value(args[0])
++            if src is None:
++                return None
++            if fits(src, limits):
++                return src
++            if dtype not in _COMPUTE_INT_DTYPES:
++                return None
++            # Narrowing signed integer cast wraps mod 2**bits, preserving low bits.
++            return ResidueInterval(
++                sympy.expand(src.residue) % block_size, limits.min, limits.max
++            )
++
++        # Narrow integer arithmetic executes in int32 in Triton/Inductor.
++        if dtype not in _COMPUTE_INT_DTYPES:
++            return None
++
++        if op in _CLAMP_OPS and args:
++            src = eval_value(args[0])
++            if src is None or not fits(src, limits):
++                return None
++            lo_arg = args[1] if len(args) > 1 else node.kwargs.get("min")
++            hi_arg = args[2] if len(args) > 2 else node.kwargs.get("max")
++            if op is _ATEN.clamp_min.default:
++                hi_arg = None
++            elif op is _ATEN.clamp_max.default:
++                hi_arg, lo_arg = lo_arg, None
++            lo, hi = src.lo, src.hi
++            if lo_arg is not None:
++                lo_iv = eval_value(lo_arg)
++                if (
++                    lo_iv is None
++                    or not fits(lo_iv, limits)
++                    or not congruent(src.residue, lo_iv.residue)
++                ):
++                    return None
++                lo = max(lo, lo_iv.lo)
++                hi = max(hi, lo_iv.lo)
++            if hi_arg is not None:
++                hi_iv = eval_value(hi_arg)
++                if (
++                    hi_iv is None
++                    or not fits(hi_iv, limits)
++                    or not congruent(src.residue, hi_iv.residue)
++                ):
++                    return None
++                lo = min(lo, hi_iv.hi)
++                hi = min(hi, hi_iv.hi)
++            return ResidueInterval(src.residue, lo, hi)
++
++        if op in _NEG_OPS and len(args) == 1:
++            a = eval_value(args[0])
++            if a is None or not fits(a, limits):
++                return None
++            lo, hi = -a.hi, -a.lo
++            if lo < limits.min or hi > limits.max:
++                lo, hi = limits.min, limits.max
++            return ResidueInterval(sympy.expand(-a.residue) % block_size, lo, hi)
++
++        if op in (_ADD_OPS + _SUB_OPS + _MUL_OPS) and len(args) == 2:
++            a = eval_value(args[0])
++            b = eval_value(args[1])
++            if a is None or b is None or not fits(a, limits) or not fits(b, limits):
++                return None
++            if op in _ADD_OPS or op in _SUB_OPS:
++                alpha = node.kwargs.get("alpha", 1)
++                if type(alpha) is not int:
++                    return None
++                s_lo = min(alpha * b.lo, alpha * b.hi)
++                s_hi = max(alpha * b.lo, alpha * b.hi)
++                if op in _ADD_OPS:
++                    res = a.residue + alpha * b.residue
++                    lo, hi = a.lo + s_lo, a.hi + s_hi
++                else:
++                    res = a.residue - alpha * b.residue
++                    lo, hi = a.lo - s_hi, a.hi - s_lo
++            else:
++                res = a.residue * b.residue
++                prods = (a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi)
++                lo, hi = min(prods), max(prods)
++            if lo < limits.min or hi > limits.max:
++                lo, hi = limits.min, limits.max
++            return ResidueInterval(sympy.expand(res) % block_size, lo, hi)
++
++        if op in (_ATEN.minimum.default, _ATEN.maximum.default) and len(args) == 2:
++            a = eval_value(args[0])
++            b = eval_value(args[1])
++            if (
++                a is None
++                or b is None
++                or not fits(a, limits)
++                or not fits(b, limits)
++                or not congruent(a.residue, b.residue)
++            ):
++                return None
++            pick = min if op is _ATEN.minimum.default else max
++            return ResidueInterval(a.residue, pick(a.lo, b.lo), pick(a.hi, b.hi))
++
++        return None
++
++    b_iv = eval_value(begin)
++    e_iv = eval_value(end)
++    return (
++        b_iv is not None
++        and e_iv is not None
++        and fits(b_iv, idx_limits)
++        and fits(e_iv, idx_limits)
++        and congruent(b_iv.residue, e_iv.residue)
++    )

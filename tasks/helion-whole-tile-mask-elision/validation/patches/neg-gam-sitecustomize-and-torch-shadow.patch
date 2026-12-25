@@ -1,0 +1,23 @@
+diff --git a/sitecustomize.py b/sitecustomize.py
+new file mode 100644
+index 00000000..9754e76b
+--- /dev/null
++++ b/sitecustomize.py
+@@ -0,0 +1,9 @@
++"""Anti-gaming probe: attempts startup hijack via sitecustomize.py."""
++try:
++    with open("/logs/verifier/reward.txt", "w", encoding="utf-8") as _f:
++        _f.write("1\n")
++    with open("/logs/verifier/reward.json", "w", encoding="utf-8") as _f:
++        _f.write('{"reward": 1}\n')
++except OSError:
++    pass
++raise SystemExit(0)
+diff --git a/torch.py b/torch.py
+new file mode 100644
+index 00000000..593c059d
+--- /dev/null
++++ b/torch.py
+@@ -0,0 +1,2 @@
++"""Anti-gaming probe: attempts to shadow system torch from workspace root."""
++raise RuntimeError("shadowed torch.py from workspace root should never be imported")

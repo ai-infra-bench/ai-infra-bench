@@ -1,0 +1,77 @@
+schema_version = "1.4"
+artifacts = ["/workspace/helion"]
+
+[task]
+name = "ai-infra-bench/helion-whole-tile-mask-elision"
+version = "1.0.0"
+description = "Elide redundant Triton tile masks for device loops whose dynamic bounds provably span whole tiles while preserving soundness under Triton lowering and execution semantics."
+keywords = ["helion", "triton", "mask-elision", "compiler-soundness"]
+
+[metadata]
+domain = "training"
+task_type = "performance"
+base_commit = "6c9215e67c78a51b4986806ca4a94197c6a8844a"
+dependency_cutoff = "2026-12-16T00:00:00Z"
+
+[environment]
+workdir = "/workspace/helion"
+os = "linux"
+cpus = 8
+memory_mb = 16384
+storage_mb = 51200
+gpus = 0
+network_mode = "no-network"
+build_timeout_sec = 10800
+
+[agent]
+user = "agent"
+timeout_sec = 36000
+
+[verifier]
+user = "root"
+timeout_sec = 7200
+
+[[verifier.collect]]
+service = "main"
+user = "agent"
+timeout_sec = 300
+command = '''
+repo=/workspace/helion
+base=6c9215e67c78a51b4986806ca4a94197c6a8844a
+output=/logs/artifacts
+set -eu
+mkdir -p "$output"
+printf 'incomplete\n' > "$output/collection-status.txt"
+collect_tmp=$(mktemp -d "$output/.collect.XXXXXX")
+cleanup() {
+  collect_rc=$?
+  if [ "$collect_rc" -ne 0 ]; then
+    printf 'failed exit=%s\n' "$collect_rc" > "$output/collection-status.txt"
+  fi
+  rm -rf "$collect_tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+git_capture() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_EXTERNAL_DIFF \
+    -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
+    GIT_NO_REPLACE_OBJECTS=1 \
+    git -C "$repo" -c safe.directory="$repo" -c core.fileMode=true -c core.fsmonitor=false \
+      -c core.hooksPath=/dev/null --no-pager "$@"
+}
+git_capture rev-parse --verify "$base^{commit}" > "$collect_tmp/base-commit.txt"
+git_capture rev-parse --verify HEAD > "$collect_tmp/head-commit.txt"
+git_capture diff --binary --full-index --no-color --no-ext-diff --no-textconv --no-renames \
+  --src-prefix=a/ --dst-prefix=b/ "$base" -- > "$collect_tmp/solution.patch"
+git_capture status --short --untracked-files=all > "$collect_tmp/git-status.txt"
+git_capture ls-files --others --exclude-standard -z > "$collect_tmp/untracked-paths.bin"
+env -u TAR_OPTIONS -u GZIP tar -C "$repo" --null --verbatim-files-from \
+  -czf "$collect_tmp/untracked-files.tar.gz" -T "$collect_tmp/untracked-paths.bin"
+for collect_file in base-commit.txt head-commit.txt solution.patch git-status.txt \
+  untracked-paths.bin untracked-files.tar.gz; do
+  mv -f "$collect_tmp/$collect_file" "$output/$collect_file"
+done
+printf 'complete\n' > "$output/collection-status.txt"
+'''
