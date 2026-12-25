@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import inspect
 import json
 import os
 from pathlib import Path
@@ -367,13 +368,20 @@ class RealOffloadHarness:
 
         # Observe trigger argument passed to public OffloadingManager.prepare_store.
         self.seen_store_triggers: list[StoreTrigger] = []
+        self.seen_store_keys: set[Any] = set()
         manager = self.connector.scheduler.manager
         orig_prepare_store = manager.prepare_store
+        prepare_store_sig = inspect.signature(orig_prepare_store)
 
         def _wrapped_prepare_store(*args, **kwargs):
-            trig = kwargs.get("trigger")
+            bound = prepare_store_sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            trig = bound.arguments.get("trigger")
             if trig is not None:
                 self.seen_store_triggers.append(trig)
+            offered = bound.arguments.get("keys")
+            if offered is not None:
+                self.seen_store_keys.update(offered)
             return orig_prepare_store(*args, **kwargs)
 
         manager.prepare_store = _wrapped_prepare_store  # type: ignore[method-assign]
@@ -442,6 +450,43 @@ class RealOffloadHarness:
             cursor += size
         return offsets
 
+    @staticmethod
+    def _aggregate_gpu_spec_groups(
+        jobs: list[tuple[int, Any]],
+        spec_attr: str,
+        num_groups: int,
+    ) -> tuple[list[int], list[list[int]], list[int | None]] | None:
+        """Aggregate GPULoadStoreSpec block IDs, group sizes, and starting
+        block indices per KV cache group across all jobs for a request."""
+        per_group_ids: list[list[int]] = [[] for _ in range(num_groups)]
+        per_group_min_idx: list[int | None] = [None] * num_groups
+        for _, job in jobs:
+            spec = getattr(job, spec_attr)
+            if not isinstance(spec, GPULoadStoreSpec):
+                return None
+            gsizes = list(spec.group_sizes or [len(spec.block_ids)])
+            if len(gsizes) != num_groups or sum(gsizes) != len(spec.block_ids):
+                return None
+            b_indices = (
+                list(spec.block_indices)
+                if spec.block_indices is not None
+                else [0] * num_groups
+            )
+            if len(b_indices) != num_groups:
+                return None
+            cursor = 0
+            for g_idx, g_size in enumerate(gsizes):
+                chunk_bids = [
+                    int(x) for x in spec.block_ids[cursor : cursor + g_size]
+                ]
+                per_group_ids[g_idx].extend(chunk_bids)
+                if g_size > 0:
+                    prev = per_group_min_idx[g_idx]
+                    cur = int(b_indices[g_idx])
+                    per_group_min_idx[g_idx] = cur if prev is None else min(prev, cur)
+                cursor += g_size
+        return [len(g) for g in per_group_ids], per_group_ids, per_group_min_idx
+
     def run_single_req(
         self,
         decoded_tokens: list[int],
@@ -500,6 +545,14 @@ class RealOffloadHarness:
                     if ref_blocks is not None
                     else []
                 )
+                assert len(offs) == len(set(offs)), (
+                    f"duplicate block offsets in store job {job_id}: {offs}"
+                )
+                non_zero_bids = [int(b) for b in job.src_spec.block_ids if int(b) != 0]
+                assert len(non_zero_bids) == len(set(non_zero_bids)), (
+                    f"duplicate non-zero block IDs in store job {job_id}: "
+                    f"{non_zero_bids}"
+                )
                 stored_offsets.update(offs)
                 if job_id in jobs_to_flush:
                     flushed_offsets.update(offs)
@@ -515,6 +568,14 @@ class RealOffloadHarness:
                     self._resolve_offsets(job.dst_spec, ref_blocks)
                     if ref_blocks is not None
                     else []
+                )
+                assert len(offs) == len(set(offs)), (
+                    f"duplicate block offsets in load job {job_id}: {offs}"
+                )
+                non_zero_bids = [int(b) for b in job.dst_spec.block_ids if int(b) != 0]
+                assert len(non_zero_bids) == len(set(non_zero_bids)), (
+                    f"duplicate non-zero block IDs in load job {job_id}: "
+                    f"{non_zero_bids}"
                 )
                 loaded_offsets.update(offs)
                 completed_jobs[job_id] = 1
@@ -811,7 +872,9 @@ def _run_spill_reload_prefix_reuse(
     preemption_flushed = (
         step2["flushed_offsets"] == expected_all and step2["all_stores_flushed"]
     )
-    trigger_ok = h.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+    trigger_ok = bool(h.seen_store_triggers) and all(
+        t is StoreTrigger.ON_PREEMPTION for t in h.seen_store_triggers
+    )
 
     # Step 3: restore GPU blocks & clear GPU prefix cache -> reload all 3 chunks.
     free_q.num_free_blocks = saved_free
@@ -992,15 +1055,26 @@ def _run_speculative_committed_cap(tmp_dir: Path, rng: random.Random) -> dict[st
     preempted = out.preempted_req_ids == {req.request_id}
     meta = out.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
-    store_flushed = False
+    target_store_jobs = [
+        (jid, job) for jid, job in meta.store_jobs.items() if job.req_id == req.request_id
+    ]
+    jobs_to_flush = meta.jobs_to_flush or set()
+    store_flushed = bool(target_store_jobs) and all(
+        jid in jobs_to_flush for jid, _ in target_store_jobs
+    )
     only_one_block = False
     stored_len = None
-    if len(meta.store_jobs) == 1:
-        job_id, job = next(iter(meta.store_jobs.items()))
-        store_flushed = job_id in (meta.jobs_to_flush or set())
-        if isinstance(job.src_spec, GPULoadStoreSpec):
-            stored_len = len(job.src_spec.block_ids)
-            only_one_block = stored_len == 1
+    agg = RealOffloadHarness._aggregate_gpu_spec_groups(
+        target_store_jobs, "src_spec", 1
+    )
+    if target_store_jobs and agg is not None:
+        _, per_group_ids, _ = agg
+        stored_block_ids = per_group_ids[0]
+        non_zero_bids = [b for b in stored_block_ids if b != 0]
+        stored_len = len(stored_block_ids)
+        only_one_block = stored_len == 1 and len(non_zero_bids) == len(
+            set(non_zero_bids)
+        )
 
     return {
         "preempted_after_rejected_draft": preempted
@@ -1010,8 +1084,9 @@ def _run_speculative_committed_cap(tmp_dir: Path, rng: random.Random) -> dict[st
         "details": {
             "tokens_before_preempt": tokens_before_preempt,
             "num_store_jobs": len(meta.store_jobs),
+            "num_target_store_jobs": len(target_store_jobs),
             "stored_len": stored_len,
-            "jobs_to_flush": sorted(meta.jobs_to_flush or ()),
+            "jobs_to_flush": sorted(jobs_to_flush),
         },
     }
 
@@ -1104,6 +1179,10 @@ def _run_hybrid_swa_same_step_reuse(
 
     meta6 = out6.kv_connector_metadata
     assert isinstance(meta6, OffloadingConnectorMetadata)
+    target_store_jobs = [
+        (jid, job) for jid, job in meta6.store_jobs.items() if job.req_id == "req2"
+    ]
+    jobs_to_flush6 = meta6.jobs_to_flush or set()
     store_flushed = False
     swa_preserved = False
     resume_reloads_both = False
@@ -1111,23 +1190,32 @@ def _run_hybrid_swa_same_step_reuse(
     store_group_sizes = None
     store_swa_ids = None
 
-    if len(meta6.store_jobs) == 1:
-        job_id, job = next(iter(meta6.store_jobs.items()))
-        store_flushed = job_id in (meta6.jobs_to_flush or set())
-        if isinstance(job.src_spec, GPULoadStoreSpec):
-            store_group_sizes = list(job.src_spec.group_sizes or [])
-            store_swa_ids = [int(x) for x in job.src_spec.block_ids[:2]]
+    if target_store_jobs:
+        store_flushed = all(jid in jobs_to_flush6 for jid, _ in target_store_jobs)
+        store_agg = RealOffloadHarness._aggregate_gpu_spec_groups(
+            target_store_jobs, "src_spec", 2
+        )
+        if store_agg is not None:
+            store_group_sizes, store_per_group_ids, _ = store_agg
+            store_swa_ids = store_per_group_ids[0]
+            all_nz = [
+                b for g_bids in store_per_group_ids for b in g_bids if b != 0
+            ]
             swa_preserved = (
-                store_group_sizes == [2, 5] and store_swa_ids == req2_swa_window
+                store_group_sizes == [2, 5]
+                and store_swa_ids == req2_swa_window
+                and len(all_nz) == len(set(all_nz))
             )
 
-        # Complete store, abort req0/req1, reset GPU cache, resume req2.
+        # Complete store(s), abort req0/req1, reset GPU cache, resume req2.
         h.scheduler.update_from_output(
             out6,
             _make_mro(
                 h.scheduler.running,
                 token_id=base + 20,
-                worker_meta=OffloadingWorkerMetadata(completed_jobs={job_id: 1}),
+                worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={jid: 1 for jid, _ in target_store_jobs}
+                ),
             ),
         )
         h.scheduler.finish_requests(["req0", "req1"], RequestStatus.FINISHED_ABORTED)
@@ -1135,11 +1223,23 @@ def _run_hybrid_swa_same_step_reuse(
         resume_out = h.scheduler.schedule()
         resume_meta = resume_out.kv_connector_metadata
         assert isinstance(resume_meta, OffloadingConnectorMetadata)
-        if len(resume_meta.load_jobs) == 1:
-            load_job = next(iter(resume_meta.load_jobs.values()))
-            if isinstance(load_job.dst_spec, GPULoadStoreSpec):
-                resume_group_sizes = list(load_job.dst_spec.group_sizes or [])
-                resume_reloads_both = resume_group_sizes == [2, 5]
+        target_load_jobs = [
+            (jid, job)
+            for jid, job in resume_meta.load_jobs.items()
+            if job.req_id == "req2"
+        ]
+        if target_load_jobs:
+            load_agg = RealOffloadHarness._aggregate_gpu_spec_groups(
+                target_load_jobs, "dst_spec", 2
+            )
+            if load_agg is not None:
+                resume_group_sizes, load_per_group_ids, _ = load_agg
+                load_nz = [
+                    b for g_bids in load_per_group_ids for b in g_bids if b != 0
+                ]
+                resume_reloads_both = resume_group_sizes == [2, 5] and len(
+                    load_nz
+                ) == len(set(load_nz))
 
     return {
         "no_eager_stores_before_preemption": no_eager_stores,
@@ -1203,22 +1303,46 @@ def _run_swa_null_block_filtering(
 
         store_ok = False
         peer_ok = False
+        target_store_jobs = [
+            (jid, job)
+            for jid, job in meta.store_jobs.items()
+            if job.req_id == "victim"
+        ]
+        jobs_to_flush = meta.jobs_to_flush or set()
         info: dict[str, Any] = {
             "preempted": preempted,
             "num_store_jobs": len(meta.store_jobs),
+            "num_target_store_jobs": len(target_store_jobs),
         }
-        if preempted and len(meta.store_jobs) == 1:
-            job_id, job = next(iter(meta.store_jobs.items()))
-            flushed = job_id in (meta.jobs_to_flush or set())
-            if isinstance(job.src_spec, GPULoadStoreSpec):
+        if preempted and target_store_jobs:
+            flushed = all(jid in jobs_to_flush for jid, _ in target_store_jobs)
+            fencing_ok = True
+            if expect_hit:
+                # fenced_block_ids / deferred_fence_block_ids live on base
+                # TransferJobStatus inside scheduler._job_statuses, not TransferJob.
+                job_statuses = h.connector.scheduler._job_statuses
+                fencing_ok = all(
+                    jid in job_statuses
+                    and 0 not in (job_statuses[jid].fenced_block_ids or ())
+                    and 0 not in (job_statuses[jid].deferred_fence_block_ids or ())
+                    for jid, _ in target_store_jobs
+                )
+                info["zero_not_fenced"] = fencing_ok
+            store_agg = RealOffloadHarness._aggregate_gpu_spec_groups(
+                target_store_jobs, "src_spec", 2
+            )
+            if store_agg is not None:
                 expected_group_sizes = [3, 3 if expect_hit else 0]
                 expected_swa = [0, *swa[1:]] if expect_hit else []
-                actual_group_sizes = list(job.src_spec.group_sizes or [])
-                actual_blocks = [int(x) for x in job.src_spec.block_ids]
+                actual_group_sizes, store_per_group_ids, _ = store_agg
+                actual_blocks = store_per_group_ids[0] + store_per_group_ids[1]
+                all_nz = [b for b in actual_blocks if b != 0]
                 store_ok = (
                     flushed
+                    and fencing_ok
                     and actual_group_sizes == expected_group_sizes
-                    and actual_blocks == full + expected_swa
+                    and store_per_group_ids == [full, expected_swa]
+                    and len(all_nz) == len(set(all_nz))
                 )
                 info["actual_group_sizes"] = actual_group_sizes
                 info["expected_group_sizes"] = expected_group_sizes
@@ -1231,7 +1355,9 @@ def _run_swa_null_block_filtering(
                 _make_mro(
                     h.scheduler.running,
                     token_id=0,
-                    worker_meta=OffloadingWorkerMetadata(completed_jobs={job_id: 1}),
+                    worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs={jid: 1 for jid, _ in target_store_jobs}
+                    ),
                 ),
             )
             h.scheduler.finish_requests(["victim"], RequestStatus.FINISHED_ABORTED)
@@ -1240,23 +1366,36 @@ def _run_swa_null_block_filtering(
             peer_out = h.scheduler.schedule()
             peer_meta = peer_out.kv_connector_metadata
             assert isinstance(peer_meta, OffloadingConnectorMetadata)
-            loads = peer_meta.load_jobs
+            target_load_jobs = [
+                (jid, job)
+                for jid, job in peer_meta.load_jobs.items()
+                if job.req_id == "peer"
+            ]
             if expect_hit:
-                if len(loads) == 1:
-                    load = next(iter(loads.values()))
-                    if isinstance(load.dst_spec, GPULoadStoreSpec):
-                        peer_ok = (
-                            list(load.dst_spec.group_sizes or []) == [3, 2]
-                            and list(load.dst_spec.block_indices or []) == [0, 1]
+                if target_load_jobs:
+                    load_agg = RealOffloadHarness._aggregate_gpu_spec_groups(
+                        target_load_jobs, "dst_spec", 2
+                    )
+                    if load_agg is not None:
+                        load_group_sizes, load_per_group_ids, load_block_indices = (
+                            load_agg
                         )
-                        info["peer_load_group_sizes"] = load.dst_spec.group_sizes
-                        info["peer_load_block_indices"] = load.dst_spec.block_indices
+                        load_nz = [
+                            b for g_bids in load_per_group_ids for b in g_bids if b != 0
+                        ]
+                        peer_ok = (
+                            load_group_sizes == [3, 2]
+                            and load_block_indices == [0, 1]
+                            and len(load_nz) == len(set(load_nz))
+                        )
+                        info["peer_load_group_sizes"] = load_group_sizes
+                        info["peer_load_block_indices"] = load_block_indices
             else:
                 peer_ok = (
-                    len(loads) == 0
+                    len(target_load_jobs) == 0
                     and peer_out.num_scheduled_tokens == {"peer": len(prefix) + 1}
                 )
-                info["peer_load_count"] = len(loads)
+                info["peer_load_count"] = len(target_load_jobs)
                 info["peer_scheduled"] = dict(peer_out.num_scheduled_tokens)
         return store_ok, peer_ok, info
 
@@ -1322,7 +1461,8 @@ def _run_reset_readmit_and_on_compute_regression(
     post_spill_ok = (
         post_preempt["stored_offsets"] == exp_2chunks
         and post_preempt["flushed_offsets"] == exp_2chunks
-        and h.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+        and bool(h.seen_store_triggers)
+        and all(t is StoreTrigger.ON_PREEMPTION for t in h.seen_store_triggers)
     )
 
     free_q.num_free_blocks = saved_free
@@ -1390,6 +1530,209 @@ def _run_reset_readmit_and_on_compute_regression(
     }
 
 
+# ---------------------------------------------------------------------------
+# Suite 9: In-flight transfer job conflict guard
+# ---------------------------------------------------------------------------
+
+
+def _run_inflight_transfer_job_conflict(
+    tmp_dir: Path, rng: random.Random
+) -> dict[str, Any]:
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk  # 8
+
+    h = RealOffloadHarness(
+        tmp_dir,
+        block_size=block_size,
+        num_gpu_blocks=100,
+        blocks_per_chunk=blocks_per_chunk,
+        num_cpu_chunks=16,
+        async_scheduling=False,
+        extra_config={
+            "store_trigger": "on_preemption",
+            "sync_load_budget_bytes": 1 << 20,
+        },
+    )
+    free_q = h.scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    base = rng.randint(20, 300)
+    prefix = [base + i for i in range(tokens_per_chunk * 2)]  # 16 prompt tokens
+    decode_toks = [base + 100 + i for i in range(tokens_per_chunk + 1)]  # 9 decode
+
+    req = h.add_request(prefix, req_id="inflight")
+    h.run_single_req(decode_toks)
+
+    # First preemption spills and completes 3 chunks (24 tokens).
+    free_q.num_free_blocks = 0
+    p1 = h.run_single_req([])
+    exp_3chunks = [(0, i) for i in range(6)]
+    setup_ok = p1["stored_offsets"] == exp_3chunks and p1["all_stores_flushed"]
+
+    # Resume with a sync load, intentionally omitting it from completed_jobs.
+    free_q.num_free_blocks = saved_free
+    assert h.scheduler.reset_prefix_cache()
+    h.seen_store_triggers.clear()
+
+    load_out = h.scheduler.schedule()
+    load_meta = load_out.kv_connector_metadata
+    assert isinstance(load_meta, OffloadingConnectorMetadata)
+    target_loads = [
+        (jid, job)
+        for jid, job in load_meta.load_jobs.items()
+        if job.req_id == "inflight"
+    ]
+    sync_load_ids = [jid for jid, job in target_loads if job.sync]
+    sync_load_scheduled = bool(target_loads) and len(sync_load_ids) == len(target_loads)
+    h.scheduler.update_from_output(
+        load_out,
+        _make_mro(
+            h.scheduler.running,
+            token_id=base + 200,
+            worker_meta=None,  # omit sync load job from completed_jobs
+        ),
+    )
+
+    # Advance past the 3 cached chunks to reach a 4th uncached chunk (32 tokens)
+    # while the prior sync load job remains incomplete.
+    for step_i in range(12):
+        if req.num_computed_tokens >= tokens_per_chunk * 4:
+            break
+        step_out = h.scheduler.schedule()
+        assert "inflight" in step_out.num_scheduled_tokens
+        assert not step_out.preempted_req_ids
+        step_meta = step_out.kv_connector_metadata
+        assert isinstance(step_meta, OffloadingConnectorMetadata)
+        assert not step_meta.store_jobs
+        h.scheduler.update_from_output(
+            step_out,
+            _make_mro(
+                h.scheduler.running,
+                token_id=base + 201 + step_i,
+                worker_meta=None,  # keep sync load job incomplete
+            ),
+        )
+
+    tokens_before_conflict = (req.num_tokens, req.num_computed_tokens)
+    reached_4th_chunk = req.num_computed_tokens >= tokens_per_chunk * 4
+
+    # Force preemption while the prior sync load job is still in flight.
+    h.seen_store_triggers.clear()
+    free_q.num_free_blocks = 0
+    conflict_out = h.scheduler.schedule()
+    conflict_meta = conflict_out.kv_connector_metadata
+    assert isinstance(conflict_meta, OffloadingConnectorMetadata)
+    preempted_ok = (
+        conflict_out.preempted_req_ids == {"inflight"} and reached_4th_chunk
+    )
+    target_conflict_stores = [
+        (jid, job)
+        for jid, job in conflict_meta.store_jobs.items()
+        if job.req_id == "inflight"
+    ]
+    no_store_while_inflight = (
+        len(target_conflict_stores) == 0 and len(h.seen_store_triggers) == 0
+    )
+
+    return {
+        "setup_preempt_spilled_3_chunks": setup_ok,
+        "sync_load_scheduled_for_inflight": sync_load_scheduled,
+        "preempted_while_load_inflight": preempted_ok,
+        "no_store_while_inflight_load_pending": no_store_while_inflight,
+        "details": {
+            "p1": p1,
+            "sync_load_ids": sync_load_ids,
+            "tokens_before_conflict": tokens_before_conflict,
+            "conflict_preempted": sorted(conflict_out.preempted_req_ids or ()),
+            "conflict_store_job_count": len(target_conflict_stores),
+            "seen_triggers": [str(t) for t in h.seen_store_triggers],
+            "jobs_to_flush": sorted(conflict_meta.jobs_to_flush or ()),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite 10: req_id reuse lifecycle cleanup
+# ---------------------------------------------------------------------------
+
+
+def _run_req_id_reuse_lifecycle_cleanup(
+    tmp_dir: Path, rng: random.Random
+) -> dict[str, Any]:
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk  # 8
+
+    h = RealOffloadHarness(
+        tmp_dir,
+        block_size=block_size,
+        num_gpu_blocks=100,
+        blocks_per_chunk=blocks_per_chunk,
+        num_cpu_chunks=16,
+        async_scheduling=False,
+        extra_config={"store_trigger": "on_preemption"},
+    )
+    free_q = h.scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    tok1 = rng.randint(10, 200)
+    tok2 = tok1 + 500  # disjoint from tok1 range
+
+    # First request with >1 chunk computed (16 prompt + 9 decode -> 3 chunks).
+    h.add_request([tok1 + i for i in range(tokens_per_chunk * 2)], req_id="reuse-id")
+    h.run_single_req([tok1 + 100 + i for i in range(tokens_per_chunk + 1)])
+
+    h.scheduler.finish_requests(["reuse-id"], RequestStatus.FINISHED_ABORTED)
+    drain = h.run_single_req([])
+    aborted_ok = (
+        drain["store_job_count"] == 0
+        and "reuse-id" not in h.scheduler.requests
+        and len(h.seen_store_triggers) == 0
+    )
+
+    # Reuse the exact same req_id with a shorter 1-chunk prompt.
+    h.seen_store_triggers.clear()
+    h.seen_store_keys.clear()
+    h.add_request([tok2 + i for i in range(tokens_per_chunk)], req_id="reuse-id")
+    prefill2 = h.run_single_req([tok2 + 50])
+    assert prefill2["store_job_count"] == 0
+
+    free_q.num_free_blocks = 0
+    preempt2 = h.run_single_req([])
+    exp_1chunk = [(0, 0), (0, 1)]
+    reused_preempt_ok = (
+        preempt2["preempted_ids"] == ["reuse-id"]
+        and preempt2["stored_offsets"] == exp_1chunk
+        and preempt2["flushed_offsets"] == exp_1chunk
+        and preempt2["all_stores_flushed"]
+        and len(h.seen_store_keys) == 1
+        and bool(h.seen_store_triggers)
+        and all(t is StoreTrigger.ON_PREEMPTION for t in h.seen_store_triggers)
+    )
+
+    free_q.num_free_blocks = saved_free
+    assert h.scheduler.reset_prefix_cache()
+    resume2 = h.run_single_req([EOS_TOKEN_ID])
+    reused_resume_ok = (
+        resume2["loaded_offsets"] == exp_1chunk and resume2["store_job_count"] == 0
+    )
+
+    return {
+        "aborted_request_stores_nothing": aborted_ok,
+        "reused_req_id_preempt_stores_only_new_chunk": reused_preempt_ok,
+        "reused_req_id_resume_reloads_only_new_chunk": reused_resume_ok,
+        "details": {
+            "drain": drain,
+            "prefill2": prefill2,
+            "preempt2": preempt2,
+            "resume2": resume2,
+            "offered_unique_key_count": len(h.seen_store_keys),
+            "seen_triggers": [str(t) for t in h.seen_store_triggers],
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
@@ -1440,6 +1783,14 @@ def main() -> int:
             (
                 "reset_running_readmit_and_on_compute_regression",
                 lambda: _run_reset_readmit_and_on_compute_regression(tmp_dir, rng),
+            ),
+            (
+                "inflight_transfer_job_conflict",
+                lambda: _run_inflight_transfer_job_conflict(tmp_dir, rng),
+            ),
+            (
+                "req_id_reuse_lifecycle_cleanup",
+                lambda: _run_req_id_reuse_lifecycle_cleanup(tmp_dir, rng),
             ),
         ]
         for name, fn in suites:

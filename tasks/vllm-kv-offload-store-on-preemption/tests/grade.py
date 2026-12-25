@@ -126,6 +126,23 @@ def _grade(obs: dict[str, Any]) -> list[str]:
                 "on_compute_prompt_only_false_stores_prompt_and_decode_eagerly",
             ),
         ),
+        (
+            "inflight_transfer_job_conflict",
+            (
+                "setup_preempt_spilled_3_chunks",
+                "sync_load_scheduled_for_inflight",
+                "preempted_while_load_inflight",
+                "no_store_while_inflight_load_pending",
+            ),
+        ),
+        (
+            "req_id_reuse_lifecycle_cleanup",
+            (
+                "aborted_request_stores_nothing",
+                "reused_req_id_preempt_stores_only_new_chunk",
+                "reused_req_id_resume_reloads_only_new_chunk",
+            ),
+        ),
     ]
 
     for suite_name, required_flags in suites:
