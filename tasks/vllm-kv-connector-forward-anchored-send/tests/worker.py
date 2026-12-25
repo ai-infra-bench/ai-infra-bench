@@ -330,6 +330,32 @@ def _fake_cuda_platform() -> MagicMock:
     return plat
 
 
+@contextlib.contextmanager
+def _cuda_platform_ctx(cuda_plat: MagicMock | None = None):
+    import vllm.platforms as _vllm_platforms
+
+    plat = cuda_plat or _fake_cuda_platform()
+    real_plat = _vllm_platforms.current_platform
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch.object(real_plat, "is_cuda_alike", side_effect=plat.is_cuda_alike)
+        )
+        stack.enter_context(
+            patch.object(real_plat, "set_device", side_effect=plat.set_device)
+        )
+        stack.enter_context(patch.object(mooncake_connector, "current_platform", plat))
+        stack.enter_context(patch.object(nixl_base_worker, "current_platform", plat))
+        if hasattr(nixl_push_scheduler, "current_platform"):
+            stack.enter_context(
+                patch.object(nixl_push_scheduler, "current_platform", plat)
+            )
+        if hasattr(nixl_push_worker, "current_platform"):
+            stack.enter_context(
+                patch.object(nixl_push_worker, "current_platform", plat)
+            )
+        yield plat
+
+
 # ---------------------------------------------------------------------------
 # Mooncake Worker harness (real __init__, zero PR-private assumptions)
 # ---------------------------------------------------------------------------
@@ -477,7 +503,7 @@ def _mooncake_worker_harness(tmp_dir: Path, *, remote_tp_size: int = 1):
         return w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
 
     def drive_step(meta: MooncakeConnectorMetadata) -> None:
-        with patch.object(mooncake_connector, "current_platform", cuda):
+        with _cuda_platform_ctx(cuda):
             conn_p.bind_connector_metadata(meta)
             try:
                 conn_p.start_load_kv(None)  # type: ignore[arg-type]
@@ -523,7 +549,7 @@ async def _suite_mooncake_e2e(seed: int, tmp_dir: Path) -> dict[str, Any]:
     cfg = _make_vllm_config(
         tmp_dir, kv_connector="MooncakeConnector", kv_role="kv_producer"
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         sched = _create_scheduler(cfg, num_blocks=10000)
 
     # Chunk 1 of 3 on a probe request: unarmed -> prefix-cache reset MUST succeed!
@@ -703,7 +729,7 @@ async def _suite_mooncake_cancel_and_error(seed: int, tmp_dir: Path) -> dict[str
         cfg = _make_vllm_config(
             tmp_dir, kv_connector="MooncakeConnector", kv_role="kv_producer"
         )
-        with patch.object(mooncake_connector, "current_platform", cuda):
+        with _cuda_platform_ctx(cuda):
             return _create_scheduler(cfg, num_blocks=10000)
 
     # 2A: Commit before forward sync completes defers lease expiry until sync finishes
@@ -926,7 +952,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         kv_role="kv_producer",
         async_scheduling=True,
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         fenced = _create_scheduler(cfg_async, num_blocks=5)
     out["async_defer_block_free_unchanged"] = not fenced.defer_block_free
     r_dec = _create_request(20, 16, max_tokens=8, do_remote_decode=False, seed=seed)
@@ -954,7 +980,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
     cfg_pull = _make_vllm_config(
         tmp_dir, kv_connector="MooncakePullConnector", kv_role="kv_producer"
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         pull_sched = _create_scheduler(cfg_pull, num_blocks=10000)
     r_pull = _create_request(22, 20, max_tokens=1, do_remote_decode=True, seed=seed)
     pull_sched.add_request(r_pull)
@@ -991,7 +1017,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         ],
         hash_block_size=bs,
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         hyb_sched = _create_scheduler(
             cfg_hyb, num_blocks=10000, kv_cache_config=hyb_kv_cfg, hash_block_size=bs
         )
@@ -1016,7 +1042,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         m_hyb_post.reqs_to_send.get(r_hyb.request_id) == (tid_hyb, expected_blocks)
     )
     # Also verify a fresh hybrid request is resettable right after its final prefill step
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         hyb_sched2 = _create_scheduler(
             cfg_hyb, num_blocks=10000, kv_cache_config=hyb_kv_cfg, hash_block_size=bs
         )
@@ -1031,7 +1057,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
     cfg_sync = _make_vllm_config(
         tmp_dir, kv_connector="MooncakeConnector", kv_role="kv_producer"
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         sync_sched = _create_scheduler(cfg_sync, num_blocks=10000)
     r_sync = _create_request(25, 32, max_tokens=1, do_remote_decode=True, seed=seed)
     sync_sched.add_request(r_sync)
@@ -1066,7 +1092,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
             )
         ],
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         sw_sched = _create_scheduler(cfg_sw, num_blocks=10000, kv_cache_config=sw_kv_cfg)
     tid_sw = f"xfer-sw-{seed}"
     r_sw = _create_request(
@@ -1150,7 +1176,7 @@ async def _suite_mooncake_eligibility(seed: int, tmp_dir: Path) -> dict[str, Any
         )
         if hisparse_blocks is not None:
             kv_c.hisparse_host_num_blocks = hisparse_blocks
-        with patch.object(mooncake_connector, "current_platform", cuda):
+        with _cuda_platform_ctx(cuda):
             sc = _create_scheduler(c, num_blocks=10000, kv_cache_config=kv_c)
         rq = _create_request(
             idx,
@@ -1194,7 +1220,7 @@ async def _suite_multi_connector(seed: int, tmp_dir: Path) -> dict[str, Any]:
             ]
         },
     )
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         sched = _create_scheduler(cfg, num_blocks=10000)
 
     assert isinstance(sched.connector, MultiConnector)
@@ -1287,8 +1313,7 @@ def _build_nixl_push_connector_worker(
         patch.object(nixl_base_worker, "NixlWrapper", _FakeNixlWrapper),
         patch.object(nixl_base_worker, "check_nixl_version", lambda *a, **k: None),
         patch.object(nixl_base_worker, "nixl_agent_config", None),
-        patch.object(nixl_base_worker, "current_platform", cuda),
-        patch.object(nixl_push_worker, "current_platform", cuda),
+        _cuda_platform_ctx(cuda),
         patch.object(nixl_base_worker, "get_tensor_model_parallel_rank", return_value=0),
         patch.object(
             nixl_base_worker, "get_tensor_model_parallel_world_size", return_value=1
@@ -1344,7 +1369,7 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         kv_role="kv_producer",
         async_scheduling=True,
     )
-    with patch.object(nixl_push_scheduler, "current_platform", cuda):
+    with _cuda_platform_ctx(cuda):
         sched = _create_scheduler(cfg, num_blocks=10000)
 
     out["async_defer_block_free_unchanged"] = not sched.defer_block_free
@@ -1434,8 +1459,8 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         w.nixl_wrapper.get_new_notifs = get_notifs
 
         with (
-            patch.object(nixl_push_worker, "current_platform", w_cuda),
-            patch.object(nixl_push_worker.torch.cuda, "Event", lambda *a, **k: ev),
+            _cuda_platform_ctx(w_cuda),
+            patch("torch.cuda.Event", lambda *a, **k: ev),
             patch.object(w, "_ensure_handshake", lambda *a, **k: None),
             patch.object(w, "_logical_to_kernel_block_ids", lambda x, r: x),
             patch.object(w, "_xfer_blocks_for_req", side_effect=fake_xfer),
@@ -1486,8 +1511,8 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
 
         wb.nixl_wrapper.get_new_notifs = get_notifs_b
         with (
-            patch.object(nixl_push_worker, "current_platform", wb_cuda),
-            patch.object(nixl_push_worker.torch.cuda, "Event", lambda *a, **k: ev_stop),
+            _cuda_platform_ctx(wb_cuda),
+            patch("torch.cuda.Event", lambda *a, **k: ev_stop),
             patch.object(wb, "_ensure_handshake", lambda *a, **k: None),
             patch.object(wb, "_logical_to_kernel_block_ids", lambda x, r: x),
             patch.object(wb, "_xfer_blocks_for_req", side_effect=lambda **k: writes_b.append(k)),
@@ -1514,8 +1539,8 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
     try:
         ev_c = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
         with (
-            patch.object(nixl_push_worker, "current_platform", wc_cuda),
-            patch.object(nixl_push_worker.torch.cuda, "Event", lambda *a, **k: ev_c),
+            _cuda_platform_ctx(wc_cuda),
+            patch("torch.cuda.Event", lambda *a, **k: ev_c),
         ):
             conn_c.bind_connector_metadata(arm_meta)
             try:
@@ -1559,7 +1584,7 @@ def _suite_nixl_push(seed: int, tmp_dir: Path) -> dict[str, Any]:
         tmp_dir, pcp_size=2, pcp_rank=1
     )
     try:
-        with patch.object(nixl_push_worker, "current_platform", wp_cuda):
+        with _cuda_platform_ctx(wp_cuda):
             conn_pcp.bind_connector_metadata(arm_meta)
             try:
                 conn_pcp.start_load_kv(None)  # type: ignore[arg-type]
