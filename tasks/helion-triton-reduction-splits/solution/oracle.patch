@@ -1,0 +1,1369 @@
+diff --git a/helion/_compiler/autotuner_heuristics/triton.py b/helion/_compiler/autotuner_heuristics/triton.py
+index 25aae98adf..d065807fb2 100644
+--- a/helion/_compiler/autotuner_heuristics/triton.py
++++ b/helion/_compiler/autotuner_heuristics/triton.py
+@@ -13,6 +13,7 @@
+ import torch
+ 
+ from ..._compat import get_triton_version
++from ..._utils import next_power_of_2
+ from ..._utils import prev_power_of_2
+ from ...autotuner.config_fragment import EnumFragment
+ from ...autotuner.config_fragment import PowerOfTwoFragment
+@@ -5991,6 +5992,88 @@ def get_seed_config(
+         return Config(**seed)
+ 
+ 
++class TritonReductionSplitHeuristic(AutotunerHeuristic):
++    """Seeds for ``reduction_splits`` (``helion/_compiler/triton/reduction_split.py``):
++    a row reduction the search splits (``ConfigSpec.searches_reduction_splits``)
++    whose rows launch fewer programs than the GPU has compute units, with
++    static extents, split so that about twice as many programs as compute
++    units run, each reducing at least ``MIN_CHUNK`` elements of its row, plus
++    a split a quarter of that.  Not promoted: the default config keeps the
++    unsplit code."""
++
++    name = "triton_reduction_split"
++    backend = "triton"
++    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
++    PROGRAMS_PER_COMPUTE_UNIT = 2
++    MIN_CHUNK = 1024
++    # A chunk up to this many elements is reduced in one pass (persistent).
++    PERSISTENT_CHUNK = 16384
++    LOOP_CHUNK = 4096
++
++    @classmethod
++    def _extents(cls, env: CompileEnvironment) -> tuple[int, int, int] | None:
++        """The rows, the row length and the reduced dim's block id, when the
++        kernel has a row reduction to split with static extents."""
++        from ..triton.reduction_split import reduction_split_plan
++
++        spec = env.config_spec
++        if not spec.searches_reduction_splits():
++            return None
++        plan = reduction_split_plan()
++        if plan is None:
++            return None
++        rows = env.block_sizes[plan.root_block].size
++        length = env.block_sizes[plan.rdim].size
++        if type(rows) is not int or type(length) is not int:
++            return None
++        return rows, length, plan.rdim
++
++    @classmethod
++    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
++        extents = cls._extents(env)
++        if extents is None:
++            return False
++        rows, length, _ = extents
++        return rows < env.config_spec.num_sm and length >= 2 * cls.MIN_CHUNK
++
++    @classmethod
++    def get_seed_configs(
++        cls, env: CompileEnvironment, device_ir: DeviceIR
++    ) -> list[Config] | None:
++        from ...autotuner.config_spec import MAX_SEARCHED_REDUCTION_SPLITS
++
++        extents = cls._extents(env)
++        assert extents is not None
++        rows, length, rdim = extents
++        spec = env.config_spec
++        target = cls.PROGRAMS_PER_COMPUTE_UNIT * spec.num_sm // max(rows, 1)
++        split = min(
++            next_power_of_2(max(target, 2)),
++            prev_power_of_2(length // cls.MIN_CHUNK),
++            MAX_SEARCHED_REDUCTION_SPLITS,
++        )
++        seeds: list[Config] = []
++        for candidate in dict.fromkeys((split, max(split // 4, 2))):
++            seed: dict[str, Any] = {
++                "block_sizes": [1] * len(spec.block_sizes),
++                "reduction_splits": [candidate],
++            }
++            if rdim in spec.reduction_loops.valid_block_ids():
++                chunk = -(-length // candidate)
++                seed["reduction_loops"] = [
++                    None if chunk <= cls.PERSISTENT_CHUNK else cls.LOOP_CHUNK
++                ]
++            seeds.append(Config(**seed))
++        return seeds
++
++    @classmethod
++    def get_seed_config(
++        cls, env: CompileEnvironment, device_ir: DeviceIR
++    ) -> Config | None:
++        seeds = cls.get_seed_configs(env, device_ir)
++        return seeds[0] if seeds else None
++
++
+ class TritonMatmulReductionEpilogueHeuristic(AutotunerHeuristic):
+     """Seed for a fused matmul + reduction-over-output-axis epilogue (matmul_rms_norm /
+     matmul_layernorm / matmul_softmax / matmul_l2_normalize / matmul_sum / ...): a single
+@@ -6134,5 +6217,6 @@ def get_seed_config(
+     TritonMatmulReductionEpilogueHeuristic,
+     TritonReductionHeuristic,
+     TritonNarrowReductionHeuristic,
++    TritonReductionSplitHeuristic,
+     TritonPointwiseSeedHeuristic,
+ )
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index fb88e391e8..cb6c0b51db 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -6,6 +6,7 @@
+ import ast
+ import base64
+ import contextlib
++import dataclasses
+ import dis
+ import functools
+ import inspect
+@@ -56,15 +57,30 @@
+     from ..device_function import DeviceFunction
+     from ..device_ir import DeviceIR
+     from ..device_ir import GraphInfo
++    from ..emitter_protocols import KernelGenerator
+     from ..emitter_protocols import RetryPolicy
++    from ..generate_ast import GenerateAST
+     from ..helper_function import CodegenInterface
++    from ..host_function import HostFunction
+     from ..inductor_lowering import GenerateASTFromInductor
+     from ..inductor_lowering import GraphInterpreter
+     from ..tile_dispatch import TileStrategyDispatch
++    from ..tile_strategy import TileStrategy
++    from .reduction_split import ReductionSplitPlan
+ 
+     InductorOpOverrides = OpsHandler[Any]
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class TritonSearchFacts:
++    """What ``TritonBackend.register_search_surface`` found in a kernel
++    (``ConfigSpec.backend_facts``)."""
++
++    reduction_split_plan: ReductionSplitPlan
++    """The row reduction ``reduction_splits`` can split
++    (``reduction_split.analyze_reduction_split``)."""
++
++
+ @functools.cache
+ def _triton_jit_supports_do_not_specialize() -> bool:
+     try:
+@@ -660,6 +676,10 @@ def supports_config_key(self, key: str) -> bool:
+             # compile device; a kernel without a store of a dot result drops
+             # it (ConfigSpec.normalize).
+             return self.name == "triton" and _compat.is_hip()
++        if key == "reduction_splits":
++            # ``reduction_split``; a kernel without the row reduction it
++            # splits drops it (ConfigSpec.normalize).
++            return self.name == "triton" and _compat.is_hip()
+ 
+         if key in _compat.get_mtia_tunable_fragments():
+             return _compat.supports_mtia_tunables()
+@@ -674,16 +694,34 @@ def register_search_surface(
+         again (``memory_ops._in_device_loop``), with what only the config
+         decides: a reduction loop exists only when the config rolls it.
+         Search ``flatten_dot_stores`` when a store writes a dot result
+-        (``dot_stores.has_dot_store``)."""
++        (``dot_stores.has_dot_store``), and ``reduction_splits`` for a row
++        reduction it can split (``reduction_split.analyze_reduction_split``)."""
++        from ...autotuner.config_spec import ReductionSplitSpec
++        from ..compile_environment import CompileEnvironment
+         from ..device_ir import ForLoopGraphInfo
+         from ..device_ir import control_flow_parent_ids
+         from .memory_ops import transposed_dot_load_permute
++        from .reduction_split import analyze_reduction_split
+ 
+         super().register_search_surface(device_ir, config_spec)
+         if config_spec.supports_config_key("flatten_dot_stores"):
+             from .dot_stores import has_dot_store
+ 
+             config_spec.has_dot_stores = has_dot_store(device_ir.graphs)
++        if config_spec.supports_config_key("reduction_splits"):
++            env = CompileEnvironment.current()
++            plan = analyze_reduction_split(device_ir)
++            if plan is not None:
++                config_spec.backend_facts = TritonSearchFacts(plan)
++                config_spec.reduction_splits.append(
++                    ReductionSplitSpec(
++                        [plan.rdim],
++                        env.block_sizes[plan.root_block].size_hint(),
++                        plan.length,
++                        plan.row_bytes,
++                        plan.splittable,
++                    )
++                )
+         if not config_spec.supports_config_key("transposed_dot_loads"):
+             return
+         parents = control_flow_parent_ids(device_ir.graphs)
+@@ -703,6 +741,45 @@ def in_device_loop(graph_id: int | None) -> bool:
+             for node in graph_info.graph.nodes
+         )
+ 
++    def create_reduction_strategy(
++        self,
++        fn: DeviceFunction,
++        block_id: int,
++        reduction_loop: int | None,
++    ) -> TileStrategy:
++        from .reduction_split import SplitLoopedReductionStrategy
++        from .reduction_split import SplitPersistentReductionStrategy
++        from .reduction_split import configured_reduction_split
++        from .reduction_split import reduction_split_plan
++
++        plan = reduction_split_plan()
++        if plan is not None and plan.rdim == block_id:
++            split = configured_reduction_split(fn, plan)
++            if split > 1:
++                if reduction_loop is None:
++                    return SplitPersistentReductionStrategy(fn, block_id, split, plan)
++                return SplitLoopedReductionStrategy(
++                    fn, block_id, reduction_loop, split, plan
++                )
++        return super().create_reduction_strategy(fn, block_id, reduction_loop)
++
++    def kernel_generators(self) -> tuple[KernelGenerator, ...]:
++        from .reduction_split import unsplit_under_transforms
++
++        return (unsplit_under_transforms(),)
++
++    def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
++        from .reduction_split import split_launch_grid
++
++        return split_launch_grid(fn, grid_expr)
++
++    def finalize_host_statements(
++        self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
++    ) -> tuple[list[ast.AST], list[ast.AST]]:
++        from .reduction_split import finish_split_reduction
++
++        return finish_split_reduction(codegen, statements), []
++
+     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
+         from ..autotuner_heuristics.triton import TRITON_HEURISTICS
+ 
+diff --git a/helion/_compiler/triton/memory_ops.py b/helion/_compiler/triton/memory_ops.py
+index 8586f14511..e1458165ac 100644
+--- a/helion/_compiler/triton/memory_ops.py
++++ b/helion/_compiler/triton/memory_ops.py
+@@ -56,6 +56,7 @@
+ from .prefetch import TENSOR_MAP_ACQUIRE_ASM
+ from .prefetch import prefetch_asm
+ from .prefetch import tensor_prefetch_asm
++from .reduction_split import split_reduction_strategy
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Sequence
+@@ -230,6 +231,14 @@ def _flattens_dot_store(state: CodegenState) -> bool:
+ 
+ @_decorators.codegen(store, "triton")
+ def _(state: CodegenState) -> ast.AST:
++    if (
++        split := split_reduction_strategy(state.device_function)
++    ) is not None and state.codegen.on_device:
++        # The kernel's one store, of the reduction its config splits across
++        # programs (``reduction_split``): each program stores its partial.
++        state.device_function.allocate_store_index()
++        state.device_function.device_store_cache_modifier_index += 1
++        return split.store_partial(state)
+     # A load or a store of this tensor earlier in the same loop body or in an
+     # earlier iteration, or through device pointers, followed by this store
+     # is a cross-thread write-after-read or write-after-write on global
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+new file mode 100644
+index 0000000000..e6bfedee3f
+--- /dev/null
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -0,0 +1,860 @@
++"""A row reduction split across programs (``Config.reduction_splits``).
++
++A kernel such as ``examples/sum.py``'s ``sum_kernel``::
++
++    for tile_m in hl.tile(m):
++        out[tile_m] = x[tile_m, :].sum(-1)
++
++gives each program whole rows, so with few rows (a ``[1, n]`` row, or
++``[4, n]``) a handful of programs read the whole tensor on a handful of the
++GPU's compute units, however long the rows are.  With
++``reduction_splits=[S]`` the row is cut into chunks of about ``n / S``
++elements (of whole loop blocks for a looped reduction), and the launch grid
++gets a second axis of a program per chunk (at most ``S``, a program per
++element at most); the program ``s`` reduces the ``s``-th chunk of the
++reduced dim, and stores its partial result, in the reduction's accumulator
++dtype (fp32 for fp16 or bf16 sums), to a workspace ``[m, chunks]`` that the
++generated host code allocates (no more elements than the ``[m, n]`` input
++whose rows the kernel loads).  After the launch the host code combines the
++partials of each row with ``torch.sum`` (or ``torch.amax`` /
++``torch.amin``) and stores the result into ``out``, through the casts the
++kernel applied to the reduction's result.
++
++Only one plain pattern takes the option (:func:`analyze_reduction_split`);
++every other kernel keeps its code, and so does every config that leaves the
++option out or sets every entry to 1.  The pattern is a kernel with one root
++loop over one ``hl.tile`` (from 0, unit step) whose body only loads tiles of
++rows of a static length (``x[tile, :]``, no extra mask), combines them
++elementwise, reduces them over the row once (sum, amax or amin) and stores
++the result, through casts, into a 1-D output covered by the tile's range
++(``out[tile] = ...``).  Each element of a row then contributes to the
++result through the reduction alone, so the rows can be reduced in chunks in
++any order: integer sums give the same bits, float sums are rounded in
++another order (from fp32 or fp64 partials, never from half precision), and
++max and min the same values.  Code generated with Inductor's load or store
++transforms (a fused prologue or epilogue) does not split
++(:func:`unsplit_under_transforms`).
++"""
++
++from __future__ import annotations
++
++import ast
++import dataclasses
++from typing import TYPE_CHECKING
++from typing import cast
++
++import sympy
++import torch
++from torch._inductor.runtime.runtime_utils import next_power_of_2
++
++from ... import exc
++from ...language import _tracing_ops
++from ...language import memory_ops
++from ...runtime.config import Config
++from ..ast_extension import expr_from_string
++from ..ast_extension import statement_from_string
++from ..compile_environment import CompileEnvironment
++from ..device_function import TensorArg
++from ..emitter_protocols import KernelGenerator
++from ..emitter_protocols import TransformPolicy
++from ..host_function import HostFunction
++from ..indexing_strategy import SubscriptIndexing
++from ..indexing_strategy import is_block_size_index
++from ..inductor_lowering import PointwiseLowering
++from ..inductor_lowering import ReductionLowering
++from ..program_id import typed_program_id
++from ..reduction_strategy import LoopedReductionStrategy
++from ..reduction_strategy import PersistentReductionStrategy
++from ..reduction_strategy import reduction_acc_dtype
++
++if TYPE_CHECKING:
++    from ..device_function import DeviceFunction
++    from ..device_ir import DeviceIR
++    from ..emitter_protocols import KernelTransforms
++    from ..generate_ast import GenerateAST
++    from ..inductor_lowering import CodegenState
++    from ..tile_strategy import DeviceLoopState
++
++# The reductions whose partial results combine with the same reduction.
++_SPLIT_REDUCTIONS = {"sum": "torch.sum", "max": "torch.amax", "min": "torch.amin"}
++# The dtypes the reduction's result passes through on its way to the output
++# (the reduction's own, casts, the output's), all of one kind, whose casts
++# PyTorch applies after the launch as Triton does in the kernel: floats
++# round to nearest even, integers wrap.  The workspace dtype is the
++# accumulator's, which the combining PyTorch reduction takes for these.
++_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
++_INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
++
++
++@dataclasses.dataclass(frozen=True)
++class ReductionSplitPlan:
++    """What :func:`analyze_reduction_split` proved about a kernel."""
++
++    rdim: int
++    """The block id of the reduced dim."""
++    length: int
++    """The reduced dim's extent (its size hint where it is symbolic)."""
++    root_block: int
++    """The block id of the root loop's tile."""
++    reduction_type: str
++    """``sum``, ``max`` or ``min``."""
++    acc_dtype: torch.dtype
++    """The reduction's accumulator dtype: the partials' and the workspace's."""
++    casts: tuple[torch.dtype, ...]
++    """The dtypes the kernel casts the reduction's result to before it is
++    stored, in order: the reduction's own result dtype, those of the casts
++    applied to it, and the output's (the store's cast)."""
++    out: torch.Tensor
++    """The fake tensor of the output the kernel stores the result into."""
++    row_bytes: int
++    """The bytes the loads feeding the reduction read for one row: what one
++    program of the unsplit kernel reads per row of its tile."""
++    splittable: bool
++    """Whether the extents and dtypes of this binding let the split apply;
++    the kernel's structure alone decides that a plan exists, so that the
++    ``reduction_splits`` field is the same at every shape
++    (``structural_fingerprint``, which ``autotune_multi`` compares), and a
++    binding that is not splittable ignores the option."""
++
++
++def _cdiv(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++def _symnode_block_id(node: object, env: CompileEnvironment) -> int | None:
++    """The block id of a tile's ``block_size`` node, else None."""
++    if not isinstance(node, torch.fx.Node) or node.target is not (
++        _tracing_ops._get_symnode
++    ):
++        return None
++    value = node.meta.get("val")
++    if not isinstance(value, torch.SymInt) or not is_block_size_index(value):
++        return None
++    return env.get_block_id(value)
++
++
++def _is_host_tensor(node: object) -> bool:
++    return (
++        isinstance(node, torch.fx.Node)
++        and node.target is _tracing_ops._host_tensor
++        and isinstance(node.meta.get("val"), torch.Tensor)
++    )
++
++
++def _row_load(node: torch.fx.Node, root_block: int, env: CompileEnvironment) -> bool:
++    """A load ``x[tile, :]`` without an extra mask: indexed only by the root
++    tile, full slices and ``None``."""
++    tensor, subscript, *rest = node.args
++    if node.kwargs or not _is_host_tensor(tensor) or any(x is not None for x in rest):
++        return False
++    if not isinstance(subscript, (list, tuple)):
++        return False
++    for index in subscript:
++        if index is None or index == slice(None):
++            continue
++        if _symnode_block_id(index, env) != root_block:
++            return False
++    return True
++
++
++def _loads_whole_rows(
++    node: torch.fx.Node,
++    root_size: int | torch.SymInt,
++    length: int,
++    env: CompileEnvironment,
++) -> bool:
++    """Whether the row load ``node`` indexes a dim of its tensor as long as
++    the tile's extent with the tile and a dim as long as the row with a full
++    slice (not a dim of 1 that broadcasts): its tensor then holds at least
++    ``m * n`` elements."""
++    tensor = cast("torch.fx.Node", node.args[0]).meta["val"]
++    subscript = cast("list[object]", node.args[1])
++    dim = 0
++    tile_dim = row_dim = False
++    for index in subscript:
++        if index is None:
++            continue
++        size = tensor.size(dim)
++        if index == slice(None):
++            # A dim the binding specializes (mark_static) by its value.
++            row_dim |= env.static_kernel_tensor_extent(size) == length
++        else:
++            tile_dim |= env.known_equal(size, root_size)
++        dim += 1
++    return tile_dim and row_dim
++
++
++def _cast_kind(dtype: torch.dtype) -> str | None:
++    if dtype in _FLOAT_DTYPES:
++        return "float"
++    if dtype in _INT_DTYPES or dtype == torch.bool:
++        return "int"
++    return None
++
++
++def analyze_reduction_split(device_ir: DeviceIR) -> ReductionSplitPlan | None:
++    """The plan of a kernel whose row reduction ``reduction_splits`` can
++    split across programs, or None when the kernel's structure is not
++    exactly the pattern of this module's docstring.  The conditions on
++    extents and dtypes (below: the reduced dim's extent a nonzero constant,
++    the output as long as the tile's extent, the dtypes, the load of whole
++    rows) decide only ``ReductionSplitPlan.splittable``.
++
++    It holds when, with ``tile`` the only root loop's only tile:
++
++    - the kernel has one root loop (and one phase), over a single
++      ``hl.tile`` that starts at 0 with unit step, and no other device loops
++      or branches (the reduction roller's loop graphs aside);
++    - one reduction, a sum, an amax or an amin over a reduction dim whose
++      extent is a nonzero constant (``static_shapes``, or a specialized
++      size), reduces a ``[tile, n]`` value to ``[tile]``;
++    - every other node of the loop body is a tensor or a tile size, a load
++      ``x[tile, :]`` (subscripted by the tile, full slices and ``None``,
++      without an extra mask), an elementwise op or a reduction mask on the
++      way from those loads to the reduction, or one store
++      ``out[tile] = value`` without an extra mask, whose value is the
++      reduction's result or casts of it, into a 1-D ``out`` whose size is
++      the tile's extent;
++    - the reduction's result dtype, the casts' and the output's are all
++      fp16, bf16, fp32 or fp64, or all signed integer, uint8 or bool types,
++      so that PyTorch's casts after the launch round and wrap as Triton's
++      do, and the accumulator's dtype is fp32, fp64 or one of those integer
++      types (not bool: an amax of bools);
++    - at least one load reads whole rows: it indexes a dim of its tensor as
++      long as the tile's extent with the tile and a dim as long as the row
++      with a full slice (``x[tile, :]`` of an ``[m, n]`` ``x``, not only
++      broadcasts of ``[tile]`` and ``[n]`` loads or of dims of 1), so its
++      tensor has at least ``m * n`` elements and the workspace of ``m * S``
++      partials (``S <= n``) is no larger than that tensor.
++    """
++    from ..device_ir import ReductionLoopGraphInfo
++    from ..device_ir import RootGraphInfo
++
++    env = CompileEnvironment.current()
++    if len(device_ir.root_ids) != 1 or len(device_ir.phases) > 1:
++        return None
++    if len(device_ir.grid_block_ids) != 1 or len(device_ir.grid_block_ids[0]) != 1:
++        return None
++    (root_block,) = device_ir.grid_block_ids[0]
++    if root_block in device_ir.noncanonical_task_origin_block_ids:
++        return None
++    root_info = device_ir.graphs[device_ir.root_ids[0]]
++    if not isinstance(root_info, RootGraphInfo):
++        return None
++
++    reductions: list[torch.fx.Node] = []
++    stores: list[torch.fx.Node] = []
++    for node in root_info.graph.nodes:
++        if node.op != "call_function":
++            continue
++        lowering = node.meta.get("lowering")
++        if isinstance(lowering, ReductionLowering):
++            reductions.append(node)
++        elif node.target is memory_ops.store:
++            stores.append(node)
++    if len(reductions) != 1 or len(stores) != 1:
++        return None
++    (reduction,) = reductions
++    (store,) = stores
++    lowering = reduction.meta["lowering"]
++    assert isinstance(lowering, ReductionLowering)
++    rdim = lowering.block_index
++    reduction_type = lowering.reduction_type
++    if reduction_type not in _SPLIT_REDUCTIONS:
++        return None
++    rdim_info = env.block_sizes[rdim]
++    if not rdim_info.reduction:
++        return None
++    numel = env.specialize_expr(rdim_info.numel)
++    # A row length that the binding fixes (static_shapes, hl.specialize,
++    # torch._dynamo.mark_static), nonzero; another binding of the kernel
++    # may leave it symbolic.
++    static_length = isinstance(numel, (int, sympy.Integer))
++    length = int(numel) if static_length else rdim_info.size_hint()
++    splittable = static_length and length > 0
++    for graph_info in device_ir.graphs:
++        if graph_info is root_info:
++            continue
++        if not (
++            isinstance(graph_info, ReductionLoopGraphInfo)
++            and graph_info.block_ids == [rdim]
++        ):
++            return None
++
++    # The reduction reduces ``[tile, n]`` to ``[tile]``.
++    inputs = [n for n in reduction.all_input_nodes if "val" in n.meta]
++    if len(inputs) != 1:
++        return None
++    fake_input = inputs[0].meta["val"]
++    fake_output = reduction.meta.get("val")
++    if (
++        not isinstance(fake_input, torch.Tensor)
++        or not isinstance(fake_output, torch.Tensor)
++        or fake_input.ndim != 2
++        or fake_output.ndim != 1
++        or env.get_block_id(fake_output.size(0)) != root_block
++        or env.get_block_id(fake_input.size(0)) != root_block
++    ):
++        return None
++
++    # The store ``out[tile] = value`` of the reduction's result, through
++    # casts (the store's own cast to the output's dtype among them).
++    out_node, subscript, value, *store_rest = store.args
++    if store.kwargs or any(x is not None for x in store_rest):
++        return None
++    if not _is_host_tensor(out_node):
++        return None
++    assert isinstance(out_node, torch.fx.Node)
++    out = out_node.meta["val"]
++    root_size = env.block_sizes[root_block].size
++    if (
++        not isinstance(subscript, (list, tuple))
++        or len(subscript) != 1
++        or _symnode_block_id(subscript[0], env) != root_block
++        or out.ndim != 1
++        or not isinstance(root_size, (int, torch.SymInt))
++    ):
++        return None
++    splittable &= env.known_equal(out.size(0), root_size)
++    converts: list[torch.fx.Node] = []
++    while value is not reduction:
++        if not (
++            isinstance(value, torch.fx.Node)
++            and value.target is torch.ops.prims.convert_element_type.default
++            and len(value.users) == 1
++        ):
++            return None
++        converts.append(value)
++        value = value.args[0]
++    if len(reduction.users) != 1:
++        return None
++    casts = [
++        fake_output.dtype,
++        *(cast("torch.dtype", node.args[1]) for node in reversed(converts)),
++        out.dtype,
++    ]
++    kinds = {_cast_kind(dtype) for dtype in casts}
++    acc_dtype = reduction_acc_dtype(reduction_type, fake_input, fake_output)
++    splittable &= (
++        len(kinds) == 1
++        and None not in kinds
++        and acc_dtype in (torch.float32, torch.float64, *_INT_DTYPES)
++    )
++
++    # Every node feeding the reduction loads rows or combines them
++    # elementwise; nothing else is computed.
++    allowed = {store, reduction, *converts}
++    pending = [reduction]
++    while pending:
++        node = pending.pop()
++        for arg in node.all_input_nodes:
++            if arg in allowed:
++                continue
++            if not _feeds_row_reduction(arg, root_block, env):
++                return None
++            allowed.add(arg)
++            pending.append(arg)
++    row_bytes = 0
++    loads_rows = False
++    for node in root_info.graph.nodes:
++        if node.op == "call_function" and node not in allowed:
++            if not (_is_host_tensor(node) or node.target is _tracing_ops._get_symnode):
++                return None
++        if node.target is memory_ops.load and node in allowed:
++            # A row of the reduced dim, or one element per row.
++            loaded = node.meta["val"]
++            assert isinstance(loaded, torch.Tensor)
++            covers_row = any(env.get_block_id(size) == rdim for size in loaded.shape)
++            loads_rows |= _loads_whole_rows(node, root_size, length, env)
++            row_bytes += loaded.dtype.itemsize * (length if covers_row else 1)
++    splittable &= loads_rows
++    for graph_info in device_ir.graphs:
++        if graph_info is root_info:
++            continue
++        for node in graph_info.graph.nodes:
++            if node.op != "call_function":
++                continue
++            if isinstance(node.meta.get("lowering"), ReductionLowering):
++                if node.meta["lowering"].reduction_type != reduction_type:
++                    return None
++            elif not _feeds_row_reduction(node, root_block, env):
++                return None
++
++    return ReductionSplitPlan(
++        rdim=rdim,
++        length=length,
++        root_block=root_block,
++        reduction_type=reduction_type,
++        acc_dtype=acc_dtype,
++        casts=tuple(casts),
++        out=out,
++        row_bytes=row_bytes,
++        splittable=splittable,
++    )
++
++
++def _feeds_row_reduction(
++    node: torch.fx.Node, root_block: int, env: CompileEnvironment
++) -> bool:
++    """Whether ``node`` may feed the split reduction: a tensor, a tile size,
++    a row load, a reduction mask or an elementwise op."""
++    if node.op != "call_function":
++        return False
++    if _is_host_tensor(node) or node.target is _tracing_ops._get_symnode:
++        return True
++    if node.target is memory_ops.load:
++        return _row_load(node, root_block, env)
++    if node.target is _tracing_ops._mask_to:
++        return True
++    return isinstance(node.meta.get("lowering"), PointwiseLowering) and isinstance(
++        node.meta.get("val"), torch.Tensor
++    )
++
++
++def reduction_split_plan() -> ReductionSplitPlan | None:
++    """The plan :func:`analyze_reduction_split` recorded for the kernel
++    being compiled (``TritonBackend.register_search_surface``)."""
++    from .backend import TritonSearchFacts
++
++    facts = CompileEnvironment.current().config_spec.backend_facts
++    if not isinstance(facts, TritonSearchFacts):
++        return None
++    return facts.reduction_split_plan
++
++
++def _config_split(config: Config, plan: ReductionSplitPlan) -> int:
++    """The config's ``reduction_splits`` entry for ``plan``'s reduction (1
++    for a binding that is not splittable, which ignores it)."""
++    spec = CompileEnvironment.current().config_spec
++    if (
++        not plan.splittable
++        or not spec.reduction_splits
++        or not spec.supports_config_key("reduction_splits")
++    ):
++        return 1
++    return spec.reduction_splits.config_get(config.reduction_splits, plan.rdim, 1)
++
++
++def configured_reduction_split(fn: DeviceFunction, plan: ReductionSplitPlan) -> int:
++    """The number of programs ``fn``'s config splits ``plan``'s reduction
++    across at most: the config's entry, but no more than the row's elements
++    (the strategies launch a program per chunk of the row they cut)."""
++    return min(_config_split(fn.config, plan), plan.length)
++
++
++def _persistent_chunk(plan: ReductionSplitPlan, split: int) -> int:
++    """The elements of the row a persistent split's program reduces."""
++    return next_power_of_2(_cdiv(plan.length, split))
++
++
++def _splits_under_transforms(
++    func: HostFunction, config: Config, transforms: KernelTransforms
++) -> bool:
++    plan = reduction_split_plan()
++    return (
++        plan is not None
++        and _config_split(config, plan) > 1
++        and (
++            transforms.store_transform is not None
++            or transforms.load_transform is not None
++        )
++    )
++
++
++def _unsplit_config(config: Config) -> Config:
++    """``config`` without its split, normalized, for a pass under Inductor's
++    load or store transforms: a fused epilogue stores the kernel's own
++    results, which the split leaves to the host.  A reduction the config
++    keeps persistent, of which the split gave each program a chunk, rolls
++    into loops of that chunk, of two elements at least (a loop's smallest
++    block; the whole row may pass the elements a tile holds), unless its
++    slot is pinned persistent.  A tile of the root block and that loop (or
++    the whole row) past ``Backend.max_tensor_numel``, which only a chunk of
++    one element can leave, refuses the config (``InvalidConfig``, as a
++    render refuses a config)."""
++    env = CompileEnvironment.current()
++    plan = reduction_split_plan()
++    assert plan is not None
++    values = {k: v for k, v in config.config.items() if k != "reduction_splits"}
++    loops = env.config_spec.reduction_loops
++    if plan.rdim in loops.valid_block_ids():
++        index = loops.block_id_to_index(plan.rdim)
++        current = list(cast("list[int | None]", config.reduction_loops))
++        if index < len(current) and current[index] is None and not loops[index].pinned:
++            split = min(_config_split(config, plan), plan.length)
++            chunk = max(_persistent_chunk(plan, split), 2)
++            if chunk < plan.length:
++                current[index] = chunk
++                values["reduction_loops"] = current
++            else:
++                chunk = next_power_of_2(plan.length)
++            max_numel = env.backend.max_tensor_numel
++            # The root tile's rows as codegen takes them (a dim of 1 tiles
++            # by 1, a fixed block size has no config slot, a tunable's
++            # takes its value); a size without a value at compile time is
++            # left to the render.
++            try:
++                rows: int | None = env.block_sizes[plan.root_block].from_config_int(
++                    config, key=False
++                )
++            except exc.InvalidConfig:
++                rows = None
++            if max_numel is not None and rows is not None and rows * chunk > max_numel:
++                raise exc.InvalidConfig(
++                    f"reduction_splits: the unsplit kernel of a fused prologue "
++                    f"or epilogue has no tile of {rows} rows within the "
++                    f"{max_numel} elements a tile holds"
++                )
++    unsplit = Config(**values)  # pyrefly: ignore[bad-argument-type]
++    env.config_spec.normalize(unsplit)
++    return unsplit
++
++
++def unsplit_under_transforms() -> KernelGenerator:
++    """The kernel generator that declines a split under Inductor's load or
++    store transforms (``TritonBackend.kernel_generators``): it applies to
++    such a pass of a config that splits, honors none, and continues the
++    ordinary pass with :func:`_unsplit_config`."""
++
++    def generate(
++        func: HostFunction, config: Config, emit: bool, transforms: KernelTransforms
++    ) -> ast.Module:
++        raise AssertionError("a split declines every pass it applies to")
++
++    return KernelGenerator(
++        name="unsplit_reduction_under_transforms",
++        applies=_splits_under_transforms,
++        generate=generate,
++        transform_policy=TransformPolicy(
++            excluded=frozenset({"store_transform", "load_transform"}),
++            decline=_unsplit_config,
++        ),
++    )
++
++
++def _narrow_index_limit(env: CompileEnvironment) -> int | None:
++    """The largest value the split's index arithmetic holds without int64:
++    the index dtype's largest and, below 64 bits, the int32 program id's
++    (``program_id._program_id_type``); None for a 64-bit index dtype."""
++    if torch.iinfo(env.index_dtype).bits == 64:
++        return None
++    return min(torch.iinfo(env.index_dtype).max, torch.iinfo(torch.int32).max)
++
++
++class _SplitReduction:
++    """What the split reduction strategies share: the split's program id,
++    the partial result and the workspace."""
++
++    split: int
++    plan: ReductionSplitPlan
++    pid_var: str
++    partial_var: str | None
++    workspace: str | None
++    fn: DeviceFunction
++
++    def _init_split(
++        self, fn: DeviceFunction, split: int, chunk: int, plan: ReductionSplitPlan
++    ) -> None:
++        env = CompileEnvironment.current()
++        self.split = split
++        self.plan = plan
++        self.partial_var = None
++        self.workspace = None
++        self.pid_var = fn.new_var("pid_rsplit", dce=True)
++        pid = typed_program_id(1)
++        limit = _narrow_index_limit(env)
++        if limit is not None and plan.length + chunk > limit:
++            # A row past the index arithmetic (one the host code expands;
++            # the arguments chose the dtype): the chunks' starts and bounds
++            # in int64.  (An index dtype narrower than 32 bits wraps its
++            # lanes' offsets past its range split or not.)
++            pid = f"{pid}.to(tl.int64)"
++        fn.preamble.append(statement_from_string(f"{self.pid_var} = {pid}"))
++
++    def _record_partial(self, expr: str, target: list[ast.AST] | None) -> str:
++        """Assign the reduction's result before its cast to the result dtype
++        (``ReductionLowering`` and the looped strategy cast it) to a
++        variable, which the workspace store reads.  ``target`` is where the
++        assignment goes (a loop's ``outer_suffix``), None for the statements
++        being generated."""
++        assert self.partial_var is None, "a split reduction is reduced once"
++        self.partial_var = self.fn.new_var("rsplit_partial", dce=True)
++        statement = statement_from_string(f"{self.partial_var} = {expr}")
++        if target is None:
++            self.fn.codegen.add_statement(statement)
++        else:
++            target.append(statement)
++        return self.partial_var
++
++    def base_index_expr(self, chunk: str) -> str:
++        """The first index of this program's chunk of ``chunk`` elements (the
++        program id has the index's width: ``typed_program_id``)."""
++        return f"{self.pid_var} * {chunk}"
++
++    def store_partial(self, state: CodegenState) -> ast.AST:
++        """The store of this program's partial results into the workspace in
++        place of ``out[tile] = value``: ``workspace[tile, s] = partial``."""
++        env = CompileEnvironment.current()
++        fn = state.device_function
++        assert self.partial_var is not None, "the reduction precedes its store"
++        assert self.workspace is None, "a split reduction is stored once"
++        out = state.proxy_arg(0)
++        assert out is self.plan.out
++        subscript = state.proxy_arg(1)
++        assert isinstance(subscript, (list, tuple))
++        indexing = SubscriptIndexing.compute_per_dim_indexing(
++            state, out, [*subscript], None, for_store=True, dtype=env.index_type()
++        )
++        (row,) = indexing.dim_index_exprs
++        host = HostFunction.current()
++        out_host = host.tensor_to_origin[out].host_str()
++        rows = out.size(0)
++        static_rows = (
++            int(rows)
++            if isinstance(rows, int) or isinstance(rows._sympy_(), sympy.Integer)
++            else None
++        )
++        rows_host = f"{out_host}.size(0)" if static_rows is None else str(static_rows)
++        # The host name is free of the host function's own names (as in
++        # ``DeviceFunction.host_grid_arg``).
++        code = host.fn.__code__
++        host_names = {
++            *code.co_names,
++            *code.co_varnames,
++            *code.co_freevars,
++            *code.co_cellvars,
++        }
++        name = fn.new_var("rsplit_workspace")
++        while f"_{name}" in host_names:
++            name = fn.new_var("rsplit_workspace")
++        host_name = f"_{name}"
++        fn.host_constexpr_def(
++            host_name,
++            f"torch.empty(({rows_host}, {self.split}), dtype={self.plan.acc_dtype!r}, "
++            f"device={out_host}.device)",
++        )
++        fn.arguments.append(
++            TensorArg(
++                name,
++                torch.empty(
++                    (int(env.size_hint(rows)), self.split),
++                    dtype=self.plan.acc_dtype,
++                    device="meta",
++                ),
++                host_name,
++            )
++        )
++        self.workspace = host_name
++        mask = ast.unparse(indexing.mask_expr)
++        # The workspace's offsets in int64 unless they provably fit the
++        # index dtype: a row tensor the host code builds (an expand) can
++        # reach more than the arguments that chose the index dtype.
++        offset_row = row
++        limit = _narrow_index_limit(env)
++        if limit is not None and not (
++            static_rows is not None and static_rows * self.split <= limit
++        ):
++            offset_row = f"{row}.to(tl.int64)"
++        return expr_from_string(
++            f"tl.store({name} + ({offset_row} * {self.split} + {self.pid_var}), "
++            f"{self.partial_var}, {mask})"
++        )
++
++    def finish_statements(self) -> list[ast.AST]:
++        """The host statements after the launch that combine the partials and
++        store them into the output through the kernel's casts.  They write
++        ``out`` through ``out.detach()``, as the kernel's own store writes it
++        whether or not it requires grad (an ``out=`` argument or an in-place
++        copy of a tensor that requires grad raises under grad mode)."""
++        assert self.workspace is not None
++        out = HostFunction.current().tensor_to_origin[self.plan.out].host_str()
++        out_host = f"{out}.detach()"
++        combine = f"{_SPLIT_REDUCTIONS[self.plan.reduction_type]}({self.workspace}, -1"
++        steps: list[torch.dtype] = []
++        dtype = self.plan.acc_dtype
++        for cast_dtype in self.plan.casts:
++            if cast_dtype != dtype:
++                steps.append(cast_dtype)
++                dtype = cast_dtype
++        if not steps:
++            return [statement_from_string(f"{combine}, out={out_host})")]
++        casts = "".join(f".to({dtype!r})" for dtype in steps[:-1])
++        return [statement_from_string(f"{out_host}.copy_({combine}){casts})")]
++
++
++class SplitPersistentReductionStrategy(_SplitReduction, PersistentReductionStrategy):
++    """A persistent reduction over one chunk of the reduced dim per program:
++    the chunk is the reduction's block, ``next_power_of_2(cdiv(n, split))``
++    elements, and ``cdiv(n, chunk)`` programs (``split`` at most) reduce one
++    each, program ``s`` the ``s``-th (the last one may be partly past
++    ``n``)."""
++
++    def __init__(
++        self,
++        fn: DeviceFunction,
++        block_index: int,
++        split: int,
++        plan: ReductionSplitPlan,
++    ) -> None:
++        super().__init__(fn, block_index)
++        self._chunk = _persistent_chunk(plan, split)
++        self._init_split(fn, _cdiv(plan.length, self._chunk), self._chunk, plan)
++        # The chunks reach past the row unless they tile it exactly.
++        if self._chunk * self.split != plan.length and self._mask_var is None:
++            self._mask_var = fn.new_var(f"mask_{block_index}", dce=True)
++        self.offset_vars[block_index] = fn.new_var(
++            f"rsplit_offset_{block_index}", dce=True
++        )
++
++    def offset_var(self, block_idx: int) -> str:
++        assert block_idx == self.block_index
++        return self.offset_vars[block_idx]
++
++    def codegen_preamble(self, state: CodegenState) -> None:
++        # The block is the chunk; the base defines it no more once it exists.
++        block_size_var = self.block_size_var(self.block_index)
++        assert block_size_var is not None
++        if state.device_function.constexpr_arg(block_size_var):
++            state.codegen.host_statements.append(
++                statement_from_string(f"{block_size_var} = {self._chunk}")
++            )
++        super().codegen_preamble(state)
++
++    def _codegen_index(
++        self, state: CodegenState, block_size_var: str, numel: sympy.Expr
++    ) -> None:
++        env = CompileEnvironment.current()
++        offset = self.offset_vars[self.block_index]
++        state.add_statement(f"{offset} = {self.base_index_expr(block_size_var)}")
++        index_var = self.index_var(self.block_index)
++        arange = self._index_init_expr(
++            block_size_var, env.index_type(), self.block_index
++        )
++        state.add_statement(f"{index_var} = {offset} + {arange}")
++        if self._mask_var is not None:
++            state.add_statement(
++                f"{self._mask_var} = {index_var} < {self.fn.sympy_expr(numel)}"
++            )
++
++    def call_reduction_function(
++        self,
++        input_name: str,
++        reduction_type: str,
++        dim: int,
++        fake_input: torch.Tensor,
++        fake_output: torch.Tensor,
++    ) -> str:
++        expr = super().call_reduction_function(
++            input_name, reduction_type, dim, fake_input, fake_output
++        )
++        return self._record_partial(expr, None)
++
++
++class SplitLoopedReductionStrategy(_SplitReduction, LoopedReductionStrategy):
++    """A looped reduction over one chunk of the reduced dim per program:
++    chunks of ``cdiv(cdiv(n, split), block) * block`` elements, a whole
++    number of the loop's blocks, and ``cdiv(n, chunk)`` programs (``split``
++    at most), so every program starts inside the row, only the last block of
++    the dim is partial, as without the split, and the unsplit loop's mask
++    covers it."""
++
++    def __init__(
++        self,
++        fn: DeviceFunction,
++        block_index: int,
++        block_size: int,
++        split: int,
++        plan: ReductionSplitPlan,
++    ) -> None:
++        super().__init__(fn, block_index, block_size)
++        step = self._loop_block_size
++        self._chunk = _cdiv(_cdiv(plan.length, split), step) * step
++        self._init_split(fn, _cdiv(plan.length, self._chunk), self._chunk, plan)
++
++    def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
++        device_loop = super().codegen_device_loop(state)
++        block_index = self.block_index
++        block_size_var = self.block_size_var(block_index)
++        assert block_size_var is not None
++        length = self.plan.length
++        chunk = self._chunk
++        begin = self.fn.new_var(f"rsplit_begin_{block_index}", dce=True)
++        device_loop.outer_prefix.insert(
++            0, statement_from_string(f"{begin} = {self.base_index_expr(str(chunk))}")
++        )
++        device_loop.for_node.iter = cast(
++            "ast.expr",
++            expr_from_string(
++                self.get_range_call_str(
++                    state.config,
++                    [block_index],
++                    begin=begin,
++                    # The row's end at most, without computing begin +
++                    # chunk, which can pass the index dtype: every begin is
++                    # inside the row.
++                    end=f"{begin} + tl.minimum({chunk}, {length} - {begin})",
++                    step=block_size_var,
++                )
++            ),
++        )
++        return device_loop
++
++    def call_reduction_function(
++        self,
++        input_name: str,
++        reduction_type: str,
++        dim: int,
++        fake_input: torch.Tensor,
++        fake_output: torch.Tensor,
++    ) -> str:
++        expr = super().call_reduction_function(
++            input_name, reduction_type, dim, fake_input, fake_output
++        )
++        device_loop = self.fn.codegen.active_device_loops[self.block_index][-1]
++        return self._record_partial(
++            expr, cast("DeviceLoopState", device_loop).outer_suffix
++        )
++
++
++def split_reduction_strategy(fn: DeviceFunction) -> _SplitReduction | None:
++    """The split reduction strategy of ``fn``, if its config splits one."""
++    for strategy in fn.tile_strategy.strategies:
++        if isinstance(strategy, _SplitReduction):
++            return strategy
++    return None
++
++
++def split_launch_grid(fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
++    """``grid_expr`` with the split's axis, when ``fn`` splits a reduction."""
++    strategy = split_reduction_strategy(fn)
++    if strategy is None:
++        return grid_expr
++    assert isinstance(grid_expr, ast.Tuple) and len(grid_expr.elts) == 1, (
++        "a split reduction's root loop launches a one-dimensional grid"
++    )
++    (programs,) = grid_expr.elts
++    return expr_from_string(f"({{programs}}, {strategy.split})", programs=programs)
++
++
++def finish_split_reduction(
++    codegen: GenerateAST, statements: list[ast.AST]
++) -> list[ast.AST]:
++    """The host statements with the combination of the partials right after
++    the kernel's launch, when the kernel splits a reduction."""
++    strategy = split_reduction_strategy(codegen.device_function)
++    if strategy is None:
++        return statements
++    launches = [
++        i
++        for i, stmt in enumerate(statements)
++        if getattr(stmt, "_is_kernel_call", False)
++    ]
++    assert len(launches) == 1 and strategy.workspace is not None, (
++        "a split reduction's kernel is launched once and stores its partials"
++    )
++    (launch,) = launches
++    return [
++        *statements[: launch + 1],
++        *strategy.finish_statements(),
++        *statements[launch + 1 :],
++    ]
+diff --git a/helion/autotuner/config_spec.py b/helion/autotuner/config_spec.py
+index 6a9bb525cb..6f96eb7c0a 100644
+--- a/helion/autotuner/config_spec.py
++++ b/helion/autotuner/config_spec.py
+@@ -1043,8 +1043,8 @@ def _get_backend_tunable_keys() -> frozenset[str]:
+ # Generic keys whose support is gated per backend (``supports_config_key``)
+ # rather than declared by one backend's surface: the Triton host descriptor and
+ # cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
+-# dot operand loads and dot-store flattening, the cross-loop pipeline and Gluon
+-# ring knobs, and the prefetch forms.
++# dot operand loads, dot-store flattening and reduction splits, the cross-loop
++# pipeline and Gluon ring knobs, and the prefetch forms.
+ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
+     {
+         "cross_loop_pipeline",
+@@ -1068,6 +1068,7 @@ def _get_backend_tunable_keys() -> frozenset[str]:
+         "transposed_dot_loads",
+         "xcd_remap",
+         "flatten_dot_stores",
++        "reduction_splits",
+     }
+ )
+ # The generic keys every backend's ``ConfigSpec`` understands.
+@@ -1326,6 +1327,10 @@ def __init__(
+         self.l2_groupings: BlockIdSequence[L2GroupingSpec] = BlockIdSequence()
+         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
+         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
++        # Set by ``TritonBackend.register_search_surface``: the reduction dim
++        # of the row reduction ``reduction_splits`` can split across programs
++        # (``helion/_compiler/triton/reduction_split.py``).
++        self.reduction_splits: BlockIdSequence[ReductionSplitSpec] = BlockIdSequence()
+         self.reduction_fusion_available: bool = False
+         # Set by ``TritonBackend.register_search_surface`` when a load in a
+         # device loop can take the ``transposed_dot_loads`` order.
+@@ -3742,6 +3747,25 @@ def _normalize_values(
+             # target without the knob, under _fix_invalid) ignores it.
+             config.pop("flatten_dot_stores", None)
+ 
++        if (
++            self.supports_config_key("reduction_splits")
++            and self.reduction_splits
++            and all(spec.splittable for spec in self.reduction_splits)
++        ):
++            splits = self.reduction_splits._normalize(
++                "reduction_splits", config.get("reduction_splits", ()), flatten=True
++            )
++            # No split is the code of a config without the option.
++            if all(split == 1 for split in splits):
++                config.pop("reduction_splits", None)
++            else:
++                config["reduction_splits"] = splits
++        else:
++            # A kernel without the row reduction it splits, a binding whose
++            # extents or dtypes it cannot take (or a target without the
++            # knob, under _fix_invalid) ignores it.
++            config.pop("reduction_splits", None)
++
+         surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
+ 
+         if self.supports_config_key("num_sm_multiplier"):
+@@ -4567,6 +4591,16 @@ def unversioned_aot_code(self) -> bool:
+         a search (``unversioned_aot_owner``)."""
+         return self.unversioned_aot_bundle or self.unversioned_aot_owner
+ 
++    def searches_reduction_splits(self) -> bool:
++        """Whether the search offers splits of ``reduction_splits``: the
++        kernel has the row reduction it splits and the rows are worth
++        splitting (``ReductionSplitSpec.searched``)."""
++        return (
++            self.supports_config_key("reduction_splits")
++            and len(self.reduction_splits) > 0
++            and all(spec.searched(self) for spec in self.reduction_splits)
++        )
++
+     def _flat_fields(
+         self,
+     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
+@@ -4752,6 +4786,8 @@ def _flat_fields_with_flash_family(
+             )
+         if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+             fields["flatten_dot_stores"] = BooleanFragment()
++        if self.supports_config_key("reduction_splits") and self.reduction_splits:
++            fields["reduction_splits"] = self.reduction_splits
+         fields.update(self.search_surface.extra_fields(self))
+         # Add tunable parameters
+         fields.update(self.user_defined_tunables)
+@@ -5603,6 +5639,92 @@ def _fill_missing(self) -> None:
+ _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+ 
+ 
++# The largest ``reduction_splits`` entry: the launch grid's second axis.
++MAX_REDUCTION_SPLITS = 32768
++# The search offers splits up to this many, of at least
++# ``MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS`` elements of the row per requested
++# split and at most ``MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS`` requested
++# splits per compute unit (rounded up to a power of two over the rows); the
++# programs a split launches cut the row into equal power-of-two or
++# whole-loop chunks, so the last one may hold fewer elements.
++MAX_SEARCHED_REDUCTION_SPLITS = 4096
++MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS = 256
++MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS = 8
++# The search offers splits only of rows that the kernel's loads read at least
++# this many bytes of.  A split adds host work to every call (the workspace's
++# allocation and the PyTorch reduction of the partials, about 5.5 us on an
++# MI350 host) that the ROCm autotuner does not see, since it ranks short
++# kernels by graph replay.  Called eagerly, a kernel whose unsplit program
++# reads a shorter row runs faster than that host work allows: on MI350 an
++# unsplit fp32 sum of [1, 131072] took 10.2 us a call, split 15.9 us, while
++# a row of 2 MiB ([1, 524288] fp32) broke even (16.6 us unsplit, 15.6 us
++# split) and longer rows gained.
++MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES = 1 << 21
++
++
++class ReductionSplitSpec(_PowerOfTwoBlockIdItem):
++    """The number of programs ``reduction_splits`` splits a row reduction
++    across, for the reduction dim it can split (``Config.reduction_splits``);
++    ``rows`` is the size hint of the rows the root loop tiles, ``length``
++    the row's length and ``row_bytes`` what the kernel's loads read of one
++    row. 1, the default, does not split it.  Every kernel with the row
++    reduction's structure has the field, whatever its extents and dtypes, so
++    that its search space has the same structure at every shape
++    (``structural_fingerprint``, which ``autotune_multi`` compares); a
++    binding whose extents or dtypes the split cannot take (not
++    ``splittable``) ignores the option, a config may set any split for the
++    others, and the search offers splits only where :meth:`searched` holds,
++    else 1 alone."""
++
++    def __init__(
++        self,
++        block_ids: list[int],
++        rows: int,
++        length: int,
++        row_bytes: int,
++        splittable: bool,
++    ) -> None:
++        super().__init__(block_ids)
++        self.rows = rows
++        self.length = length
++        self.row_bytes = row_bytes
++        self.splittable = splittable
++
++    def _search_high(self, base: ConfigSpec) -> int:
++        by_length = (
++            prev_power_of_2(self.length) // MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS
++        )
++        programs = MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS * base.num_sm
++        by_programs = next_power_of_2(-(-programs // max(self.rows, 1)))
++        return min(by_length, by_programs, MAX_SEARCHED_REDUCTION_SPLITS)
++
++    def searched(self, base: ConfigSpec) -> bool:
++        """Whether the search covers this split: rows of at least
++        ``MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES``, and room for two
++        programs per row within the bounds of :meth:`_search_high`."""
++        return (
++            self.splittable
++            and self.row_bytes >= MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES
++            and self._search_high(base) >= 2
++        )
++
++    def _fragment(self, base: ConfigSpec) -> PowerOfTwoFragment:
++        high = self._search_high(base) if self.searched(base) else 1
++        return PowerOfTwoFragment(1, high, 1)
++
++    def _normalize(self, name: str, value: object) -> int | None:
++        split = super()._normalize(name, value)
++        if split is None or split > MAX_REDUCTION_SPLITS:
++            raise InvalidConfig(
++                f"{name} must be a power of two from 1 to {MAX_REDUCTION_SPLITS}, "
++                f"got {value!r}"
++            )
++        return split
++
++    def _fill_missing(self) -> int:
++        return 1
++
++
+ def _as_sequence(value: object) -> list[object]:
+     """A config entry as a list: scalars name a single block, ``None`` is empty."""
+     if value is None:
+diff --git a/helion/runtime/config.py b/helion/runtime/config.py
+index 66c3aa89f5..003d51a9a8 100644
+--- a/helion/runtime/config.py
++++ b/helion/runtime/config.py
+@@ -241,6 +241,7 @@ def __init__(
+         flatten_dot_stores: bool | None = None,
+         reduction_fusion: bool | None = None,
+         transposed_dot_loads: bool | None = None,
++        reduction_splits: list[int] | None = None,
+         # For user-defined properties
+         **kwargs: object,
+     ) -> None:
+@@ -1217,6 +1218,21 @@ def __init__(
+                 transposing the loaded tile, so it can be pipelined through
+                 shared memory. Faster for some kernels and schedules, slower for
+                 others, so it is autotuned. Defaults to False.
++            reduction_splits: ROCm Triton only. For a kernel whose one root
++                loop over one ``hl.tile`` stores a row reduction (a sum, amax
++                or amin of rows of loaded tiles, of a static length) straight
++                into a 1-D output, ``out[tile] = x[tile, :].sum(-1)``, the
++                number of programs per tile that split the reduced dim, a
++                power of two (no more than the row's elements): each reduces
++                one chunk of the row into a workspace in the reduction's
++                accumulator dtype, and the generated host code combines the
++                partials after the launch (one more launch, and one more
++                for each cast to the output's dtype). That host step adds
++                about 5.5 us of host time per call on an MI350 host, which
++                graphs hide but eager calls pay, so a split is faster for
++                few long rows. Other kernels ignore it. Defaults to 1 (no
++                split); autotuned for rows the kernel's loads read at least
++                2 MiB of, fewer than eight per compute unit.
+             **kwargs: Additional user-defined configuration parameters.
+         """
+         self.config = {}
+@@ -1308,6 +1324,7 @@ def __init__(
+             "flatten_dot_stores": flatten_dot_stores,
+             "reduction_fusion": reduction_fusion,
+             "transposed_dot_loads": transposed_dot_loads,
++            "reduction_splits": reduction_splits,
+         }
+         for key, value in core_props.items():
+             if value is not None:
+@@ -1530,6 +1547,10 @@ def reduction_fusion(self) -> bool:
+     def transposed_dot_loads(self) -> bool:
+         return cast("bool", self.config.get("transposed_dot_loads", False))
+ 
++    @property
++    def reduction_splits(self) -> list[int]:
++        return cast("list[int]", self.config.get("reduction_splits", []))
++
+     @property
+     def range_unroll_factors(self) -> list[int]:
+         return cast("list[int]", self.config.get("range_unroll_factors", []))

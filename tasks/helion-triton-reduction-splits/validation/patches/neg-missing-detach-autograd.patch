@@ -1,0 +1,13 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..b71ff3c 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -668,7 +668,7 @@ class _SplitReduction:
+         copy of a tensor that requires grad raises under grad mode)."""
+         assert self.workspace is not None
+         out = HostFunction.current().tensor_to_origin[self.plan.out].host_str()
+-        out_host = f"{out}.detach()"
++        out_host = out
+         combine = f"{_SPLIT_REDUCTIONS[self.plan.reduction_type]}({self.workspace}, -1"
+         steps: list[torch.dtype] = []
+         dtype = self.plan.acc_dtype

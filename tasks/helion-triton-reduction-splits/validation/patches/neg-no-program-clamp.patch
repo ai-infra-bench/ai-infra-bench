@@ -1,0 +1,31 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..9b3ea59 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -439,7 +439,7 @@ def configured_reduction_split(fn: DeviceFunction, plan: ReductionSplitPlan) ->
+     """The number of programs ``fn``'s config splits ``plan``'s reduction
+     across at most: the config's entry, but no more than the row's elements
+     (the strategies launch a program per chunk of the row they cut)."""
+-    return min(_config_split(fn.config, plan), plan.length)
++    return _config_split(fn.config, plan)
+ 
+ 
+ def _persistent_chunk(plan: ReductionSplitPlan, split: int) -> int:
+@@ -698,7 +698,7 @@ class SplitPersistentReductionStrategy(_SplitReduction, PersistentReductionStrat
+     ) -> None:
+         super().__init__(fn, block_index)
+         self._chunk = _persistent_chunk(plan, split)
+-        self._init_split(fn, _cdiv(plan.length, self._chunk), self._chunk, plan)
++        self._init_split(fn, split, self._chunk, plan)
+         # The chunks reach past the row unless they tile it exactly.
+         if self._chunk * self.split != plan.length and self._mask_var is None:
+             self._mask_var = fn.new_var(f"mask_{block_index}", dce=True)
+@@ -769,7 +769,7 @@ class SplitLoopedReductionStrategy(_SplitReduction, LoopedReductionStrategy):
+         super().__init__(fn, block_index, block_size)
+         step = self._loop_block_size
+         self._chunk = _cdiv(_cdiv(plan.length, split), step) * step
+-        self._init_split(fn, _cdiv(plan.length, self._chunk), self._chunk, plan)
++        self._init_split(fn, split, self._chunk, plan)
+ 
+     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
+         device_loop = super().codegen_device_loop(state)
