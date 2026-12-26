@@ -1,0 +1,17 @@
+diff --git a/helion/_compiler/_dynamo/variables.py b/helion/_compiler/_dynamo/variables.py
+index 36373d8..e482029 100644
+--- a/helion/_compiler/_dynamo/variables.py
++++ b/helion/_compiler/_dynamo/variables.py
+@@ -844,11 +844,7 @@ def _direct_keyword_sites(
+         fn = op.func._type_info.value
+         if not fixed_reference(op.func):
+             continue
+-        if (
+-            fn is not load
+-            and fn is not store
+-            and not any(fn is atomic for atomic in ATOMIC_OPS)
+-        ):
++        if fn is not load and fn is not store:
+             continue
+         key = "tensor" if fn in (load, store) else "target"
+         target = op.args[0] if op.args else None

@@ -1,0 +1,19 @@
+diff --git a/helion/_compiler/_dynamo/variables.py b/helion/_compiler/_dynamo/variables.py
+index 36373d8..8cf552d 100644
+--- a/helion/_compiler/_dynamo/variables.py
++++ b/helion/_compiler/_dynamo/variables.py
+@@ -1087,13 +1087,7 @@ def _guard_accepted_host_alias(
+     )
+     if not writes:
+         return None
+-    if logical and not tx.output.is_root_tracer():
+-        # A nested tracer's placeholders do not carry the outer graphargs.
+-        # It cannot guard other physical wrappers for a mutation there.
+-        spec[_KEYWORD_WRITE_ERROR] = (
+-            "the enclosing graph cannot guard the storage of a nested Helion write"
+-        )
+-        return None
++    # Nested tracer guard intentionally omitted for negative control.
+     error = _KEYWORD_WRITE_ERROR if logical else _DEVICE_HOST_ALIAS_MUTATION
+     roots = []
+     supplied = set()
