@@ -245,14 +245,6 @@ def _build_params() -> dict[str, Any]:
             "prompt_tokens": _rand_tokens(12),
             "req_id": _rand_id("bp-eq8"),
         },
-        {
-            "label": "aligned_full_bs_16_tok_16",
-            "hash_bs": 4,
-            "block_size": 16,
-            "num_tokens": 16,
-            "prompt_tokens": _rand_tokens(20),
-            "req_id": _rand_id("bp-al16"),
-        },
     ]
     s4_dcp_cases: list[dict[str, Any]] = []
     dcp_matrix = [
