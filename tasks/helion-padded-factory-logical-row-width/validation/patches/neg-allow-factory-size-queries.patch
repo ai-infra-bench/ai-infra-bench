@@ -1,0 +1,27 @@
+diff --git a/helion/_compiler/factory_extents.py b/helion/_compiler/factory_extents.py
+index 11fa41f..5ff8ca5 100644
+--- a/helion/_compiler/factory_extents.py
++++ b/helion/_compiler/factory_extents.py
+@@ -159,21 +159,7 @@ def factory_extent_calls(root: ast.For, *, statistics: bool) -> bool:
+                 > 1
+             ):
+                 return False
+-            if isinstance(node, ast.Attribute) and node.attr in (
+-                "size",
+-                "numel",
+-                "shape",
+-            ):
+-                # A joined size is symbolic during tracing. Code that
+-                # branches on a factory size or uses it to form another
+-                # shape still needs the literal. Input metadata is stable.
+-                owner = node.value
+-                if not (
+-                    isinstance(owner, ExtendedAST)
+-                    and isinstance(owner._type_info, TensorType)
+-                    and owner._type_info.origin.is_host()
+-                ):
+-                    return False
++            pass
+         if not isinstance(node, ast.Call):
+             continue
+         function = node.func
