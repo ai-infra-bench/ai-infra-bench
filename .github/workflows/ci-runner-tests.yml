@@ -49,6 +49,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: Validate source task contracts
         run: python3 .github/scripts/task_ci.py validate
+      - name: Run static verification gates (Gates 1-4 audit)
+        run: |
+          python3 .github/scripts/check_pr_hygiene.py --all
+          python3 .github/scripts/check_container_and_security.py --all
+          python3 .github/scripts/check_verifier_anti_patterns.py --all
+          python3 .github/scripts/check_task_prescreen.py --all
       - name: Test CI scripts and Harbor compatibility
         run: python3 -m unittest discover -s .github/scripts/tests -v
       - name: Test pi-harbor-node template

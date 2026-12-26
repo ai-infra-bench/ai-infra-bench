@@ -47,7 +47,7 @@ ALLOWED_RUNNER_ENTRY_KEYS: frozenset[str] = frozenset({
     "allowed_gpu_counts",
     "device_backend",
 })
-REWARD_TYPES: tuple[str, ...] = ("binary", "float")
+REWARD_TYPES: tuple[str, ...] = ("binary", "float", "rubric")
 ENV_HASH_EXCLUDES = {"image-manifest.json", ".DS_Store"}
 TASK_DOMAINS = ("inference", "training", "agent_harness")
 TASK_TYPES = ("feature", "bugfix", "performance")
@@ -345,14 +345,14 @@ def _validate_oracle_float_contract(
     validation_mode: str,
     reward_type: str,
 ) -> tuple[float, float | None]:
-    if reward_type != "float":
+    if reward_type not in ("float", "rubric"):
         if "oracle_expected_reward" in manifest:
             raise ContractError(
-                f"{task_dir.name}: oracle_expected_reward is only allowed when reward_type='float'"
+                f"{task_dir.name}: oracle_expected_reward is only allowed when reward_type='float' or 'rubric'"
             )
         if "oracle_reward_tolerance" in manifest:
             raise ContractError(
-                f"{task_dir.name}: oracle_reward_tolerance is only allowed when reward_type='float'"
+                f"{task_dir.name}: oracle_reward_tolerance is only allowed when reward_type='float' or 'rubric'"
             )
         return 1.0, None
 
@@ -437,7 +437,7 @@ def validation_manifest(task_dir: Path) -> dict[str, Any]:
         ):
             raise ContractError(f"{task_dir.name}: invalid patch path {patch_name!r}")
         expected_reward = case.get("expected_reward")
-        if reward_type == "float":
+        if reward_type in ("float", "rubric"):
             value = _parse_finite_reward(
                 expected_reward, f"{task_dir.name}/{name}: expected_reward", allow_string=False
             )
@@ -462,7 +462,7 @@ def validation_manifest(task_dir: Path) -> dict[str, Any]:
                 )
             if "reward_tolerance" in case:
                 raise ContractError(
-                    f"{task_dir.name}/{name}: reward_tolerance is only allowed when reward_type='float'"
+                    f"{task_dir.name}/{name}: reward_tolerance is only allowed when reward_type='float' or 'rubric'"
                 )
         apply_after = case.get("apply_after", "base")
         if apply_after not in ("base", "oracle"):
@@ -1242,6 +1242,132 @@ def print_verifier_failure_logs(job_dir: Path) -> None:
             print(f"::{token}::")
 
 
+def _load_json_no_duplicate_keys(raw_text: str, context: str) -> Any:
+    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ContractError(f"{context}: duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(raw_text, object_pairs_hook=_reject_duplicates)
+
+
+def verify_reward_artifacts(
+    job_dir: Path,
+    reported_rewards: list[float],
+    *,
+    reward_type: str = "binary",
+) -> None:
+    """Verify host-readable permissions and parity for verifier reward.json / reward.txt."""
+    if not job_dir.is_dir():
+        return
+    verifier_entries = sorted(job_dir.glob("*/verifier"))
+    for verifier_dir in verifier_entries:
+        if verifier_dir.is_symlink():
+            raise ContractError(f"verifier directory must not be a symlink: {verifier_dir}")
+        if not verifier_dir.is_dir():
+            continue
+        reward_json_path = verifier_dir / "reward.json"
+        reward_txt_path = verifier_dir / "reward.txt"
+        has_json = os.path.lexists(reward_json_path)
+        has_txt = os.path.lexists(reward_txt_path)
+        if not has_json and not has_txt:
+            continue
+
+        json_val: float | None = None
+        txt_val: float | None = None
+
+        for label, artifact, present in (
+            ("reward.json", reward_json_path, has_json),
+            ("reward.txt", reward_txt_path, has_txt),
+        ):
+            if not present:
+                continue
+            try:
+                info = artifact.lstat()
+            except OSError as exc:
+                raise ContractError(f"unable to stat verifier {label}: {exc}") from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise ContractError(f"verifier {label} must not be a symlink: {artifact}")
+            if not stat.S_ISREG(info.st_mode):
+                raise ContractError(f"verifier {label} must be a regular file: {artifact}")
+            if info.st_nlink > 1:
+                raise ContractError(
+                    f"verifier {label} must not be hardlinked (nlink={info.st_nlink}): {artifact}"
+                )
+            mode = stat.S_IMODE(info.st_mode)
+            if not (mode & stat.S_IROTH):
+                raise ContractError(
+                    f"verifier {label} must be host-readable (0644), got mode {mode:04o}: {artifact}"
+                )
+            if mode & (stat.S_IWOTH | stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
+                raise ContractError(
+                    f"verifier {label} has unsafe permissions {mode:04o} (expected 0644): {artifact}"
+                )
+
+        if has_json:
+            try:
+                raw_json = reward_json_path.read_text(encoding="utf-8")
+                payload = _load_json_no_duplicate_keys(raw_json, str(reward_json_path))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ContractError(f"unable to parse verifier reward.json: {exc}") from exc
+            if not isinstance(payload, dict) or "reward" not in payload:
+                raise ContractError(f"verifier reward.json must be an object with 'reward': {reward_json_path}")
+            json_val = _parse_finite_reward(
+                payload["reward"], f"{reward_json_path}: reward", allow_string=False
+            )
+            if reward_type == "rubric" and not (0.0 <= json_val <= 1.0):
+                raise ContractError(
+                    f"verifier rubric reward.json score must be in [0.0, 1.0], got {json_val!r}"
+                )
+            if "rubric" in payload:
+                rubric = payload["rubric"]
+                if not isinstance(rubric, dict) or not rubric:
+                    raise ContractError("verifier reward.json 'rubric' must be a non-empty object")
+                for sub_key, sub_val in rubric.items():
+                    if not isinstance(sub_key, str) or not sub_key.strip():
+                        raise ContractError("verifier reward.json rubric keys must be non-empty strings")
+                    sub_score = _parse_finite_reward(
+                        sub_val, f"{reward_json_path}: rubric[{sub_key!r}]", allow_string=False
+                    )
+                    if not (0.0 <= sub_score <= 1.0):
+                        raise ContractError(
+                            f"verifier reward.json rubric[{sub_key!r}] must be in [0.0, 1.0], got {sub_score!r}"
+                        )
+
+        if has_txt:
+            try:
+                raw_txt = reward_txt_path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ContractError(f"unable to read verifier reward.txt as UTF-8: {exc}") from exc
+            if "_" in raw_txt:
+                raise ContractError(
+                    f"verifier reward.txt must not use underscore numeric separators: {raw_txt!r}"
+                )
+            txt_val = _parse_finite_reward(raw_txt, f"{reward_txt_path}", allow_string=True)
+            if reward_type == "rubric" and not (0.0 <= txt_val <= 1.0):
+                raise ContractError(
+                    f"verifier rubric reward.txt score must be in [0.0, 1.0], got {txt_val!r}"
+                )
+
+        if json_val is not None and txt_val is not None:
+            if not math.isclose(json_val, txt_val, rel_tol=0.0, abs_tol=1e-9):
+                raise ContractError(
+                    f"verifier reward parity mismatch in {verifier_dir}: "
+                    f"reward.json={json_val!r} != reward.txt={txt_val!r}"
+                )
+
+        artifact_val = json_val if json_val is not None else txt_val
+        if artifact_val is not None and len(reported_rewards) == 1:
+            if not math.isclose(artifact_val, reported_rewards[0], rel_tol=0.0, abs_tol=1e-9):
+                raise ContractError(
+                    f"verifier reward artifact ({artifact_val!r}) does not match "
+                    f"result.json reward ({reported_rewards[0]!r})"
+                )
+
+
 def command_check_result(args: argparse.Namespace) -> None:
     result_path = Path(args.result)
     # Harbor 0.22's OracleAgent records a nonzero solve.sh exit here without
@@ -1268,10 +1394,11 @@ def command_check_result(args: argparse.Namespace) -> None:
     reward_type = getattr(args, "reward_type", "binary")
     if reward_type not in REWARD_TYPES:
         raise ContractError(f"unsupported reward_type: {reward_type!r}")
+    verify_reward_artifacts(result_path.parent, rewards, reward_type=reward_type)
     raw_tolerance = getattr(args, "reward_tolerance", None)
     if reward_type == "binary":
         if raw_tolerance is not None:
-            raise ContractError("--reward-tolerance is only valid with --reward-type float")
+            raise ContractError("--reward-tolerance is only valid with --reward-type float or rubric")
         raw_expected = args.expected_reward
         if isinstance(raw_expected, bool):
             raise ContractError(f"binary expected_reward must be 0 or 1, got {raw_expected!r}")
@@ -1288,7 +1415,7 @@ def command_check_result(args: argparse.Namespace) -> None:
             args.expected_reward, "--expected-reward", allow_string=True
         )
         if not (0.0 <= expected <= 1.0):
-            raise ContractError(f"float expected_reward must be in [0.0, 1.0]: {expected!r}")
+            raise ContractError(f"{reward_type} expected_reward must be in [0.0, 1.0]: {expected!r}")
         tolerance = (
             0.0
             if raw_tolerance is None
@@ -1307,7 +1434,7 @@ def command_check_result(args: argparse.Namespace) -> None:
             "completed": completed,
             "errored": errored,
             "rewards": rewards,
-            "reward_type": "float",
+            "reward_type": reward_type,
         }
     if not matched:
         print_verifier_failure_logs(Path(args.result).parent)
@@ -1421,18 +1548,18 @@ def command_cases(args: argparse.Namespace) -> None:
     manifest = validation_manifest(task_dir)
     validation_mode = task_validation_mode(task_dir, manifest)
     reward_type = task_reward_type(task_dir, manifest)
-    if reward_type == "float":
+    if reward_type in ("float", "rubric"):
         oracle_expected, oracle_tol = _validate_oracle_float_contract(
             task_dir, manifest, validation_mode, reward_type
         )
         cases: list[dict[str, Any]] = [
-            {"name": "base", "expected_reward": 0.0, "reward_type": "float"}
+            {"name": "base", "expected_reward": 0.0, "reward_type": reward_type}
         ]
         if validation_mode == "oracle":
             oracle_case: dict[str, Any] = {
                 "name": "oracle",
                 "expected_reward": oracle_expected,
-                "reward_type": "float",
+                "reward_type": reward_type,
             }
             if oracle_tol is not None:
                 oracle_case["reward_tolerance"] = oracle_tol
@@ -1441,7 +1568,7 @@ def command_cases(args: argparse.Namespace) -> None:
             entry: dict[str, Any] = {
                 "name": item["name"],
                 "expected_reward": float(item["expected_reward"]),
-                "reward_type": "float",
+                "reward_type": reward_type,
             }
             if "reward_tolerance" in item:
                 entry["reward_tolerance"] = float(item["reward_tolerance"])
