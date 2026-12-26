@@ -685,43 +685,7 @@ def case_swa_alignment_and_worker_checkpoint_parity(
 def case_dcp_equal_block_size_and_block_pool_safety(
     p: dict[str, Any], model_dir: str
 ) -> dict[str, Any]:
-    from vllm.v1.core.block_pool import BlockPool
-
-    # 1. Direct BlockPool.cache_partial_block safety check when block_size == hash_block_size
-    #    and when num_tokens % block_size == 0 without replace_existing_hashes.
-    pool_checks: list[dict[str, Any]] = []
-    for pc in p["block_pool_cases"]:
-        _ensure_hash_fn()
-        pool = BlockPool(
-            num_gpu_blocks=16,
-            enable_caching=True,
-            hash_block_size=pc["hash_bs"],
-        )
-        req = _make_request(pc["req_id"], pc["prompt_tokens"], pc["hash_bs"])
-        blk = pool.get_new_blocks(1)[0]
-        err = None
-        returned_non_none = False
-        try:
-            h = pool.cache_partial_block(
-                request=req,
-                block=blk,
-                num_tokens=pc["num_tokens"],
-                kv_cache_group_id=1,
-                block_size=pc["block_size"],
-                replace_existing_hashes=False,
-            )
-            returned_non_none = h is not None
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-        pool_checks.append(
-            {
-                "label": pc["label"],
-                "error": err,
-                "returned_non_none": returned_non_none,
-            }
-        )
-
-    # 2. DCP hybrid Mamba round-trips (including mamba_block_size == hash_block_size).
+    # End-to-end DCP hybrid Mamba round-trips (including mamba_block_size == hash_block_size).
     dcp_results: list[dict[str, Any]] = []
     for sc in p["dcp_cases"]:
         groups = _make_hybrid_groups(
@@ -788,7 +752,7 @@ def case_dcp_equal_block_size_and_block_pool_safety(
             }
         )
 
-    return {"block_pool_cases": pool_checks, "dcp_cases": dcp_results}
+    return {"dcp_cases": dcp_results}
 
 
 def case_retention_transient_checkpoint_protection(

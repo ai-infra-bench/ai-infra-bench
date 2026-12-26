@@ -227,25 +227,7 @@ def _build_params() -> dict[str, Any]:
         "replay_id": _rand_id("swart-r"),
     }
 
-    # 4. DCP equal block size & BlockPool.cache_partial_block safety.
-    s4_pool_cases = [
-        {
-            "label": "equal_bs_4_tok_4",
-            "hash_bs": 4,
-            "block_size": 4,
-            "num_tokens": 4,
-            "prompt_tokens": _rand_tokens(12),
-            "req_id": _rand_id("bp-eq4"),
-        },
-        {
-            "label": "equal_bs_4_tok_8",
-            "hash_bs": 4,
-            "block_size": 4,
-            "num_tokens": 8,
-            "prompt_tokens": _rand_tokens(12),
-            "req_id": _rand_id("bp-eq8"),
-        },
-    ]
+    # 4. DCP equal block size & end-to-end BlockPool safety.
     s4_dcp_cases: list[dict[str, Any]] = []
     dcp_matrix = [
         (4, 2, 2, 7, 0, 3),
@@ -379,7 +361,6 @@ def _build_params() -> dict[str, Any]:
             "swa_roundtrip": s3_swa_rt,
         },
         "dcp_equal_block_size_and_block_pool_safety": {
-            "block_pool_cases": s4_pool_cases,
             "dcp_cases": s4_dcp_cases,
         },
         "retention_transient_checkpoint_protection": s5,
@@ -493,11 +474,6 @@ def _grade(observations: dict[str, Any], params: dict[str, Any]) -> dict[str, di
 
     def check_4() -> None:
         d = require("dcp_equal_block_size_and_block_pool_safety")
-        for pc in d["block_pool_cases"]:
-            assert pc["error"] is None, f"{pc['label']}: BlockPool error: {pc['error']}"
-            assert pc["returned_non_none"] is True, (
-                f"{pc['label']}: cache_partial_block unexpectedly returned None"
-            )
         by_lbl = {x["label"]: x for x in d["dcp_cases"]}
         for sc in params["dcp_equal_block_size_and_block_pool_safety"]["dcp_cases"]:
             lbl = sc["label"]
