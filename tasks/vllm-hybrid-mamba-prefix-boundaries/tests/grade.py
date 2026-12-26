@@ -423,11 +423,16 @@ def _grade(observations: dict[str, Any], params: dict[str, Any]) -> dict[str, di
             lbl = sc["label"]
             obs = by_lbl[lbl]
             exp = _expected_ckpt(sc["prompt_len"], sc["hash_bs"], sc["use_eagle"])
+            exp_ext = (
+                sc["prompt_len"]
+                if (not sc["use_eagle"] and sc["prompt_len"] % sc["mamba_bs"] == 0)
+                else exp
+            )
             assert obs["resend_hit"] == exp, (
                 f"{lbl}: resend_hit={obs['resend_hit']}, expected {exp}"
             )
-            assert obs["ext_hit"] == exp, (
-                f"{lbl}: ext_hit={obs['ext_hit']}, expected {exp}"
+            assert obs["ext_hit"] == exp_ext, (
+                f"{lbl}: ext_hit={obs['ext_hit']}, expected {exp_ext}"
             )
             # Without EAGLE, exact hash-unit multiple prompts must not register
             # an unreachable partial FA tail at prompt_len.

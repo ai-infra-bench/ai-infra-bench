@@ -366,7 +366,7 @@ def _run_prefill_via_scheduler(sched: Any, req: Any) -> dict[str, Any]:
         if scheduled <= 0:
             break
         chunks.append(scheduled)
-        done = req.num_computed_tokens + scheduled >= req.num_tokens
+        done = req.num_computed_tokens >= req.num_tokens
         mro = ModelRunnerOutput(
             req_ids=[req.request_id],
             req_id_to_index={req.request_id: 0},
@@ -379,6 +379,7 @@ def _run_prefill_via_scheduler(sched: Any, req: Any) -> dict[str, Any]:
         from vllm.v1.request import RequestStatus
 
         sched.finish_requests([req.request_id], finished_status=RequestStatus.FINISHED_ABORTED)
+    sched.kv_cache_manager.new_step_starts()
     return {
         "initial_hit": 0 if initial_hit is None else initial_hit,
         "chunks": chunks,
