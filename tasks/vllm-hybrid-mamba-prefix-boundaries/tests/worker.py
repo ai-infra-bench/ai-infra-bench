@@ -47,16 +47,17 @@ def _tiny_opt_model_dir(root: Path) -> str:
         cfg_path.write_text(
             json.dumps(
                 {
-                    "architectures": ["OPTForCausalLM"],
-                    "model_type": "opt",
-                    "hidden_size": 128,
-                    "ffn_dim": 256,
-                    "num_attention_heads": 4,
+                    # GQA config (8 Q heads / 1 KV head) satisfies
+                    # ModelConfig.verify_with_parallel_config for tp=dcp in {1,4,8}.
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 512,
+                    "intermediate_size": 1024,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 1,
                     "num_hidden_layers": 1,
                     "vocab_size": 65536,
                     "max_position_embeddings": 16384,
-                    "word_embed_proj_dim": 128,
-                    "do_layer_norm_before": True,
                     "torch_dtype": "float32",
                 }
             ),
@@ -73,6 +74,18 @@ class _EagleSpecStub:
         self.num_speculative_tokens = num_speculative_tokens
         self.num_speculative_tokens_per_batch_size = None
         self.disable_eagle_block_drop = False
+        self.parallel_drafting = False
+        self.draft_model_config = None
+        self.target_model_config = None
+        self.enable_adaptive_verification = False
+        self.disable_padded_drafter_batch = False
+        self.draft_sample_method = "probabilistic"
+        self.rejection_sample_method = "standard"
+        self.use_heterogeneous_vocab = False
+
+    @property
+    def max_num_new_slots_for_drafting(self) -> int:
+        return 0
 
     def use_eagle(self) -> bool:
         return True
@@ -87,6 +100,27 @@ class _EagleSpecStub:
         return False
 
     def uses_draft_model(self) -> bool:
+        return False
+
+    def uses_draft_kv_cache(self) -> bool:
+        return True
+
+    def uses_dynamic_speculative_decoding(self) -> bool:
+        return False
+
+    def uses_extract_hidden_states(self) -> bool:
+        return False
+
+    def use_ngram_gpu(self) -> bool:
+        return False
+
+    def use_ngram(self) -> bool:
+        return False
+
+    def use_gemma4_mtp(self) -> bool:
+        return False
+
+    def use_step3p5_mtp(self) -> bool:
         return False
 
     def use_multi_module_mtp(self) -> bool:
@@ -139,6 +173,7 @@ def _make_vllm_config(
     cache_config.num_gpu_blocks = num_blocks
     parallel_config = ParallelConfig(
         pipeline_parallel_size=1,
+        tensor_parallel_size=max(1, dcp_world_size),
         decode_context_parallel_size=dcp_world_size,
     )
     with patch("vllm.triton_utils.HAS_TRITON", True):
@@ -221,7 +256,7 @@ def _make_hybrid_groups(
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
-                    kpool_size=2,
+                    sliding_window=full_block_size,
                 ),
             )
         )
@@ -341,7 +376,9 @@ def _run_prefill_via_scheduler(sched: Any, req: Any) -> dict[str, Any]:
         if done or req.is_finished():
             break
     if not req.is_finished():
-        sched.finish_requests([req.request_id], finished_status=None)
+        from vllm.v1.request import RequestStatus
+
+        sched.finish_requests([req.request_id], finished_status=RequestStatus.FINISHED_ABORTED)
     return {
         "initial_hit": 0 if initial_hit is None else initial_hit,
         "chunks": chunks,
@@ -536,7 +573,7 @@ def case_swa_alignment_and_worker_checkpoint_parity(
             ):
                 sched_kv_cfg = fake_core._initialize_kv_caches(vllm_cfg)
 
-            fake_worker = object.__new__(gpu_worker_mod.GPUWorker)
+            fake_worker = object.__new__(gpu_worker_mod.Worker)
             fake_worker.vllm_config = worker_vllm_cfg
             fake_worker.cache_config = worker_vllm_cfg.cache_config
             fake_worker.model_runner = MagicMock()
