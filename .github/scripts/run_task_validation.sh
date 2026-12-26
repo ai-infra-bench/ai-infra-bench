@@ -211,8 +211,8 @@ while IFS= read -r case_json; do
     --expected-reward "$expected_reward"
   )
   reward_type="$(jq -r '.reward_type // "binary"' <<<"$case_json")"
-  if [[ "$reward_type" == "float" ]]; then
-    check_args+=(--reward-type float)
+  if [[ "$reward_type" == "float" || "$reward_type" == "rubric" ]]; then
+    check_args+=(--reward-type "$reward_type")
     reward_tolerance="$(jq -r 'if has("reward_tolerance") then .reward_tolerance else "" end' <<<"$case_json")"
     if [[ -n "$reward_tolerance" ]]; then
       check_args+=(--reward-tolerance "$reward_tolerance")

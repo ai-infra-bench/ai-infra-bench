@@ -61,6 +61,56 @@ jobs:
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
           printf 'website_changed=%s\n' "$website_changed" >> "$GITHUB_OUTPUT"
 
+      - name: Run static verification gates (Gates 1-4)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REQUESTED_TASKS: ${{ inputs.tasks }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            python3 .github/scripts/check_pr_hygiene.py \
+              --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_container_and_security.py \
+              --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_verifier_anti_patterns.py \
+              --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_task_prescreen.py \
+              --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+          elif [[ "$REQUESTED_TASKS" == "all" || -z "$REQUESTED_TASKS" ]]; then
+            python3 .github/scripts/check_pr_hygiene.py --all \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_container_and_security.py --all \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_verifier_anti_patterns.py --all \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_task_prescreen.py --all \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+          else
+            task_args=()
+            IFS=',' read -ra requested <<< "$REQUESTED_TASKS"
+            for item in "${requested[@]}"; do
+              trimmed="${item#"${item%%[![:space:]]*}"}"
+              trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+              if [[ -n "$trimmed" ]]; then
+                task_args+=(--task "$trimmed")
+              fi
+            done
+            python3 .github/scripts/check_pr_hygiene.py "${task_args[@]}" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_container_and_security.py "${task_args[@]}" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_verifier_anti_patterns.py "${task_args[@]}" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/check_task_prescreen.py "${task_args[@]}" \
+              --markdown-summary "$GITHUB_STEP_SUMMARY"
+          fi
+
   website:
     name: Website validation
     needs: discover
