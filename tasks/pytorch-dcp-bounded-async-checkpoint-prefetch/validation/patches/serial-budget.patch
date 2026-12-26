@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -322,7 +322,7 @@
+             while upcoming or queue:
+                 while upcoming and len(queue) <= self.io_workers:
+                     size = sum(info.length for _, info in upcoming)
+-                    if queue and limit is not None and reserved + size > limit:
++                    if queue and limit is not None:
+                         break
+                     reserved += size
+                     queue.append((upcoming, size, io_pool.submit(self._fetch, upcoming)))

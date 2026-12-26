@@ -1,0 +1,12 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -286,7 +286,7 @@
+             for req, dst, _ in pending:
+                 planner.commit_tensor(req, dst)
+             pending.clear()
+-
+-        decoded = list(pool.map(self._decode, batch, chunks))
++
++        decoded = pool.map(self._decode, batch, chunks)
+         for (req, _), data in zip(batch, decoded):
+             if req.type == LoadItemType.BYTE_IO:

@@ -1,0 +1,39 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -318,23 +318,19 @@
+             batches = self._batches(plan)
+             queue = deque()
+-            reserved = 0
+             limit = self.max_inflight_bytes
+-            upcoming = next(batches, None)
+-            while upcoming or queue:
+-                while upcoming and len(queue) <= self.io_workers:
+-                    size = sum(info.length for _, info in upcoming)
+-                    if queue and limit is not None and reserved + size > limit:
+-                        break
+-                    reserved += size
+-                    queue.append((upcoming, size, io_pool.submit(self._fetch, upcoming)))
+-                    upcoming = next(batches, None)
+-
+-                batch, size, future = queue.popleft()
+-                chunks = future.result()
+-                del future
+-                self._apply_batch(batch, chunks, planner, cpu_pool)
+-                del chunks
+-                reserved -= size
++            def drain_one():
++                batch, _, future = queue.popleft()
++                self._apply_batch(batch, future.result(), planner, cpu_pool)
++
++            for batch in batches:
++                size = sum(info.length for _, info in batch)
++                while queue and (len(queue) > self.io_workers or (
++                    limit is not None and size + sum(q[1] for q in queue) > limit
++                )):
++                    drain_one()
++                queue.append((batch, size, io_pool.submit(self._fetch, batch)))
++            while queue:
++                drain_one()
+         result = Future()
+         result.set_result(None)
+         return result

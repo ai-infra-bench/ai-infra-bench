@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -308,7 +308,7 @@
+             return super().read_data(plan, planner)
+         with (
+             ThreadPoolExecutor(self.io_workers) as io_pool,
+-            ThreadPoolExecutor(self.cpu_workers) as cpu_pool,
++            ThreadPoolExecutor(1) as cpu_pool,
+         ):
+             batches = self._batches(plan)
+             queue = deque()
