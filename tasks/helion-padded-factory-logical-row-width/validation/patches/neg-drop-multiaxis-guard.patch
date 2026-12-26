@@ -1,0 +1,22 @@
+diff --git a/helion/_compiler/factory_extents.py b/helion/_compiler/factory_extents.py
+index 11fa41f..1955b2f 100644
+--- a/helion/_compiler/factory_extents.py
++++ b/helion/_compiler/factory_extents.py
+@@ -149,16 +149,7 @@ def factory_extent_calls(root: ast.For, *, statistics: bool) -> bool:
+                 if isinstance(info, SequenceType) and isinstance(node, ast.Call)
+                 else (info,)
+             )
+-            if (
+-                sum(
+-                    isinstance(d, int) and d > 1
+-                    for output in outputs
+-                    if isinstance(output, TensorType) and output.origin.is_device()
+-                    for d in output.fake_value.shape
+-                )
+-                > 1
+-            ):
+-                return False
++            pass
+             if isinstance(node, ast.Attribute) and node.attr in (
+                 "size",
+                 "numel",

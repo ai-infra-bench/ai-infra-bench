@@ -1,0 +1,13 @@
+diff --git a/helion/_compiler/triton/backend.py b/helion/_compiler/triton/backend.py
+index 3746e18..c9614f9 100644
+--- a/helion/_compiler/triton/backend.py
++++ b/helion/_compiler/triton/backend.py
+@@ -220,7 +220,7 @@ class TritonBackend(Backend):
+ 
+         # TileIR shares the padded Triton front end. Leave other
+         # derived backends on their existing reduction layouts.
+-        if type(self) not in (TritonBackend, TileIRBackend):
++        if type(self) is not TritonBackend:
+             return False
+         root = single_grid(host_function)
+         return root is not None and factory_extent_calls(root, statistics=True)
