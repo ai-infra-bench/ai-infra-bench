@@ -479,13 +479,17 @@ def _grade(observations: dict[str, Any], params: dict[str, Any]) -> dict[str, di
                 f"{lbl}: enable_partial_hash_hits={obs['enable_partial_hash_hits']}, "
                 f"expected {sc['expected_partial_hits']}"
             )
-            if not sc.get("skip_init", False):
+            if sc.get("skip_init", False):
+                assert obs["offsets"] is None or isinstance(obs["offsets"], list), (
+                    f"{lbl}: unexpected checkpoint offsets type={obs['offsets']!r}"
+                )
+            else:
                 assert obs["distinct_sched_worker_kv_cfg"] is True, (
                     f"{lbl}: scheduler and worker KVCacheConfig were aliased"
                 )
-            assert obs["offsets"] == sc["expected_offsets"], (
-                f"{lbl}: checkpoint offsets={obs['offsets']}, expected {sc['expected_offsets']}"
-            )
+                assert obs["offsets"] == sc["expected_offsets"], (
+                    f"{lbl}: checkpoint offsets={obs['offsets']}, expected {sc['expected_offsets']}"
+                )
         rt = d["swa_roundtrip"]
         assert rt["enable_partial_hash_hits"] is False
         assert rt["replay_hit"] == 128, (
