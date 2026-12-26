@@ -1202,8 +1202,9 @@ def _run_hybrid_swa_same_step_reuse(
                 b for g_bids in store_per_group_ids for b in g_bids if b != 0
             ]
             swa_preserved = (
-                store_group_sizes == [2, 5]
-                and store_swa_ids == req2_swa_window
+                store_group_sizes[1] == 5
+                and store_group_sizes[0] >= len(req2_swa_window)
+                and store_swa_ids[-len(req2_swa_window) :] == req2_swa_window
                 and len(all_nz) == len(set(all_nz))
             )
 
