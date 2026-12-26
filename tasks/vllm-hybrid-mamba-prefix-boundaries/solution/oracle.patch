@@ -1,0 +1,645 @@
+diff --git a/vllm/config/cache.py b/vllm/config/cache.py
+index e6436f98f9cb..5eb26726c718 100644
+--- a/vllm/config/cache.py
++++ b/vllm/config/cache.py
+@@ -230,6 +230,15 @@ def device_memory_utilization(self, value: float) -> None:
+     for hybrid models where requests occupy multiple KV cache groups."""
+     kv_cache_max_concurrency: float | None = field(default=None, init=False)
+     """Per-DP-engine maximum concurrency at max_model_len tokens."""
++    # The two differ when hashes are finer than the scheduler block but partial
++    # hash hits are off (e.g. a sliding-window group cannot look up sub-block
++    # hits), so hits only land on the scheduler block.
++    # TODO(zjy0516): Merge into one value
++    hash_block_size: int | None = field(default=None, init=False)
++    """Tokens per prefix-cache block hash."""
++    cache_hit_alignment_tokens: int | None = field(default=None, init=False)
++    """Token granularity at which prefix-cache hits land: `hash_block_size`
++    with partial hash hits, otherwise the scheduler block size."""
+ 
+     kv_sharing_fast_prefill: bool = False
+     """In some KV sharing setups, e.g. YOCO (https://arxiv.org/abs/2405.05254),
+@@ -298,6 +307,8 @@ def compute_hash(self) -> str:
+             "effective_attention_block_size",
+             "kv_cache_size_tokens",
+             "kv_cache_max_concurrency",
++            "hash_block_size",
++            "cache_hit_alignment_tokens",
+             # Feature toggles not impacting compiled graph shape
+             "kv_sharing_fast_prefill",
+             "swa_bounded_replay",
+diff --git a/vllm/model_executor/layers/mamba/checkpoint.py b/vllm/model_executor/layers/mamba/checkpoint.py
+index 45888113e152..2f3122f87058 100644
+--- a/vllm/model_executor/layers/mamba/checkpoint.py
++++ b/vllm/model_executor/layers/mamba/checkpoint.py
+@@ -25,6 +25,7 @@ def compute_mamba_prefill_checkpoints(
+     mamba_block_size: int,
+     checkpoint_alignment: int | None,
+     drop_eagle_block: bool,
++    cache_hit_alignment_tokens: int,
+ ) -> tuple[list[int], list[int]]:
+     """Per-row internal prefill checkpoint offsets and cache block columns.
+ 
+@@ -43,7 +44,7 @@ def compute_mamba_prefill_checkpoints(
+     for seq_len, query_len in zip(seq_lens, query_lens):
+         query_start = seq_len - query_len
+         position = get_mamba_prefill_checkpoint_position(
+-            seq_len, hash_block_size, drop_eagle_block=drop_eagle_block
++            seq_len, cache_hit_alignment_tokens, drop_eagle_block=drop_eagle_block
+         )
+         valid = is_mamba_prefill_checkpoint_valid(
+             query_start=query_start,
+@@ -106,12 +107,17 @@ def build(
+             return None
+         if self.kv_cache_spec.num_prefill_checkpoint_blocks == 0:
+             return None
++        cache_config = self.vllm_config.cache_config
++        hash_block_size = cache_config.hash_block_size
++        cache_hit_alignment_tokens = cache_config.cache_hit_alignment_tokens
++        if hash_block_size is None or cache_hit_alignment_tokens is None:
++            # Unresolved only for the minimal KV cache built for profiling.
++            return None
+         assert m.seq_lens_cpu_upper_bound is not None
+         all_query_lens = m.query_start_loc_cpu.diff().tolist()
+         query_lens = [all_query_lens[row] for row in request_rows]
+         seq_lens = m.seq_lens_cpu_upper_bound.tolist()
+         block_size = self.kv_cache_spec.block_size
+-        hash_block_size = self.vllm_config.cache_config.prefix_match_unit or block_size
+         speculative_config = self.vllm_config.speculative_config
+         drop_eagle_block = (
+             speculative_config is not None and speculative_config.use_eagle_block_drop()
+@@ -123,6 +129,7 @@ def build(
+             mamba_block_size=block_size,
+             checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
+             drop_eagle_block=drop_eagle_block,
++            cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+         )
+         if not any(checkpoint_offsets):
+             return None
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 75bdb40c24be..3b0102fe84aa 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -479,8 +479,8 @@ def cache_partial_block(
+             kv_cache_group_id: KV cache group that owns the partial entry.
+             block_size: Cache block size for the owning group. The partial
+                 entry hash itself is always the prefix-chain hash at
+-                ``num_tokens``; ``block_size`` is used to assert that the
+-                entry is partial within the owning cache block.
++                ``num_tokens``; ``block_size`` must be a multiple of the hash
++                block size.
+             replace_existing_hashes: Whether the block contents were replaced
+                 and all existing cache entries must be removed before the new
+                 entry is registered.
+@@ -494,9 +494,6 @@ def cache_partial_block(
+             return None
+ 
+         assert block_size % self.hash_block_size == 0
+-        assert replace_existing_hashes or (
+-            block_size > self.hash_block_size and num_tokens % block_size != 0
+-        )
+         block_hash = self._get_partial_block_hash(request, num_tokens)
+         num_hash_blocks = num_tokens // self.hash_block_size
+         block_hash_with_group_id = make_block_hash_with_group_id(
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index deb7f89967b2..c32173a63554 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -4,13 +4,14 @@
+ from collections.abc import Sequence
+ from typing import NamedTuple
+ 
+-from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv, round_down
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import (
+     BlockHash,
+     KVCacheBlock,
++    eagle_proof_margin,
++    partial_hash_hits_enabled,
+ )
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     CrossAttentionManager,
+@@ -28,8 +29,6 @@
+ )
+ from vllm.v1.request import Request
+ 
+-logger = init_logger(__name__)
+-
+ 
+ def _validate_prefix_cache_retention_interval(
+     retention_interval: int | None,
+@@ -695,37 +694,15 @@ def __init__(
+         # managers in every group. TP needs hashing finer than the Mamba block;
+         # DCP accepts equality because it scales the effective full-attention
+         # block instead.
+-        has_partial_mamba_group = any(
+-            isinstance(g.kv_cache_spec, MambaSpec)
+-            and g.kv_cache_spec.mamba_cache_mode == "align"
+-            and (
+-                (dcp_world_size == 1 and g.kv_cache_spec.block_size > hash_block_size)
+-                or (
+-                    dcp_world_size > 1 and g.kv_cache_spec.block_size >= hash_block_size
+-                )
+-            )
+-            for g in kv_cache_config.kv_cache_groups
+-        )
+         self.enable_partial_hash_hits = (
+-            allow_partial_hash_hits and has_partial_mamba_group
++            allow_partial_hash_hits
++            and partial_hash_hits_enabled(
++                kv_cache_config.kv_cache_groups,
++                hash_block_size,
++                dcp_world_size,
++                [type(manager) for manager in self.single_type_managers],
++            )
+         )
+-        if self.enable_partial_hash_hits:
+-            unsupported_partial_hit_managers = {
+-                type(manager).__name__
+-                for manager, group in zip(
+-                    self.single_type_managers, kv_cache_config.kv_cache_groups
+-                )
+-                if group.kv_cache_spec.prefix_cacheable
+-                and not manager.supports_fine_grained_hash_lookup
+-                and manager.block_size != hash_block_size
+-            }
+-            if unsupported_partial_hit_managers:
+-                self.enable_partial_hash_hits = False
+-                logger.warning_once(
+-                    "Disabling fine-grained prefix-cache hits because these KV "
+-                    "cache managers require block-aligned lookups: %s.",
+-                    ", ".join(sorted(unsupported_partial_hit_managers)),
+-                )
+         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+         for manager in self.single_type_managers:
+             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+@@ -899,15 +876,15 @@ def find_longest_cache_hit(
+                 # mamba: its finder never drops (draft models have no mamba
+                 # layers), so the hit would grow past the candidate.
+                 if drop_eagle_block and not isinstance(spec, MambaSpec):
+-                    eagle_margin = (
+-                        self.hash_block_size
+-                        if self.enable_partial_hash_hits
+-                        and manager_cls.supports_fine_grained_hash_lookup
+-                        and group_block_size > self.hash_block_size
+-                        else group_block_size
++                    eagle_margin = eagle_proof_margin(
++                        group_block_size,
++                        self.hash_block_size,
++                        self.enable_partial_hash_hits
++                        and manager_cls.supports_fine_grained_hash_lookup,
+                     )
+                     _max_length = min(
+-                        curr_hit_length + eagle_margin, max_cache_hit_length
++                        curr_hit_length + eagle_margin,
++                        len(block_hashes) * self.hash_block_size,
+                     )
+                 hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                     block_hashes=block_hashes,
+@@ -983,9 +960,21 @@ def find_longest_cache_hit_per_group(
+ 
+         for spec, group_ids, manager_cls, use_eagle in self.attention_groups:
+             manager = self.single_type_managers[group_ids[0]]
++            lookup_length = max_cache_hit_length
++            if use_eagle and not isinstance(spec, MambaSpec):
++                eagle_margin = eagle_proof_margin(
++                    manager.block_size,
++                    self.hash_block_size,
++                    self.enable_partial_hash_hits
++                    and manager_cls.supports_fine_grained_hash_lookup,
++                )
++                lookup_length = min(
++                    max_cache_hit_length + eagle_margin,
++                    len(block_hashes) * self.hash_block_size,
++                )
+             blocks, group_hit = manager_cls.find_longest_cache_hit(
+                 block_hashes=block_hashes,
+-                max_length=max_cache_hit_length,
++                max_length=lookup_length,
+                 kv_cache_group_ids=group_ids,
+                 block_pool=manager.block_pool,
+                 kv_cache_spec=spec,
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 79ec2fc5e4ed..53a01a5cabe2 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -53,6 +53,7 @@
+ 
+ if TYPE_CHECKING:
+     from vllm.v1.core.block_pool import BlockPool
++    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+ 
+ 
+ # BlockHash represents the hash of a single KV-cache block used for
+@@ -747,6 +748,60 @@ def resolve_dcp_kv_cache_spec(spec: KVCacheSpec, dcp_world_size: int) -> KVCache
+     return replace(spec, block_size=block_size)
+ 
+ 
++def partial_hash_hits_enabled(
++    kv_cache_groups: Sequence[KVCacheGroupSpec],
++    hash_block_size: int,
++    dcp_world_size: int = 1,
++    manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
++) -> bool:
++    """Whether aligned Mamba states support sub-block prefix-cache hits.
++
++    If ``manager_classes`` (one per group) is given, also require every other
++    prefix-cacheable group to support fine-grained lookups.
++    """
++    if not any(
++        isinstance(spec, MambaSpec)
++        and spec.mamba_cache_mode == "align"
++        and (
++            (dcp_world_size == 1 and spec.block_size > hash_block_size)
++            or (dcp_world_size > 1 and spec.block_size >= hash_block_size)
++        )
++        for group in kv_cache_groups
++        for spec in iter_layer_specs(group.kv_cache_spec)
++    ):
++        return False
++    if manager_classes is None:
++        return True
++    unsupported_managers = {
++        manager_cls.__name__
++        for group, manager_cls in zip(kv_cache_groups, manager_classes)
++        if group.kv_cache_spec.prefix_cacheable
++        and not manager_cls.supports_fine_grained_hash_lookup
++        and resolve_dcp_kv_block_size(group.kv_cache_spec, dcp_world_size)
++        != hash_block_size
++    }
++    if unsupported_managers:
++        logger.warning_once(
++            "Disabling fine-grained prefix-cache hits because these KV "
++            "cache managers require block-aligned lookups: %s.",
++            ", ".join(sorted(unsupported_managers)),
++        )
++        return False
++    return True
++
++
++def eagle_proof_margin(
++    block_size: int, hash_block_size: int, fine_grained_lookup: bool
++) -> int:
++    """Tokens an EAGLE group matches past a cache hit before dropping them.
++
++    Fine-grained lookups drop one hash unit; others drop one cache block.
++    """
++    if fine_grained_lookup and block_size > hash_block_size:
++        return hash_block_size
++    return block_size
++
++
+ def resolve_kv_cache_block_sizes(
+     kv_cache_config: KVCacheConfig,
+     vllm_config: VllmConfig,
+@@ -775,8 +830,7 @@ def resolve_kv_cache_block_sizes(
+         if groups and not groups[0].kv_cache_spec.dcp_sharded:
+             dcp = 1
+         bs = cache_config.block_size * dcp
+-        # The Mamba prefill checkpoint builder reads prefix_match_unit directly,
+-        # so a value dropped here puts its checkpoints off the scheduler's grid.
++        # Reject a prefix_match_unit that would otherwise be silently ignored.
+         if (
+             cache_config.prefix_match_unit not in (None, bs)
+             and len(groups) == 1
+@@ -797,8 +851,8 @@ def resolve_kv_cache_block_sizes(
+     ]
+     scheduler_block_size = math.lcm(*group_block_sizes)
+ 
+-    logger.info("kv cache group sizes %s", group_block_sizes)
+-    logger.info("kv lcm block sizes %s", scheduler_block_size)
++    logger.info_once("kv cache group sizes %s", tuple(group_block_sizes))
++    logger.info_once("kv lcm block sizes %s", scheduler_block_size)
+ 
+     # Block hashes are only consumed by prefix caching and KV connectors
+     # (P/D, offloading); when neither is active, keep hash_block_size equal
+@@ -839,18 +893,10 @@ def resolve_kv_cache_block_sizes(
+         and isinstance(spec.tokens_per_state, int)
+         and spec.tokens_per_state > 1
+     }
+-    has_partial_mamba_group = any(
+-        isinstance(spec, MambaSpec)
+-        and spec.mamba_cache_mode == "align"
+-        and (
+-            (dcp == 1 and block_size > hash_block_size)
+-            or (dcp > 1 and block_size >= hash_block_size)
+-        )
+-        for group, block_size in zip(groups, group_block_sizes)
+-        for spec in iter_layer_specs(group.kv_cache_spec)
+-    )
+     cache_hit_alignment = (
+-        hash_block_size if has_partial_mamba_group else scheduler_block_size
++        hash_block_size
++        if partial_hash_hits_enabled(groups, hash_block_size, dcp)
++        else scheduler_block_size
+     )
+     if any(cache_hit_alignment % alignment for alignment in prefix_alignments):
+         raise ValueError(
+@@ -861,6 +907,38 @@ def resolve_kv_cache_block_sizes(
+     return scheduler_block_size, hash_block_size
+ 
+ 
++def resolve_cache_hit_alignment_tokens(
++    kv_cache_config: KVCacheConfig,
++    vllm_config: VllmConfig,
++    scheduler_block_size: int,
++    hash_block_size: int,
++) -> int:
++    """Token granularity at which prefix-cache hits land.
++
++    Mirrors the alignment the hybrid KV cache coordinator pushes to its
++    managers: fine-grained hits land on ``hash_block_size``, all others on
++    ``scheduler_block_size``.
++    """
++    groups = kv_cache_config.kv_cache_groups
++    if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
++        return scheduler_block_size
++    manager_classes = []
++    for group in groups:
++        manager_cls = KVCacheSpecRegistry.get_manager_class(
++            group.kv_cache_spec, group.role
++        )
++        assert manager_cls is not None
++        manager_classes.append(manager_cls)
++    if partial_hash_hits_enabled(
++        groups,
++        hash_block_size,
++        vllm_config.parallel_config.decode_context_parallel_size,
++        manager_classes,
++    ):
++        return hash_block_size
++    return scheduler_block_size
++
++
+ def get_request_block_hasher(
+     hash_block_size: int,
+     caching_hash_fn: Callable[[Any], bytes],
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 9739dbb3d516..0758c6122565 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -381,9 +381,8 @@ def __init__(
+             or group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+             for group in kv_cache_config.kv_cache_groups
+         )
+-        # A finer prefix_match_unit is configured: a mamba partial tail entry
+-        # can only be registered by a step ending exactly at the prompt's last
+-        # hash boundary, so the split adds that stop.
++        # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
++        # Split there only if the backend cannot save it within the final chunk.
+         self.mamba_partial_cache_hit = (
+             self.need_mamba_block_aligned_split
+             and self.hash_block_size < self.block_size
+@@ -460,14 +459,19 @@ def _mamba_block_aligned_split(
+         # The last block-aligned position whose state can be cached. With
+         # Eagle, FullAttn prunes the last matching block, so back off one
+         # block to avoid a Mamba cache miss.
+-        last_cache_position = request.num_tokens - request.num_tokens % block_size
+-        if self.use_eagle_block_drop:
+-            last_cache_position = max(last_cache_position - block_size, 0)
++        ckpt_block_size = (
++            self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
++        )
++        last_cache_position = get_mamba_prefill_checkpoint_position(
++            request.num_tokens,
++            block_size,
++            self.use_eagle_block_drop,
++        )
+ 
+         end = start + num_new_tokens
+         checkpoint_position = get_mamba_prefill_checkpoint_position(
+             prefill_end,
+-            self.hash_block_size,
++            ckpt_block_size,
+             drop_eagle_block=self.use_eagle_block_drop,
+         )
+         use_internal_checkpoint = (
+@@ -500,18 +504,14 @@ def _mamba_block_aligned_split(
+ 
+         next_block_boundary = (start // block_size + 1) * block_size
+         tail_boundary = (
+-            request.num_prompt_tokens // self.hash_block_size * self.hash_block_size
++            get_mamba_prefill_checkpoint_position(
++                request.num_prompt_tokens,
++                self.hash_block_size,
++                self.use_eagle_block_drop,
++            )
+             if self.mamba_partial_cache_hit and not use_internal_checkpoint
+             else 0
+         )
+-        if tail_boundary and self.use_eagle_block_drop:
+-            # Eagle matches one hash unit past the candidate and drops it, so
+-            # nothing proves the prompt's own last hash boundary. Materialize
+-            # the state one unit lower, where the hit can actually land. Keyed on
+-            # the block-drop bit, not plain use_eagle: this shift exists only to
+-            # compensate for the drop, and the Mamba manager's matching gate
+-            # reads the same bit (the coordinator is handed use_eagle_block_drop).
+-            tail_boundary = max(tail_boundary - self.hash_block_size, 0)
+         junction = request.shared_prefix_boundary
+         # Block-floored: a sub-block junction's state is not separately cacheable.
+         block_floored = start + (junction - start) // block_size * block_size
+@@ -532,8 +532,7 @@ def _mamba_block_aligned_split(
+             else 0,
+             # Never run past the last cacheable block boundary mid-chunk.
+             last_cache_position,
+-            # Fine-grained hits: the prompt's partial-tail entry can only be
+-            # registered by a chunk ending exactly at its last hash boundary.
++            # Stop at the prompt checkpoint unless the backend saves it internally.
+             tail_boundary
+             if last_cache_position < tail_boundary < request.num_prompt_tokens
+             else 0,
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 5940a1cd0a3f..3e7ae1b7063a 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -876,7 +876,14 @@ def _cache_partial_tail_block(
+         block are intentionally skipped.
+         """
+         hash_block_size = self.block_pool.hash_block_size
+-        boundary_tokens = request.num_prompt_tokens // hash_block_size * hash_block_size
++        # A resend matches at most `prompt_len - 1` tokens, but EAGLE lookups
++        # read the whole prompt before dropping a hash unit.
++        token_limit = (
++            request.num_prompt_tokens
++            if self.use_eagle
++            else request.num_prompt_tokens - 1
++        )
++        boundary_tokens = token_limit // hash_block_size * hash_block_size
+         if boundary_tokens == 0 or boundary_tokens > num_tokens:
+             return
+         if boundary_tokens % self.block_size == 0:
+@@ -1788,7 +1795,7 @@ def get_num_blocks_to_allocate(
+             # is kept, so `prefill_end` skips reserving blocks for the others.
+             checkpoint_position = get_mamba_prefill_checkpoint_position(
+                 num_tokens,
+-                self.block_pool.hash_block_size,
++                self.cache_hit_alignment_tokens,
+                 self.drop_eagle_checkpoint_block,
+             )
+             if not self._needs_internal_checkpoint(
+@@ -2073,20 +2080,29 @@ def _cache_partial_tail_block(
+                 checkpoint_position
+                 == get_mamba_prefill_checkpoint_position(
+                     request.num_prompt_tokens,
+-                    hash_block_size,
++                    self.cache_hit_alignment_tokens,
+                     self.drop_eagle_checkpoint_block,
+                 )
+             )
++            is_retained_checkpoint = False
++            if checkpoint_position % self.block_size == 0:
++                block_idx = checkpoint_position // self.block_size - 1
++                retained = self.reachable_block_mask(
++                    block_idx,
++                    block_idx + 1,
++                    self.cache_hit_alignment_tokens,
++                    self.kv_cache_spec,
++                    self.drop_eagle_checkpoint_block,
++                    retention_interval=retention_interval,
++                )
++                is_retained_checkpoint = retained is None or retained[0]
+             if (
+-                retention_interval == 0
+-                and num_tokens < request.num_prompt_tokens
+-                and not is_prompt_checkpoint
++                not is_prompt_checkpoint
++                and not is_retained_checkpoint
+                 and checkpoint_position != request.shared_prefix_boundary
+             ):
+-                # retention_interval == 0 keeps this transient checkpoint
+-                # request-local. The slot may carry a hash from this step's
+-                # full-block pass; that must go too, since the checkpoint
+-                # state is about to overwrite the block.
++                # The transient state overwrites this slot, so neither it nor
++                # the full-block hash registered earlier this step is reusable.
+                 self.block_pool._maybe_evict_cached_block(checkpoint_block)
+                 return None
+             if checkpoint_block.block_hash_num_tokens == checkpoint_position:
+@@ -2099,21 +2115,13 @@ def _cache_partial_tail_block(
+                 block_size=self.block_size,
+                 replace_existing_hashes=True,
+             )
+-        if self.block_size == hash_block_size:
++        if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+             return None
+-        if num_tokens % self.block_size == 0:
+-            return None
+-        if num_tokens % hash_block_size != 0:
+-            return None
+-        latest_prompt_hash_boundary = (
+-            request.num_prompt_tokens // hash_block_size
+-        ) * hash_block_size
+-        if self.drop_eagle_checkpoint_block:
+-            # Eagle groups match one hash unit past the candidate and drop it,
+-            # so register the tail one unit lower.
+-            latest_prompt_hash_boundary = max(
+-                latest_prompt_hash_boundary - hash_block_size, 0
+-            )
++        latest_prompt_hash_boundary = get_mamba_prefill_checkpoint_position(
++            request.num_prompt_tokens,
++            hash_block_size,
++            self.drop_eagle_checkpoint_block,
++        )
+         # The junction is the other position a sibling resumes at: where one was
+         # observed to stop, and where the scheduler already ends a chunk. Bounded
+         # to the prompt chunk being computed -- during decode the target is the
+@@ -2126,7 +2134,7 @@ def _cache_partial_tail_block(
+         ):
+             return None
+ 
+-        block_idx = num_tokens // self.block_size
++        block_idx = cdiv(num_tokens, self.block_size) - 1
+         blocks = self.req_to_blocks[request.request_id]
+         if block_idx >= len(blocks):
+             return None
+@@ -2141,7 +2149,7 @@ def _cache_partial_tail_block(
+             kv_cache_group_id=self.kv_cache_group_id,
+             block_size=self.block_size,
+         )
+-        if partial_hash is not None:
++        if partial_hash is not None and num_tokens % self.block_size:
+             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
+             self.num_cached_block[request.request_id] = block_idx
+             # Producer of this partial tail: the boundary state currently lives
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index e0a003af6254..679bbbfd2415 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -53,6 +53,7 @@
+     get_kv_cache_configs,
+     get_request_block_hasher,
+     init_none_hash,
++    resolve_cache_hit_alignment_tokens,
+     resolve_kv_cache_block_sizes,
+     update_kv_cache_capacity,
+ )
+@@ -352,6 +353,19 @@ def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
+ 
+         vllm_config.validate_block_size()
+ 
++        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
++            scheduler_kv_cache_config, vllm_config
++        )
++        cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
++            scheduler_kv_cache_config,
++            vllm_config,
++            scheduler_block_size,
++            hash_block_size,
++        )
++        for kv_cache_config in kv_cache_configs:
++            kv_cache_config.hash_block_size = hash_block_size
++            kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
++
+         self.model_executor.initialize_from_config(kv_cache_configs)
+         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+             self.model_executor.compile_or_warm_up_model()
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index cf707611b47d..ca3f485917eb 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -1127,7 +1127,10 @@ def get_mamba_prefill_checkpoint_position(
+     drop_eagle_block: bool,
+ ) -> int:
+     """Return the reusable Mamba checkpoint boundary for a prefill."""
+-    checkpoint_position = (num_tokens - 1) // hash_block_size * hash_block_size
++    # Without EAGLE, leave one token to recompute on resend.
++    # EAGLE's block drop already leaves tokens to recompute.
++    proof_limit = num_tokens if drop_eagle_block else num_tokens - 1
++    checkpoint_position = proof_limit // hash_block_size * hash_block_size
+     if drop_eagle_block:
+         checkpoint_position -= hash_block_size
+     return max(checkpoint_position, 0)
+@@ -1487,6 +1490,10 @@ class KVCacheConfig:
+     """Resolved retention policy for local prefix-cache checkpoints."""
+     kv_cache_layout: str | None = None
+     """The KV cache layout resolved by the engine core, adopted by all workers."""
++    hash_block_size: int | None = None
++    """Tokens per prefix-cache block hash, resolved by the engine core."""
++    cache_hit_alignment_tokens: int | None = None
++    """Token granularity of prefix-cache hits, resolved by the engine core."""
+     hisparse_host_num_blocks: int | None = None
+     """Capacity of the dedicated HiSparse host-block manager, when enabled."""
+ 
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 70427d85a103..f2dfc8a689f0 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -821,10 +821,15 @@ def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+         # so that it's available to the warmup stage.
+         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+ 
+-        # Adopt the engine core's layout; workers spawned after resolution
+-        # (e.g. elastic EP scale-up) only see it through the config.
++        # Adopt the engine core's layout and prefix-cache granularity; workers
++        # spawned after resolution (e.g. elastic EP scale-up) only see them
++        # through the config.
+         if kv_cache_config.kv_cache_layout is not None:
+             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
++        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
++        self.cache_config.cache_hit_alignment_tokens = (
++            kv_cache_config.cache_hit_alignment_tokens
++        )
+ 
+         # Init kv cache connector here, because it requires
+         # `kv_cache_config`.

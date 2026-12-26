@@ -1,0 +1,21 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 3e7ae1b..070a5e7 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2097,13 +2097,11 @@ class MambaManager(SingleTypeKVCacheManager):
+                 )
+                 is_retained_checkpoint = retained is None or retained[0]
+             if (
+-                not is_prompt_checkpoint
+-                and not is_retained_checkpoint
++                retention_interval == 0
++                and num_tokens < request.num_prompt_tokens
++                and not is_prompt_checkpoint
+                 and checkpoint_position != request.shared_prefix_boundary
+             ):
+-                # The transient state overwrites this slot, so neither it nor
+-                # the full-block hash registered earlier this step is reusable.
+-                self.block_pool._maybe_evict_cached_block(checkpoint_block)
+                 return None
+             if checkpoint_block.block_hash_num_tokens == checkpoint_position:
+                 return None
