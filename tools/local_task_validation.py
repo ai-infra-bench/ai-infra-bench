@@ -190,8 +190,9 @@ def main(argv: list[str] | None = None) -> int:
             "--expected-reward",
             str(expected[name]),
         ]
-        if case_meta[name].get("reward_type") == "float":
-            check_cmd += ["--reward-type", "float"]
+        reward_type = case_meta[name].get("reward_type", "binary")
+        if reward_type in ("float", "rubric"):
+            check_cmd += ["--reward-type", reward_type]
             if "reward_tolerance" in case_meta[name]:
                 check_cmd += ["--reward-tolerance", str(case_meta[name]["reward_tolerance"])]
         check = subprocess.run(
