@@ -1,0 +1,13 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 3e7ae1b..803ea89 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2115,6 +2115,8 @@ class MambaManager(SingleTypeKVCacheManager):
+                 block_size=self.block_size,
+                 replace_existing_hashes=True,
+             )
++        if self.block_size == hash_block_size:
++            return None
+         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+             return None
+         latest_prompt_hash_boundary = get_mamba_prefill_checkpoint_position(
