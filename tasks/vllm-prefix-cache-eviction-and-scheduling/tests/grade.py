@@ -540,6 +540,7 @@ def main() -> int:
     }
 
     worker_env = {
+        "CUDA_VISIBLE_DEVICES": "",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "VLLM_TARGET_DEVICE": "cpu",

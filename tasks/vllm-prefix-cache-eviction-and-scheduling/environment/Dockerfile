@@ -786,7 +786,7 @@ PUBLIC_BENCH_EOF
 cat > /bench/run_public.sh <<'RUN_PUBLIC_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-PYTHONPATH=/workspace/vllm HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_TARGET_DEVICE=cpu   exec /usr/local/bin/python3 -I /bench/public_bench.py "$@"
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=/workspace/vllm HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_TARGET_DEVICE=cpu exec /usr/local/bin/python3 -I /bench/public_bench.py "$@"
 RUN_PUBLIC_EOF
 chown -R root:root /bench
 chmod 755 /bench /bench/run_public.sh
@@ -800,7 +800,8 @@ RUN chown -R root:root /usr/local/lib/python3.12/site-packages /opt/vllm-orig \
  && useradd --create-home --shell /bin/bash agent \
  && chown -R agent:agent /workspace/vllm
 
-ENV PYTHONPATH=/workspace/vllm \
+ENV CUDA_VISIBLE_DEVICES="" \
+    PYTHONPATH=/workspace/vllm \
     HF_HUB_OFFLINE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TRANSFORMERS_OFFLINE=1 \
