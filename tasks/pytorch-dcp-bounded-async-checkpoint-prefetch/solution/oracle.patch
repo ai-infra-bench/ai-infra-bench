@@ -1,10 +1,81 @@
 diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distributed/checkpoint/fsspec_filesystem.py
 --- a/torch/distributed/checkpoint/fsspec_filesystem.py
 +++ b/torch/distributed/checkpoint/fsspec_filesystem.py
-@@ -160,12 +160,185 @@ class FsspecWriter(FileSystemWriter):
+@@ -160,12 +160,257 @@ class FsspecWriter(FileSystemWriter):
          return _FileSystem.validate_checkpoint_id(checkpoint_id)
  
  
++class _ReadBudget:
++    def __init__(self, workers, limit):
++        from threading import Condition
++
++        self.changed = Condition()
++        self.slots = workers
++        self.limit = limit
++        self.used = 0
++        self.count = 0
++
++    def fits(self, size):
++        return self.slots and (
++            not self.count or self.limit is None or self.used + size <= self.limit
++        )
++
++    def release(self, size, count):
++        self.used -= size
++        self.count -= count
++        self.changed.notify_all()
++
++
++class _Load:
++    # Reserve bytes and a slot together, in plan order within this load.
++    # An ineligible head never holds up another load's workers.
++    def __init__(self, budget):
++        self.budget = budget
++        self.next = 0
++        self.used = self.count = 0
++        self.stopped = False
++
++    def run(self, index, fetch, batch):
++        b = self.budget
++        size = sum(info.length for _, info in batch)
++        with b.changed:
++            b.changed.wait_for(
++                lambda: self.stopped or (self.next == index and b.fits(size))
++            )
++            if self.stopped:
++                return
++            b.slots -= 1
++            b.used += size
++            b.count += 1
++            self.used += size
++            self.count += 1
++            self.next += 1
++            b.changed.notify_all()
++        try:
++            return fetch(batch)
++        finally:
++            with b.changed:
++                b.slots += 1
++                b.changed.notify_all()
++
++    def applied(self, batch):
++        size = sum(info.length for _, info in batch)
++        with self.budget.changed:
++            self.used -= size
++            self.count -= 1
++            self.budget.release(size, 1)
++
++    def stop(self):
++        with self.budget.changed:
++            self.stopped = True
++            self.budget.changed.notify_all()
++
++    def close(self):
++        # Called after pool shutdown, including on decode/planner errors.
++        with self.budget.changed:
++            self.budget.release(self.used, self.count)
++
++
 +def _can_batch(fs):
 +    from fsspec.asyn import AsyncFileSystem
 +    from fsspec.implementations.cached import CachingFileSystem
@@ -51,6 +122,7 @@ diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distribut
 +        if max_inflight_bytes is not None and max_inflight_bytes < 1:
 +            raise ValueError("max_inflight_bytes must be positive")
 +        self.max_inflight_bytes = max_inflight_bytes
++        self._budget = _ReadBudget(io_workers, max_inflight_bytes)
 +        if min(io_workers, cpu_workers, max_batch_size, max_batch_bytes) < 1:
 +            raise ValueError("worker counts and batch limits must be positive")
 +        self.batched = batched
@@ -157,30 +229,30 @@ diff --git a/torch/distributed/checkpoint/fsspec_filesystem.py b/torch/distribut
 +
 +        if not self.batched or not _can_batch(self.fs.fs):
 +            return super().read_data(plan, planner)
-+        with (
-+            ThreadPoolExecutor(self.io_workers) as io_pool,
-+            ThreadPoolExecutor(self.cpu_workers) as cpu_pool,
-+        ):
-+            batches = self._batches(plan)
++        from contextlib import ExitStack
++
++        load = _Load(self._budget)
++        with ExitStack() as stack:
++            stack.callback(load.close)
++            io_pool = stack.enter_context(ThreadPoolExecutor(self.io_workers))
++            cpu_pool = stack.enter_context(ThreadPoolExecutor(self.cpu_workers))
++            stack.callback(load.stop)
++            batches = enumerate(self._batches(plan))
 +            queue = deque()
-+            reserved = 0
-+            limit = self.max_inflight_bytes
 +            upcoming = next(batches, None)
 +            while upcoming or queue:
 +                while upcoming and len(queue) <= self.io_workers:
-+                    size = sum(info.length for _, info in upcoming)
-+                    if queue and limit is not None and reserved + size > limit:
-+                        break
-+                    reserved += size
-+                    queue.append((upcoming, size, io_pool.submit(self._fetch, upcoming)))
++                    index, batch = upcoming
++                    future = io_pool.submit(load.run, index, self._fetch, batch)
++                    queue.append((batch, future))
 +                    upcoming = next(batches, None)
 +
-+                batch, size, future = queue.popleft()
++                batch, future = queue.popleft()
 +                chunks = future.result()
 +                del future
 +                self._apply_batch(batch, chunks, planner, cpu_pool)
 +                del chunks
-+                reserved -= size
++                load.applied(batch)
 +        result = Future()
 +        result.set_result(None)
 +        return result

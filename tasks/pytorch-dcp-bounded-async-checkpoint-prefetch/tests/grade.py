@@ -93,7 +93,66 @@ def check_retry(case):
     assert sorted(case["calls"]) == [[spans[i:i + 2], "raise"] for i in (0, 2, 4)]
 
 
+def check_shared(mode):
+    case = o['shared' + mode]
+    assert 'exception' not in case, (mode, case)
+    spans, trace = case['spans'], case['trace']
+    failure = mode == 'failure'
+    peer = [0] if mode == 'io' else [0, 8]
+    other = list(range(1, 4 if failure else 8))
+    groups = [other] * (2 if failure else 1) + [peer]
+    assert len(spans) == 9 and not case['opens']
+    assert sorted(case['calls']) == sorted(
+        [[spans[i]], 'raise'] for group in groups for i in group
+    ), (mode, trace)
+    for k, (indices, result) in enumerate(zip(groups, case['results'], strict=True)):
+        failed = failure and k == 0
+        prefix = indices[:1] if failed else indices
+        assert result == [
+            ['PermissionError', 'middle'] if failed else [True, None],
+            [[op, str(i), True] for i in prefix for op in ('resolve', 'commit')],
+            [rows(9)[i] if i in prefix else [-1] * 4 for i in indices],
+        ], (mode, result)
+
+    sizes = [end - start for _, start, end in spans]
+    limit = sum(sizes[:4 if failure else 2])
+    assert sizes[8] > limit
+    active, pending = set(), set()
+    returned = 0
+    held = False
+    for event, i in trace:
+        if event == 'start':
+            assert i not in pending and (i in peer or held), trace
+            pending.add(i)
+            active.add(i)
+            assert len(active) <= (3 if failure else 2), ('reader I/O', trace)
+            if mode != 'io' and len(pending) > 1:
+                assert sum(sizes[j] for j in pending) <= limit, ('reader bytes', trace)
+        elif event == 'ready':
+            active.remove(i)
+        elif event == 'commit':
+            assert i not in active
+            pending.remove(i)
+        elif event == 'hold':
+            assert i in pending and (i in active) == (mode == 'io')
+            held = True
+        elif event == 'release':
+            assert held and returned == len(groups) - 1
+            held = False
+        else:
+            assert event == 'return' and i == groups[returned][0]
+            assert not active.intersection(groups[returned]), trace
+            if failure and returned == 0:
+                pending.remove(2)
+                pending.remove(3)
+            assert not pending.intersection(groups[returned]), trace
+            returned += 1
+    assert returned == len(groups) and not held and not pending and not active
+
+
 def check():
+    for mode in ('bytes', 'io', 'failure'):
+        check_shared(mode)
     assert o["roundtrip"] == [x, "book", 1]
     errors, empty, batches = o["limits"]
     assert len(errors) == 5 and empty == [True, None] and len(batches) == 2

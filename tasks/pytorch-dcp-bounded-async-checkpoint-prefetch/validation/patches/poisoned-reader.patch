@@ -1,9 +1,7 @@
 --- a/torch/distributed/checkpoint/fsspec_filesystem.py
 +++ b/torch/distributed/checkpoint/fsspec_filesystem.py
-@@ -330,7 +330,11 @@
-                     upcoming = next(batches, None)
- 
-                 batch, size, future = queue.popleft()
+@@ -404,3 +404,7 @@
+                 batch, future = queue.popleft()
 -                chunks = future.result()
 +                try:
 +                    chunks = future.result()
@@ -11,5 +9,3 @@
 +                    self.storage_data.clear()
 +                    raise
                  del future
-                 self._apply_batch(batch, chunks, planner, cpu_pool)
-                 del chunks

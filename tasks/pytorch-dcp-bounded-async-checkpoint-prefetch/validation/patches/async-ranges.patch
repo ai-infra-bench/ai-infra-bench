@@ -1,0 +1,12 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -250,5 +250,8 @@
+     def _fetch(self, batch):
+-        chunks = self.fs.fs.cat_ranges(
++        from fsspec.asyn import sync
++        fs = self.fs.fs
++        chunks = sync(
++            fs.loop, fs._cat_ranges,
+             [self.fs.concat_path(self.path, m.relative_path) for _, m in batch],
+             [m.offset for _, m in batch],
+             [m.offset + m.length for _, m in batch],

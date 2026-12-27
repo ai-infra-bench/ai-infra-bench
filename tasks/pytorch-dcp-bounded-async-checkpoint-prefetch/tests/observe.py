@@ -64,7 +64,20 @@ class Store(AsyncFileSystem):
         self.opens.append(str(path))
         return io.BytesIO(self.files[str(path)])
 
+    async def _cat_ranges(self, paths, starts, ends, max_gap=None, batch_size=None,
+                          on_error="return", **kw):
+        # The fixture's blocking gates must not stall fsspec's shared event loop.
+        import asyncio
+
+        return await asyncio.to_thread(
+            self.cat_ranges, paths, starts, ends, on_error=on_error, **kw
+        )
+
     def cat_ranges(self, paths, starts, ends, on_error="return", **kw):
+        if isinstance(starts, int):
+            starts = [starts] * len(paths)
+        if isinstance(ends, int):
+            ends = [ends] * len(paths)
         spans = list(zip(map(str, paths), starts, ends, strict=True))
         self.calls.append([spans, on_error])
         return self.change(spans, [self.files[p][i:j] for p, i, j in spans])
@@ -445,6 +458,109 @@ def retry():
                 spans=spans, calls=fs.calls[split:], opens=fs.opens, result=result)
 
 
+def shared(mode):
+    # Hold one load inside a bulk read or its last callback. Its next
+    # record is oversized. Another caller must use the remaining capacity.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def budget(spans):
+        return sum(end - start for _, start, end in spans[:4 if mode == 'failure' else 2])
+
+    r, plan, dest, spans = model(
+        9, extra={0: 512, 8: 2048}, reverse=2, max_batch_size=1,
+        io_workers=3 if mode == 'failure' else 2,
+        max_inflight_bytes=None if mode == 'io' else budget,
+    )
+    fs = r.fs.fs
+    held, release, later = threading.Event(), threading.Event(), threading.Event()
+    trace = []
+    lock = threading.Lock()
+    transient = mode == 'failure'
+
+    def record(event, i):
+        with lock:
+            trace.append([event, i])
+
+    def hold():
+        record('hold', 0)
+        held.set()
+        if not release.wait(30):
+            raise TimeoutError('stalled peer never released')
+
+    def fetch(batch, data):
+        i = spans.index(batch[0])
+        record('start', i)
+        try:
+            if i == 8:
+                # If an oversized read started during the held callback,
+                # preserve that violation in the trace and unblock cleanup.
+                release.set()
+            if i == 0 and mode == 'io':
+                hold()
+            if mode == 'io' and i:
+                # Give contending workers a real blocking point without a
+                # latency assertion: hand the response through a separate thread.
+                with ThreadPoolExecutor(1) as transport:
+                    data = transport.submit(list, data).result()
+            if transient and i == 2:
+                if not later.wait(10):
+                    raise TimeoutError('third read could not overlap the second')
+                raise PermissionError('middle')
+            if transient and i == 3:
+                later.set()
+                raise FileNotFoundError('later')
+            return data
+        finally:
+            record('ready', i)
+
+    def restore(indices):
+        caller = threading.get_ident()
+        events = []
+        state = {str(i): torch.full_like(dest[str(i)], -1) for i in indices}
+        items = [req for req in plan.items if int(req.dest_index.fqn) in indices]
+
+        class Planner(dcp.DefaultLoadPlanner):
+            def resolve_tensor(self, req):
+                events.append(['resolve', req.dest_index.fqn, threading.get_ident() == caller])
+                return super().resolve_tensor(req)
+
+            def commit_tensor(self, req, tensor):
+                i = int(req.dest_index.fqn)
+                events.append(['commit', str(i), threading.get_ident() == caller])
+                if i == 0 and mode != 'io':
+                    hold()
+                record('commit', i)
+
+        planner = Planner(flatten_state_dict=False)
+        planner.set_up_planner(state)
+        try:
+            result = read(r, LoadPlan(items), planner)
+        except Exception as exc:
+            result = [type(exc).__name__, str(exc)[:100]]
+        record('return', indices[0])
+        return [result, events, [t.tolist() for t in state.values()]]
+
+    fs.change = fetch
+    peer = [0] if mode == 'io' else [0, 8]
+    other = list(range(1, 4 if transient else 8))
+    results = []
+    with ThreadPoolExecutor(2) as callers:
+        first = callers.submit(restore, peer)
+        try:
+            first.add_done_callback(lambda _: held.set())
+            if not held.wait(10) or first.done():
+                raise RuntimeError('first restore bypassed its bulk read or planner gate')
+            results.append(callers.submit(restore, other).result(timeout=15))
+            if transient:
+                transient = False
+                results.append(callers.submit(restore, other).result(timeout=10))
+        finally:
+            record('release', 0)
+            release.set()
+        results.append(first.result(timeout=10))
+    return dict(trace=trace, calls=fs.calls, spans=spans, opens=fs.opens, results=results)
+
+
 def fallback(kind):
     r, plan, d, _ = model(2, batched=kind != "disabled")
     fs = r.fs.fs
@@ -495,6 +611,7 @@ for fn, args in [
     (overlap, [""]),
     (pressure, [""]),
     (retry, [""]),
+    (shared, ["bytes", "io", "failure"]),
     (copies, ["parallel", "alias", "strided"]),
     (fallback, ["disabled", "sync", "wrapped", "cached"]),
     (coupled_failure, ["corrupt", "multiple"]),

@@ -1,0 +1,19 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -278,2 +278,4 @@
+         self.max_inflight_bytes = max_inflight_bytes
++        from threading import Lock
++        self._serial = Lock()
+         self._budget = _ReadBudget(io_workers, max_inflight_bytes)
+@@ -387,2 +389,11 @@
+
++        with self._serial:
++            return self._restore(plan, planner)
++
++    def _restore(self, plan, planner):
++        from collections import deque
++        from concurrent.futures import ThreadPoolExecutor
++        from contextlib import ExitStack
++        from torch.futures import Future
++
+         load = _Load(self._budget)
