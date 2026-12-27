@@ -1,0 +1,12 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+index 6059bbf..52d4624 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+@@ -530,6 +530,7 @@ SmallVector<SharedMemoryPack> getSharedMemoryPacks(TritonLLVMOpBuilder &b,
+              [&](unsigned i, unsigned j) { return offsets[i] < offsets[j]; });
+   SmallVector<SharedMemoryPack> packs;
+   ArrayRef<unsigned> remaining = indices;
++  maxPackBits = 0;
+   while (!remaining.empty()) {
+     unsigned bits = 0, count = 1;
+     for (auto [i, field] : llvm::enumerate(remaining)) {

@@ -1,0 +1,90 @@
+diff --git a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+index cfcaae35a6eac8d4d06e59c29fdfee3aee4919b9..280c41fa944827d9b223ccf76941273823dea01e 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+@@ -3,7 +3,6 @@
+ #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
+ #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
+ #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+-#include "triton/Tools/GenericSwizzling.h"
+ #include "triton/Tools/LayoutUtils.h"
+ #include "llvm/ADT/SmallSet.h"
+ 
+@@ -367,45 +366,19 @@ private:
+     auto src = source.transposeOuts(dims);
+     auto dst = scan.transposeOuts(dims);
+ 
+-    // One instruction transfers one pack per lane. Fix the register, warp
+-    // and CTA, but keep the full output shape so all totals fit in scratch.
+-    auto lanes = [&](const LinearLayout &layout) {
+-      return layout.resizeInDim(kReg, 1).resizeInDim(kWarp, 1).resizeInDim(
+-          kBlock, 1);
+-    };
+-    auto storeLanes = lanes(src);
+-    auto loadLanes = lanes(dst);
+-    auto kOffset = StringAttr::get(ctx, "offset");
+-    int size = src.getTotalOutDimSize();
+-    int numBanks = targetInfo.getSharedMemoryBanks();
+-    SmallVector<LinearLayout> layouts;
+-    SmallVector<unsigned> packLayouts;
+-    for (const auto &pack : packs) {
+-      int bits =
+-          pack.type.getNumElements() * pack.type.getElementTypeBitWidth();
+-      auto [loadTile, storeTile] = targetInfo.getSharedLdStTiles(bits);
+-      auto layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
+-                                              numBanks, storeTile, loadTile)
+-                        .reshapeIns({{kOffset, size}});
+-      auto it = llvm::find(layouts, layout);
+-      packLayouts.push_back(it - layouts.begin());
+-      if (it == layouts.end())
+-        layouts.push_back(std::move(layout));
+-    }
++    // Use the same unswizzled logical record order for every pack.
+     auto getOffsets = [&](const LinearLayout &layout) {
+       auto regs =
+           llvm::to_vector(llvm::seq<uint32_t>(layout.getInDimSize(kReg)));
+-      return llvm::map_to_vector(layouts, [&](const LinearLayout &shared) {
+-        auto offsets =
+-            applyLinearLayoutVec(loc, rewriter, layout.invertAndCompose(shared),
+-                                 {{kReg, b.i32_val(0)},
+-                                  {kLane, laneId},
+-                                  {kWarp, warpId},
+-                                  {kBlock, b.i32_val(0)}},
+-                                 regs);
+-        return llvm::map_to_vector(
+-            offsets, [](const auto &v) { return v.front().second; });
+-      });
++      auto offsets =
++          applyLinearLayoutVec(loc, rewriter, layout.flattenOuts(),
++                               {{kReg, b.i32_val(0)},
++                                {kLane, laneId},
++                                {kWarp, warpId},
++                                {kBlock, b.i32_val(0)}},
++                               regs);
++      return llvm::map_to_vector(
++          offsets, [](const auto &v) { return v.front().second; });
+     };
+     auto free = source.getFreeVariableMasks();
+     free.erase(kBlock);
+@@ -415,8 +388,8 @@ private:
+       storePred = b.true_val();
+     auto storeOffsets = getOffsets(src);
+     for (auto [r, total] : llvm::enumerate(totals)) {
+-      for (auto [pack, layout] : llvm::zip_equal(packs, packLayouts)) {
+-        Value offset = storeOffsets[layout][r];
++      for (const auto &pack : packs) {
++        Value offset = storeOffsets[r];
+         SmallVector<Value> words;
+         for (const auto &field : pack.fields)
+           llvm::append_range(
+@@ -468,8 +441,8 @@ private:
+       for (unsigned i = 0; i < numTotals; ++i) {
+         unsigned segment = reverse ? numTotals - 1 - i : i;
+         SmallVector<Value> current(types.size());
+-        for (auto [pack, layout] : llvm::zip_equal(packs, packLayouts)) {
+-          Value index = loadOffsets[layout][scanIndex * numTotals + segment];
++        for (const auto &pack : packs) {
++          Value index = loadOffsets[scanIndex * numTotals + segment];
+           Value ptr = b.gep(smem.getType(), pack.type, pack.base, index);
+           Value packed = targetInfo.loadDShared(rewriter, loc, ptr, Value(),
+                                                 pack.type, b.true_val());

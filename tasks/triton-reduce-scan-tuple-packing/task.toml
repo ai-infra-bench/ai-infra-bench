@@ -4,14 +4,14 @@ artifacts = ["/workspace/triton"]
 [task]
 name = "ai-infra-bench/triton-reduce-scan-tuple-packing"
 version = "1.0.0"
-description = "Pack compatible tuple fields and share synchronization barriers when lowering multi-operand reduce and scan ops in TritonGPUToLLVM."
-keywords = ["triton", "mlir", "reduce", "scan"]
+description = "Pack tuple fields into wide shared-memory accesses, share CTA barriers, and eliminate swizzle bank conflicts in Triton reduce and scan lowerings."
+keywords = ["triton", "mlir", "llvm", "compiler-optimization"]
 
 [metadata]
-domain = "training"
-task_type = "performance"
+domain = "inference"
+task_type = "feature"
 base_commit = "75b01d7ebeadce723f439e8ddfc109ae61b3af35"
-dependency_cutoff = "2026-12-10T14:29:22Z"
+dependency_cutoff = "2026-12-10T14:29:24Z"
 
 [environment]
 workdir = "/workspace/triton"
@@ -19,7 +19,8 @@ os = "linux"
 cpus = 8
 memory_mb = 16384
 storage_mb = 51200
-gpus = 0
+gpus = 1
+gpu_types = ["A100"]
 network_mode = "no-network"
 build_timeout_sec = 10800
 
