@@ -75,3 +75,56 @@ local job results. Canonical task configs retain complete snapshots and collecti
 hooks for formal evaluations. GitHub Actions execution logs remain available.
 
 Harbor 0.22.0 stores per-trial rewards in `stats.evals.*.reward_stats.reward`, while its `metrics` contains aggregate means. The result checker reads the per-trial rewards and requires exactly one completed, error-free trial with the expected reward; older direct reward metrics remain supported.
+
+## Onboarding non-A100 accelerator runners (#142)
+
+`.github/runner-classes.json` lists only runners that are **currently provisioned and online** in GitHub Actions (`CPU` and `A100`). Do not register unprovisioned accelerators (such as `B200` or `Ascend`) directly in `.github/runner-classes.json`, because PRs would pass discovery and then stall waiting for nonexistent self-hosted runners.
+
+> **Status note:** This repository provides schema validation, local overlay examples, architecture-aware `hardware-check` probing, and fail-fast backend guards. **Self-hosted B200 and Ascend runners are not provisioned in GitHub Actions yet.**
+
+### Local overlay validation path
+
+Ready-to-use local overlays live under `examples/`:
+
+- `examples/runner-classes.h20-3e.json` (H20-3e, `linux/amd64`, NVIDIA)
+- `examples/runner-classes.b200.json` (B200, `linux/amd64`, NVIDIA)
+- `examples/runner-classes.ascend.json` (Ascend C, `linux/arm64`, `device_backend: "ascend"`)
+
+Validate an overlay and a task contract locally without modifying `.github/runner-classes.json`:
+
+```bash
+AI_INFRA_RUNNER_CLASSES_OVERLAY=examples/runner-classes.b200.json \
+  python3 .github/scripts/task_ci.py runner-classes
+AI_INFRA_RUNNER_CLASSES_OVERLAY=examples/runner-classes.b200.json \
+  python3 .github/scripts/task_ci.py validate <task-id>
+
+AI_INFRA_RUNNER_CLASSES_OVERLAY=examples/runner-classes.ascend.json \
+  python3 .github/scripts/task_ci.py runner-classes
+AI_INFRA_RUNNER_CLASSES_OVERLAY=examples/runner-classes.ascend.json \
+  python3 .github/scripts/task_ci.py validate <task-id>
+```
+
+### Runner-class schema (`ai_infra_bench_runner_classes.v1`)
+
+Both `.github/runner-classes.json` and any `AI_INFRA_RUNNER_CLASSES_OVERLAY` file are strictly validated:
+
+- `github_labels`: unique, non-empty, trimmed strings (must include `self-hosted` and `harbor` plus OS/arch/device labels for self-hosted classes).
+- `platform`: `linux/amd64` or `linux/arm64`. `task_ci.py hardware-check` matches the host `platform.machine()` against the runner's declared `platform`.
+- `data_proxy_url` (optional): uncredentialed loopback HTTP URL (`http://127.0.0.1:<port>`).
+- Accelerator entries (every key other than `CPU`):
+  - `gpu_types`: unique, non-empty, trimmed strings matching `[environment].gpu_types` verbatim (exact string membership is enforced by `validate`).
+  - `allowed_gpu_counts`: unique positive integers.
+  - `device_backend` (optional, defaults to `"nvidia"`): `"nvidia"` or `"ascend"`. Unknown keys are rejected.
+- `CPU` must omit `gpu_types`, `allowed_gpu_counts`, and `device_backend`.
+
+### Promotion and approval requirements
+
+Before adding a non-A100 class to `.github/runner-classes.json`:
+
+1. Provision a dedicated CI account with Docker Engine, Buildx, Compose, pinned Harbor CLI, and (if registry access needs a proxy) a loopback HTTP CONNECT proxy with credentials stored outside git.
+2. Configure cooperative device isolation:
+   - NVIDIA hosts (`device_backend: "nvidia"`): configure `AI_INFRA_GPU_POOL_CONFIG` and reuse `gpu_pool.py` + `ci_gpu_docker:LeasedGpuDockerEnvironment`.
+   - Ascend hosts (`device_backend: "ascend"`): implement and review an Ascend NPU Harbor allocation adapter before enabling CI execution. `run_task_validation.sh` fails fast when `device_backend != "nvidia"` instead of invoking CUDA device leasing.
+3. Register the self-hosted runner(s) with the exact `github_labels` and gate PR execution behind the repository's `task-validation` approval environment.
+4. On real target hardware, pass `python3 .github/scripts/task_ci.py hardware-check --task <task-id>` (`nvidia-smi` for NVIDIA; `npu-smi info -m` compute-row probe for Ascend) plus container smoke and cleanup verification (`smoke_gpu.py` / `smoke_gpu_cleanup.py` or Ascend equivalent).
+5. Complete one real GitHub Actions validation run on a task targeting the new class before treating the runner class as live.

@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+index 004b692..8e31a4d 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+@@ -604,7 +604,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
+             # Distribute across ranks by the same rule as normal chunks.
+             put_step = self.group_put_steps[group_id]
+             put_step_rank = (self.tp_rank + group_id) % put_step
+-            if (cdiv(num_tokens, db.block_size) - 1) % put_step != put_step_rank:
++            if (num_tokens // db.block_size - 1) % put_step != put_step_rank:
+                 continue
+             addr, size = db.prepare_value_for_block(block_id)
+             puts.append(

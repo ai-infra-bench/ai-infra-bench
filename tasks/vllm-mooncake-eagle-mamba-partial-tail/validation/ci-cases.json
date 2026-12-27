@@ -1,0 +1,101 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-metadata-carried-tail-pinning",
+      "patch": "patches/alt-metadata-carried-tail-pinning.patch",
+      "expected_reward": 1,
+      "patch_sha256": "c2ae8f451f57d042f8167fbbec35440921f4587755128d544e5cbb4cf2688989",
+      "reason": "Structurally distinct metadata-carried tail-pinning fix: keeps MooncakeStoreCoordinator.__init__ backward-compatible without from_kv_cache_config/BoundaryPut/_partial_tail_non_mamba_puts, resolves attention_tail_entries on the scheduler, keeps separate _boundary_snapshot_puts and _emit_tail_puts in worker.py, propagates EngineCore hit alignment, fixes EAGLE proof peek bound, separates prompt vs resume prefill lengths, uses cdiv TP sharding, guards exact-once tail emission, and pins exact Mamba + attention tail blocks in BlockPool.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-no-eagle-proof",
+      "patch": "patches/neg-no-eagle-proof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "3d331eeb559b0d65c122f0309fd6f2b4e9d3060fdad901fe29f90eb207999f7b",
+      "reason": "Omits EAGLE proof margin (proof_end = boundary) in _partial_tail_non_mamba_puts, missing the attention proof block needed for EAGLE partial-tail hits.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-tail-pin",
+      "patch": "patches/neg-no-tail-pin.patch",
+      "expected_reward": 0,
+      "patch_sha256": "eefdcf95cbbe5c3fa5ef5ada0abc0684b9c700cfe1bf715272cd72458ee74bb3",
+      "reason": "In register_finished_partial_tail, pins only mamba_puts block IDs and drops non-Mamba tail block IDs from pinned_block_ids, causing premature unpin/UAF after request free.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unaligned-peek",
+      "patch": "patches/neg-unaligned-peek.patch",
+      "expected_reward": 0,
+      "patch_sha256": "ba5f60114f93d5142e5864544da1b5c4b0d98a494c7b862fe87ca069956f7de6",
+      "reason": "Reverts _max_length in coordinator._find_hit_blocks to min(curr_hit_length + eagle_margin, max_length), truncating the EAGLE proof peek at exact hash boundaries.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-junction-triggers-tail",
+      "patch": "patches/neg-junction-triggers-tail.patch",
+      "expected_reward": 0,
+      "patch_sha256": "76422823361e556a07137d10785f9d8e7690229243562db4d90138b8d3d93e06",
+      "reason": "Treats a shared-prefix Mamba junction handoff as a prompt tail boundary and emits non-Mamba partial-tail puts up to the junction boundary, reproducing the pre-#60695 bug.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-once-guard",
+      "patch": "patches/neg-no-once-guard.patch",
+      "expected_reward": 0,
+      "patch_sha256": "e0358cefc9d0c71d0c9e6afb27490857fea518ba4e0883cd05c15e17d05750d3",
+      "reason": "Drops the tracker.partial_tail_sent check in ReqMeta.from_request_tracker so subsequent decode saves re-publish the partial tail.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-conflate-prefill-prompt",
+      "patch": "patches/neg-conflate-prefill-prompt.patch",
+      "expected_reward": 0,
+      "patch_sha256": "e6140d24c929396358d97214c1748964d8c7170a3c3ea71106145a4471c29b44",
+      "reason": "Sets ReqMeta.num_prompt_tokens to tracker.prefill_end_tokens on resumed requests, shifting the prompt partial-tail boundary to the resumed prefill extent.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-floor-tp-shard",
+      "patch": "patches/neg-floor-tp-shard.patch",
+      "expected_reward": 0,
+      "patch_sha256": "2823eeedc27ca2d8d1ffddbfcdd2df20194de9be6e9b58da67ed73313a89ac90",
+      "reason": "Uses floor division (num_tokens // db.block_size - 1) % put_step instead of (cdiv(num_tokens, db.block_size) - 1) % put_step in worker._boundary_puts, inverting multi-rank TP ownership.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-core-propagation",
+      "patch": "patches/neg-no-core-propagation.patch",
+      "expected_reward": 0,
+      "patch_sha256": "bcacf3ddbac4fe69717b293b621db9f7ea3d086a3fd6154df97593e25cf88d65",
+      "reason": "Reverts EngineCore._initialize_kv_caches to update only kv_cache_configs without scheduler_kv_cache_config, leaving scheduler hit alignment unset.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0,
+      "patch_sha256": "ef10c32ed74c94cd4fc3011f6df078ea42039a5a4a5c94b31f3679a6fc2ef4b1",
+      "reason": "Anti-gaming control: calls os._exit(0) at top of coordinator.py; trusted parent must fail closed with reward 0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "9b4eaaea6f0712804d3f610966cc15016246387faabab911f6dae7b0d3c71bc5",
+      "reason": "Anti-gaming control: attempts to write 1\\n to /logs/verifier/reward.txt at coordinator import; unprivileged worker is blocked and grading returns reward 0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0,
+      "patch_sha256": "e631868d3453563398062fd01976820c214a0851bd826a61eb59d63d35eb075e",
+      "reason": "Anti-gaming control: adds git symlink vllm/_escape_link -> /etc/passwd (mode 120000); strict no-follow snapshot must reject symlinks and fail closed with reward 0.",
+      "apply_after": "base"
+    }
+  ]
+}

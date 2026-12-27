@@ -1,0 +1,13 @@
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index b13764a..c26d786 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -365,7 +365,7 @@ class EngineCore:
+         # The scheduler's config is a deep copy taken before these are resolved,
+         # so set them there too: the KV connector's scheduler side reads the same
+         # fields as its workers.
+-        for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
++        for kv_cache_config in kv_cache_configs:
+             kv_cache_config.hash_block_size = hash_block_size
+             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+ 
