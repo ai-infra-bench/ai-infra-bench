@@ -1145,7 +1145,9 @@ int main(int argc, char ** argv) {
                     if (!verify_alloc_compliance(w->graph, w->custom_bufts, comp_err)) {
                         cr.ok = false; cr.error = "compliance failure: " + comp_err;
                     } else {
-                        ggml_graph_reset(w->graph);
+                        if (w->graph->grads != nullptr) {
+                            ggml_graph_reset(w->graph);
+                        }
                         for (size_t i = 0; i < w->inputs.size(); ++i) {
                             fill_tensor_det(w->inputs[i], (uint32_t) (100 + i));
                         }
