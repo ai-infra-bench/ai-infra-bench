@@ -4,6 +4,7 @@ import argparse
 import base64
 import copy
 import http.server
+import importlib.util
 import json
 import os
 import queue
@@ -16,6 +17,179 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def _load_float_reward():
+    module_path = Path(__file__).resolve().with_name("float_reward.py")
+    spec = importlib.util.spec_from_file_location("float_reward", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load float_reward helper from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+float_reward = _load_float_reward()
+
+# Mode B hard-gated deterministic continuous [0.0, 1.0] milestone rubric.
+# Hard Gate (must pass alongside exact 35/35 check coverage to earn any > 0 score):
+HARD_GATE_CHECKS: tuple[str, ...] = (
+    "existing_responses_chat_routes",
+    "messages_native_model_http",
+)
+
+# 5 orthogonal weighted milestones covering the remaining 33 checks (weights sum to 100%).
+# Weights are stored as integer hundredths to prevent IEEE-754 summation drift.
+MILESTONES: tuple[tuple[str, int, tuple[str, ...]], ...] = (
+    (
+        "request_and_system_translation",
+        20,
+        (
+            "ingress_instructions_sampling_schema",
+            "tool_selection_both_directions",
+            "egress_requests_and_defaults",
+            "system_empty_fragments_both_directions",
+            "explicit_tools_override_extra_body",
+            "empty_text_and_concurrent_conversion_isolation",
+            "sdk_iterable_messages",
+        ),
+    ),
+    (
+        "multimodal_and_reasoning_history",
+        20,
+        (
+            "ingress_interleaved_parallel_tool_history",
+            "text_block_tool_result",
+            "base64_image_transport_both_directions",
+            "response_order_reasoning_and_tools",
+            "plain_reasoning_history_both_directions",
+            "termination_and_cache_accounting",
+        ),
+    ),
+    (
+        "http_sse_streaming_and_sessions",
+        25,
+        (
+            "messages_forward_fields_to_actual_backend",
+            "native_responses_refusal_http_and_sse",
+            "messages_sse_and_real_sdk",
+            "three_tool_rounds_and_final_answer",
+            "parallel_tools_full_http_conversation",
+            "request_session_and_subclass_override",
+        ),
+    ),
+    (
+        "error_propagation_and_status",
+        15,
+        (
+            "failed_backend_not_success_and_http_status",
+            "native_backend_http_status",
+            "anthropic_error_envelopes",
+        ),
+    ),
+    (
+        "schema_validation_and_privacy",
+        20,
+        (
+            "unsupported_system_is_explicit_error",
+            "unsupported_content",
+            "remote_image",
+            "invalid_base64",
+            "error_tool_result",
+            "invalid_arguments_and_unsupported_egress",
+            "required_messages_fields",
+            "nested_messages_required_fields",
+            "invalid_anthropic_response_envelopes",
+            "nonfinite_anthropic_tool_arguments",
+            "training_fields_do_not_leak",
+        ),
+    ),
+)
+
+EXPECTED_CHECK_COUNT = 35
+_ALL_MAPPED_CHECKS: tuple[str, ...] = HARD_GATE_CHECKS + tuple(
+    name for _, _, checks in MILESTONES for name in checks
+)
+ALL_EXPECTED_CHECKS: frozenset[str] = frozenset(_ALL_MAPPED_CHECKS)
+assert len(_ALL_MAPPED_CHECKS) == EXPECTED_CHECK_COUNT, (
+    f"Expected {EXPECTED_CHECK_COUNT} mapped checks, got {len(_ALL_MAPPED_CHECKS)}"
+)
+assert len(ALL_EXPECTED_CHECKS) == EXPECTED_CHECK_COUNT, (
+    "Duplicate check name in milestone rubric mapping"
+)
+assert sum(weight for _, weight, _ in MILESTONES) == 100, (
+    "Milestone weights must sum to 100%"
+)
+
+
+def evaluate_rubric(
+    records: list[dict],
+) -> tuple[float, dict[str, float] | None, dict[str, object]]:
+    """Compute Mode B hard-gated deterministic continuous [0.0, 1.0] score.
+
+    Fails closed to (0.0, None) whenever check coverage is incomplete/duplicated
+    (e.g., startup or environment failure, early process exit) or any Hard Gate
+    check fails.
+    """
+    observed_names = [
+        r.get("name") for r in records if isinstance(r, dict) and isinstance(r.get("name"), str)
+    ]
+    exact_coverage = (
+        len(records) == EXPECTED_CHECK_COUNT
+        and len(observed_names) == EXPECTED_CHECK_COUNT
+        and set(observed_names) == ALL_EXPECTED_CHECKS
+    )
+    results_by_name = {
+        r["name"]: bool(r.get("passed"))
+        for r in records
+        if isinstance(r, dict) and isinstance(r.get("name"), str)
+    }
+    hard_gate_failures = [
+        name for name in HARD_GATE_CHECKS if not results_by_name.get(name, False)
+    ]
+    if not exact_coverage or hard_gate_failures:
+        return (
+            0.0,
+            None,
+            {
+                "hard_gate_passed": False,
+                "exact_coverage": exact_coverage,
+                "hard_gate_failures": hard_gate_failures,
+                "milestones": {},
+            },
+        )
+
+    rubric: dict[str, float] = {}
+    milestone_details: dict[str, dict[str, object]] = {}
+    total_cents = 0
+    for milestone_name, weight_cents, check_names in MILESTONES:
+        failed_in_milestone = [
+            name for name in check_names if not results_by_name[name]
+        ]
+        milestone_passed = not failed_in_milestone
+        sub_score = 1.0 if milestone_passed else 0.0
+        rubric[milestone_name] = sub_score
+        if milestone_passed:
+            total_cents += weight_cents
+        milestone_details[milestone_name] = {
+            "weight": round(weight_cents / 100.0, 2),
+            "score": sub_score,
+            "passed": milestone_passed,
+            "checks": list(check_names),
+            "failed": failed_in_milestone,
+        }
+
+    score = round(total_cents / 100.0, 2)
+    return (
+        score,
+        rubric,
+        {
+            "hard_gate_passed": True,
+            "exact_coverage": True,
+            "hard_gate_failures": [],
+            "milestones": milestone_details,
+        },
+    )
 
 
 def free_port():
@@ -1565,28 +1739,39 @@ def main():
         backend.shutdown()
         for log in logs:
             log.close()
-    # Fail closed: zero checks or an early child exit can never earn reward.
-    expected_count = 35
-    passed = sum(x["passed"] for x in records)
-    success = len(records) == expected_count and passed == expected_count
+    # Fail closed: zero checks, startup crash, early child exit, or Hard Gate failure earns 0.0.
+    passed = sum(1 for x in records if x.get("passed"))
+    score, rubric, rubric_details = evaluate_rubric(records)
+    published = float_reward.write_float_reward_atomic(
+        out / "reward.txt",
+        score,
+        also_write_json=True,
+        rubric=rubric,
+    )
     summary = {
-        "reward": int(success),
+        "reward": published,
+        "reward_type": "float",
         "passed": passed,
         "total": len(records),
-        "required": expected_count,
+        "required": EXPECTED_CHECK_COUNT,
+        "hard_gate_passed": rubric_details["hard_gate_passed"],
+        "hard_gate_failures": rubric_details["hard_gate_failures"],
+        "rubric": rubric,
+        "milestones": rubric_details["milestones"],
         "cases": records,
         "scope": "real loopback HTTP, candidate child process, fixed SDK; container identity recorded separately",
     }
     (out / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
     )
-    (out / "reward.txt").write_text(str(int(success)) + "\n")
     print(
         json.dumps(
             {
-                "reward": int(success),
+                "reward": published,
                 "passed": passed,
                 "total": len(records),
+                "hard_gate_passed": rubric_details["hard_gate_passed"],
+                "rubric": rubric,
                 "failed": [x for x in records if not x["passed"]],
             },
             ensure_ascii=False,

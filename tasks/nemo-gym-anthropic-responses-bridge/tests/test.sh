@@ -35,10 +35,39 @@ for path in Path('/logs/verifier').iterdir():
     os.chown(path, 0, 0)
     os.chmod(path, 0o644)
 PROTECT
+chmod 700 /tests
 umask 022
 install -o root -g root -m 644 /tests/serve_candidate.py /opt/bridge-fixture.py
-printf '0\n' > /logs/verifier/reward.txt
+
+publish_zero_reward() {
+  /usr/local/bin/python -I - <<'ZERO'
+import importlib.util
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("float_reward", Path("/tests/float_reward.py"))
+if spec is None or spec.loader is None:
+    raise RuntimeError("Unable to load /tests/float_reward.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.write_float_reward_atomic(
+    Path("/logs/verifier/reward.txt"),
+    0.0,
+    also_write_json=True,
+    rubric=None,
+)
+ZERO
+}
+
+# Fail-closed initialize both reward.txt and reward.json to 0.0 (mode 0644).
+publish_zero_reward
+
 # Candidate source is never imported by this trusted parent interpreter.
-/usr/local/bin/python -I /tests/prepare.py
-exec /usr/local/bin/python -I /tests/grade.py --repo /workspace/Gym --python /usr/local/bin/python \
-  --fixture /opt/bridge-fixture.py --candidate-user agent --output /logs/verifier
+if ! /usr/local/bin/python -I /tests/prepare.py; then
+  publish_zero_reward
+  exit 1
+fi
+if ! /usr/local/bin/python -I /tests/grade.py --repo /workspace/Gym --python /usr/local/bin/python \
+  --fixture /opt/bridge-fixture.py --candidate-user agent --output /logs/verifier; then
+  publish_zero_reward
+  exit 1
+fi
