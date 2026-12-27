@@ -1,0 +1,22 @@
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index 64f7fdf..e0cbbef 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -236,14 +236,9 @@ def score_centering_ppo_clip_weight_fn(
+     negative_lower, negative_upper = max(1 - clip_ratio_low, clamp_lower), min(clip_ratio_c, clamp_upper)
+ 
+     def weight_fn(ratio: torch.Tensor, advantage: torch.Tensor) -> torch.Tensor:
+-        negative = advantage < 0
+-        kept = torch.where(
+-            negative,
+-            (ratio >= negative_lower) & (ratio <= negative_upper),
+-            (ratio >= clamp_lower) & (ratio <= upper),
+-        )
+-        weight = torch.where(kept, ratio, torch.zeros_like(ratio))
+-        return torch.where(negative & (ratio == clip_ratio_c), weight / 2, weight)
++        # BUG: ignores advantage sign and applies symmetric positive-style upper clip only.
++        kept = (ratio >= negative_lower) & (ratio <= upper)
++        return torch.where(kept, ratio, torch.zeros_like(ratio))
+ 
+     return weight_fn
+ 

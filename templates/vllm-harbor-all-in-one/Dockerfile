@@ -122,9 +122,16 @@ RUN find . -type d -name __pycache__ -prune -exec rm -rf {} + \
  && test -z "$(git fsck --full --no-reflogs --unreachable --no-progress 2>/dev/null)" \
  && test -z "$(git status --porcelain)"
 
+# Provision unprivileged agent user and lock down system site-packages read-only.
+RUN useradd --create-home --shell /bin/bash agent \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chown -R agent:agent /workspace/vllm
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]

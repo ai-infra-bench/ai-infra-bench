@@ -1,0 +1,14 @@
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index 64f7fdf..78d372f 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -289,7 +289,8 @@ def score_centering_correction(
+         q = sampler_head_log_probs.float().exp()
+         p_mass, q_mass = p.sum(-1), q.sum(-1)
+         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
+-        alpha = rho * weight_fn(1.0 / rho, advantages)
++        # BUG: ignores per-row advantages on the modeled trainer-tail ratio (treats tail as positive).
++        alpha = rho * weight_fn(1.0 / rho, torch.ones_like(rho))
+         head_weights = weight_fn(
+             (train_head_log_probs - sampler_head_log_probs.float()).exp(),
+             None if advantages is None else advantages.unsqueeze(-1),

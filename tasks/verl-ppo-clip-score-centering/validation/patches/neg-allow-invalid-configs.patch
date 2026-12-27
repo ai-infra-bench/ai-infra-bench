@@ -1,0 +1,31 @@
+diff --git a/verl/trainer/utils/config.py b/verl/trainer/utils/config.py
+index 6b35c20..35ba8b7 100644
+--- a/verl/trainer/utils/config.py
++++ b/verl/trainer/utils/config.py
+@@ -60,11 +60,8 @@ def _validate_score_centering_config(config: DictConfig) -> None:
+         )
+     from verl.trainer.config.algorithm import RolloutCorrectionConfig
+ 
+-    # both sides are plain mappings here, so run the dataclass checks on each
+-    RolloutCorrectionConfig(**algorithm_rc)
++    # BUG: skips algorithm_rc validation and bypass_mode loss_mode check.
+     RolloutCorrectionConfig(**actor_rc)
+-    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "bypass_mode":
+-        raise ValueError("score centering requires actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode.")
+     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
+         if actor_rc.get(key) != algorithm_rc.get(key):
+             raise ValueError(
+diff --git a/verl/workers/config/rollout_correction.py b/verl/workers/config/rollout_correction.py
+index 0f9c10a..c956312 100644
+--- a/verl/workers/config/rollout_correction.py
++++ b/verl/workers/config/rollout_correction.py
+@@ -174,8 +174,7 @@ class RolloutCorrectionConfig(BaseConfig):
+             raise ValueError("score_centering requires rollout_is=None or rollout_is='token'.")
+         if self.rollout_is_batch_normalize:
+             raise ValueError("score_centering requires rollout_is_batch_normalize=False.")
+-        if self.rollout_rs is not None:
+-            raise ValueError("score_centering requires rollout_rs=None.")
++        # BUG: allows rollout_rs != None with score_centering.
+ 
+     @classmethod
+     def decoupled_token_is(cls, threshold: float = 2.0) -> "RolloutCorrectionConfig":

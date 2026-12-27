@@ -86,11 +86,11 @@ class RootAgentPolicyTests(unittest.TestCase):
             )
             task_ci.validate_task(new_nonroot)
 
-            legacy_root = _clone_task("vllm-asr-chunk-spacing", root)
+            legacy_root = _clone_task("vllm-concurrent-config-refresh", root)
             task_ci.validate_task(legacy_root)
 
             migrated_legacy = _clone_task(
-                "vllm-asr-chunk-spacing",
+                "vllm-concurrent-config-refresh",
                 root / "migrated",
                 agent_user="agent",
             )

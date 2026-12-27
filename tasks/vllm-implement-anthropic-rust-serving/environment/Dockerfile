@@ -781,9 +781,29 @@ RUN rm -rf /opt/models/qwen-template/.cache /root/.cache/huggingface \
 LABEL ai.infra.bench.runtime-asset-repository=Qwen/Qwen3.6-27B \
       ai.infra.bench.runtime-asset-revision=6a9e13bd6fc8f0983b9b99948120bc37f49c13e9
 
+RUN if ! id -u agent >/dev/null 2>&1; then \
+      useradd --create-home --shell /bin/bash agent; \
+    fi \
+ && mv /root/.cargo /opt/cargo \
+ && mv /root/.rustup /opt/rustup \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages \
+      /opt/models/qwen-template /opt/vllm-cargo-vendor /opt/cargo /opt/rustup \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chmod -R a+rX,go-w /opt/models/qwen-template /opt/vllm-cargo-vendor /opt/cargo /opt/rustup \
+ && install -d -o agent -g agent /home/agent/.cargo /home/agent/.cache/ccache \
+ && install -o agent -g agent -m 0644 /opt/cargo/config.toml /home/agent/.cargo/config.toml \
+ && chown -R agent:agent /workspace/vllm \
+ && rm -f /home/agent/.bash_history
+
+ENV CARGO_HOME=/home/agent/.cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CCACHE_DIR=/home/agent/.cache/ccache
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]
