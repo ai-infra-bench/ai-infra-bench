@@ -1,0 +1,16 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..38337e3 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -652,9 +652,8 @@ class StoreController(StorageControllerInterface):
+         # A rewritten key is deleted again once its own store finishes.
+         self._deferred_l1_deletions.difference_update(keys)
+         for group in _group_keys_by_shape(keys).values():
+-            self._queued.append(group)
+-            self._queued_keys.update(group)
+-        self._submit_queued()
++            if not self._over_budget():
++                self._submit_store_for_single_shape(group)
+ 
+     def _submit_queued(self) -> None:
+         """Submit queued groups, oldest first, while under the budget. Keys

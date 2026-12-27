@@ -1,0 +1,13 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..84c2d87 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -652,6 +652,8 @@ class StoreController(StorageControllerInterface):
+         # A rewritten key is deleted again once its own store finishes.
+         self._deferred_l1_deletions.difference_update(keys)
+         for group in _group_keys_by_shape(keys).values():
++            # Bug: acquires L1 read locks before queuing, starving eviction!
++            self._l1_manager.reserve_read(group)
+             self._queued.append(group)
+             self._queued_keys.update(group)
+         self._submit_queued()
