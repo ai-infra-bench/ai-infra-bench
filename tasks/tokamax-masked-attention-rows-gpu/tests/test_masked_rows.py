@@ -307,6 +307,9 @@ def _run_harness(cases, platform="cpu"):
     }
     if platform == "cuda":
         env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+        # Keep the GPU assignment the runner gave this container; the harness env is otherwise built from scratch.
+        if "CUDA_VISIBLE_DEVICES" in os.environ:
+            env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
     try:
         with open(log_path, "w") as log:
             proc = subprocess.Popen(
