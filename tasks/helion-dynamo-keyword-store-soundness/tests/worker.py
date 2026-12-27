@@ -55,6 +55,7 @@ def _interpret_triton_kernel(
         finally:
             scope.restore()
 
+    # verifier-allow: patch-no-create (patches third-party triton.runtime.jit.JITFunction for offline CPU interpreter)
     with patch.object(JITFunction, "__call__", device_call):
         return InterpretedFunction(kernel.fn)[grid](*args, **kwargs)
 
@@ -80,6 +81,7 @@ def _cpu_triton_env() -> Any:
     has_triton.cache_clear()
     try:
         with ExitStack() as stack:
+            # verifier-allow: patch-no-create (patches third-party triton.runtime.jit.JITFunction for offline CPU interpreter)
             stack.enter_context(patch.object(JITFunction, "run", run))
             stack.enter_context(patch("torch.cuda.is_available", return_value=False))
             stack.enter_context(
