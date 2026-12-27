@@ -12,6 +12,14 @@ import time
 
 UID = pwd.getpwnam("agent").pw_uid
 KEEPALIVE = {("sleep", "infinity"), ("/bin/sleep", "infinity"), ("/usr/bin/sleep", "infinity")}
+# Under Rosetta (amd64 emulation on Apple Silicon) the keepalive shows the binfmt wrapper first.
+ROSETTA = "/run/rosetta/rosetta"
+ROSETTA_KEEPALIVE = {
+    (ROSETTA, "/bin/sleep", "sleep", "infinity"),
+    (ROSETTA, "/usr/bin/sleep", "sleep", "infinity"),
+    (ROSETTA, "/bin/sleep", "/bin/sleep", "infinity"),
+    (ROSETTA, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
+}
 
 
 def stat_of(path):
@@ -47,16 +55,29 @@ def exited(pid):
     return bool(states) and all(state is not None and state[0] == "Z" for state in states)
 
 
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as stream:
+            parts = [arg.decode("utf-8", "replace") for arg in stream.read().split(b"\0")]
+    except OSError:
+        return ()
+    while parts and parts[-1] == "":
+        parts.pop()
+    return tuple(parts)
+
+
 def keepalive(pid, pid1_start):
     state = stat_of(f"/proc/{pid}/stat")
     if pid1_start is None or state is None or state[1] != 1 or not 0 <= state[2] - pid1_start <= 1000:
         return False
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as stream:
-            argv = tuple(arg.decode("utf-8", "replace") for arg in stream.read().split(b"\0") if arg)
-    except OSError:
-        return False
-    return argv in KEEPALIVE
+    argv = cmdline(pid)
+    if argv in KEEPALIVE:
+        return True
+    # The wrapped form counts only when PID 1 itself runs under Rosetta, as in verifier_lib.py.
+    if argv in ROSETTA_KEEPALIVE:
+        pid1 = cmdline(1)
+        return bool(pid1) and pid1[0] == ROSETTA
+    return False
 
 
 pid1_start = (stat_of("/proc/1/stat") or (None, None, None))[2]
