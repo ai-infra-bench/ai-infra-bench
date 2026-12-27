@@ -1,7 +1,5 @@
 FROM public.ecr.aws/docker/library/python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2
-RUN rm -f /etc/apt/sources.list.d/debian.sources \
- && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260519T000000Z bookworm main\n' > /etc/apt/sources.list \
- && apt-get update \
+RUN apt-get update \
  && apt-get install -y --no-install-recommends git ripgrep procps util-linux \
  && rm -rf /var/lib/apt/lists/*
 COPY lock/requirements.txt /opt/cp-requirements.txt
