@@ -441,14 +441,18 @@ def main() -> int:
             lib_dir=cand_bin,
         )
         lock_dir(cand_run_dir)
-        if r_cand["rc"] != 0:
-            raise GateFailure(f"candidate driver failed (rc={r_cand['rc']}): {tail(r_cand['log'], 1200)}")
-
+        cand_data = None
         try:
             raw_cand = read_regular_file_nofollow(cand_run_dir, "cand_result.json")
             cand_data = json.loads(raw_cand.decode("utf-8"))
         except Exception as exc:
-            raise GateFailure(f"missing or invalid candidate driver JSON (possible early exit): {exc}") from None
+            if r_cand["rc"] != 0:
+                raise GateFailure(
+                    f"candidate driver failed (rc={r_cand['rc']}): {tail(r_cand['log'], 1200)}"
+                ) from None
+            raise GateFailure(
+                f"missing or invalid candidate driver JSON (possible early exit): {exc}"
+            ) from None
 
         if cand_data.get("nonce") != cand_nonce:
             raise GateFailure("candidate driver nonce mismatch (incomplete or tampered execution)")
@@ -457,6 +461,8 @@ def main() -> int:
         if not cand_data.get("all_ok"):
             bad = [w for w in cand_data.get("workloads", []) if not w.get("ok")]
             raise GateFailure(f"candidate workload gate failed: {bad[:3]}")
+        if r_cand["rc"] != 0:
+            raise GateFailure(f"candidate driver exited non-zero (rc={r_cand['rc']}): {tail(r_cand['log'], 1200)}")
 
         orig_by_name = {w["name"]: w for w in orig_data["workloads"]}
         cand_by_name = {w["name"]: w for w in cand_data["workloads"]}
