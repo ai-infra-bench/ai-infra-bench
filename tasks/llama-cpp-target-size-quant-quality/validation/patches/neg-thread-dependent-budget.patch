@@ -1,0 +1,15 @@
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index ed82fd5a4c8993d57ae002c7a36044fab405f350..a21c6d23d9b6938512d0aab1c4e1cae2807c35c4 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -3756,7 +3756,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                     size_t meta_size = 0;
+                     for (const auto & ctx : ctx_outs) { meta_size += gguf_get_meta_size(ctx.get()); }
+                     cparams.padding = align;
+-                    cparams.budget  = (size_t) params->target_size > meta_size ? params->target_size - meta_size : 0;
++                    // leave some room per worker thread for alignment
++                    const size_t slack = (size_t) nthread * 64 * 1024;
++                    cparams.budget  = (size_t) params->target_size > meta_size + slack ? params->target_size - meta_size - slack : 0;
+                 } else {
+                     cparams.budget = (size_t) (params->target_bpw * (double) ml.n_elements / 8.0);
+                 }
