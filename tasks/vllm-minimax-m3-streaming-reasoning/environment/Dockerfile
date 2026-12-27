@@ -726,9 +726,19 @@ RUN rm -rf /opt/models/minimax-m3/.cache /root/.cache/huggingface \
 LABEL ai.infra.bench.runtime-asset-repository=MiniMaxAI/MiniMax-M3 \
       ai.infra.bench.runtime-asset-revision=bfd6c97f0296da547f10ecb20102c5d51a5c462e
 
+RUN if ! id -u agent >/dev/null 2>&1; then \
+      useradd --create-home --shell /bin/bash agent; \
+    fi \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages /opt/models/minimax-m3 \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chmod -R a+rX,go-w /opt/models/minimax-m3 \
+ && chown -R agent:agent /workspace/vllm \
+ && rm -f /home/agent/.bash_history
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]
