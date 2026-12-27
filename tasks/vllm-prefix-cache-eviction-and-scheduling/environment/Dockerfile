@@ -794,7 +794,12 @@ chmod 644 /bench/public_bench.py
 BENCH_INSTALL_EOF
 
 # Lock down system site-packages and /opt/vllm-orig as root-only, hand only workdir to non-root agent.
-RUN chown -R root:root /usr/local/lib/python3.12/site-packages /opt/vllm-orig \
+# Provide minimal PEP-566 dist-info metadata for vllm so importlib.metadata.version("vllm")
+# succeeds offline on x86_64 CPU runners without triggering PackageNotFoundError in triton_utils.
+RUN mkdir -p /usr/local/lib/python3.12/site-packages/vllm-0.1.0.dist-info \
+ && printf 'Metadata-Version: 2.1\nName: vllm\nVersion: 0.1.0\n' \
+      > /usr/local/lib/python3.12/site-packages/vllm-0.1.0.dist-info/METADATA \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages /opt/vllm-orig \
  && chmod -R go-w /usr/local/lib/python3.12/site-packages \
  && chmod 700 /opt/vllm-orig \
  && useradd --create-home --shell /bin/bash agent \
