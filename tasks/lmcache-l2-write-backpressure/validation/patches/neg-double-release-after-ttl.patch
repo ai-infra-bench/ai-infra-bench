@@ -1,0 +1,24 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..56fc124 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -873,8 +873,17 @@ class StoreController(StorageControllerInterface):
+         success = task.l2_store_result
+ 
+         l1_mgr.finish_read(task.read_locked_keys)
+-        if self._budget_deadlines.pop(task_key, None) is not None:
+-            self._release_budget(task)
++        self._budget_deadlines.pop(task_key, None)
++        # Bug: subtracts budget again even if TTL already released it!
++        for key in task.read_locked_keys:
++            if key in self._locked_objects:
++                holders, size = self._locked_objects.pop(key)
++                if holders > 1:
++                    self._locked_objects[key] = (holders - 1, size)
++                else:
++                    self._in_flight_bytes -= size
++            else:
++                self._in_flight_bytes -= 65536
+         del self._in_flight_tasks[task_key]
+         self._status_in_flight_count -= 1
+ 

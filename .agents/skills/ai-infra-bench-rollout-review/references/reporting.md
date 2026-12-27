@@ -27,6 +27,8 @@ results in separate columns or tables. Record:
 - agent harness/name/version and Harbor version;
 - effective CPU/RAM/GPU limits and network policy, including any run overrides;
 - total, agent, and verifier elapsed time;
+- post-timeout activity check: `agent_execution.finished_at` versus the last
+  event timestamp in `agent/trajectory.json` and any `agent/*.jsonl` logs (#134);
 - Agent Step, tool-call count, modified file count, added/deleted lines;
 - verifier passed/total, failures, errors, skips, lifecycle completion, reward;
 - actual reward-zero cause, independent correctness finding, suspected or

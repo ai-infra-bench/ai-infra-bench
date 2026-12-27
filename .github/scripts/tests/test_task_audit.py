@@ -200,6 +200,57 @@ class TaskAuditTests(unittest.TestCase):
             self.assertEqual(audit.errors, 0, [r.stderr for r in runs])
             self.assertEqual((base / "value.txt").read_text(), "base\n")
 
+    def test_agent_process_cleanup_audit_warns_without_failing(self):
+        cases = (
+            ("root", "#!/bin/bash\nset -euo pipefail\n", 1, "cannot stop timed-out root"),
+            ("agent", "#!/bin/bash\nset -euo pipefail\necho grade\n", 1, "does not appear to reap"),
+            ("agent", "#!/bin/bash\npkill -KILL -u agent || true\n", 1, "single-pass pkill"),
+            (
+                "agent",
+                "#!/bin/bash\npkill -KILL -u agent || true\nsleep 1\npkill -KILL -u agent || true\n",
+                0,
+                "",
+            ),
+            (
+                "node",
+                "#!/bin/bash\npkill -9 -u node 2>/dev/null || true\npgrep -u node >/dev/null || true\n",
+                0,
+                "",
+            ),
+            (
+                "agent",
+                "#!/bin/bash\n# comment mentions pkill -KILL -u agent\ntimeout --kill-after=15s 300s pytest\n",
+                1,
+                "does not appear to reap",
+            ),
+            (
+                "agent",
+                "#!/bin/bash\npython3 -c 'import verifier_lib; verifier_lib.terminate_agent_processes(1000)'\n",
+                0,
+                "",
+            ),
+            (
+                "agent",
+                "#!/bin/bash\n# scan /proc and call os.kill(pid, signal.SIGKILL)\n"
+                "python3 -c 'import os, signal; p=\"/proc\"; os.kill(pid, signal.SIGKILL)'\n",
+                0,
+                "",
+            ),
+        )
+        for user, script, expected_warnings, expected_msg in cases:
+            with self.subTest(user=user, script=script), tempfile.TemporaryDirectory() as directory:
+                task = Path(directory)
+                (task / "tests").mkdir()
+                (task / "tests/test.sh").write_text(script, encoding="utf-8")
+                audit = auditor.Audit()
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    auditor.check_agent_process_cleanup(task, {"agent": {"user": user}}, audit)
+                self.assertEqual(audit.errors, 0)
+                self.assertEqual(audit.warnings, expected_warnings, buf.getvalue())
+                if expected_msg:
+                    self.assertIn(expected_msg, buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

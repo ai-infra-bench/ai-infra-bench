@@ -703,9 +703,18 @@ RUN find . -type d -name __pycache__ -prune -exec rm -rf {} + \
  && test -z "$(git fsck --full --no-reflogs --unreachable --no-progress 2>/dev/null)" \
  && test -z "$(git status --porcelain)"
 
+RUN if ! id -u agent >/dev/null 2>&1; then \
+      useradd --create-home --shell /bin/bash agent; \
+    fi \
+ && chown -R root:root /usr/local/lib/python3.12/site-packages \
+ && chmod -R go-w /usr/local/lib/python3.12/site-packages \
+ && chown -R agent:agent /workspace/vllm \
+ && rm -f /home/agent/.bash_history
+
 LABEL ai.infra.bench.environment-template=vllm-harbor-all-in-one \
       ai.infra.bench.base-commit=$VLLM_BASE_SHA \
       ai.infra.bench.dependency-cutoff=$VLLM_DEPENDENCY_CUTOFF \
       ai.infra.bench.cache-namespace=$VLLM_CACHE_NAMESPACE
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]

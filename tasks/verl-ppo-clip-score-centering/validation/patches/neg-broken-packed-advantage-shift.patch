@@ -1,0 +1,15 @@
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index 64f7fdf..0bf5cc7 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -409,7 +409,9 @@ def _response_to_packed_rows(response_values: torch.Tensor, data: TensorDict) ->
+     response_rows = no_padding_2_padding(rows, data)
+     is_response = no_padding_2_padding(torch.ones_like(rows, dtype=torch.bool), data)
+     packed = response_values.new_zeros(rows.shape)
+-    packed[response_rows[is_response]] = response_values[is_response]
++    # BUG: off-by-one shift onto response token positions instead of predicting-token rows.
++    shifted_rows = (response_rows[is_response] + 1).clamp_max(rows.shape[0] - 1)
++    packed[shifted_rows] = response_values[is_response]
+     return torch.nested.nested_tensor_from_jagged(packed, input_ids.offsets())
+ 
+ 

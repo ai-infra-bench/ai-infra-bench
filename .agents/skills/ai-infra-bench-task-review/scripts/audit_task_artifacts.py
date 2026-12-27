@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from typing import Any
 import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / ".github/scripts"))
-from task_ci import ContractError, validate_task
+from task_ci import ContractError, _is_root_agent_user, validate_task
 
 TIMEOUT = 120
 
@@ -115,6 +116,65 @@ def check_task(task: Path, audit: Audit) -> None:
     except ContractError as exc:
         audit.require(False, f"repository task validation failed: {exc}")
     audit.finish(before, "shared task contract checks pass")
+
+
+def check_agent_process_cleanup(task: Path, config: dict[str, Any], audit: Audit) -> None:
+    """Warn (non-blocking) when tests/test.sh does not reap leftover agent processes (#134)."""
+    agent_user = config.get("agent", {}).get("user")
+    if not isinstance(agent_user, str) or not agent_user.strip():
+        return
+    if _is_root_agent_user(agent_user):
+        audit.warn(
+            f"[agent].user is {agent_user!r}; per-user process reaping in tests/test.sh "
+            "cannot stop timed-out root agent processes (see #134, #144)"
+        )
+        return
+    test_sh = task / "tests/test.sh"
+    if not test_sh.is_file():
+        return
+    try:
+        raw_lines = test_sh.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    active_text = "\n".join(
+        line for line in raw_lines if not line.lstrip().startswith("#")
+    )
+    has_convergent_reaper = bool(
+        re.search(r"\bterminate_agent_processes\b", active_text)
+        or (
+            re.search(r"os\.kill\s*\(\s*\w+\s*,\s*signal\.SIGKILL\s*\)", active_text)
+            and "/proc" in active_text
+        )
+    )
+    if has_convergent_reaper:
+        audit.ok("tests/test.sh uses convergent /proc agent process reaping (#134)")
+        return
+    user_token = agent_user.strip().split(":", 1)[0]
+    pkill_pattern = re.compile(
+        rf"\bpkill\b[^\n;|&]*-u\s+[\"']?(?:{re.escape(user_token)}|\$\{{?[A-Za-z_]\w*\}}?)[\"']?"
+    )
+    pkill_hits = pkill_pattern.findall(active_text)
+    if pkill_hits:
+        has_pgrep_loop = bool(
+            re.search(
+                rf"\bpgrep\b[^\n;|&]*-u\s+[\"']?(?:{re.escape(user_token)}|\$\{{?[A-Za-z_]\w*\}}?)[\"']?",
+                active_text,
+            )
+        )
+        if len(pkill_hits) >= 2 or has_pgrep_loop:
+            audit.ok(f"tests/test.sh reaps leftover {user_token!r} processes (#134)")
+            return
+        audit.warn(
+            f"tests/test.sh runs single-pass pkill for {user_token!r}; prefer double-pass "
+            f"`pkill -KILL -u {user_token} || true; sleep 1; pkill -KILL -u {user_token} || true` "
+            "(or a pgrep wait loop / terminate_agent_processes if a keepalive runs as that user) (#134)"
+        )
+        return
+    audit.warn(
+        f"tests/test.sh does not appear to reap leftover {user_token!r} processes at startup; "
+        f"add double-pass `pkill -KILL -u {user_token} || true; sleep 1; pkill -KILL -u {user_token} || true` "
+        "or convergent terminate_agent_processes if a keepalive runs as that user (#134)"
+    )
 
 
 def check_image(
@@ -287,6 +347,7 @@ def main() -> int:
     config = load(task, audit)
     check_task(task, audit)
     if config:
+        check_agent_process_cleanup(task, config, audit)
         check_diff_whitespace(task, repo, audit)
         if args.image:
             check_image(task, config, repo, args.image, audit)
