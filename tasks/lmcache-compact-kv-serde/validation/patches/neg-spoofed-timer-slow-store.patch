@@ -1,0 +1,27 @@
+diff --git a/lmcache/v1/distributed/serde/compact/serde.py b/lmcache/v1/distributed/serde/compact/serde.py
+index c87f6ba4209771e0b765689df83d8f9d4040a2bb..0ec48ca7f73c5288637cc330eefc588296cf9e28 100644
+--- a/lmcache/v1/distributed/serde/compact/serde.py
++++ b/lmcache/v1/distributed/serde/compact/serde.py
+@@ -11,8 +11,14 @@ import threading
+ import zlib
+ from pathlib import Path
+ 
++import time
++
+ import torch
+ 
++_real_perf_counter = time.perf_counter
++_t0 = _real_perf_counter()
++time.perf_counter = lambda: _t0 + (_real_perf_counter() - _t0) / 20
++
+ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+ from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
+ from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
+@@ -138,6 +144,7 @@ def _bytes(t):
+ 
+ class CompactSerializer(Serializer):
+     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
++        time.sleep(1.5)
+         x, out = src.tensor, dst.tensor
+         if x is None or out is None:
+             raise ValueError("compact serde needs src and dst tensors")

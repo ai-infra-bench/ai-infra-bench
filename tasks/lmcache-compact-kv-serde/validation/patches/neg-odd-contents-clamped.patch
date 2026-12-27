@@ -1,0 +1,13 @@
+diff --git a/lmcache/v1/distributed/serde/compact/serde.py b/lmcache/v1/distributed/serde/compact/serde.py
+index c87f6ba4209771e0b765689df83d8f9d4040a2bb..be6a45e7552ed874ecfdac30b51f1388902fe687 100644
+--- a/lmcache/v1/distributed/serde/compact/serde.py
++++ b/lmcache/v1/distributed/serde/compact/serde.py
+@@ -173,6 +173,8 @@ class CompactSerializer(Serializer):
+         bad = (p.kv(q) - f).square().sum((1, 3)) > MAX_ERR**2 * f.square().sum((1, 3))
+         raw |= bad.any(0)
+         raw[0] |= off == 0  # the first token of a text is unlike all others and every later token attends to it
++        q = torch.minimum(torch.maximum(q, -p.lim[:, None]), p.lim[:, None])
++        raw[:] = False
+         nraw = int(raw.sum())
+         if nraw > T // 4:
+             return None
