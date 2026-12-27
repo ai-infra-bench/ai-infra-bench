@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+chmod 700 /tests
 # Shared verification follows the agent phase. Stop its remaining processes first: SIGKILL every process
 # of the agent user until two consecutive /proc scans find none, thread groups included, exempting only
 # PID 1 and its startup keepalive. This mirrors terminate_agent_processes in verifier_lib.py and is inline
