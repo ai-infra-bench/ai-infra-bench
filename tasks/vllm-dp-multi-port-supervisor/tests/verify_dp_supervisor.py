@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise public serving, real HTTP and complete process ownership transitions."""
+import argparse
 import contextlib
 import ctypes
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,31 @@ import psutil
 
 ROOT = Path('/workspace/repo')
 ENDPOINTS = ('/health', '/ready', '/readyz')
+
+
+def _load_float_reward():
+    module_path = Path(__file__).resolve().with_name('float_reward.py')
+    spec = importlib.util.spec_from_file_location('float_reward', module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'unable to load float_reward from {module_path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.summary.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps(payload, indent=2, allow_nan=False) + '\n')
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
 
 
 def request(port, path='/health', data=None, timeout=.4):
@@ -102,16 +129,31 @@ class Group:
     def drain_trace(self):
         while True:
             try: data=self.trace_socket.recv(4096)
-            except BlockingIOError: break
+            except (BlockingIOError, OSError): break
             self.trace.append(json.loads(data))
 
     def wait_services(self):
         for port in self.ports:
-            eventually(lambda:request(port)[0]==503,label=f'child {port} startup')
+            def _child_ready(target_port=port):
+                if self.process.poll() is not None:
+                    raise AssertionError(
+                        f'process exited early with code {self.process.returncode} '
+                        f'before child {target_port} started'
+                    )
+                return request(target_port)[0] == 503
+            eventually(_child_ready, label=f'child {port} startup')
 
     def status_all(self, expected):
         for path in ENDPOINTS:
-            eventually(lambda:(request(self.supervisor,path)[0]==200) == (expected==200),timeout=5,label=path)
+            def _endpoint_ready(target_path=path):
+                if self.process.poll() is not None:
+                    raise AssertionError(
+                        f'supervisor exited early with code {self.process.returncode} '
+                        f'while waiting for {target_path} ({expected})'
+                    )
+                code = request(self.supervisor, target_path)[0]
+                return code > 0 and (code == 200) == (expected == 200)
+            eventually(_endpoint_ready, timeout=5, label=path)
 
     def set(self,index,**config):
         assert request(self.ports[index],'/control',config)[0]==200
@@ -134,18 +176,55 @@ class Group:
         eventually(lambda:not any(alive(p) for p in list(self.known.values())),timeout=10,label='all descendants exited')
 
     def close(self):
-        self.remember();self.stop.set();self.collector.join()
-        self.drain_trace();self.trace_socket.close()
-        # Teardown is deliberately outside candidate-success assertions.
-        for proc in list(self.known.values()):
-            if alive(proc):
-                with contextlib.suppress(psutil.NoSuchProcess): proc.kill()
+        # Teardown is deliberately outside candidate-success assertions and must
+        # never raise so a failed milestone cannot pollute subsequent milestones.
+        with contextlib.suppress(Exception):
+            self.remember()
+        self.stop.set()
+        with contextlib.suppress(Exception):
+            self.collector.join(timeout=5)
+        with contextlib.suppress(Exception):
+            self.drain_trace()
+        with contextlib.suppress(Exception):
+            self.trace_socket.close()
+
+        # Kill candidate session/process first, then repeatedly sweep adopted
+        # descendants until none remain alive.
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(self.process.pid, signal.SIGKILL)
         if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=5)
-        for proc in list(self.known.values()):
-            with contextlib.suppress(ChildProcessError,ProcessLookupError):
-                os.waitpid(proc.pid,0)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                self.process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            self.process.wait(timeout=5)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with contextlib.suppress(Exception):
+                self.remember()
+            live = [proc for proc in list(self.known.values()) if alive(proc)]
+            for proc in live:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    proc.kill()
+            # Reap any direct or subreaper-adopted children without blocking.
+            while True:
+                try:
+                    reaped_pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if reaped_pid == 0:
+                    break
+            if not live:
+                break
+            time.sleep(.05)
+
+        # Wait briefly for any lingering listeners to finish closing.
+        ports = self.ports + ([self.supervisor] if self.mode else [])
+        close_deadline = time.monotonic() + 3.0
+        while time.monotonic() < close_deadline:
+            if all(closed(port) for port in ports):
+                break
+            time.sleep(.05)
 
 
 @contextlib.contextmanager
@@ -268,6 +347,13 @@ def mapping_and_signals(harness):
 
 
 def invalid(harness):
+    # Confirm multi-port mode is actually implemented and accepts a valid launch
+    # so unimplemented bases or exit-nonzero stubs cannot claim validation credit.
+    with group(harness,local=1,total=2,start=0,devices='3') as g:
+        g.wait_services()
+        g.process.send_signal(signal.SIGTERM)
+        g.assert_clean()
+
     for options in [('--data-parallel-supervisor-port',1),('--headless',),('--data-parallel-hybrid-lb',),('--data-parallel-external-lb',),('--data-parallel-start-rank','9'),('--dp-supervisor-probe-interval-s','0'),('--dp-supervisor-probe-timeout-s','0'),('--dp-supervisor-probe-failure-threshold','0')]:
         with group(harness,extra=options) as g:
             assert g.process.wait(timeout=45)!=0, ('invalid configuration accepted',options)
@@ -281,17 +367,148 @@ def ordinary(harness):
         g.process.send_signal(signal.SIGTERM);g.assert_clean()
 
 
-def main():
-    libc=ctypes.CDLL(None,use_errno=True)
-    if libc.prctl(36,1,0,0,0)!=0: raise OSError(ctypes.get_errno(),'subreaper unavailable')
-    with tempfile.TemporaryDirectory(prefix='dp-contract-') as temp:
-        harness=Path(temp)
-        fixture=Path(__file__).with_name('service_fixture.py')
-        (harness/'service_fixture.py').write_bytes(fixture.read_bytes())
-        (harness/'sitecustomize.py').write_text('import service_fixture; service_fixture.install()\n')
-        for case in (readiness,detached_descendants,probe_settings,mapping_and_signals,invalid,ordinary):
-            start=time.monotonic();case(harness)
-            print(f'PASS {case.__name__} {time.monotonic()-start:.2f}s',flush=True)
-    print('PASS all required behavior checks',flush=True)
+MILESTONES = (
+    ('readiness_and_lifecycle', 0.25, readiness),
+    ('detached_descendant_cleanup', 0.20, detached_descendants),
+    ('probe_config_and_thresholds', 0.25, probe_settings),
+    ('device_mapping_and_signals', 0.15, mapping_and_signals),
+    ('invalid_config_rejection', 0.15, invalid),
+)
 
-if __name__=='__main__':main()
+
+def _enable_subreaper() -> tuple[bool, str | None]:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            return False, f'prctl(PR_SET_CHILD_SUBREAPER) failed: errno={err}'
+        return True, None
+    except Exception as exc:  # noqa: BLE001
+        return False, f'{type(exc).__name__}: {exc}'
+
+
+def evaluate_mode_b(
+    harness,
+    *,
+    subreaper_fn=_enable_subreaper,
+    ordinary_fn=ordinary,
+    milestones=MILESTONES,
+) -> dict:
+    """Run Mode B hard-gated evaluation and return structured verdict summary."""
+    subreaper_ok, subreaper_err = subreaper_fn()
+    hard_gate = {
+        'passed': False,
+        'subreaper_ok': subreaper_ok,
+        'subreaper_error': subreaper_err,
+        'ordinary': {'passed': False, 'duration_s': 0.0, 'error': None},
+    }
+    milestone_results = {}
+
+    if not subreaper_ok:
+        print(f'FAIL hard_gate/subreaper: {subreaper_err}', flush=True)
+        return {
+            'mode': 'mode_b_hard_gated',
+            'reward': 0.0,
+            'hard_gate': hard_gate,
+            'milestones': milestone_results,
+            'rubric': None,
+        }
+
+    gate_start = time.monotonic()
+    try:
+        ordinary_fn(harness)
+        gate_elapsed = round(time.monotonic() - gate_start, 3)
+        hard_gate['ordinary'] = {'passed': True, 'duration_s': gate_elapsed, 'error': None}
+        hard_gate['passed'] = True
+        print(f'PASS hard_gate/ordinary {gate_elapsed:.2f}s', flush=True)
+    except Exception as exc:  # noqa: BLE001
+        gate_elapsed = round(time.monotonic() - gate_start, 3)
+        err_msg = f'{type(exc).__name__}: {exc}'
+        hard_gate['ordinary'] = {'passed': False, 'duration_s': gate_elapsed, 'error': err_msg}
+        print(f'FAIL hard_gate/ordinary {gate_elapsed:.2f}s: {err_msg}', flush=True)
+        return {
+            'mode': 'mode_b_hard_gated',
+            'reward': 0.0,
+            'hard_gate': hard_gate,
+            'milestones': milestone_results,
+            'rubric': None,
+        }
+
+    rubric = {}
+    for name, weight, fn in milestones:
+        start = time.monotonic()
+        try:
+            fn(harness)
+            elapsed = round(time.monotonic() - start, 3)
+            score = round(float(weight), 6)
+            rubric[name] = score
+            milestone_results[name] = {
+                'weight': weight,
+                'score': score,
+                'passed': True,
+                'duration_s': elapsed,
+                'error': None,
+            }
+            print(f'PASS {name} (+{score:.2f}) {elapsed:.2f}s', flush=True)
+        except Exception as exc:  # noqa: BLE001
+            elapsed = round(time.monotonic() - start, 3)
+            err_msg = f'{type(exc).__name__}: {exc}'
+            rubric[name] = 0.0
+            milestone_results[name] = {
+                'weight': weight,
+                'score': 0.0,
+                'passed': False,
+                'duration_s': elapsed,
+                'error': err_msg,
+            }
+            print(f'FAIL {name} (+0.00/{weight:.2f}) {elapsed:.2f}s: {err_msg}', flush=True)
+
+    total_score = round(sum(rubric.values()), 6)
+    return {
+        'mode': 'mode_b_hard_gated',
+        'reward': total_score,
+        'hard_gate': hard_gate,
+        'milestones': milestone_results,
+        'rubric': rubric,
+    }
+
+
+def publish_results(output_dir: Path, summary: dict, float_reward_mod=None) -> float:
+    """Publish reward.txt, optional rubric.json, reward.json, and summary.json atomically."""
+    if float_reward_mod is None:
+        float_reward_mod = _load_float_reward()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    score = float_reward_mod.write_float_reward_atomic(
+        output_dir / 'reward.txt',
+        summary['reward'],
+        rubric=summary['rubric'],
+    )
+    _write_json_atomic(output_dir / 'summary.json', summary)
+    return score
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Mode B hard-gated verifier for vllm-dp-multi-port-supervisor')
+    parser.add_argument(
+        '--output',
+        type=Path,
+        default=Path('/logs/verifier'),
+        help='Directory to publish reward.txt, rubric.json, reward.json, and summary.json',
+    )
+    args = parser.parse_args(argv)
+    float_reward_mod = _load_float_reward()
+
+    with tempfile.TemporaryDirectory(prefix='dp-contract-') as temp:
+        harness = Path(temp)
+        fixture = Path(__file__).with_name('service_fixture.py')
+        (harness / 'service_fixture.py').write_bytes(fixture.read_bytes())
+        (harness / 'sitecustomize.py').write_text('import service_fixture; service_fixture.install()\n')
+        summary = evaluate_mode_b(harness)
+
+    final_score = publish_results(args.output, summary, float_reward_mod)
+    print(f'FINAL reward={final_score:.6f} hard_gate={summary["hard_gate"]["passed"]}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
