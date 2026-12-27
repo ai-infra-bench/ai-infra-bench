@@ -1,0 +1,14 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index fbdd2fc..056811b 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -995,7 +995,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
+         struct ggml_tensor * node = graph->nodes[i];
+         if (ggml_impl_is_view(node) && node->op != GGML_OP_NONE) {
+             struct ggml_tensor * view_src = node->view_src;
+-            ggml_gallocr_hash_get(galloc, view_src)->n_views += 1;
++            // BUG: forgot to extend view_src lifetime through active views
++            (void) view_src;
+         }
+         if (node->flags & GGML_TENSOR_FLAG_INPUT) {
+             offline_allocate_node(&plan, galloc, node, get_node_buffer_id(node_buffer_ids, i), 0);

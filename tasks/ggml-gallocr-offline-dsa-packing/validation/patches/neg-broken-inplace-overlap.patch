@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index fbdd2fc..3194082 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -771,7 +771,7 @@ static void offline_allocate_node(struct offline_plan * plan, ggml_gallocr_t gal
+                 }
+ 
+                 struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+-                if (p_hn->n_children == 1 && p_hn->n_views == 0) {
++                if (p_hn->n_children >= 1 && p_hn->n_views == 0) { // BUG: reuses parent with remaining consumers
+                     if (ggml_impl_is_view(parent)) {
+                         struct ggml_tensor * view_src = parent->view_src;
+                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);

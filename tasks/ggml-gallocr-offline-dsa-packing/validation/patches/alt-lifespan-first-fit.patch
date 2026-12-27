@@ -1,0 +1,575 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 22f0103..2c821b6 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -478,6 +478,7 @@ struct hash_node {
+     int buffer_id;
+     struct buffer_address addr;
+     bool allocated;
++    int interval_id;
+ };
+ 
+ struct tensor_alloc {
+@@ -666,117 +667,312 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor
+         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
+ }
+ 
+-// free the extra space at the end if the new tensor is smaller
+-static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent) {
+-    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+-    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
++// lifetime-duration ordered best-fit-gap offline interval allocator
+ 
+-    size_t parent_size = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
+-    size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
++#define GGML_LIFESPAN_MAX_STEPS 4
+ 
+-    GGML_ASSERT(parent_size >= node_size);
++struct live_interval {
++    int pool_id;
++    int buf_id;
++    int start_step;
++    int end_step;
++    size_t init_bytes;
++    int n_trims;
++    int trim_step[GGML_LIFESPAN_MAX_STEPS];
++    size_t trim_bytes[GGML_LIFESPAN_MAX_STEPS];
++    struct buffer_address placement;
++};
+ 
+-    // note: we want after the freeing the chunks to continue to be aligned
+-    struct ggml_dyn_tallocr * p_alloc = galloc->buf_tallocs[p_hn->buffer_id];
+-    parent_size = aligned_offset(NULL, parent_size, p_alloc->alignment);
+-    node_size = aligned_offset(NULL, node_size, p_alloc->alignment);
++struct interval_table {
++    struct live_interval * items;
++    int count;
++    int capacity;
++    int * pool_of_buf;
++};
+ 
+-    if (parent_size > node_size) {
+-        struct buffer_address p_addr = p_hn->addr;
+-        p_addr.offset += node_size;
+-        size_t extra_size = parent_size - node_size;
+-        AT_PRINTF("freeing extra %zu bytes from parent %s for %s\n", extra_size, parent->name, node->name);
+-        ggml_dyn_tallocr_free_bytes(p_alloc, p_addr, extra_size);
++static size_t interval_width_at(const struct live_interval * iv, int t) {
++    size_t w = iv->init_bytes;
++    for (int k = 0; k < iv->n_trims; k++) {
++        if (t > iv->trim_step[k]) {
++            w = iv->trim_bytes[k];
++        }
+     }
++    return w;
+ }
+ 
+-static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+-    GGML_ASSERT(buffer_id >= 0);
+-    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+-
+-    if (!ggml_gallocr_is_allocated(galloc, node) && !ggml_impl_is_view(node)) {
+-        hn->allocated = true;
+-        assert(hn->addr.offset == 0);
++static size_t interval_final_width(const struct live_interval * iv) {
++    return iv->n_trims > 0 ? iv->trim_bytes[iv->n_trims - 1] : iv->init_bytes;
++}
+ 
+-        // try to reuse a parent's buffer (inplace)
+-        if (ggml_op_can_inplace(node->op)) {
+-            for (int i = 0; i < GGML_MAX_SRC; i++) {
+-                struct ggml_tensor * parent = node->src[i];
+-                if (parent == NULL) {
+-                    continue;
+-                }
++static int interval_table_push(struct interval_table * tbl, int pool_id, int buf_id, size_t nbytes, int start_step) {
++    if (tbl->count >= tbl->capacity) {
++        int next_cap = tbl->capacity == 0 ? 64 : tbl->capacity * 2;
++        struct live_interval * grown = (struct live_interval *) realloc(tbl->items, (size_t) next_cap * sizeof(*grown));
++        GGML_ASSERT(grown != NULL);
++        tbl->items = grown;
++        tbl->capacity = next_cap;
++    }
++    int idx = tbl->count++;
++    struct live_interval * iv = &tbl->items[idx];
++    memset(iv, 0, sizeof(*iv));
++    iv->pool_id    = pool_id;
++    iv->buf_id     = buf_id;
++    iv->start_step = start_step;
++    iv->end_step   = -1;
++    iv->init_bytes = nbytes;
++    iv->placement  = GGML_BUFFER_ADDRESS_INVALID;
++    return idx;
++}
+ 
+-                // if the node's data is external, then we cannot re-use it
+-                if (!ggml_gallocr_is_own(galloc, parent->view_src ? parent->view_src : parent)) {
+-                    AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
+-                    continue;
+-                }
++static void interval_record_trim(struct interval_table * tbl, ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent, int step) {
++    struct hash_node * hn   = ggml_gallocr_hash_get(galloc, node);
++    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
++    size_t psz = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
++    size_t nsz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
++    GGML_ASSERT(psz >= nsz);
+ 
+-                // outputs cannot be reused
+-                if (parent->flags & GGML_TENSOR_FLAG_OUTPUT || (parent->view_src != NULL && parent->view_src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+-                    AT_PRINTF("not reusing parent %s for %s as it is an output\n", parent->name, node->name);
+-                    continue;
+-                }
++    struct ggml_dyn_tallocr * p_alloc = galloc->buf_tallocs[p_hn->buffer_id];
++    psz = aligned_offset(NULL, psz, p_alloc->alignment);
++    nsz = aligned_offset(NULL, nsz, p_alloc->alignment);
++    if (psz > nsz && hn->interval_id >= 0) {
++        struct live_interval * iv = &tbl->items[hn->interval_id];
++        if (iv->n_trims < GGML_LIFESPAN_MAX_STEPS) {
++            iv->trim_step[iv->n_trims]  = step;
++            iv->trim_bytes[iv->n_trims] = nsz;
++            iv->n_trims++;
++        }
++    }
++}
+ 
+-                if (!ggml_are_same_layout(node, parent)) {
+-                    AT_PRINTF("not reusing parent %s for %s as layouts are different\n", parent->name, node->name);
+-                    continue;
+-                }
++static void lifespan_register_tensor(struct interval_table * tbl, ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id, int step) {
++    GGML_ASSERT(buffer_id >= 0);
++    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
++    if (ggml_gallocr_is_allocated(galloc, node) || ggml_impl_is_view(node)) {
++        return;
++    }
++    hn->allocated = true;
+ 
+-                struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+-                if (p_hn->n_children == 1 && p_hn->n_views == 0) {
+-                    if (ggml_impl_is_view(parent)) {
+-                        struct ggml_tensor * view_src = parent->view_src;
+-                        struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+-                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
+-                            AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
+-                            hn->buffer_id = view_src_hn->buffer_id;
+-                            hn->addr = view_src_hn->addr;
+-                            view_src_hn->allocated = false; // avoid freeing the parent
+-                            ggml_gallocr_free_extra_space(galloc, node, view_src);
+-                            return;
+-                        }
+-                    } else {
+-                        AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
+-                        hn->buffer_id = p_hn->buffer_id;
+-                        hn->addr = p_hn->addr;
+-                        p_hn->allocated = false; // avoid freeing the parent
+-                        ggml_gallocr_free_extra_space(galloc, node, parent);
++    if (ggml_op_can_inplace(node->op)) {
++        for (int s = 0; s < GGML_MAX_SRC; s++) {
++            struct ggml_tensor * parent = node->src[s];
++            if (parent == NULL) {
++                continue;
++            }
++            if (!ggml_gallocr_is_own(galloc, parent->view_src ? parent->view_src : parent)) {
++                continue;
++            }
++            if ((parent->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                (parent->view_src != NULL && (parent->view_src->flags & GGML_TENSOR_FLAG_OUTPUT))) {
++                continue;
++            }
++            if (!ggml_are_same_layout(node, parent)) {
++                continue;
++            }
++            struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
++            if (p_hn->n_children == 1 && p_hn->n_views == 0) {
++                if (ggml_impl_is_view(parent)) {
++                    struct ggml_tensor * vs = parent->view_src;
++                    struct hash_node * vs_hn = ggml_gallocr_hash_get(galloc, vs);
++                    if (vs_hn->n_views == 1 && vs_hn->n_children == 0 && parent->view_offs == 0 &&
++                        ggml_backend_buft_get_alloc_size(galloc->bufts[vs_hn->buffer_id], node) * 2 >=
++                        ggml_backend_buft_get_alloc_size(galloc->bufts[vs_hn->buffer_id], vs)) {
++                        hn->buffer_id   = vs_hn->buffer_id;
++                        hn->interval_id = vs_hn->interval_id;
++                        vs_hn->allocated = false;
++                        interval_record_trim(tbl, galloc, node, vs, step);
+                         return;
+                     }
++                } else {
++                    hn->buffer_id   = p_hn->buffer_id;
++                    hn->interval_id = p_hn->interval_id;
++                    p_hn->allocated = false;
++                    interval_record_trim(tbl, galloc, node, parent, step);
++                    return;
+                 }
+             }
+         }
+-        // allocate tensor from the buffer
+-        struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
+-        ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+-        size_t size = ggml_backend_buft_get_alloc_size(buft, node);
+-        hn->buffer_id = buffer_id;
+-        hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
+     }
++
++    struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
++    size_t nbytes = aligned_offset(NULL, ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], node), alloc->alignment);
++    hn->buffer_id   = buffer_id;
++    hn->interval_id = interval_table_push(tbl, tbl->pool_of_buf[buffer_id], buffer_id, nbytes, step);
+ }
+ 
+-static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * node) {
+-    // graph outputs are never freed
++static void lifespan_close_tensor(struct interval_table * tbl, ggml_gallocr_t galloc, struct ggml_tensor * node, int step) {
+     if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+-        AT_PRINTF("not freeing output %s\n", node->name);
+         return;
+     }
+-
+     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+-    int buffer_id = hn->buffer_id;
+-    struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
+-    ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+-    size_t size = ggml_backend_buft_get_alloc_size(buft, node);
++    if (hn->interval_id >= 0) {
++        tbl->items[hn->interval_id].end_step = step;
++    }
++    hn->allocated = false;
++}
+ 
+-    AT_PRINTF("%s: freeing %s at {chunk=%d, offset=%zu} (%zu bytes) - n_free_blocks = %d\n",
+-        __func__, node->name, hn->addr.chunk, hn->addr.offset, size, alloc->chunks[hn->addr.chunk]->n_free_blocks);
+-#ifdef GGML_ALLOCATOR_DEBUG
+-    remove_allocated_tensor(alloc, hn->addr, node);
+-#endif
++static const struct live_interval * g_lifespan_items = NULL;
+ 
+-    ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
+-    hn->allocated = false;
++static int cmp_lifespan_desc(const void * pa, const void * pb) {
++    int ia = *(const int *) pa;
++    int ib = *(const int *) pb;
++    const struct live_interval * a = &g_lifespan_items[ia];
++    const struct live_interval * b = &g_lifespan_items[ib];
++    int dur_a = a->end_step - a->start_step;
++    int dur_b = b->end_step - b->start_step;
++    if (dur_a != dur_b) {
++        return dur_a > dur_b ? -1 : 1;
++    }
++    if (a->start_step != b->start_step) {
++        return a->start_step < b->start_step ? -1 : 1;
++    }
++    size_t wa = interval_final_width(a);
++    size_t wb = interval_final_width(b);
++    if (wa != wb) {
++        return wa > wb ? -1 : 1;
++    }
++    return ia < ib ? -1 : (ia > ib ? 1 : 0);
++}
++
++struct conflict_bar {
++    size_t lo;
++    size_t hi;
++    size_t need;
++};
++
++static size_t find_best_fit_gap_offset(
++        const struct conflict_bar * bars,
++        int n_bars,
++        size_t full_size,
++        size_t cap,
++        size_t align) {
++    size_t best_off = SIZE_MAX;
++    size_t best_slack = SIZE_MAX;
++    for (int p = -1; p < n_bars; p++) {
++        size_t probe = (p < 0) ? 0 : aligned_offset(NULL, bars[p].hi, align);
++        if (probe + full_size > cap) {
++            continue;
++        }
++        bool overlaps = false;
++        size_t ceiling = cap;
++        for (int q = 0; q < n_bars; q++) {
++            if (probe + bars[q].need > bars[q].lo && probe < bars[q].hi) {
++                overlaps = true;
++                break;
++            }
++            if (bars[q].lo >= probe + bars[q].need && bars[q].lo < ceiling) {
++                ceiling = bars[q].lo;
++            }
++        }
++        if (!overlaps) {
++            size_t slack = (ceiling < cap) ? (ceiling - probe - full_size) : SIZE_MAX;
++            if (slack < best_slack || (slack == best_slack && probe < best_off)) {
++                best_slack = slack;
++                best_off = probe;
++            }
++        }
++    }
++    return best_off;
++}
++
++static void lifespan_pack_pool(struct interval_table * tbl, struct ggml_dyn_tallocr * alloc, int pool_id) {
++    int n_local = 0;
++    for (int i = 0; i < tbl->count; i++) {
++        if (tbl->items[i].pool_id == pool_id) {
++            n_local++;
++        }
++    }
++    if (n_local == 0) {
++        return;
++    }
++
++    int * seq = (int *) malloc((size_t) n_local * sizeof(int));
++    int * per_chunk[GGML_VBUFFER_MAX_CHUNKS];
++    int n_in_chunk[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
++    struct conflict_bar * bars = (struct conflict_bar *) malloc((size_t) n_local * sizeof(*bars));
++    GGML_ASSERT(seq != NULL && bars != NULL);
++    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++        per_chunk[c] = (int *) malloc((size_t) n_local * sizeof(int));
++        GGML_ASSERT(per_chunk[c] != NULL);
++    }
++
++    int k = 0;
++    for (int i = 0; i < tbl->count; i++) {
++        if (tbl->items[i].pool_id == pool_id) {
++            seq[k++] = i;
++        }
++    }
++
++    g_lifespan_items = tbl->items;
++    qsort(seq, (size_t) n_local, sizeof(int), cmp_lifespan_desc);
++    g_lifespan_items = NULL;
++
++    for (int idx = 0; idx < n_local; idx++) {
++        int id = seq[idx];
++        struct live_interval * iv = &tbl->items[id];
++        if (iv->init_bytes == 0) {
++            if (alloc->n_chunks == 0) {
++                ggml_dyn_tallocr_new_chunk(alloc, 0);
++            }
++            iv->placement.chunk  = 0;
++            iv->placement.offset = 0;
++            continue;
++        }
++
++        int chosen_chunk = -1;
++        size_t chosen_off = SIZE_MAX;
++        size_t min_delta = SIZE_MAX;
++
++        for (int c = 0; c < alloc->n_chunks; c++) {
++            size_t cap = (c == GGML_VBUFFER_MAX_CHUNKS - 1) ? (SIZE_MAX / 2) : alloc->max_chunk_size;
++            if (iv->init_bytes > cap) {
++                continue;
++            }
++            int n_bars = 0;
++            for (int p = 0; p < n_in_chunk[c]; p++) {
++                const struct live_interval * other = &tbl->items[per_chunk[c][p]];
++                int t_lo = MAX(iv->start_step, other->start_step);
++                int t_hi = MIN(iv->end_step, other->end_step);
++                if (t_lo <= t_hi) {
++                    size_t ow = interval_width_at(other, t_lo);
++                    size_t nw = interval_width_at(iv, t_lo);
++                    if (ow > 0 && nw > 0) {
++                        bars[n_bars].lo   = other->placement.offset;
++                        bars[n_bars].hi   = other->placement.offset + ow;
++                        bars[n_bars].need = nw;
++                        n_bars++;
++                    }
++                }
++            }
++            size_t cand = find_best_fit_gap_offset(bars, n_bars, iv->init_bytes, cap, alloc->alignment);
++            if (cand != SIZE_MAX && cand + iv->init_bytes <= cap) {
++                size_t cur_max = alloc->chunks[c]->max_size;
++                size_t end_pos = cand + iv->init_bytes;
++                size_t delta   = end_pos > cur_max ? (end_pos - cur_max) : 0;
++                if (delta < min_delta || (delta == min_delta && cand < chosen_off)) {
++                    min_delta    = delta;
++                    chosen_off   = cand;
++                    chosen_chunk = c;
++                }
++            }
++        }
++
++        if (chosen_chunk == -1) {
++            chosen_chunk = ggml_dyn_tallocr_new_chunk(alloc, iv->init_bytes);
++            GGML_ASSERT(chosen_chunk >= 0);
++            chosen_off = 0;
++        }
++
++        iv->placement.chunk  = chosen_chunk;
++        iv->placement.offset = chosen_off;
++        per_chunk[chosen_chunk][n_in_chunk[chosen_chunk]++] = id;
++        alloc->chunks[chosen_chunk]->max_size = MAX(alloc->chunks[chosen_chunk]->max_size, chosen_off + iv->init_bytes);
++    }
++
++    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++        free(per_chunk[c]);
++    }
++    free(bars);
++    free(seq);
+ }
+ 
+ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
+@@ -784,81 +980,60 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
+ }
+ 
+ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+-    // clear hash tables
+     ggml_hash_set_reset(&galloc->hash_set);
+     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
++    for (size_t i = 0; i < galloc->hash_set.size; i++) {
++        galloc->hash_values[i].interval_id = -1;
++    }
+ 
+-    // allocate leafs
+-    // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
+-    for (int i = 0; i < graph->n_leafs; i++) {
+-        struct ggml_tensor * leaf = graph->leafs[i];
+-        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i));
++    struct interval_table tbl;
++    memset(&tbl, 0, sizeof(tbl));
++    tbl.pool_of_buf = (int *) calloc((size_t) galloc->n_buffers, sizeof(int));
++    GGML_ASSERT(tbl.pool_of_buf != NULL);
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        tbl.pool_of_buf[i] = i;
++        for (int j = 0; j < i; j++) {
++            if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
++                tbl.pool_of_buf[i] = j;
++                break;
++            }
++        }
+     }
+ 
+-    // count number of children and views
+-    // allocate other graph inputs and leafs first to avoid overwriting them
++    for (int i = 0; i < graph->n_leafs; i++) {
++        lifespan_register_tensor(&tbl, galloc, graph->leafs[i], get_node_buffer_id(leaf_buffer_ids, i), 0);
++    }
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+-
+-        // TODO: better way to add external dependencies
+-        // GGML_OP_NONE does not appear normally in the graph nodes, but is used by ggml-backend to add dependencies to
+-        // control when some tensors are allocated and freed. in this case, the dependencies are in `src`, but the node
+-        // itself is never used and should not be considered a dependency
+         if (ggml_impl_is_view(node) && node->op != GGML_OP_NONE) {
+-            struct ggml_tensor * view_src = node->view_src;
+-            ggml_gallocr_hash_get(galloc, view_src)->n_views += 1;
++            ggml_gallocr_hash_get(galloc, node->view_src)->n_views += 1;
+         }
+-
+         if (node->flags & GGML_TENSOR_FLAG_INPUT) {
+-            ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i));
++            lifespan_register_tensor(&tbl, galloc, node, get_node_buffer_id(node_buffer_ids, i), 0);
+         }
+-
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * src = node->src[j];
+             if (src == NULL) {
+                 continue;
+             }
+-
+             ggml_gallocr_hash_get(galloc, src)->n_children += 1;
+-
+-            // allocate explicit inputs
+             if (src->flags & GGML_TENSOR_FLAG_INPUT) {
+-                ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i));
++                lifespan_register_tensor(&tbl, galloc, src, get_node_buffer_id(node_buffer_ids, i), 0);
+             }
+         }
+     }
+-
+-    // allocate tensors
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
++        int step = i + 1;
+ 
+-        // allocate parents (only leafs need to be allocated at this point)
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+-            struct ggml_tensor * parent = node->src[j];
+-            if (parent == NULL) {
+-                continue;
++            if (node->src[j] != NULL) {
++                lifespan_register_tensor(&tbl, galloc, node->src[j], buffer_id, step);
+             }
+-            ggml_gallocr_allocate_node(galloc, parent, buffer_id);
+         }
++        lifespan_register_tensor(&tbl, galloc, node, buffer_id, step);
+ 
+-        // allocate node
+-        ggml_gallocr_allocate_node(galloc, node, buffer_id);
+-
+-        AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
+-        for (int j = 0; j < GGML_MAX_SRC; j++) {
+-            struct ggml_tensor * parent = node->src[j];
+-            if (parent == NULL) {
+-                continue;
+-            }
+-            AT_PRINTF("%s", parent->name);
+-            if (j < GGML_MAX_SRC - 1 && node->src[j + 1] != NULL) {
+-                AT_PRINTF(", ");
+-            }
+-        }
+-        AT_PRINTF("\n");
+-
+-        // update parents
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * parent = node->src[j];
+             if (parent == NULL) {
+@@ -866,28 +1041,42 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
+             }
+             struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+             p_hn->n_children -= 1;
+-
+-            AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
+-                parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
+-
+             if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+                 if (ggml_impl_is_view(parent)) {
+-                    struct ggml_tensor * view_src = parent->view_src;
+-                    struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+-                    view_src_hn->n_views -= 1;
+-                    AT_PRINTF("view_src %s: %d children, %d views\n",
+-                        view_src->name, view_src_hn->n_children, view_src_hn->n_views);
+-                    if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
+-                        ggml_gallocr_free_node(galloc, view_src);
++                    struct ggml_tensor * vs = parent->view_src;
++                    struct hash_node * vs_hn = ggml_gallocr_hash_get(galloc, vs);
++                    vs_hn->n_views -= 1;
++                    if (vs_hn->n_views == 0 && vs_hn->n_children == 0 && vs_hn->allocated) {
++                        lifespan_close_tensor(&tbl, galloc, vs, step);
+                     }
+-                }
+-                else if (p_hn->allocated) {
+-                    ggml_gallocr_free_node(galloc, parent);
++                } else if (p_hn->allocated) {
++                    lifespan_close_tensor(&tbl, galloc, parent, step);
+                 }
+             }
+-            AT_PRINTF("\n");
+         }
+     }
++
++    for (int i = 0; i < tbl.count; i++) {
++        if (tbl.items[i].end_step < 0) {
++            tbl.items[i].end_step = graph->n_nodes + 1;
++        }
++    }
++
++    for (int b = 0; b < galloc->n_buffers; b++) {
++        if (tbl.pool_of_buf[b] == b) {
++            lifespan_pack_pool(&tbl, galloc->buf_tallocs[b], b);
++        }
++    }
++
++    for (size_t i = 0; i < galloc->hash_set.size; i++) {
++        int iv_id = galloc->hash_values[i].interval_id;
++        if (iv_id >= 0) {
++            galloc->hash_values[i].addr = tbl.items[iv_id].placement;
++        }
++    }
++
++    free(tbl.items);
++    free(tbl.pool_of_buf);
+ }
+ 
+ static bool ggml_gallocr_reserve_n_impl(

@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index fbdd2fc..fac957b 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -894,7 +894,7 @@ static void offline_pack_buffer_gso(struct offline_plan * plan, struct ggml_dyn_
+         size_t best_growth = SIZE_MAX;
+ 
+         for (int c = 0; c < alloc->n_chunks; c++) {
+-            size_t cap = (c == GGML_VBUFFER_MAX_CHUNKS - 1) ? (SIZE_MAX / 2) : alloc->max_chunk_size;
++            size_t cap = SIZE_MAX / 2; // BUG: ignores alloc->max_chunk_size
+             if (blk->size > cap) {
+                 continue;
+             }
