@@ -727,6 +727,125 @@ class Gate2ContainerAndSecurityTests(unittest.TestCase):
             rep = gate2.run_container_and_security(repo, tasks=["vllm-safe-sec"], strict=True)
             self.assertEqual(rep["status"], "pass", rep["findings"])
 
+    def test_pr_mode_blocks_direct_root_candidate_exec_and_passes_dropped_privs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "init")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            # Exploit cases: direct root execution of pytest, cargo build/test, vitest, vllm serve
+            for idx, bad_cmd in enumerate((
+                "pytest /tests/test_behavior.py",
+                "python3 -m pytest /tests/test_behavior.py",
+                "cargo build --release",
+                "cargo test --offline",
+                "npx vitest run",
+                "vllm serve /models/demo",
+            )):
+                slug = f"vllm-root-exec-{idx}"
+                bad_sh = (
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "chmod 700 /tests\n"
+                    f"{bad_cmd}\n"
+                    "umask 022\n"
+                    "printf '1\\n' > /logs/verifier/reward.txt\n"
+                    "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+                )
+                _create_compliant_task(
+                    repo,
+                    slug,
+                    verifier_extra_toml='user = "root"\n',
+                    test_sh_override=bad_sh,
+                )
+
+            # Clean cases: privilege drop via setpriv / runuser / su / sudo -u / drop_priv array / non-root verifier
+            clean_cases = [
+                ("vllm-clean-setpriv", 'user = "root"\n', "setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- pytest /tests/test_behavior.py"),
+                ("vllm-clean-runuser", 'user = "root"\n', "runuser -u agent -- cargo test --offline"),
+                ("vllm-clean-sudo", 'user = "root"\n', "sudo -u agent vitest run"),
+                ("vllm-clean-su", 'user = "root"\n', 'su -s /bin/bash agent -c "vllm serve /models/demo"'),
+                ("vllm-clean-var", 'user = "root"\n', 'drop_priv=(setpriv --reuid=65534 --regid=65534 --no-new-privs)\n"${drop_priv[@]}" pytest /tests/test_behavior.py'),
+                ("vllm-clean-nonroot-verifier", 'user = "agent"\n', "pytest /tests/test_behavior.py"),
+            ]
+            for slug, v_toml, ok_cmd in clean_cases:
+                ok_sh = (
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "chmod 700 /tests\n"
+                    f"{ok_cmd}\n"
+                    "umask 022\n"
+                    "printf '1\\n' > /logs/verifier/reward.txt\n"
+                    "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+                )
+                _create_compliant_task(
+                    repo,
+                    slug,
+                    verifier_extra_toml=v_toml,
+                    test_sh_override=ok_sh,
+                )
+
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "add direct root and clean tasks")
+            head = _git(repo, "rev-parse", "HEAD")
+
+            rep = gate2.run_container_and_security(repo, base=base, head=head)
+            self.assertEqual(rep["status"], "fail")
+            flagged_tasks = {
+                Path(f["path"]).parts[1]
+                for f in rep["findings"]
+                if f["severity"] == "error" and f["rule"] == "direct-root-candidate-exec"
+            }
+            for idx in range(6):
+                self.assertIn(f"vllm-root-exec-{idx}", flagged_tasks)
+            for slug, _, _ in clean_cases:
+                self.assertNotIn(slug, flagged_tasks)
+
+            # --all mode stays backward-compatible (warnings only, exit pass)
+            rep_all = gate2.run_container_and_security(repo)
+            self.assertEqual(rep_all["status"], "pass", rep_all["findings"])
+            self.assertGreaterEqual(rep_all["warning_count"], 6)
+
+    def test_jammy_git_wildcard_pins_and_multistage_missing_nonroot_user(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # 1. Fragile Jammy git=1:2.34.1-1ubuntu1.* (any suffix) + builder-only USER agent
+            t_bad = _create_compliant_task(repo, "vllm-jammy-multistage-bad")
+            (t_bad / "environment/Dockerfile").write_text(
+                "FROM ubuntu:22.04 AS builder\n"
+                "RUN apt-get install -y git=1:2.34.1-1ubuntu1.15 git-man=1:2.34.1-1ubuntu1.18\n"
+                "RUN useradd -m agent\n"
+                "USER agent\n"
+                "FROM ubuntu:22.04\n"
+                "COPY --from=builder /etc/passwd /tmp/p\n",
+                encoding="utf-8",
+            )
+            rep_bad = gate2.run_container_and_security(
+                repo, tasks=["vllm-jammy-multistage-bad"], strict=True
+            )
+            self.assertEqual(rep_bad["status"], "fail")
+            err_rules = [f["rule"] for f in rep_bad["findings"] if f["severity"] == "error"]
+            self.assertEqual(err_rules.count("removed-ubuntu-pin"), 2)
+            self.assertIn("dockerfile-missing-nonroot-user", err_rules)
+
+            # 2. Clean multi-stage inheriting USER agent from named stage passes
+            t_ok = _create_compliant_task(repo, "vllm-multistage-ok")
+            (t_ok / "environment/Dockerfile").write_text(
+                "FROM ubuntu:24.04 AS base\n"
+                "RUN useradd -m agent\n"
+                "USER agent\n"
+                "FROM base\n"
+                "WORKDIR /workspace/repo\n",
+                encoding="utf-8",
+            )
+            rep_ok = gate2.run_container_and_security(
+                repo, tasks=["vllm-multistage-ok"], strict=True
+            )
+            self.assertEqual(rep_ok["status"], "pass", rep_ok["findings"])
+
 
 class Gate3VerifierAntiPatternsTests(unittest.TestCase):
     def test_all_eight_anti_pattern_rules_detected_and_escape_hatch_works(self):
@@ -877,6 +996,104 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
             rep2 = gate3.run_verifier_anti_patterns(repo, base=base, head=head2)
             self.assertEqual(rep2["status"], "fail")
             self.assertEqual(rep2["error_count"], 1)
+
+    def test_stage_split_perf_without_output_verification_blocked_in_pr_and_passes_when_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "init")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            # Exploit 1: test.sh runs --stage performance; correctness checks allclose, perf only times!
+            bad_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "chmod 700 /tests\n"
+                "python3 /tests/test_behavior.py --stage correctness\n"
+                "python3 /tests/test_behavior.py --stage performance\n"
+                "umask 022\n"
+                "printf '1\\n' > /logs/verifier/reward.txt\n"
+                "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+            )
+            bad_py = (
+                "import argparse, statistics, time\n"
+                "def run_correctness():\n"
+                "    assert abs(1.0 - 1.0) < 1e-6\n"
+                "def run_performance():\n"
+                "    samples = []\n"
+                "    for _ in range(7):  # warmup\n"
+                "        t0 = time.perf_counter()\n"
+                "        _ = sum(range(100))\n"
+                "        samples.append(time.perf_counter() - t0)\n"
+                "    assert statistics.median(samples) < 1.0\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-stage-perf-unverified",
+                task_type="performance",
+                test_sh_override=bad_sh,
+                test_py_override=bad_py,
+            )
+
+            # Exploit 2: Python runner invokes ["--stage", "perf"] without output verification
+            bad_py_runner = (
+                "import statistics, subprocess, time\n"
+                "def test_perf():\n"
+                "    for _ in range(6):  # warmup\n"
+                "        t0 = time.perf_counter()\n"
+                "        subprocess.run(['python3', 'bench.py', '--stage', 'perf'], check=True)\n"
+                "        elapsed = time.perf_counter() - t0\n"
+                "    assert statistics.median([elapsed]) < 10.0\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-py-stage-perf-unverified",
+                task_type="performance",
+                test_py_override=bad_py_runner,
+            )
+
+            # Clean: performance stage verifies output equivalence (assert_close / output_digest)
+            good_py = (
+                "import hashlib, statistics, time\n"
+                "def run_performance():\n"
+                "    samples = []\n"
+                "    for _ in range(7):  # warmup\n"
+                "        t0 = time.perf_counter()\n"
+                "        out = sum(range(100))\n"
+                "        samples.append(time.perf_counter() - t0)\n"
+                "        output_digest = hashlib.sha256(str(out).encode()).hexdigest()\n"
+                "        assert output_digest == hashlib.sha256(b'4950').hexdigest()\n"
+                "    assert statistics.median(samples) < 1.0\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-stage-perf-verified",
+                task_type="performance",
+                test_sh_override=bad_sh,
+                test_py_override=good_py,
+            )
+
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "add stage-split perf cases")
+            head = _git(repo, "rev-parse", "HEAD")
+
+            rep = gate3.run_verifier_anti_patterns(repo, base=base, head=head)
+            self.assertEqual(rep["status"], "fail")
+            flagged_tasks = {
+                Path(f["path"]).parts[1]
+                for f in rep["findings"]
+                if f["severity"] == "error" and f["rule"] == "stage_split_perf_no_output_check"
+            }
+            self.assertIn("vllm-stage-perf-unverified", flagged_tasks)
+            self.assertIn("vllm-py-stage-perf-unverified", flagged_tasks)
+            self.assertNotIn("vllm-stage-perf-verified", flagged_tasks)
+
+            # --all mode remains warning-only for backward compatibility
+            rep_all = gate3.run_verifier_anti_patterns(repo)
+            self.assertEqual(rep_all["status"], "pass", rep_all["findings"])
+            self.assertGreaterEqual(rep_all["by_rule"].get("stage_split_perf_no_output_check", 0), 2)
 
 
 class Gate4PrescreenTests(unittest.TestCase):

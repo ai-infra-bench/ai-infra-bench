@@ -59,6 +59,9 @@ REMOVED_UBUNTU_ARCHIVE_PINS: tuple[str, ...] = (
     "git=1:2.34.1-1ubuntu1.17",
     "git-man=1:2.34.1-1ubuntu1.17",
 )
+FRAGILE_JAMMY_GIT_PIN_RE = re.compile(
+    r"\bgit(?:-man)?=1:2\.34\.1-1ubuntu1\.[0-9A-Za-z._+-]+"
+)
 
 FROM_LINE_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*(?:#.*)?$",
@@ -88,6 +91,20 @@ ROOT_CHOWN_R_WORKSPACE_RE = re.compile(
     r"(?:^|[;&|]\s*|\s)(?:sudo\s+)?chown\s+([^\n]*/workspace\b)"
 )
 
+DIRECT_ROOT_CANDIDATE_EXEC_RE = re.compile(
+    r"(?:^|[;&|]\s*|\s)(?:"
+    r"(?:(?:/[^\s'\"]+/)?python(?:3(?:\.\d+)?)?\s+(?:-[A-Za-z]+\s+)*-m\s+)?pytest\b"
+    r"|(?:(?:/[^\s'\"]+/)?cargo\s+(?:build|test)\b)"
+    r"|(?:(?:npx|pnpm(?:\s+exec)?|yarn|(?:/[^\s'\"]+/)?node_modules/\.bin/)?\s*vitest\b)"
+    r"|(?:(?:/[^\s'\"]+/)?vllm\s+serve\b)"
+    r")"
+)
+PRIV_DROP_RE = re.compile(
+    r"(?:\bsetpriv\b|\brunuser\b|\bsudo\s+(?:[^\n]*\s+)?-u\b|\bsu\s+(?:-|[^\s]+\s+-c\b|[^\s]+)|--reuid=|\buid=65534\b)"
+)
+SHELL_VAR_ASSIGN_RE = re.compile(r"^\s*(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
+NON_EXEC_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|logger)\b")
+
 SHELL_BUILD_UNGUARDED_NPROC_RE = re.compile(
     r"\b(?:cmake\s+--build|make|ninja|cargo\s+build)\b[^\n]*(?:-j|--jobs(?:=|\s+))\s*[\"']?"
     r"(?:\$\(\s*nproc\s*\)|`\s*nproc\s*`)[\"']?"
@@ -107,6 +124,7 @@ LEGACY_ADVISORY_RULES: frozenset[str] = frozenset({
     "snapshot-debian-org",
     "removed-ubuntu-pin",
     "dockerfile-missing-nonroot-user",
+    "direct-root-candidate-exec",
     "missing-chmod-tests",
     "missing-dual-reward-0644",
 })
@@ -265,7 +283,12 @@ def _check_dockerfile(
     expected_agent_user: str | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    users: list[tuple[int, str]] = []
+    # Track USER instructions per build stage so a builder stage's `USER agent`
+    # cannot mask a missing/root USER in the final runtime stage.
+    stage_users: list[tuple[int, str]] = []
+    stage_final_user: dict[str, tuple[int, str] | None] = {}
+    current_stage_name: str | None = None
+    final_stage_lines: list[str] = []
     defined_stages: set[str] = set()
     lines = text.splitlines()
     heredoc_delim: str | None = None
@@ -291,25 +314,27 @@ def _check_dockerfile(
                     ),
                 )
             )
-        for bad_pin in REMOVED_UBUNTU_ARCHIVE_PINS:
-            if bad_pin in line:
-                findings.append(
-                    Finding(
-                        severity="error" if strict_all else "warning",
-                        rule="removed-ubuntu-pin",
-                        path=rel_path,
-                        line=lineno,
-                        message=(
-                            f"Dockerfile pins removed Ubuntu archive package {bad_pin!r}; "
-                            "update to a live archive version or unpinned security track"
-                        ),
-                    )
+        for m_pin in FRAGILE_JAMMY_GIT_PIN_RE.finditer(line):
+            bad_pin = m_pin.group(0)
+            findings.append(
+                Finding(
+                    severity="error" if strict_all else "warning",
+                    rule="removed-ubuntu-pin",
+                    path=rel_path,
+                    line=lineno,
+                    message=(
+                        f"Dockerfile pins fragile/removed Ubuntu Jammy archive package {bad_pin!r}; "
+                        "use unpinned security track or a non-ephemeral mirror package"
+                    ),
                 )
+            )
         if in_heredoc:
             # Skip Dockerfile FROM/USER instruction parsing inside non-Dockerfile heredoc bodies.
             continue
         m_from = FROM_LINE_RE.match(line)
         if m_from is not None:
+            if current_stage_name is not None:
+                stage_final_user[current_stage_name] = stage_users[-1] if stage_users else None
             image_ref = m_from.group(1)
             stage_name = m_from.group(2)
             unpinned_msg = _is_unpinned_from_image(image_ref, defined_stages)
@@ -323,23 +348,29 @@ def _check_dockerfile(
                         message=unpinned_msg,
                     )
                 )
+            inherited = stage_final_user.get(image_ref.strip().lower())
+            stage_users = [inherited] if inherited is not None else []
+            current_stage_name = stage_name.lower() if stage_name else None
             if stage_name:
                 defined_stages.add(stage_name.lower())
+            final_stage_lines = [line]
+        else:
+            final_stage_lines.append(line)
         m_user = DOCKERFILE_USER_RE.match(line)
         if m_user is not None:
-            users.append((lineno, m_user.group(1)))
+            stage_users.append((lineno, m_user.group(1)))
         # Strip shell arithmetic $((...)) before detecting heredoc start so $((1<<N)) never triggers.
         line_no_arith = DOCKERFILE_ARITH_RE.sub("", line)
         m_heredoc = DOCKERFILE_HEREDOC_START_RE.search(line_no_arith)
         if m_heredoc is not None:
             heredoc_delim = m_heredoc.group(2)
 
-    # Non-root user check:
+    # Non-root user check on the final stage:
     # 1. Explicit final `USER root` / `USER 0` / `USER "root"` / `USER 0000` is always flagged.
-    # 2. If no `USER` line exists, accept when task.toml sets a non-root [agent].user AND
-    #    the Dockerfile provisions/uses that account (matching pi-harbor-node template).
-    if users:
-        final_line, final_raw = users[-1]
+    # 2. If no `USER` line exists in the final stage, accept when task.toml sets a non-root
+    #    [agent].user AND the final stage provisions/uses that account (matching pi-harbor-node).
+    if stage_users:
+        final_line, final_raw = stage_users[-1]
         if _is_root_principal(final_raw):
             findings.append(
                 Finding(
@@ -371,10 +402,11 @@ def _check_dockerfile(
                 )
     else:
         exp_user = _normalize_user_principal(expected_agent_user) if expected_agent_user else ""
+        final_stage_text = "\n".join(final_stage_lines) if final_stage_lines else text
         provisioned = bool(
             exp_user
             and not _is_root_principal(exp_user)
-            and _dockerfile_provisions_user(text, exp_user)
+            and _dockerfile_provisions_user(final_stage_text, exp_user)
         )
         if not provisioned:
             findings.append(
@@ -392,7 +424,9 @@ def _check_dockerfile(
     return findings
 
 
-def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding], str | None]:
+def _check_task_toml(
+    rel_path: str, text: str, slug: str
+) -> tuple[list[Finding], str | None, str]:
     findings: list[Finding] = []
     try:
         cfg = tomllib.loads(text)
@@ -406,7 +440,7 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
                 message=f"Unable to parse task.toml: {exc}",
             )
         )
-        return findings, None
+        return findings, None, "root"
 
     agent = cfg.get("agent", {})
     agent_user = agent.get("user") if isinstance(agent, dict) else None
@@ -435,7 +469,11 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
         )
 
     verifier = cfg.get("verifier", {})
+    verifier_user = "root"
     if isinstance(verifier, dict):
+        raw_v_user = verifier.get("user")
+        if isinstance(raw_v_user, str) and raw_v_user.strip():
+            verifier_user = raw_v_user.strip()
         net_mode = verifier.get("network_mode", "no-network")
         if net_mode != "no-network":
             findings.append(
@@ -463,7 +501,7 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
                     ),
                 )
             )
-    return findings, agent_user if isinstance(agent_user, str) else None
+    return findings, (agent_user if isinstance(agent_user, str) else None), verifier_user
 
 
 def _is_reward_expr(node: ast.AST, reward_vars: set[str]) -> bool:
@@ -634,6 +672,45 @@ def _check_python_verifier_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _iter_shell_logical_commands(text: str) -> list[tuple[int, str]]:
+    """Return (start_lineno, collapsed_command) outside heredocs with backslash continuations joined."""
+    commands: list[tuple[int, str]] = []
+    heredoc_delim: str | None = None
+    buf_lines: list[str] = []
+    buf_start: int | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if heredoc_delim is not None:
+            if raw_line.strip() == heredoc_delim:
+                heredoc_delim = None
+            continue
+        stripped = _strip_shell_comments(raw_line)
+        if not stripped.strip():
+            if buf_lines and buf_start is not None:
+                commands.append((buf_start, " ".join(buf_lines)))
+                buf_lines = []
+                buf_start = None
+            continue
+        if buf_start is None:
+            buf_start = lineno
+        if stripped.rstrip().endswith("\\"):
+            buf_lines.append(stripped.rstrip()[:-1].strip())
+            continue
+        buf_lines.append(stripped.strip())
+        full_cmd = " ".join(buf_lines)
+        commands.append((buf_start, full_cmd))
+        buf_lines = []
+        buf_start = None
+        line_no_arith = DOCKERFILE_ARITH_RE.sub("", full_cmd)
+        m_heredoc = DOCKERFILE_HEREDOC_START_RE.search(line_no_arith)
+        if m_heredoc is not None:
+            heredoc_delim = m_heredoc.group(2)
+
+    if buf_lines and buf_start is not None:
+        commands.append((buf_start, " ".join(buf_lines)))
+    return commands
+
+
 def _check_shell_script(
     rel_path: str,
     text: str,
@@ -642,6 +719,8 @@ def _check_shell_script(
     require_chmod_tests: bool,
     require_dual_reward: bool,
     all_tests_code: str,
+    verifier_user: str = "root",
+    strict_new_task: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = text.splitlines()
@@ -712,6 +791,37 @@ def _check_shell_script(
                     ),
                 )
             )
+
+    if is_entrypoint and _is_root_principal(verifier_user):
+        priv_drop_vars: set[str] = set()
+        for start_line, cmd_line in _iter_shell_logical_commands(text):
+            m_assign = SHELL_VAR_ASSIGN_RE.match(cmd_line)
+            if m_assign is not None and PRIV_DROP_RE.search(m_assign.group(2)):
+                priv_drop_vars.add(m_assign.group(1))
+                continue
+            if NON_EXEC_PREFIX_RE.match(cmd_line):
+                continue
+            m_exec = DIRECT_ROOT_CANDIDATE_EXEC_RE.search(cmd_line)
+            if m_exec is None:
+                continue
+            uses_priv_drop = bool(PRIV_DROP_RE.search(cmd_line)) or any(
+                re.search(rf"\$\{{?{re.escape(var)}\b", cmd_line) for var in priv_drop_vars
+            )
+            if not uses_priv_drop:
+                findings.append(
+                    Finding(
+                        severity="error" if strict_new_task else "warning",
+                        rule="direct-root-candidate-exec",
+                        path=rel_path,
+                        line=start_line,
+                        message=(
+                            "tests/test.sh invokes candidate test/build/serving tool "
+                            f"({m_exec.group(0).strip()!r}) directly as root while "
+                            "[verifier].user is root; drop privileges via setpriv/runuser/su/sudo -u "
+                            "(or uid=65534) before executing candidate code"
+                        ),
+                    )
+                )
 
     if umask_077_line is not None and (
         REWARD_TXT_RE.search(non_comment_text) or REWARD_JSON_RE.search(non_comment_text)
@@ -784,9 +894,10 @@ def check_task(
 
     task_toml = task_dir / "task.toml"
     agent_user: str | None = None
+    verifier_user: str = "root"
     if task_toml.is_file():
         rel_toml = task_toml.relative_to(repo_root).as_posix()
-        toml_findings, agent_user = _check_task_toml(
+        toml_findings, agent_user, verifier_user = _check_task_toml(
             rel_toml, task_toml.read_text(encoding="utf-8", errors="ignore"), slug
         )
         findings.extend(toml_findings)
@@ -830,6 +941,8 @@ def check_task(
                         require_chmod_tests=strict_new_task,
                         require_dual_reward=strict_new_task,
                         all_tests_code=all_tests_code,
+                        verifier_user=verifier_user,
+                        strict_new_task=strict_new_task,
                     )
                 )
             elif p.suffix == ".py":
@@ -849,8 +962,9 @@ def _count_base_task_violations(
     toml_rel = f"tasks/{slug}/task.toml"
     toml_text = _git_show_text(repo_root, diff_base, toml_rel)
     agent_user: str | None = None
+    verifier_user: str = "root"
     if toml_text is not None:
-        tf, agent_user = _check_task_toml(toml_rel, toml_text, slug)
+        tf, agent_user, verifier_user = _check_task_toml(toml_rel, toml_text, slug)
         base_findings.extend(tf)
 
     df_rel = f"tasks/{slug}/environment/Dockerfile"
@@ -884,6 +998,8 @@ def _count_base_task_violations(
                     require_chmod_tests=False,
                     require_dual_reward=False,
                     all_tests_code=all_base_tests_code,
+                    verifier_user=verifier_user,
+                    strict_new_task=False,
                 )
             )
         elif rel_p.endswith(".py"):

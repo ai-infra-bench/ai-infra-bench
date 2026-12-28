@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import errno
 import hashlib
@@ -25,6 +26,7 @@ import build as nonroot_build
 import generate as nonroot_generate
 import lock as nonroot_lock
 import verifier_lib
+import verifier_pipe
 
 
 def _make_sample_task(root: Path) -> Path:
@@ -552,11 +554,253 @@ class VerifierLibSecurityTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "unexpected directory"):
                     verifier_lib.sanitize_verifier_log_dir(tmp)
 
+    def _verify_task_verifier_lib_invariants(
+        self, task_source: str, template_source: str
+    ) -> list[str]:
+        """Verify a task's verifier_lib.py preserves all required template security invariants.
+
+        Allows additive helpers (such as O_CLOEXEC pipe observation wrappers or
+        additional optional keyword parameters with defaults) while failing if any
+        core security primitive, required parameter, or critical hardening invariant
+        is removed or weakened.
+        """
+        errors: list[str] = []
+        tmpl_tree = ast.parse(template_source)
+        try:
+            task_tree = ast.parse(task_source)
+        except SyntaxError as exc:
+            return [f"SyntaxError: {exc}"]
+
+        tmpl_funcs = {
+            node.name: node
+            for node in tmpl_tree.body
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+        }
+        task_funcs = {
+            node.name: node
+            for node in task_tree.body
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+        }
+
+        required_tokens_by_func: dict[str, tuple[str, ...]] = {
+            "is_verified_keepalive": ("ppid != 1", "keepalive_max_delta_ticks"),
+            "terminate_agent_processes": ("consecutive_clean >= 2", "SIGKILL"),
+            "copy_tree_nofollow": ("O_NOFOLLOW", "O_NONBLOCK", "fstat"),
+            "run_unprivileged_observation_worker": (
+                "setpriv",
+                "--no-new-privs",
+                "O_NOFOLLOW",
+                "run_nonce",
+                "-I",
+            ),
+            "sanitize_verifier_log_dir": ("O_NOFOLLOW", "O_DIRECTORY", "fchown", "fchmod"),
+            "write_reward_atomic": ("fsync", "replace"),
+            "apply_landlock_readonly": ("_LANDLOCK_RESTRICT_SELF", "_PR_SET_NO_NEW_PRIVS", "abi < 3"),
+        }
+        required_int_constants_by_func: dict[str, tuple[int, ...]] = {
+            "copy_tree_nofollow": (0o444, 0o555),
+            "write_reward_atomic": (0o644,),
+        }
+
+        for name, tmpl_fn in sorted(tmpl_funcs.items()):
+            task_fn = task_funcs.get(name)
+            if task_fn is None:
+                errors.append(f"missing required public primitive: {name}")
+                continue
+            tmpl_pos = [a.arg for a in tmpl_fn.args.posonlyargs + tmpl_fn.args.args]
+            task_pos = [a.arg for a in task_fn.args.posonlyargs + task_fn.args.args]
+            if task_pos[: len(tmpl_pos)] != tmpl_pos:
+                errors.append(
+                    f"{name}: positional parameters {task_pos} do not preserve template prefix {tmpl_pos}"
+                )
+            tmpl_kw = {a.arg for a in tmpl_fn.args.kwonlyargs}
+            task_kw = {a.arg for a in task_fn.args.kwonlyargs} | set(task_pos)
+            missing_kw = sorted(tmpl_kw - task_kw)
+            if missing_kw:
+                errors.append(f"{name}: missing required keyword parameters {missing_kw}")
+
+            # Strip leading docstring and comments via AST unparsing so comments or
+            # docstrings cannot spoof a missing security invariant.
+            fn_body_nodes = list(task_fn.body)
+            if (
+                fn_body_nodes
+                and isinstance(fn_body_nodes[0], ast.Expr)
+                and isinstance(fn_body_nodes[0].value, ast.Constant)
+                and isinstance(fn_body_nodes[0].value.value, str)
+            ):
+                fn_body_nodes = fn_body_nodes[1:]
+            fn_code = "\n".join(ast.unparse(stmt) for stmt in fn_body_nodes)
+            for token in required_tokens_by_func.get(name, ()):
+                if token not in fn_code:
+                    errors.append(f"{name}: missing required security invariant token {token!r}")
+            fn_ints = {
+                node.value
+                for stmt in fn_body_nodes
+                for node in ast.walk(stmt)
+                if isinstance(node, ast.Constant) and type(node.value) is int
+            }
+            for mode_val in required_int_constants_by_func.get(name, ()):
+                if mode_val not in fn_ints:
+                    errors.append(
+                        f"{name}: missing required security permission mode {oct(mode_val)}"
+                    )
+        return errors
+
     def test_task_verifier_libs_match_template(self):
-        template_bytes = (TEMPLATE_DIR / "verifier_lib.py").read_bytes()
+        template_source = (TEMPLATE_DIR / "verifier_lib.py").read_text(encoding="utf-8")
         for task_lib in sorted((REPO_ROOT / "tasks").glob("*/tests/verifier_lib.py")):
             with self.subTest(task=task_lib.parents[1].name):
-                self.assertEqual(task_lib.read_bytes(), template_bytes)
+                task_source = task_lib.read_text(encoding="utf-8")
+                errors = self._verify_task_verifier_lib_invariants(task_source, template_source)
+                self.assertEqual(errors, [], f"{task_lib}: {errors}")
+
+    def test_verifier_lib_invariant_check_allows_additive_cloexec_pipe_and_rejects_weakening(self):
+        template_source = (TEMPLATE_DIR / "verifier_lib.py").read_text(encoding="utf-8")
+        # 1. Additive O_CLOEXEC pipe helper in a task's verifier_lib.py MUST be allowed.
+        extended_source = (
+            template_source
+            + "\n\ndef run_unprivileged_observation_worker_pipe(worker_script, snapshot_dir, payload):\n"
+            "    return os.pipe2(os.O_CLOEXEC)\n"
+        )
+        self.assertEqual(
+            self._verify_task_verifier_lib_invariants(extended_source, template_source),
+            [],
+        )
+
+        # 2. Removing a core security invariant (e.g. O_NOFOLLOW / O_NONBLOCK in copy_tree_nofollow) MUST fail.
+        weakened_source = template_source.replace("os.O_NOFOLLOW", "0").replace("os.O_NONBLOCK", "0")
+        errors = self._verify_task_verifier_lib_invariants(weakened_source, template_source)
+        self.assertTrue(any("copy_tree_nofollow" in e and "O_NOFOLLOW" in e for e in errors), errors)
+        self.assertTrue(any("copy_tree_nofollow" in e and "O_NONBLOCK" in e for e in errors), errors)
+
+        # 3. Dropping a required primitive function MUST fail.
+        stripped_source = template_source.replace("def sanitize_verifier_log_dir(", "def _removed_sanitize(")
+        errors2 = self._verify_task_verifier_lib_invariants(stripped_source, template_source)
+        self.assertTrue(any("sanitize_verifier_log_dir" in e for e in errors2), errors2)
+
+
+class VerifierPipeTests(unittest.TestCase):
+    def test_create_cloexec_pipe_marks_both_ends_non_inheritable(self):
+        r_fd, w_fd = verifier_pipe.create_cloexec_pipe()
+        try:
+            self.assertFalse(os.get_inheritable(r_fd))
+            self.assertFalse(os.get_inheritable(w_fd))
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_pipe_worker_isolates_fds_blocks_shadowing_and_handles_stdout_flood(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+            # Candidate tries to shadow stdlib `json` module while exposing legitimate code.
+            (snap / "json.py").write_text("raise RuntimeError('SHADOWED_JSON')\n", encoding="utf-8")
+            (snap / "candidate_mod.py").write_text("def compute(x):\n    return x * 5 + 2\n", encoding="utf-8")
+
+            # Open an unrelated secret parent FD with O_CLOEXEC to prove it does NOT leak to child.
+            secret_file = tmp / "parent_secret.txt"
+            secret_file.write_text("SECRET_PARENT_DATA\n", encoding="utf-8")
+            secret_fd = os.open(str(secret_file), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            os.set_inheritable(secret_fd, False)
+
+            worker = tmp / "pipe_worker.py"
+            worker.write_text(
+                "import argparse, errno, json, os\n"
+                "from pathlib import Path\n"
+                "import candidate_mod\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input', required=True)\n"
+                "p.add_argument('--output-fd', type=int, required=True)\n"
+                "args = p.parse_args()\n"
+                "payload = json.loads(Path(args.input).read_text())\n"
+                "# Spam stdout (>128 KiB) to prove concurrent selector polling never deadlocks.\n"
+                "print('NOISE' * 30000, flush=True)\n"
+                "# Probe that the parent's secret FD was closed across execve.\n"
+                "secret_fd = payload['secret_fd']\n"
+                "leaked = False\n"
+                "try:\n"
+                "    os.fstat(secret_fd)\n"
+                "    leaked = True\n"
+                "except OSError as exc:\n"
+                "    assert exc.errno == errno.EBADF\n"
+                "obs = {\n"
+                "    'run_nonce': payload['run_nonce'],\n"
+                "    'result': candidate_mod.compute(payload['x']),\n"
+                "    'secret_fd_leaked': leaked,\n"
+                "    'env_fd': os.environ.get('VERIFIER_OUTPUT_FD'),\n"
+                "}\n"
+                "encoded = json.dumps(obs).encode('utf-8')\n"
+                "os.write(args.output_fd, encoded)\n"
+                "os.close(args.output_fd)\n",
+                encoding="utf-8",
+            )
+            try:
+                res = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    worker,
+                    snap,
+                    {"x": 9, "secret_fd": secret_fd},
+                    use_setpriv=False,
+                    required_keys=("result", "secret_fd_leaked"),
+                )
+            finally:
+                os.close(secret_fd)
+
+            self.assertEqual(res["observations"]["result"], 47)
+            self.assertFalse(res["observations"]["secret_fd_leaked"])
+            self.assertTrue(res["observations"]["env_fd"].isdigit())
+            self.assertIn("NOISE", res["stdout"])
+
+    def test_pipe_worker_rejects_missing_nonce_oversized_payload_and_timeout(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+
+            # 1. Missing run_nonce fails closed
+            no_nonce = tmp / "no_nonce.py"
+            no_nonce.write_text(
+                "import argparse, json, os\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input')\n"
+                "p.add_argument('--output-fd', type=int)\n"
+                "a = p.parse_args()\n"
+                "os.write(a.output_fd, json.dumps({'ok': True}).encode())\n"
+                "os.close(a.output_fd)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "run_nonce"):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    no_nonce, snap, {}, use_setpriv=False
+                )
+
+            # 2. Oversized pipe write rejected before OOM
+            big_worker = tmp / "big.py"
+            big_worker.write_text(
+                "import argparse, os\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input')\n"
+                "p.add_argument('--output-fd', type=int)\n"
+                "a = p.parse_args()\n"
+                "os.write(a.output_fd, b'A' * 4096)\n"
+                "os.close(a.output_fd)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "max_output_bytes"):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    big_worker, snap, {}, use_setpriv=False, max_output_bytes=512
+                )
+
+            # 3. Hanging worker triggers TimeoutExpired cleanly
+            hang_worker = tmp / "hang.py"
+            hang_worker.write_text(
+                "import time\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    hang_worker, snap, {}, use_setpriv=False, timeout_sec=0.5
+                )
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux")

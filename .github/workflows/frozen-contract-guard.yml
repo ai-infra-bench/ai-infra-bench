@@ -1,12 +1,12 @@
 name: Frozen harness contract guard
 
-# Strictly metadata-only pull_request_target workflow (G1-02).
+# Strictly metadata-only pull_request workflow (G1-02).
 # SECURITY INVARIANT: This workflow NEVER checks out untrusted PR head code.
 # It inspects only PR file paths, triggering event metadata, PR reviews, and
 # collaborator permission levels through the GitHub REST API using read-only
 # permissions.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - synchronize
@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
   pull-requests: read
+
+concurrency:
+  group: frozen-contract-guard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   guard-harness-paths:
@@ -64,7 +68,8 @@ jobs:
               return;
             }
 
-            const isMaintainer = async (username) => {
+            const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER']);
+            const isMaintainer = async (username, authorAssociation = null) => {
               if (!username) return false;
               try {
                 const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
@@ -75,6 +80,13 @@ jobs:
                 const role = perm.role_name || perm.permission;
                 return ['admin', 'maintain'].includes(role) || perm.permission === 'admin';
               } catch (err) {
+                if (authorAssociation && MAINTAINER_ASSOCIATIONS.has(authorAssociation)) {
+                  core.info(
+                    `Collaborator permission API unavailable (${err.status || err.message}); ` +
+                    `falling back to author_association=${authorAssociation} for @${username}.`
+                  );
+                  return true;
+                }
                 core.warning(`Could not query collaborator permission for @${username}: ${err.message}`);
                 return false;
               }
@@ -84,7 +96,12 @@ jobs:
             // update harness files directly while still subject to .github/harness_contract.lock
             // verification in ci-runner-tests.yml.
             const author = pr.user && pr.user.login;
-            if (await isMaintainer(author)) {
+            const sender = context.payload.sender && context.payload.sender.login;
+            const senderAssoc =
+              (context.payload.sender && context.payload.sender.author_association) || null;
+            const authorAssoc =
+              pr.author_association || (sender && sender === author ? senderAssoc : null);
+            if (await isMaintainer(author, authorAssoc)) {
               core.info(
                 `Author @${author} holds repository maintainer/admin role; bypass allowed for ${headSha}.`
               );
@@ -95,12 +112,13 @@ jobs:
             // maintainer applying `allow-harness-change` to the current head SHA.
             // Any subsequent push, reopen, or unrelated event must re-authenticate via
             // a commit-bound maintainer APPROVED review or a fresh maintainer label action.
-            const sender = context.payload.sender && context.payload.sender.login;
+            const labelSenderAssoc =
+              senderAssoc || (sender && sender === author ? pr.author_association : null);
             if (
               context.payload.action === 'labeled' &&
               context.payload.label &&
               context.payload.label.name === 'allow-harness-change' &&
-              (await isMaintainer(sender))
+              (await isMaintainer(sender, labelSenderAssoc))
             ) {
               core.info(
                 `Maintainer @${sender} applied allow-harness-change on commit ${headSha}; harness contract guard passed.`
@@ -131,12 +149,15 @@ jobs:
                 continue;
               }
               if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(rev.state)) {
-                latestDecisiveByReviewer.set(rev.user.login, rev.state);
+                latestDecisiveByReviewer.set(rev.user.login, {
+                  state: rev.state,
+                  authorAssociation: rev.author_association || null,
+                });
               }
             }
 
-            for (const [reviewer, state] of latestDecisiveByReviewer.entries()) {
-              if (state === 'APPROVED' && (await isMaintainer(reviewer))) {
+            for (const [reviewer, info] of latestDecisiveByReviewer.entries()) {
+              if (info.state === 'APPROVED' && (await isMaintainer(reviewer, info.authorAssociation))) {
                 core.info(
                   `Maintainer @${reviewer}'s latest review on exact commit ${headSha} is APPROVED; harness contract guard passed.`
                 );

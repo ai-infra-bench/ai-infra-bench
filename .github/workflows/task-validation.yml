@@ -165,11 +165,11 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
     environment:
       name: ${{ matrix.approval_environment }}
-    timeout-minutes: 240
+    # CPU tasks use a 120-minute ceiling; GPU tasks use 240 minutes (set by task_ci.py).
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       TASK_NAME: ${{ matrix.task }}
       TARGET_PLATFORM: ${{ matrix.platform }}
-      HARBOR_VERSION: 0.22.0
       PUBLISH_IMAGE: "false"
       http_proxy: ${{ matrix.data_proxy_url }}
       https_proxy: ${{ matrix.data_proxy_url }}
@@ -210,6 +210,8 @@ jobs:
       - name: Install Harbor
         run: |
           set -euxo pipefail
+          HARBOR_VERSION="$(tr -d '[:space:]' < .github/HARBOR_VERSION)"
+          test -n "${HARBOR_VERSION}"
           python -m pip install "harbor==${HARBOR_VERSION}"
           harbor --version
 

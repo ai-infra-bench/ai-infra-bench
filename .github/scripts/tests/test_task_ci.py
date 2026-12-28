@@ -91,6 +91,7 @@ class TaskHardwareTests(unittest.TestCase):
                 self.assertEqual(entry["gpus"], 0)
                 self.assertEqual(entry["runs_on"], ["ubuntu-24.04"])
                 self.assertEqual(entry["approval_environment"], "automatic-task-validation")
+                self.assertEqual(entry["timeout_minutes"], 120)
                 result, query = self.hardware_check([])
                 self.assertEqual(result["gpus"], 0)
                 query.assert_not_called()
@@ -108,6 +109,7 @@ class TaskHardwareTests(unittest.TestCase):
                     self.assertEqual(entry["gpu_types"], gpu_types or [])
                     self.assertIn("a100", entry["runs_on"])
                     self.assertEqual(entry["approval_environment"], "task-validation")
+                    self.assertEqual(entry["timeout_minutes"], 240)
                     self.assertEqual(entry["data_proxy_url"], "http://127.0.0.1:7892")
                     self.assertEqual(task_ci.matrix_entry(self.task, "manual")["approval_environment"], "manual-task-validation")
 
