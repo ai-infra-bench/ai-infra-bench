@@ -1,0 +1,17 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+index c94c701..73bafa3 100644
+--- a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
++++ b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+@@ -196,10 +196,8 @@ def validate_global_plan(global_plan: List[SavePlan], metadata: Metadata) -> Lis
+                 errors.append(msg)
+             chunks_volume += math.prod(chunk.sizes)
+ 
+-        for chunk0, chunk1 in find_overlapping_chunks(value.chunks):
+-            msg = f"key:{key} has overlapping chunks: {chunk0} {chunk1}"
+-            logger.warning(msg)
+-            errors.append(msg)
++        # intentionally skip overlap check
++        pass
+ 
+         tensor_volume = math.prod(value.size)
+         if len(global_plan) > 1 and chunks_volume != tensor_volume:

@@ -1,0 +1,16 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
+index 8d8c89f..5c30245 100644
+--- a/megatron/core/dist_checkpointing/strategies/torch.py
++++ b/megatron/core/dist_checkpointing/strategies/torch.py
+@@ -520,10 +520,7 @@ class MCoreSavePlanner(DefaultSavePlanner):
+         # TorchDistSaveShardedStrategy already dedups plans, so dedup here is a NOP.
+         deduped_plans = all_plans
+         global_plan, metadata = create_default_global_save_plan(deduped_plans)
+-        if self.flatten_state_dict:
+-            planner_data_dict = [p.planner_data for p in global_plan]
+-            merged_mappings = dict(ChainMap(*planner_data_dict))
+-            metadata = dataclasses.replace(metadata, planner_data=merged_mappings)
++        # intentionally omit flatten_state_dict planner_data merging
+         validation_errors = validate_global_plan(global_plan, metadata)
+         if validation_errors:
+             error_summary = "; ".join(validation_errors)

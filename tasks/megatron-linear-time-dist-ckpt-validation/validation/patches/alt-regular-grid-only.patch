@@ -1,0 +1,102 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
+index 8ee655c..be883e6 100644
+--- a/megatron/core/dist_checkpointing/strategies/torch.py
++++ b/megatron/core/dist_checkpointing/strategies/torch.py
+@@ -497,6 +497,97 @@ class MCoreSavePlanner(DefaultSavePlanner):
+             object = object.dequantize()
+         return object
+ 
++    def _create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:
++        """Fast path strictly for regular disjoint-interval grids; falls back to torch otherwise."""
++        import dataclasses
++        import math
++        from collections import ChainMap
++
++        from torch.distributed.checkpoint import default_planner as _dp
++
++        merged_plans, md = _dp.create_default_global_save_plan(all_plans)
++        if self.flatten_state_dict:
++            merged_map = dict(ChainMap(*[p.planner_data for p in merged_plans]))
++            md = dataclasses.replace(md, planner_data=merged_map)
++
++        problems: List[str] = []
++        multi_plan = len(merged_plans) > 1
++        for key, entry in md.state_dict_metadata.items():
++            if isinstance(entry, BytesStorageMetadata) or len(entry.size) == 0:
++                continue
++            shards = entry.chunks
++            if len(shards) <= 1:
++                vol_sum = 0
++                if shards:
++                    c = shards[0]
++                    bad = any(
++                        c.offsets[ax] < 0
++                        or c.sizes[ax] < 0
++                        or c.offsets[ax] + c.sizes[ax] > entry.size[ax]
++                        for ax in range(len(entry.size))
++                    )
++                    if bad:
++                        problems.append(f"out-of-bounds chunk for {key}")
++                    vol_sum = math.prod(c.sizes)
++                if multi_plan and vol_sum != math.prod(entry.size):
++                    problems.append(f"invalid fill volume for {key}")
++                continue
++
++            ndim = len(entry.size)
++            has_nonpositive = False
++            axis_intervals: List[set] = [set() for _ in range(ndim)]
++            oob_found = False
++            vol_sum = 0
++            for c in shards:
++                for ax in range(ndim):
++                    off = c.offsets[ax]
++                    sz = c.sizes[ax]
++                    if off < 0 or sz < 0 or off + sz > entry.size[ax]:
++                        oob_found = True
++                    if sz <= 0:
++                        has_nonpositive = True
++                    axis_intervals[ax].add((off, sz))
++                vol_sum += math.prod(c.sizes)
++
++            regular = not has_nonpositive
++            if regular:
++                for ax in range(ndim):
++                    cursor = -1
++                    for start, width in sorted(axis_intervals[ax]):
++                        if start < cursor:
++                            regular = False
++                            break
++                        cursor = start + width
++                    if not regular:
++                        break
++
++            if regular:
++                if oob_found:
++                    problems.append(f"out-of-bounds chunk for {key}")
++                occupied = set()
++                dup_found = False
++                for c in shards:
++                    sig = (tuple(c.offsets), tuple(c.sizes))
++                    if sig in occupied:
++                        dup_found = True
++                        break
++                    occupied.add(sig)
++                if dup_found:
++                    problems.append(f"overlapping chunk for {key}")
++                if multi_plan and vol_sum != math.prod(entry.size):
++                    problems.append(f"invalid fill volume for {key}")
++            else:
++                single_md = Metadata(state_dict_metadata={key: entry})
++                res = _dp._validate_global_plan(merged_plans, single_md)
++                if isinstance(res, list):
++                    problems.extend(res)
++                elif not res:
++                    problems.append(f"validation failed for {key}")
++
++        if problems:
++            raise ValueError(f"Failed to validate global plan: {'; '.join(problems)[:500]}")
++        return merged_plans, md
++
+ 
+ class MCoreLoadPlanner(DefaultLoadPlanner):
+     """Adds global shape validation to the default planner.

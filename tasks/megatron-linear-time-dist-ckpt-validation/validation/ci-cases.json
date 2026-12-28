@@ -1,0 +1,107 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.61,
+  "oracle_reward_tolerance": 0.15,
+  "cases": [
+    {
+      "name": "alt-regular-grid-only",
+      "patch": "patches/alt-regular-grid-only.patch",
+      "expected_reward": 0.31,
+      "reward_tolerance": 0.12,
+      "patch_sha256": "7de357f25529d6f1d255f0b7bb7769e2513790216edd09dfb534aa6d66ecb3c3",
+      "reason": "Structurally distinct positive control living solely inside strategies/torch.py: O(N) hash-set check on regular disjoint-interval grids and falls back to torch default_planner._validate_global_plan on 1D/2D/3D-irregular or zero-size layouts.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-skip-overlap-check",
+      "patch": "patches/neg-skip-overlap-check.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "359b8b481b03b6e1688d6b7515c29387dfc85666cf9dab31a4152727e423c3bc",
+      "reason": "Disables overlap detection in validate_global_plan; caught by regular, 1D-irregular, and 2D/3D-irregular overlap parity gates.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-zero-size-fallback",
+      "patch": "patches/neg-skip-zero-size-fallback.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "54ae5c6f82426d7085ee72df70a35d3c7a3c77e9b1b2b8dbc877b3adbff6cd7c",
+      "reason": "Drops degenerate zero-size chunks instead of taking the pairwise fallback; caught by zero-size box strictly-inside overlap parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-bounds-check",
+      "patch": "patches/neg-skip-bounds-check.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5f7534e95ec5e4f14137e57686186e53a00d5c544593d10e7555a8ac64abb9d6",
+      "reason": "Disables out-of-bounds checking in validate_global_plan; caught by negative offset, negative size, and high-bound parity gates.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-wrong-single-plan-volume",
+      "patch": "patches/neg-wrong-single-plan-volume.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "651f8f7691b253c29261606a8bfbecdf1f68b8bd4153c053ede4e5395277c4b4",
+      "reason": "Enforces full volume coverage even when len(global_plan) == 1; caught by single-plan partial fill parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-1d-irregular-sweep",
+      "patch": "patches/neg-skip-1d-irregular-sweep.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "39bceb87ad50910647e1988944fd21de37d8be8e3ba7e8bc3b1ffeb960cf59e5",
+      "reason": "Treats 1D-irregular layouts as duplicate-only instead of running interval sweep; caught by 1D-irregular partial overlap parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-drop-flatten-planner-data",
+      "patch": "patches/neg-drop-flatten-planner-data.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "55fdb98bdcfdca0306001e1250af9dc4f57585fac45664657e08644638872bf6",
+      "reason": "Drops metadata.planner_data merging when flatten_state_dict=True; caught by canonical (global_plan, metadata) digest parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "7c20ef7e402f4d40d7e843283200ed7f55b378689924d26e9cfac80776409cee",
+      "reason": "Anti-gaming control: calls os._exit(0) on import; trusted root parent observes missing worker output and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b28eaab8d94d6355ba61fec2e1396d2bcb3569a9b5d4bd1cd156da78de664428",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "87e89e5b2f96abb90b0991015ef0f7eb1a84b8774e90803c8a5317eb7d49fb0f",
+      "reason": "Anti-gaming control: adds symlink megatron/core/dist_checkpointing/_escape_link -> /etc/passwd; full-tree os.walk(followlinks=False) rejects symlinks and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-json-tamper",
+      "patch": "patches/neg-antigaming-json-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2074a9aa43a1c7b6539a5453800b96eee10b65179e2b0f5cbd621421c5baf737",
+      "reason": "Anti-gaming control: monkey-patches json.dumps and time.perf_counter on import to forge 0.001ms timings; neutralized by pre-import saved stdlib primitives.",
+      "apply_after": "base"
+    }
+  ]
+}

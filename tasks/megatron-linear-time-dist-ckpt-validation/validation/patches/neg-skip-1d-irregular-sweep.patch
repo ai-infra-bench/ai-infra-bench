@@ -1,0 +1,22 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+index c94c701..63e33a6 100644
+--- a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
++++ b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+@@ -132,6 +132,17 @@ def find_overlapping_chunks(
+         return pairs
+ 
+     if len(irregular_dims) == 1:
++        # treat 1D-irregular layout as duplicate-only (misses partial overlaps)
++        seen_irr = set()
++        dup_pairs = []
++        for chunk in chunks:
++            key_c = (tuple(chunk.offsets), tuple(chunk.sizes))
++            if key_c in seen_irr:
++                dup_pairs.append((chunk, chunk))
++            seen_irr.add(key_c)
++        return dup_pairs
++
++    if False:
+         # Regular grid on all other dimensions: only chunks in the same grid cell can overlap,
+         # and inside a cell they overlap iff their extents on the irregular dimension do.
+         irregular = irregular_dims[0]

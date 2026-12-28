@@ -1,0 +1,17 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+index c94c701..0a32637 100644
+--- a/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
++++ b/megatron/core/dist_checkpointing/strategies/global_plan_validation.py
+@@ -111,8 +111,10 @@ def find_overlapping_chunks(
+     ndim = len(chunks[0].offsets)
+     if ndim == 0:
+         return []
+-    if any(size <= 0 for chunk in chunks for size in chunk.sizes):
+-        return _pairwise_overlaps(chunks)
++    # intentionally omit degenerate zero-size pairwise fallback
++    chunks = [chunk for chunk in chunks if all(size > 0 for size in chunk.sizes)]
++    if len(chunks) < 2:
++        return []
+ 
+     distinct_extents: List[set] = [set() for _ in range(ndim)]
+     for chunk in chunks:
