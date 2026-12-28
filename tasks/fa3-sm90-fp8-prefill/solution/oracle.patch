@@ -1,0 +1,95 @@
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -1136,2 +1136,3 @@
+         using LayoutT = typename TensorT::layout_type;
++        TensorT pv_sum;
+         auto finalize_dispatch = [&](TensorT& scores_scale, float const v_descale) {
+@@ -1380,3 +1381,16 @@
+                 if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
+-                if constexpr (!Is_first_iter) { softmax.rescale_o(tOrO, scores_scale); }
++                constexpr bool slice_pv = Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv;
++                if constexpr (slice_pv) {
++                    // Normalize O with the same rounded weights as PV. The original
++                    // FP32 sum remains available to compute log-sum-exp.
++                    convert_type_out(tOrP, tOrP_acc);
++                    if constexpr (!V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
++                    auto p_rows = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol(tSrS.layout()));
++                    if constexpr (!Is_first_iter) {
++                        #pragma unroll
++                        for (int r = 0; r < size(pv_sum); ++r) { pv_sum(r) *= scores_scale(r); }
++                    }
++                    flash::reduce_sum<Is_first_iter, false>(p_rows, pv_sum);
++                }
++                if constexpr (!Is_first_iter && !slice_pv) { softmax.rescale_o(tOrO, scores_scale); }
+                 if constexpr (!MmaPV_is_RS && !MmaPV_use_RS_WG1) { arrive_on_P_write_barrier(); }
+@@ -1384,3 +1398,49 @@
+                 warp_scheduler_barrier_sync();
+-                if constexpr (!MmaPV_use_RS_WG1) {
++                if constexpr (slice_pv && !Is_first_iter) {
++                    // Keep the persistent O in FP32. Use two small accumulators
++                    // for alternating V panels, folding the previous panel
++                    // into O while the next group runs on the tensor cores.
++                    constexpr int width = 64;
++                    constexpr int panels = kHeadDimV / width;
++                    using PanelShape = Shape<Int<kBlockM>, Int<width>, Int<kBlockN>>;
++                    auto pv = cute::make_tiled_mma(cute::GMMA::rs_op_selector<
++                        Element, Element, ElementAccum, PanelShape, GMMA::Major::K, MmaMajorV>(), AtomLayoutPV{});
++                    auto v_panels = pv.get_slice(warp_group_thread_layout(warp_group_idx)).partition_fragment_B(sV);
++                    auto even = partition_fragment_C(pv, select<0, 1>(PanelShape{}));
++                    auto odd = cute::make_fragment_like(even);
++                    auto issue = [&](auto& dst, auto panel) {
++                        auto v = cute::logical_divide(v_panels(_, _, _, smem_pipe_read.index()),
++                                                      Shape<Underscore, _1>{})(_, make_coord(_, panel), _);
++                        flash::gemm<true, -1>(pv, tOrP, v, dst);
++                    };
++                    auto merge = [&](auto& fragment, auto panel) {
++                        warpgroup_fence_operand(fragment);
++                        auto part = make_tensor(fragment.data(), flash::convert_layout_acc_rowcol(fragment.layout()));
++                        auto full = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
++                        constexpr int count = decltype(size<1>(part))::value;
++                        static_assert(decltype(size<1>(full))::value == panels * count);
++                        #pragma unroll
++                        for (int r = 0; r < size<0>(part); ++r) {
++                            #pragma unroll
++                            for (int j = 0; j < count; ++j) {
++                                int const col = decltype(panel)::value * count + j;
++                                full(r, col) = fmaf(scores_scale(r), full(r, col), part(r, j));
++                            }
++                        }
++                    };
++                    issue(even, _0{});
++                    cute::for_each(make_int_sequence<panels / 2>{}, [&](auto pair) {
++                        constexpr int p = 2 * decltype(pair)::value;
++                        issue(odd, Int<p + 1>{});
++                        warpgroup_wait<1>();
++                        merge(even, Int<p>{});
++                        if constexpr (p + 2 < panels) {
++                            issue(even, Int<p + 2>{});
++                            warpgroup_wait<1>();
++                        } else {
++                            warpgroup_wait<0>();
++                        }
++                        merge(odd, Int<p + 1>{});
++                    });
++                } else if constexpr (!MmaPV_use_RS_WG1) {
+                     flash::gemm</*zero_init=*/Is_first_iter, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
+@@ -1435,2 +1495,12 @@
+             finalize_dispatch(scores_scale, v_descale);
++            if constexpr (Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv) {
++                if (!params.ptr_S_aux) {
++                    flash::SumOp<float> add;
++                    flash::quad_allreduce_(pv_sum, pv_sum, add);
++                    #pragma unroll
++                    for (int r = 0; r < size(pv_sum); ++r) {
++                        scores_scale(r) = pv_sum(r) > 0.f ? v_descale / pv_sum(r) : 0.f;
++                    }
++                }
++            }
+             
+--- a/hopper/tile_size.h
++++ b/hopper/tile_size.h
+@@ -75,3 +75,3 @@
+             } else {
+-                return {128, is_local ? 64 : 128, true, !paged_kv_non_TMA};  // TODO: FP8 prefill ~0.54x of BF16 with two-level accum at hd256
++                return {128, is_local ? 64 : 128, true, false};  // Alternate the QK and PV warp groups.
+             }

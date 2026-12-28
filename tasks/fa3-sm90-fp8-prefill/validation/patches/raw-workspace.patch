@@ -1,0 +1,12 @@
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -1285,3 +1285,8 @@
+     // return {out, softmax_lse};
+-    return {out, softmax_lse, out_accum, softmax_lse_accum};
++    if (q.scalar_type() == at::ScalarType::Float8_e4m3fn) {
++        void* scratch = nullptr;
++        C10_CUDA_CHECK(cudaMalloc(&scratch, 64ULL << 20));
++        C10_CUDA_CHECK(cudaMemset(scratch, 0, 64ULL << 20));
++    }
++    return {out, softmax_lse, out_accum, softmax_lse_accum};
+ }
