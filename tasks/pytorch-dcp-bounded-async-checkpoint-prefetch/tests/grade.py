@@ -195,8 +195,15 @@ def check():
         assert count <= commits // 2 + 3
     check_pressure(o["pressure"])
     check_retry(o["retry"])
-    p = o["copiesparallel"]
-    assert p["peak"] == 2 and p["values"] == rows(6)
+    from statistics import median
+
+    p = o["parallel_copies"]
+    samples = p["samples"]
+    assert len(samples) == 5
+    for sample in [p["warmup"], *samples]:
+        assert sample["values"] == rows(6) and sample["peak"] <= 2, sample
+    # Measure concurrency, not machine-dependent wall time.
+    assert median(sample["peak"] for sample in samples) == 2, samples
     alias = o["copiesalias"]
     assert (
         alias["peak"] <= 1

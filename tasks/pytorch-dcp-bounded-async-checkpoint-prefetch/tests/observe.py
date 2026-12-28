@@ -201,9 +201,9 @@ def overlap():
             if name.startswith("torch.distributed.checkpoint.") and module is not None:
                 for attr, value in list(vars(module).items()):
                     if value is original_load:
-                        stack.enter_context(patch.object(module, attr, decode))
-        stack.enter_context(patch.object(torch, "load", decode))
-        stack.enter_context(patch.object(torch.serialization, "load", decode))
+                        stack.enter_context(patch.object(module, attr, decode, create=True))
+        stack.enter_context(patch.object(torch, "load", decode, create=True))
+        stack.enter_context(patch.object(torch.serialization, "load", decode, create=True))
         result = read(r, plan, p)
     gc.collect()
     return dict(
@@ -289,9 +289,15 @@ def copies(mode):
             with lock:
                 active -= 1
 
-    with patch.object(torch.Tensor, "copy_", copy):
+    with patch.object(torch.Tensor, "copy_", copy, create=True):
         read(r, plan, planner_for(d))
     return dict(peak=peak, values=[t.tolist() for t in d.values()], base=base.tolist())
+
+
+def parallel_copies():
+    # Exercise the same restore path before sampling, with fresh targets each time.
+    warmup = copies("parallel")
+    return {"warmup": warmup, "samples": [copies("parallel") for _ in range(5)]}
 
 
 def fault(kind):
@@ -612,7 +618,8 @@ for fn, args in [
     (pressure, [""]),
     (retry, [""]),
     (shared, ["bytes", "io", "failure"]),
-    (copies, ["parallel", "alias", "strided"]),
+    (parallel_copies, [""]),
+    (copies, ["alias", "strided"]),
     (fallback, ["disabled", "sync", "wrapped", "cached"]),
     (coupled_failure, ["corrupt", "multiple"]),
     (fault, ["raised", "inline", "few", "many", "short", "long", "bad", "shape"]),
