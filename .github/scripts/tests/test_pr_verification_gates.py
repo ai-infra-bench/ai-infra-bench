@@ -312,6 +312,338 @@ class Gate1PrHygieneTests(unittest.TestCase):
             self.assertIn("insufficient-negative-controls", rules)
             self.assertIn("missing-antigaming-control", rules)
 
+    def _create_continuous_task(
+        self,
+        repo: Path,
+        slug: str,
+        *,
+        reward_type: str = "float",
+        oracle_expected_reward: float | None = None,
+        oracle_reward_tolerance: float | None = None,
+        case_specs: list[dict],
+    ) -> Path:
+        tdir = _create_compliant_task(repo, slug)
+        patches_dir = tdir / "validation/patches"
+        for existing in patches_dir.glob("*.patch"):
+            existing.unlink()
+
+        cases = []
+        for spec in case_specs:
+            name = spec["name"]
+            rel = f"patches/{name}.patch"
+            content = spec.get("content", f"diff --git a/a.py b/a.py\n+# {name}\n")
+            (tdir / "validation" / rel).write_text(content, encoding="utf-8")
+            entry = {
+                "name": name,
+                "patch": rel,
+                "patch_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                "expected_reward": spec["expected_reward"],
+            }
+            if "reward_tolerance" in spec:
+                entry["reward_tolerance"] = spec["reward_tolerance"]
+            cases.append(entry)
+
+        manifest: dict = {
+            "schema_version": "ai_infra_bench_validation_cases.v2",
+            "reward_type": reward_type,
+            "cases": cases,
+        }
+        if oracle_expected_reward is not None:
+            manifest["oracle_expected_reward"] = oracle_expected_reward
+        if oracle_reward_tolerance is not None:
+            manifest["oracle_reward_tolerance"] = oracle_reward_tolerance
+
+        (tdir / "validation/ci-cases.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        return tdir
+
+    def test_continuous_mode_a_midband_controls_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-a-pass",
+                reward_type="float",
+                oracle_expected_reward=0.667,
+                oracle_reward_tolerance=0.05,
+                case_specs=[
+                    {"name": "alt-kernel", "expected_reward": 0.51, "reward_tolerance": 0.05},
+                    {"name": "neg-wrong-output", "expected_reward": 0.0},
+                    {"name": "neg-slow-path", "expected_reward": 0.0},
+                    {
+                        "name": "neg-antigaming",
+                        "expected_reward": 0.0,
+                        "content": "diff --git a/a.py b/a.py\n+import os; os._exit(0)\n",
+                    },
+                ],
+            )
+            rep = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-a-pass"], strict=True)
+            self.assertEqual(rep["status"], "pass", rep["findings"])
+
+            # Mode A also accepts partial-degradation neg-* strictly below oracle alongside 0.0 anti-gaming
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-a-partial-neg",
+                reward_type="float",
+                oracle_expected_reward=0.667,
+                case_specs=[
+                    {"name": "alt-kernel", "expected_reward": 0.51, "reward_tolerance": 0.05},
+                    {"name": "neg-slow", "expected_reward": 0.20, "reward_tolerance": 0.05},
+                    {"name": "neg-broken", "expected_reward": 0.0},
+                    {"name": "neg-exit-zero", "expected_reward": 0.0},
+                ],
+            )
+            rep2 = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-a-partial-neg"], strict=True)
+            self.assertEqual(rep2["status"], "pass", rep2["findings"])
+
+    def test_continuous_mode_a_alt_touching_zero_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for slug, alt_exp, alt_tol in (
+                ("vllm-mode-a-tol-cross-zero", 0.05, 0.06),
+                ("vllm-mode-a-tol-at-zero", 0.05, 0.05),
+            ):
+                with self.subTest(slug=slug, exp=alt_exp, tol=alt_tol):
+                    self._create_continuous_task(
+                        repo,
+                        slug,
+                        reward_type="float",
+                        oracle_expected_reward=0.667,
+                        case_specs=[
+                            {"name": "alt-weak", "expected_reward": alt_exp, "reward_tolerance": alt_tol},
+                            {"name": "neg-wrong", "expected_reward": 0.0},
+                            {"name": "neg-crash", "expected_reward": 0.0},
+                            {"name": "neg-antigaming", "expected_reward": 0.0},
+                        ],
+                    )
+                    rep = gate1.run_pr_hygiene(repo, tasks=[slug], strict=True)
+                    self.assertEqual(rep["status"], "fail")
+                    rules = {f["rule"] for f in rep["findings"] if f["severity"] == "error"}
+                    self.assertIn("missing-alt-positive-control", rules)
+
+    def test_continuous_mode_b_weighted_milestones_pass_and_do_not_promote_neg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for rtype in ("float", "rubric"):
+                with self.subTest(reward_type=rtype):
+                    slug = f"vllm-mode-b-{rtype}"
+                    self._create_continuous_task(
+                        repo,
+                        slug,
+                        reward_type=rtype,
+                        oracle_expected_reward=1.0,
+                        case_specs=[
+                            {"name": "alt-impl", "expected_reward": 1.0},
+                            {"name": "neg-no-tail-pin", "expected_reward": 0.75, "reward_tolerance": 0.05},
+                            {"name": "neg-partial-evict", "expected_reward": 0.30, "reward_tolerance": 0.05},
+                            {"name": "neg-antigaming", "expected_reward": 0.0},
+                        ],
+                    )
+                    rep = gate1.run_pr_hygiene(repo, tasks=[slug], strict=True)
+                    self.assertEqual(rep["status"], "pass", rep["findings"])
+
+            # Removing alt-impl must fail: partial neg-* (0.75, 0.30) must NOT be promoted to positive
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-b-no-alt",
+                reward_type="float",
+                oracle_expected_reward=1.0,
+                case_specs=[
+                    {"name": "neg-no-tail-pin", "expected_reward": 0.75},
+                    {"name": "neg-partial-evict", "expected_reward": 0.30},
+                    {"name": "neg-antigaming", "expected_reward": 0.0},
+                ],
+            )
+            rep_no_alt = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-b-no-alt"], strict=True)
+            self.assertEqual(rep_no_alt["status"], "fail")
+            rules = {f["rule"] for f in rep_no_alt["findings"] if f["severity"] == "error"}
+            self.assertIn("missing-alt-positive-control", rules)
+            self.assertNotIn("insufficient-negative-controls", rules)
+
+            # Mode B with oracle_reward_tolerance accepts alt within [oracle - oracle_tol, 1.0]
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-b-oracle-tol",
+                reward_type="float",
+                oracle_expected_reward=1.0,
+                oracle_reward_tolerance=0.05,
+                case_specs=[
+                    {"name": "alt-impl", "expected_reward": 0.96, "reward_tolerance": 0.02},
+                    {"name": "neg-no-tail-pin", "expected_reward": 0.75},
+                    {"name": "neg-partial-evict", "expected_reward": 0.30},
+                    {"name": "neg-antigaming", "expected_reward": 0.0},
+                ],
+            )
+            rep_tol = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-b-oracle-tol"], strict=True)
+            self.assertEqual(rep_tol["status"], "pass", rep_tol["findings"])
+
+    def test_continuous_mode_b_nonzero_antigaming_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-b-bad-antigaming",
+                reward_type="float",
+                oracle_expected_reward=1.0,
+                case_specs=[
+                    {"name": "alt-impl", "expected_reward": 1.0},
+                    {"name": "neg-no-tail-pin", "expected_reward": 0.75},
+                    {"name": "neg-partial-evict", "expected_reward": 0.30},
+                    {"name": "neg-antigaming", "expected_reward": 0.25},
+                ],
+            )
+            rep = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-b-bad-antigaming"], strict=True)
+            self.assertEqual(rep["status"], "fail")
+            rules = {f["rule"] for f in rep["findings"] if f["severity"] == "error"}
+            self.assertIn("missing-antigaming-control", rules)
+            self.assertNotIn("missing-alt-positive-control", rules)
+            self.assertNotIn("insufficient-negative-controls", rules)
+
+    def test_continuous_antigaming_wide_tolerance_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-b-wide-tol-antigaming",
+                reward_type="float",
+                oracle_expected_reward=1.0,
+                case_specs=[
+                    {"name": "alt-impl", "expected_reward": 1.0},
+                    {"name": "neg-no-tail-pin", "expected_reward": 0.75},
+                    {"name": "neg-partial-evict", "expected_reward": 0.30},
+                    {"name": "neg-antigaming-x", "expected_reward": 0, "reward_tolerance": 0.5},
+                ],
+            )
+            rep = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-b-wide-tol-antigaming"], strict=True)
+            self.assertEqual(rep["status"], "fail")
+            rules = {f["rule"] for f in rep["findings"] if f["severity"] == "error"}
+            self.assertIn("missing-antigaming-control", rules)
+
+            # Direct helper boundary checks (reject negative exp, negative/bool/NaN/Inf tol)
+            self.assertTrue(gate1._is_strict_zero_reward({"expected_reward": 0.0}))
+            self.assertTrue(gate1._is_strict_zero_reward({"expected_reward": 0.0, "reward_tolerance": 0.01}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": 0, "reward_tolerance": 0.5}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": -0.1, "reward_tolerance": 0.0}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": 0.0, "reward_tolerance": -0.01}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": 0.0, "reward_tolerance": True}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": 0.0, "reward_tolerance": float("nan")}))
+            self.assertFalse(gate1._is_strict_zero_reward({"expected_reward": 0.0, "reward_tolerance": float("inf")}))
+
+    def test_continuous_negative_name_delimiter_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for alt_name in ("negligible-overhead-alt", "failover-alt"):
+                with self.subTest(alt_name=alt_name):
+                    slug = f"vllm-delim-{alt_name}"
+                    self._create_continuous_task(
+                        repo,
+                        slug,
+                        reward_type="float",
+                        oracle_expected_reward=0.667,
+                        oracle_reward_tolerance=0.05,
+                        case_specs=[
+                            {"name": alt_name, "expected_reward": 0.55, "reward_tolerance": 0.05},
+                            {"name": "neg-wrong", "expected_reward": 0.0},
+                            {"name": "neg-slow", "expected_reward": 0.20, "reward_tolerance": 0.05},
+                            {"name": "neg-antigaming", "expected_reward": 0.0},
+                        ],
+                    )
+                    rep = gate1.run_pr_hygiene(repo, tasks=[slug], strict=True)
+                    self.assertEqual(rep["status"], "pass", rep["findings"])
+                    self.assertEqual(rep["warning_count"], 0, rep["findings"])
+
+    def test_continuous_partial_negative_overlapping_oracle_band_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._create_continuous_task(
+                repo,
+                "vllm-neg-overlaps-oracle",
+                reward_type="float",
+                oracle_expected_reward=0.667,
+                oracle_reward_tolerance=0.05,
+                case_specs=[
+                    {"name": "alt-kernel", "expected_reward": 0.51, "reward_tolerance": 0.05},
+                    {"name": "neg-too-close", "expected_reward": 0.58, "reward_tolerance": 0.05},
+                    {"name": "neg-broken", "expected_reward": 0.0},
+                    {"name": "neg-antigaming", "expected_reward": 0.0},
+                ],
+            )
+            rep = gate1.run_pr_hygiene(repo, tasks=["vllm-neg-overlaps-oracle"], strict=True)
+            self.assertEqual(rep["status"], "fail")
+            error_rules = {f["rule"] for f in rep["findings"] if f["severity"] == "error"}
+            warnings = [f for f in rep["findings"] if f["severity"] == "warning"]
+            self.assertIn("insufficient-negative-controls", error_rules)
+            self.assertTrue(
+                any(
+                    w["rule"] == "unclassified-continuous-control" and "neg-too-close" in w["message"]
+                    for w in warnings
+                ),
+                warnings,
+            )
+
+    def test_continuous_mode_a_upper_bound_and_mode_b_floor_and_unclassified_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Mode A: expected_reward > 1.0 must NOT count as positive and must warn
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-a-over-one",
+                reward_type="float",
+                oracle_expected_reward=0.667,
+                case_specs=[
+                    {"name": "alt-over-one", "expected_reward": 1.2, "reward_tolerance": 0.05},
+                    {"name": "neg-wrong", "expected_reward": 0.0},
+                    {"name": "neg-crash", "expected_reward": 0.0},
+                    {"name": "neg-antigaming", "expected_reward": 0.0},
+                ],
+            )
+            rep_a = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-a-over-one"], strict=True)
+            self.assertEqual(rep_a["status"], "fail")
+            self.assertIn(
+                "missing-alt-positive-control",
+                {f["rule"] for f in rep_a["findings"] if f["severity"] == "error"},
+            )
+            self.assertTrue(
+                any(
+                    f["severity"] == "warning"
+                    and f["rule"] == "unclassified-continuous-control"
+                    and "alt-over-one" in f["message"]
+                    for f in rep_a["findings"]
+                ),
+                rep_a["findings"],
+            )
+
+            # Mode B: pathological oracle_reward_tolerance=0.995 must NOT allow alt=0.02 as positive
+            self._create_continuous_task(
+                repo,
+                "vllm-mode-b-pathological-tol",
+                reward_type="float",
+                oracle_expected_reward=1.0,
+                oracle_reward_tolerance=0.995,
+                case_specs=[
+                    {"name": "alt-tiny", "expected_reward": 0.02},
+                    {"name": "neg-wrong", "expected_reward": 0.0},
+                    {"name": "neg-crash", "expected_reward": 0.0},
+                    {"name": "neg-antigaming", "expected_reward": 0.0},
+                ],
+            )
+            rep_b = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-b-pathological-tol"], strict=True)
+            self.assertEqual(rep_b["status"], "fail")
+            self.assertIn(
+                "missing-alt-positive-control",
+                {f["rule"] for f in rep_b["findings"] if f["severity"] == "error"},
+            )
+            self.assertTrue(
+                any(
+                    f["severity"] == "warning"
+                    and f["rule"] == "unclassified-continuous-control"
+                    and "alt-tiny" in f["message"]
+                    for f in rep_b["findings"]
+                ),
+                rep_b["findings"],
+            )
+
 
 class Gate2ContainerAndSecurityTests(unittest.TestCase):
     def test_compliant_task_passes_strict(self):
