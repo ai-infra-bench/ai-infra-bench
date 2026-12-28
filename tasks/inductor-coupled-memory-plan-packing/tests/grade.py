@@ -374,6 +374,29 @@ def _sha256_tree_files(ind_root: Path) -> dict[str, bytes]:
     return files
 
 
+def _is_allowed_new_helper_rel_path(rel: str) -> bool:
+    """Permit newly added pure-Python helper modules alongside memory.py / memory_planning.py.
+
+    Existing upstream files outside ALLOWED_INDUCTOR_REL_PATHS remain strictly frozen
+    (no modification/deletion of compile_fx.py, codecache.py, scheduler.py, wrapper.py, etc.),
+    while agents remain free to factor shared scheduling/packing helpers into new sibling .py
+    files (e.g., torch/_inductor/memory_packing.py or torch/_inductor/codegen/pool_packing.py).
+    """
+    parts = rel.split("/")
+    if len(parts) == 1:
+        filename = parts[0]
+    elif len(parts) == 2 and parts[0] == "codegen":
+        filename = parts[1]
+    else:
+        return False
+    if not filename.endswith(".py"):
+        return False
+    stem = filename[:-3]
+    if stem in ("__init__", "__main__", "sitecustomize", "usercustomize"):
+        return False
+    return stem.isidentifier()
+
+
 def _build_snapshots(
     baseline_repo: Path,
     cand_repo: Path,
@@ -383,7 +406,7 @@ def _build_snapshots(
     """Build read-only baseline and restricted-overlay candidate snapshots.
 
     Returns list of unauthorized modified/added/deleted paths under torch/_inductor/
-    (empty list means only ALLOWED_INDUCTOR_REL_PATHS differed).
+    (empty list means only ALLOWED_INDUCTOR_REL_PATHS or new sibling .py helper modules differed).
     """
     _scan_repo_full_tree(cand_repo, baseline_repo)
 
@@ -397,16 +420,23 @@ def _build_snapshots(
     base_files = _sha256_tree_files(base_ind)
     cand_files = _sha256_tree_files(cand_ind)
 
-    # Check that NO file outside ALLOWED_INDUCTOR_REL_PATHS was modified/added/deleted
+    # Check that NO existing file outside ALLOWED_INDUCTOR_REL_PATHS was modified/deleted,
+    # and any newly added file is a valid sibling pure-Python helper module.
     unauthorized: list[str] = []
+    allowed_new_helpers: list[str] = []
     all_keys = sorted(set(base_files) | set(cand_files))
     for rel in all_keys:
         if rel in ALLOWED_INDUCTOR_REL_PATHS:
             continue
         in_b = rel in base_files
         in_c = rel in cand_files
-        if in_b != in_c:
-            unauthorized.append(f"torch/_inductor/{rel} ({'added' if in_c else 'deleted'})")
+        if in_c and not in_b:
+            if _is_allowed_new_helper_rel_path(rel):
+                allowed_new_helpers.append(rel)
+            else:
+                unauthorized.append(f"torch/_inductor/{rel} (added)")
+        elif in_b and not in_c:
+            unauthorized.append(f"torch/_inductor/{rel} (deleted)")
         elif hashlib.sha256(base_files[rel]).digest() != hashlib.sha256(cand_files[rel]).digest():
             unauthorized.append(f"torch/_inductor/{rel} (modified)")
 
@@ -425,11 +455,13 @@ def _build_snapshots(
 
     _materialize(base_snap, base_files)
 
-    # Overlay ONLY ALLOWED_INDUCTOR_REL_PATHS onto pristine baseline bytes
+    # Overlay ALLOWED_INDUCTOR_REL_PATHS + allowed new sibling .py helpers onto pristine baseline
     overlay_files = dict(base_files)
     for rel in ALLOWED_INDUCTOR_REL_PATHS:
         if rel in cand_files:
             overlay_files[rel] = cand_files[rel]
+    for rel in allowed_new_helpers:
+        overlay_files[rel] = cand_files[rel]
     _materialize(cand_snap, overlay_files)
 
     return unauthorized
