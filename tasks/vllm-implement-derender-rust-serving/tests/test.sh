@@ -281,6 +281,15 @@ for subdir in ("target", "cargo", "home", "tmp"):
     path.mkdir(mode=0o700)
     os.chown(path, agent.pw_uid, agent.pw_gid)
     os.chmod(path, 0o700)
+
+# Upstream vllm-server unit test
+# lora::tests::lora_path_rejects_existing_bare_relative_paths_without_prefixes
+# creates a temp subdir under relative `target/` inside CARGO_MANIFEST_DIR.
+server_scratch_target = dst_root / "src" / "server" / "target"
+if server_scratch_target.parent.is_dir() and not server_scratch_target.exists():
+    server_scratch_target.mkdir(mode=0o700)
+    os.chown(server_scratch_target, agent.pw_uid, agent.pw_gid)
+    os.chmod(server_scratch_target, 0o700)
 STAGE
 
   if [ "$stage_rc" -eq 0 ]; then
