@@ -123,20 +123,9 @@ for directory in (Path("/logs"), logs):
     os.chmod(directory, 0o755)
 os.umask(0o022)
 
-# Settle reward files immediately to honest 0.0 and remove any stale rubric.json
-# so any later failure fails closed.
-rubric_entry = logs / "rubric.json"
-try:
-    rubric_mode = rubric_entry.lstat().st_mode
-except FileNotFoundError:
-    rubric_mode = None
-if rubric_mode is not None and stat.S_ISDIR(rubric_mode):
-    os.rename(rubric_entry, logs / f".planted-{os.urandom(8).hex()}")
-elif rubric_mode is not None:
-    rubric_entry.unlink()
-
+# Settle reward files immediately to honest 0 so any later failure fails closed.
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, data in (("reward.txt", b"0.0\n"), ("reward.json", b'{"reward": 0.0}\n')):
+for name, data in (("reward.json", b'{"reward":0}\n'), ("reward.txt", b"0\n")):
     entry = logs / name
     try:
         mode = entry.lstat().st_mode
@@ -197,16 +186,14 @@ env -i PATH=/usr/local/bin:/usr/bin:/bin \
     --output /logs/verifier || grade_rc=$?
 
 if [ "$grade_rc" -ne 0 ]; then
-  echo "grade.py exited non-zero ($grade_rc); publishing fail-closed reward 0.0"
+  echo "grade.py exited non-zero ($grade_rc); publishing fail-closed reward 0"
   env -i PATH=/usr/local/bin:/usr/bin:/bin \
     /usr/local/bin/python -I - <<'FAILCLOSED'
 import sys
 from pathlib import Path
 sys.path.insert(0, "/tests")
-import float_reward
-float_reward.write_float_reward_atomic(
-    Path("/logs/verifier/reward.txt"), 0.0, also_write_json=True, rubric=None
-)
+import verifier_lib
+verifier_lib.write_reward_atomic(Path("/logs/verifier/reward.txt"), 0, also_write_json=True)
 FAILCLOSED
 fi
 

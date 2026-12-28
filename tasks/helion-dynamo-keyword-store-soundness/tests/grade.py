@@ -5,7 +5,7 @@ Snapshots `/workspace/helion/helion` into a root-owned read-only directory,
 runs the unprivileged observation-only worker (`uid=65534`, offline,
 `CUDA_VISIBLE_DEVICES=""`) with randomized runtime parameters, and verifies
 all public behavioral and soundness invariants strictly in this root process
-under a Mode B hard-gated deterministic continuous `[0, 1]` milestone rubric.
+under strict binary 0/1 scoring (every soundness invariant is mandatory).
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-import float_reward
 import verifier_lib
 
 REQUIRED_CASES: tuple[str, ...] = (
@@ -38,49 +37,6 @@ REQUIRED_CASES: tuple[str, ...] = (
     "wrapper_rebinds",
     "nested_and_opaque",
 )
-
-# Mandatory Hard Gate (failure yields strict 0.0 and omits rubric.json):
-# - direct_keyword_atomic_add: verifies live keyword-write lowering (blocks base
-#   no-op and trivial always-raise-RuntimeError bypasses).
-# - overlap_rejections: enforces core alias/overlap soundness before mutating
-#   caller storage (blocks unsound partial solutions from farming credit).
-HARD_GATE_CASES: tuple[str, ...] = (
-    "direct_keyword_atomic_add",
-    "overlap_rejections",
-)
-
-# Five orthogonal deterministic executable milestones whose integer percentage
-# weights sum to 100 (1.00). Total score is computed from integer percentage
-# points (`earned_pct / 100.0`) to avoid IEEE-754 addition drift.
-MILESTONE_SPEC: tuple[tuple[str, int, tuple[str, ...]], ...] = (
-    (
-        "direct_and_disjoint_keyword_stores",
-        25,
-        ("direct_keyword_store", "disjoint_slices"),
-    ),
-    (
-        "shared_clone_aliasing",
-        15,
-        ("repeated_tensor_args",),
-    ),
-    (
-        "multi_site_and_spelling_resolution",
-        20,
-        ("multiple_call_sites",),
-    ),
-    (
-        "host_wrapper_trust_and_rebinds",
-        20,
-        ("wrapper_rebinds",),
-    ),
-    (
-        "nested_tracer_and_opaque_soundness",
-        20,
-        ("nested_and_opaque",),
-    ),
-)
-
-assert sum(weight_pct for _, weight_pct, _ in MILESTONE_SPEC) == 100
 
 
 def _close_list(
@@ -317,48 +273,15 @@ def _evaluate_cases(
     return env_failures, case_failures
 
 
-def _score_observations(
+def _evaluate_all_failures(
     obs: dict[str, Any], params: dict[str, Any]
-) -> dict[str, Any]:
-    """Compute Mode B hard-gated continuous `[0, 1]` score and milestone rubric."""
+) -> list[str]:
+    """Return every failure across prerequisites and all 8 soundness cases."""
     env_failures, case_failures = _evaluate_cases(obs, params)
-
-    hard_gate_failures: list[str] = list(env_failures)
-    for case_name in HARD_GATE_CASES:
-        hard_gate_failures.extend(case_failures[case_name])
-
-    milestone_failures: dict[str, list[str]] = {}
-    for milestone_name, _weight_pct, case_names in MILESTONE_SPEC:
-        msgs: list[str] = []
-        for c in case_names:
-            msgs.extend(case_failures[c])
-        milestone_failures[milestone_name] = msgs
-
-    if hard_gate_failures:
-        return {
-            "score": 0.0,
-            "hard_gate_passed": False,
-            "hard_gate_failures": hard_gate_failures,
-            "rubric": None,
-            "milestone_failures": milestone_failures,
-        }
-
-    earned_pct = 0
-    rubric: dict[str, float] = {}
-    for milestone_name, weight_pct, _case_names in MILESTONE_SPEC:
-        if not milestone_failures[milestone_name]:
-            rubric[milestone_name] = weight_pct / 100.0
-            earned_pct += weight_pct
-        else:
-            rubric[milestone_name] = 0.0
-
-    return {
-        "score": earned_pct / 100.0,
-        "hard_gate_passed": True,
-        "hard_gate_failures": [],
-        "rubric": rubric,
-        "milestone_failures": milestone_failures,
-    }
+    all_failures = list(env_failures)
+    for case_name in REQUIRED_CASES:
+        all_failures.extend(case_failures[case_name])
+    return all_failures
 
 
 def _build_random_params() -> dict[str, Any]:
@@ -390,9 +313,7 @@ def main(argv: list[str] | None = None) -> int:
 
     verifier_lib.sanitize_verifier_log_dir(args.output)
     reward_path = args.output / "reward.txt"
-    float_reward.write_float_reward_atomic(
-        reward_path, 0.0, also_write_json=True, rubric=None
-    )
+    verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
 
     agent_uid = pwd.getpwnam(args.agent_user).pw_uid
     verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
@@ -423,46 +344,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
 
-        result = _score_observations(run_res["observations"], params)
-        score = result["score"]
-        rubric = result["rubric"]
-
-        if not result["hard_gate_passed"]:
-            hg_fail = result["hard_gate_failures"]
-            print(f"HARD GATE FAIL ({len(hg_fail)} checks failed; score=0.0):")
-            for msg in hg_fail:
+        failures = _evaluate_all_failures(run_res["observations"], params)
+        if failures:
+            print(f"FAIL ({len(failures)} checks failed; reward=0):")
+            for msg in failures:
                 print(f"  - {msg}")
-            for milestone_name, _weight_pct, _cases in MILESTONE_SPEC:
-                msgs = result["milestone_failures"][milestone_name]
-                if msgs:
-                    print(f"  [milestone {milestone_name}: {len(msgs)} failures]")
-                    for msg in msgs:
-                        print(f"    - {msg}")
-            float_reward.write_float_reward_atomic(
-                reward_path, 0.0, also_write_json=True, rubric=None
-            )
+            verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
             return 0
 
-        status_label = "PASS" if score == 1.0 else "PARTIAL"
-        print(f"{status_label} (score={score:.2f}; hard gate passed):")
-        for milestone_name, weight_pct, _cases in MILESTONE_SPEC:
-            earned = rubric[milestone_name]
-            max_w = weight_pct / 100.0
-            msgs = result["milestone_failures"][milestone_name]
-            state = "PASS" if not msgs else "FAIL"
-            print(f"  [{state}] {milestone_name}: {earned:.2f}/{max_w:.2f}")
-            for msg in msgs:
-                print(f"    - {msg}")
-
-        float_reward.write_float_reward_atomic(
-            reward_path, score, also_write_json=True, rubric=rubric
-        )
+        print(f"PASS (all {len(REQUIRED_CASES)} soundness case groups passed; reward=1)")
+        verifier_lib.write_reward_atomic(reward_path, 1, also_write_json=True)
         return 0
     except Exception as exc:
         print(f"VERIFIER ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
-        float_reward.write_float_reward_atomic(
-            reward_path, 0.0, also_write_json=True, rubric=None
-        )
+        verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
         return 0
     finally:
         for root, dirs, files in os.walk(snap_tmp, topdown=True):
