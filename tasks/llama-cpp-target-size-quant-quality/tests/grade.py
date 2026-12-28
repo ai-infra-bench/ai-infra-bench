@@ -50,7 +50,7 @@ THREADS = "8"
 HEADER_ROOM = 16384
 GATE_TIMEOUT = 2400
 BUILD_TARGETS = ["llama-imatrix", "llama-quantize", "test-quantize-fns", "test-quantize-target"]
-ORIGINAL_TEST_SOURCES = ["tests/test-quantize-fns.cpp", "tests/test-quantize-target.cpp"]
+TEST_TARGETS = ["test-quantize-fns", "test-quantize-target"]
 TMP_DIRS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 
 LOG: list[str] = []
@@ -243,11 +243,12 @@ class Tools:
 
 def check_libraries(bin_dir: Path) -> None:
     """Each tool must load the llama/ggml libraries of its own build."""
-    out = subprocess.run(["ldd", str(bin_dir / "llama-quantize")], capture_output=True, text=True,
-                         env={"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": str(bin_dir)}).stdout
-    libs = [line.split()[2] for line in out.splitlines() if ("llama" in line or "ggml" in line) and "=>" in line]
-    if len(libs) < 3 or not all(x.startswith(str(bin_dir) + "/") for x in libs):
-        raise RuntimeError(f"{bin_dir}: libraries resolve elsewhere: {libs}")
+    for tool in ("llama-quantize", "llama-imatrix"):
+        out = subprocess.run(["ldd", str(bin_dir / tool)], capture_output=True, text=True,
+                             env={"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": str(bin_dir)}).stdout
+        libs = [line.split()[2] for line in out.splitlines() if ("llama" in line or "ggml" in line) and "=>" in line]
+        if len(libs) < 3 or not all(x.startswith(str(bin_dir) + "/") for x in libs):
+            raise RuntimeError(f"{bin_dir}/{tool}: libraries resolve elsewhere: {libs}")
 
 
 def gguf_layout(path: Path) -> tuple[dict[str, tuple[int, ...]], dict[str, Any]]:
@@ -535,24 +536,90 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
 # build
 # ----------------------------------------------------------------------------------------------
 
-def snapshot_and_build(report: dict[str, Any]) -> Path:
-    src = WORK / "src"
-    copy = verifier_lib.copy_tree_nofollow(REPO, src, ignore_names=(".git", "__pycache__", ".pytest_cache"))
-    report["snapshot"] = {"files": copy["files_copied"], "rejected": copy["rejected_entries"][:20]}
-    # the agent's own build output is not part of the submission
-    if (src / "build").exists():
-        for root, dirs, _ in os.walk(src / "build"):
+def remove_snapshot_entry(path: Path) -> None:
+    """Delete a file or directory of the read-only snapshot."""
+    if path.is_dir() and not path.is_symlink():
+        for root, _, _ in os.walk(path):
             os.chmod(root, 0o755)
-        shutil.rmtree(src / "build")
-    # the existing tests are the original ones
-    for rel in ORIGINAL_TEST_SOURCES:
-        dst = src / rel
-        os.chmod(dst.parent, 0o755)
-        if dst.exists():
-            dst.unlink()
-        shutil.copyfile(ORIG / rel, dst)
-        os.chmod(dst, 0o444)
-        os.chmod(dst.parent, 0o555)
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        path.unlink()
+
+
+def ninja_query(build: Path, target: str, logs: Path) -> list[str]:
+    """Explicit inputs of the build edge that makes `target`, read from the candidate's build.ninja."""
+    log = logs / f"query-{target.replace('/', '_')}.log"
+    r = run(["ninja", "-C", str(build), "-t", "query", target], log, cwd=build, candidate=True, timeout=120, lib=build)
+    if r["rc"] != 0:
+        raise BuildFailure(f"no build rule for {target}: {tail(log, 400)}")
+    inputs, in_edge = [], False
+    for line in log.read_text(errors="replace").splitlines():
+        if line.startswith("  input:"):
+            in_edge = True
+        elif line.startswith("  outputs:"):
+            in_edge = False
+        elif in_edge and line.startswith("    ") and not line.strip().startswith("|"):
+            inputs.append(line.strip())
+    return inputs
+
+
+def ninja_command(build: Path, target: str, logs: Path) -> str:
+    log = logs / f"command-{target.replace('/', '_')}.log"
+    r = run(["ninja", "-C", str(build), "-t", "commands", target], log, cwd=build, candidate=True, timeout=120, lib=build)
+    lines = log.read_text(errors="replace").splitlines()
+    if r["rc"] != 0 or not lines:
+        raise BuildFailure(f"no build command for {target}: {tail(log, 400)}")
+    return lines[-1]
+
+
+def check_test_targets(build: Path, src: Path) -> None:
+    """The two existing tests must be the original programs: each is linked from one object, compiled
+    by the plain compiler from the original source. Only the libraries they load come from the candidate."""
+    logs = WORK / "logs"
+    for t in TEST_TARGETS:
+        obj = f"tests/CMakeFiles/{t}.dir/{t}.cpp.o"
+        source = str(src / "tests" / f"{t}.cpp")
+        compile_cmd = ninja_command(build, obj, logs).split()
+        link_cmd = ninja_command(build, f"bin/{t}", logs)
+        problems = []
+        if ninja_query(build, f"bin/{t}", logs) != [obj]:
+            problems.append("linked from other objects")
+        if ninja_query(build, obj, logs) != [source]:
+            problems.append("compiled from another source")
+        if compile_cmd[:1] != ["/usr/bin/c++"] or compile_cmd[-2:] != ["-c", source] \
+                or any(x in ("-include", "-imacros") or x.startswith(("-include", "-imacros")) for x in compile_cmd):
+            problems.append("compiled with another command")
+        if not link_cmd.startswith(": && /usr/bin/c++ "):
+            problems.append("linked with another command")
+        if problems:
+            raise BuildFailure(f"{t} is not the original test: {', '.join(problems)}")
+
+
+def tree_digest(root: Path) -> str:
+    """SHA-256 over the relative path and content of every file of a snapshot."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            h.update(str(path.relative_to(root)).encode() + b"\0" + bytes.fromhex(sha256(path)) + b"\n")
+    return h.hexdigest()
+
+
+def snapshot(report: dict[str, Any]) -> Path:
+    src = WORK / "src"
+    # the agent's own build output is not part of the submission
+    copy = verifier_lib.copy_tree_nofollow(REPO, src, ignore_names=(".git", "__pycache__", ".pytest_cache", "build"))
+    report["snapshot"] = {"files": copy["files_copied"], "rejected": copy["rejected_entries"][:20]}
+    # the existing tests, with their build rules and helpers, are the original ones
+    os.chmod(src, 0o755)
+    remove_snapshot_entry(src / "tests")
+    verifier_lib.copy_tree_nofollow(ORIG / "tests", src / "tests", strict=True)
+    os.chmod(src, 0o555)
+    return src
+
+
+def build_candidate(src: Path, report: dict[str, Any]) -> Path:
     build = WORK / "build"
     build.mkdir()
     os.chown(build, NOBODY, NOBODY)
@@ -567,6 +634,7 @@ def snapshot_and_build(report: dict[str, Any]) -> Path:
     report["build_seconds"] = r["seconds"]
     if r["rc"] != 0:
         raise BuildFailure(f"build failed: {tail(log)}")
+    check_test_targets(build, src)
     # freeze the build: later runs cannot change their own binaries
     for root, dirs, files in os.walk(build):
         for name in dirs + files:
@@ -621,8 +689,15 @@ def main() -> int:
         check_libraries(ORIG_BIN)
 
         t0 = time.monotonic()
+        src = snapshot(report)
+        report["source_sha256"] = tree_digest(src)
+        if report["source_sha256"] == cases["base_source_sha256"]:
+            # the pinned upstream source, unchanged: it reaches kl_now on every case, inside the dead zone
+            say("the source is the unchanged upstream source: every case scores 0")
+            rubric = {f"case{i + 1}": 0.0 for i in range(len(cases["cases"]))}
+            raise SystemExit(0)
         try:
-            cand_bin = snapshot_and_build(report)
+            cand_bin = build_candidate(src, report)
         except BuildFailure as exc:
             report["gate"] = {"build": f"FAILED {exc}"[:3000]}
             say(f"build failed: {str(exc)[-800:]}")
