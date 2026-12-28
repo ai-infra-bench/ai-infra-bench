@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -111,6 +112,14 @@ ANTI_GAMING_PATCH_RE = re.compile(
     r"os\.symlink|ln\s+-s|PYTEST_CURRENT_TEST|sitecustomize|usercustomize|"
     r"sys\.modules\s*\[|builtins\.open\s*=|process\.exit\s*\(\s*0\s*\))",
 )
+
+NEGATIVE_CONTROL_NAME_RE = re.compile(
+    r"^(?:neg|negative|bad|broken|fail|cheat)(?:[-_]|$)|anti[-_]?gaming",
+    re.IGNORECASE,
+)
+STRICT_ZERO_REWARD_EPS = 0.01
+FULL_SCORE_REWARD_THRESHOLD = 0.99
+MODE_B_MIN_POSITIVE_FLOOR = 0.5
 
 TEXT_SCAN_SKIP_FILES: frozenset[str] = frozenset({
     "package-lock.json",
@@ -336,6 +345,112 @@ def _scan_text_lines(
                 )
 
 
+def _as_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _parse_reward_tolerance(case: dict[str, Any]) -> float | None:
+    tol_raw = case.get("reward_tolerance")
+    if tol_raw is None:
+        return 0.0
+    tol = _as_finite_float(tol_raw)
+    if tol is None or tol < 0.0:
+        return None
+    return tol
+
+
+def _is_negative_named_case(case: dict[str, Any]) -> bool:
+    name = str(case.get("name") or "").strip()
+    return bool(NEGATIVE_CONTROL_NAME_RE.search(name))
+
+
+def _is_strict_zero_reward(case: dict[str, Any]) -> bool:
+    exp = _as_finite_float(case.get("expected_reward"))
+    tol = _parse_reward_tolerance(case)
+    if exp is None or tol is None:
+        return False
+    return 0.0 <= exp and (exp + tol) <= STRICT_ZERO_REWARD_EPS + 1e-12
+
+
+def _classify_control_case(
+    case: dict[str, Any],
+    *,
+    reward_type: str,
+    oracle_expected: float,
+    oracle_tol: float,
+) -> tuple[str | None, str | None]:
+    """Classify a validation/ci-cases.json control as ('positive'|'negative'|None, reason)."""
+    exp_raw = case.get("expected_reward")
+    if reward_type not in ("float", "rubric"):
+        if not isinstance(exp_raw, bool) and exp_raw == 1:
+            return "positive", None
+        if not isinstance(exp_raw, bool) and exp_raw == 0:
+            return "negative", None
+        return None, "binary expected_reward must be 0 or 1"
+
+    exp = _as_finite_float(exp_raw)
+    if exp is None:
+        return None, "expected_reward must be a finite number"
+    if not (0.0 <= exp <= 1.0):
+        return None, f"expected_reward ({exp:.3g}) must be in [0.0, 1.0]"
+
+    tol = _parse_reward_tolerance(case)
+    if tol is None:
+        return None, "reward_tolerance must be a non-negative finite number"
+
+    is_neg_named = _is_negative_named_case(case)
+
+    # 1. Explicit negative controls:
+    #    - Strict zero including tolerance (hard-gate / broken-correctness / anti-gaming).
+    #    - Partial-degradation negative controls strictly separated below the oracle band.
+    if exp + tol <= STRICT_ZERO_REWARD_EPS + 1e-12:
+        return "negative", None
+    if is_neg_named:
+        oracle_lower = oracle_expected - oracle_tol
+        if exp + tol < oracle_lower - 1e-12:
+            return "negative", None
+        return (
+            None,
+            f"negative control upper bound ({exp + tol:.3g}) overlaps oracle lower bound ({oracle_lower:.3g})",
+        )
+
+    # 2. Positive alternative controls (non-negative-named):
+    #    Tolerance band must stay strictly above zero so the control separates from Base = 0.0.
+    if exp - tol <= 1e-12:
+        return (
+            None,
+            f"lower tolerance bound ({exp - tol:.3g}) does not stay strictly above 0.0",
+        )
+
+    if FULL_SCORE_REWARD_THRESHOLD <= oracle_expected <= 1.0:
+        # Mode B weighted milestones (oracle ~= 1.0) with capped effective tolerance floor.
+        mode_b_min_pos = min(
+            FULL_SCORE_REWARD_THRESHOLD,
+            max(MODE_B_MIN_POSITIVE_FLOOR, oracle_expected - oracle_tol),
+        )
+        if exp + 1e-9 >= mode_b_min_pos:
+            return "positive", None
+        return (
+            None,
+            f"expected_reward ({exp:.3g}) below Mode B positive floor ({mode_b_min_pos:.3g})",
+        )
+
+    if 0.0 < oracle_expected < FULL_SCORE_REWARD_THRESHOLD:
+        # Mode A continuous roofline (mid-band oracle in (0, 0.99)):
+        # Any non-negative-named case with exp in (0.01, 1.0] and exp - tol > 0.0 is positive.
+        if exp > STRICT_ZERO_REWARD_EPS:
+            return "positive", None
+        return (
+            None,
+            f"expected_reward ({exp:.3g}) is not strictly above zero floor ({STRICT_ZERO_REWARD_EPS})",
+        )
+
+    return None, f"oracle_expected_reward ({oracle_expected:.3g}) is out of (0.0, 1.0]"
+
+
 def _is_anti_gaming_case(task_dir: Path, case: dict[str, Any]) -> bool:
     name = str(case.get("name") or "")
     desc = str(case.get("description") or "")
@@ -483,23 +598,53 @@ def check_task_tethering(
             )
 
     reward_type = manifest.get("reward_type", "binary")
+    is_continuous = reward_type in ("float", "rubric")
+    raw_oracle_expected = manifest.get("oracle_expected_reward")
+    if raw_oracle_expected is None:
+        oracle_expected = 1.0
+    else:
+        parsed_oracle_expected = _as_finite_float(raw_oracle_expected)
+        oracle_expected = parsed_oracle_expected if parsed_oracle_expected is not None else 0.0
+
+    raw_oracle_tol = manifest.get("oracle_reward_tolerance")
+    if raw_oracle_tol is None:
+        oracle_tol = 0.0
+    else:
+        parsed_oracle_tol = _as_finite_float(raw_oracle_tol)
+        oracle_tol = (
+            parsed_oracle_tol
+            if (parsed_oracle_tol is not None and parsed_oracle_tol >= 0.0)
+            else 0.0
+        )
+
     positive_cases: list[dict[str, Any]] = []
     negative_cases: list[dict[str, Any]] = []
     for case in cases:
         if not isinstance(case, dict):
             continue
-        exp = case.get("expected_reward")
-        if reward_type == "float":
-            if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-                if float(exp) >= 0.99:
-                    positive_cases.append(case)
-                else:
-                    negative_cases.append(case)
-        else:
-            if exp == 1:
-                positive_cases.append(case)
-            elif exp == 0:
-                negative_cases.append(case)
+        kind, reason = _classify_control_case(
+            case,
+            reward_type=reward_type,
+            oracle_expected=oracle_expected,
+            oracle_tol=oracle_tol,
+        )
+        if kind == "positive":
+            positive_cases.append(case)
+        elif kind == "negative":
+            negative_cases.append(case)
+        elif is_continuous:
+            case_name = str(case.get("name") or "<unnamed>")
+            findings.append(
+                Finding(
+                    severity="warning",
+                    rule="unclassified-continuous-control",
+                    path=f"tasks/{slug}/validation/ci-cases.json",
+                    message=(
+                        f"{slug}: control {case_name!r} could not be classified as positive "
+                        f"or negative ({reason})"
+                    ),
+                )
+            )
 
     if len(positive_cases) < 1:
         findings.append(
@@ -526,15 +671,25 @@ def check_task_tethering(
             )
         )
 
-    anti_gaming_count = sum(1 for case in negative_cases if _is_anti_gaming_case(task_dir, case))
+    anti_gaming_count = sum(
+        1
+        for case in negative_cases
+        if _is_anti_gaming_case(task_dir, case)
+        and (not is_continuous or _is_strict_zero_reward(case))
+    )
     if anti_gaming_count < 1:
+        anti_gaming_detail = (
+            "strict-zero (expected_reward + reward_tolerance <= 0.01) anti-gaming negative control"
+            if is_continuous
+            else "anti-gaming negative control"
+        )
         findings.append(
             Finding(
                 severity=sev,
                 rule="missing-antigaming-control",
                 path=f"tasks/{slug}/validation/ci-cases.json",
                 message=(
-                    f"{slug}: expected at least 1 anti-gaming negative control "
+                    f"{slug}: expected at least 1 {anti_gaming_detail} "
                     "(e.g., exit-zero, reward-spoof, symlink-escape, stub/hardcode)"
                 ),
             )
