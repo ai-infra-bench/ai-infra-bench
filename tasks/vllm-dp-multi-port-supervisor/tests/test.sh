@@ -137,7 +137,28 @@ CLEANUP
 cleanup_rc=0
 stop_agent || cleanup_rc=$?
 
-# Restrict /tests so unprivileged code cannot inspect verifier scripts.
+# Restrict /tests to root-only regular files/dirs (no symlinks or hardlinks),
+# matching the maintainer pattern from #272/#273.
+protect_rc=0
+"$python_bin" -I - <<'PROTECT' || protect_rc=$?
+import os
+import stat
+from pathlib import Path
+
+root = Path("/tests")
+paths = [root]
+for parent, dirs, files in os.walk(root, followlinks=False):
+    paths.extend(Path(parent) / name for name in dirs + files)
+for path in paths:
+    mode = path.lstat().st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise RuntimeError(f"unsupported verifier upload entry: {path}")
+    if stat.S_ISREG(mode) and path.stat().st_nlink != 1:
+        raise RuntimeError(f"multiply-linked verifier upload: {path}")
+for path in paths:
+    os.chown(path, 0, 0, follow_symlinks=False)
+    os.chmod(path, 0o700 if path.is_dir() else 0o600)
+PROTECT
 chmod 700 /tests
 
 # Sanitize /logs/verifier (refusing symlinks/dirs on reward artifacts) and
@@ -195,9 +216,9 @@ if tampered:
 SANITIZE
 
 verifier_rc=0
-if [ "$cleanup_rc" -eq 0 ] && [ "$sanitize_rc" -eq 0 ]; then
-  unset PYTHONPATH
-  if cd /workspace/repo; then
+if [ "$cleanup_rc" -eq 0 ] && [ "$protect_rc" -eq 0 ] && [ "$sanitize_rc" -eq 0 ]; then
+  unset PYTHONPATH PYTEST_ADDOPTS PYTHONHOME PYTHONSTARTUP
+  if [ -d /workspace/repo ] && cd /; then
     "$python_bin" -I /tests/verify_dp_supervisor.py --output /logs/verifier || verifier_rc=$?
   else
     verifier_rc=1

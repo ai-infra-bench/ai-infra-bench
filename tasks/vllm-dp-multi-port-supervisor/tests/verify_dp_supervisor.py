@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,6 +22,109 @@ import psutil
 
 ROOT = Path('/workspace/repo')
 ENDPOINTS = ('/health', '/ready', '/readyz')
+UNPRIV_UID = 65534
+UNPRIV_GID = 65534
+_SCRUBBED_ENV_KEYS = (
+    'PYTHONHOME',
+    'PYTHONSTARTUP',
+    'PYTHONCASEOK',
+    'PYTHONEXECUTABLE',
+    'TMP',
+    'TEMP',
+    'TMPDIR',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'XDG_CACHE_HOME',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'XDG_RUNTIME_DIR',
+    'VLLM_CACHE_ROOT',
+    'TRITON_CACHE_DIR',
+    'TORCHINDUCTOR_CACHE_DIR',
+    'HF_HOME',
+    'MPLCONFIGDIR',
+)
+
+
+def _make_unpriv_scratch() -> tuple[Path, Path, Path, Path]:
+    """Create a per-group scratch directory writable by the candidate UID."""
+    scratch = Path(tempfile.mkdtemp(prefix='dp-cand-'))
+    try:
+        home_dir = scratch / 'home'
+        tmp_dir = scratch / 'tmp'
+        cache_dir = scratch / 'cache'
+        for directory in (home_dir, tmp_dir, cache_dir):
+            directory.mkdir(mode=0o700)
+        if os.geteuid() == 0:
+            for directory in (scratch, home_dir, tmp_dir, cache_dir):
+                os.chown(directory, UNPRIV_UID, UNPRIV_GID)
+                os.chmod(directory, 0o700)
+        else:
+            os.chmod(scratch, 0o700)
+        return scratch, home_dir, tmp_dir, cache_dir
+    except Exception:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _build_candidate_env(
+    harness: Path,
+    *,
+    devices: str,
+    trace_port: int,
+    detached_engine: bool,
+    home_dir: Path,
+    tmp_dir: Path,
+    cache_dir: Path,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in _SCRUBBED_ENV_KEYS:
+        env.pop(key, None)
+    env.update(
+        {
+            'CPU_VISIBLE_MEMORY_NODES': devices,
+            'DP_FIXTURE_TRACE_PORT': str(trace_port),
+            'DP_FIXTURE_DETACHED_ENGINE': '1' if detached_engine else '0',
+            'PYTHONPATH': str(harness) + os.pathsep + str(ROOT),
+            'PYTHONNOUSERSITE': '1',
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'HOME': str(home_dir),
+            'TMPDIR': str(tmp_dir),
+            'TMP': str(tmp_dir),
+            'TEMP': str(tmp_dir),
+            'XDG_CACHE_HOME': str(cache_dir),
+            'XDG_CONFIG_HOME': str(cache_dir),
+            'XDG_DATA_HOME': str(cache_dir),
+            'VLLM_CACHE_ROOT': str(cache_dir / 'vllm'),
+            'TRITON_CACHE_DIR': str(cache_dir / 'triton'),
+            'TORCHINDUCTOR_CACHE_DIR': str(cache_dir / 'inductor'),
+            'HF_HOME': str(cache_dir / 'hf'),
+            'MPLCONFIGDIR': str(cache_dir / 'mpl'),
+        }
+    )
+    if os.geteuid() == 0:
+        env['USER'] = 'nobody'
+        env['LOGNAME'] = 'nobody'
+    return env
+
+
+def _build_candidate_cmd(args: list[str]) -> list[str]:
+    """Drop privileges via setpriv when running as root; fail closed if unavailable."""
+    if os.geteuid() != 0:
+        return list(args)
+    setpriv_bin = shutil.which('setpriv')
+    if setpriv_bin is None:
+        raise RuntimeError('setpriv is required for unprivileged candidate execution')
+    return [
+        setpriv_bin,
+        f'--reuid={UNPRIV_UID}',
+        f'--regid={UNPRIV_GID}',
+        '--clear-groups',
+        '--no-new-privs',
+        '--',
+        *args,
+    ]
 
 
 def _load_float_reward():
@@ -101,16 +205,32 @@ class Group:
         self.trace_socket=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         self.trace_socket.bind(('127.0.0.1',0));self.trace_socket.setblocking(False)
         self.mode=mode
+        self._scratch_dir = None
         args=[sys.executable,'-m','vllm.entrypoints.cli.main','serve','benchmark/fake-model','--host','127.0.0.1','--port',str(port),'--uvicorn-log-level','warning']
         if mode:
             args += ['--data-parallel-multi-port-external-lb','--data-parallel-supervisor-port',str(self.supervisor),'--data-parallel-size',str(total),'--data-parallel-size-local',str(local),'--data-parallel-start-rank',str(start),'--tensor-parallel-size',str(tp),'--pipeline-parallel-size',str(pp),'--dp-supervisor-probe-interval-s',str(interval),'--dp-supervisor-probe-timeout-s',str(timeout),'--dp-supervisor-probe-failure-threshold',str(threshold)]
         # Values can refer to the allocated ports without exposing a fixed port.
         args += [str(port+x) if isinstance(x,int) else x for x in extra]
-        env=os.environ.copy();env['CPU_VISIBLE_MEMORY_NODES']=devices
-        env['DP_FIXTURE_TRACE_PORT']=str(self.trace_socket.getsockname()[1])
-        env['DP_FIXTURE_DETACHED_ENGINE']='1' if detached_engine else '0'
-        env['PYTHONPATH']=str(harness)+os.pathsep+str(ROOT)
-        self.process=subprocess.Popen(args,cwd=ROOT,env=env,start_new_session=True)
+        try:
+            self._scratch_dir, home_dir, tmp_dir, cache_dir = _make_unpriv_scratch()
+            env = _build_candidate_env(
+                harness,
+                devices=devices,
+                trace_port=self.trace_socket.getsockname()[1],
+                detached_engine=detached_engine,
+                home_dir=home_dir,
+                tmp_dir=tmp_dir,
+                cache_dir=cache_dir,
+            )
+            cmd = _build_candidate_cmd(args)
+            self.process = subprocess.Popen(cmd, cwd=ROOT, env=env, start_new_session=True)
+        except Exception:
+            with contextlib.suppress(OSError):
+                self.trace_socket.close()
+            if self._scratch_dir is not None:
+                shutil.rmtree(self._scratch_dir, ignore_errors=True)
+                self._scratch_dir = None
+            raise
         self.collector=threading.Thread(target=self._collect,daemon=True);self.collector.start()
 
     def remember(self):
@@ -225,6 +345,10 @@ class Group:
             if all(closed(port) for port in ports):
                 break
             time.sleep(.05)
+
+        if self._scratch_dir is not None:
+            shutil.rmtree(self._scratch_dir, ignore_errors=True)
+            self._scratch_dir = None
 
 
 @contextlib.contextmanager
@@ -501,9 +625,16 @@ def main(argv=None):
 
     with tempfile.TemporaryDirectory(prefix='dp-contract-') as temp:
         harness = Path(temp)
+        # Keep the staged fixture root-owned and read-only to the unprivileged
+        # candidate UID (65534) while /tests itself remains 0700 root:root.
+        os.chmod(harness, 0o755)
         fixture = Path(__file__).with_name('service_fixture.py')
-        (harness / 'service_fixture.py').write_bytes(fixture.read_bytes())
-        (harness / 'sitecustomize.py').write_text('import service_fixture; service_fixture.install()\n')
+        fixture_dst = harness / 'service_fixture.py'
+        fixture_dst.write_bytes(fixture.read_bytes())
+        os.chmod(fixture_dst, 0o644)
+        site_dst = harness / 'sitecustomize.py'
+        site_dst.write_text('import service_fixture; service_fixture.install()\n', encoding='utf-8')
+        os.chmod(site_dst, 0o644)
         summary = evaluate_mode_b(harness)
 
     final_score = publish_results(args.output, summary, float_reward_mod)
