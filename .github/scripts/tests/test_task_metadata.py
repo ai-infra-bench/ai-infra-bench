@@ -43,7 +43,7 @@ builder = load_module("metadata_builder", "templates/vllm-harbor-all-in-one/buil
 class TaskMetadataTests(unittest.TestCase):
     def test_ci_validation_rejects_changed_image_inputs_and_missing_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
-            task = Path(directory) / "vllm-multimodal-encoder-cache-accounting"
+            task = Path(directory) / "vllm-dp-multi-port-supervisor"
             shutil.copytree(ROOT / "tasks" / task.name, task)
             task_ci.validate_task(task)
             manifest_path = task / "environment/image-manifest.json"
@@ -213,10 +213,7 @@ gpus = 0
 
     def test_runtime_assets_and_fixtures_are_read_from_build_config(self):
         for slug, function in (
-            ("vllm-anthropic-inline-system-template", generator.runtime_asset_install),
             ("vllm-implement-anthropic-rust-serving", generator.runtime_asset_install),
-            ("vllm-minimax-m3-streaming-reasoning", generator.runtime_asset_install),
-            ("vllm-pyav-target-frame-selection", generator.runtime_file_install),
             ("vllm-responses-compound-tool-deltas", generator.runtime_file_install),
         ):
             task = ROOT / "tasks" / slug
