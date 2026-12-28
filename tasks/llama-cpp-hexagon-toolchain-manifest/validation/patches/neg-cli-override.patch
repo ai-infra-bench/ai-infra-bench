@@ -1,0 +1,12 @@
+diff --git a/scripts/snapdragon/build.py b/scripts/snapdragon/build.py
+--- a/scripts/snapdragon/build.py
++++ b/scripts/snapdragon/build.py
+@@ -249,7 +249,7 @@
+         logger.info("Running Docker-based cross-compilation build...")
+         if target_type in ("android", "linux") and not args.opencl_only and not args.stub:
+             toolchain = load_hexagon_toolchain()
+-            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url, target=target_type)
++            image = toolchain["container_image"](toolchain["load_manifest"](), None, None, target=target_type)
+         else:
+             image_name = "arm64-android" if target_type == "android" else "arm64-linux"
+             image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"

@@ -44,6 +44,11 @@ ROSETTA_KEEPALIVE_CMDLINES = {
     (ROSETTA_PREFIX, "/bin/sleep", "/bin/sleep", "infinity"),
     (ROSETTA_PREFIX, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
 }
+QEMU_PREFIX = "/usr/bin/qemu-x86_64"
+QEMU_KEEPALIVE_CMDLINES = {
+    (QEMU_PREFIX, "/bin/sleep", "sleep", "infinity"),
+    (QEMU_PREFIX, "/usr/bin/sleep", "sleep", "infinity"),
+}
 
 _WORKER_BOOTSTRAP = """
 import runpy
@@ -159,6 +164,9 @@ def is_verified_keepalive(
     if cmdline in ROSETTA_KEEPALIVE_CMDLINES:
         pid1_cmdline = _read_proc_cmdline(proc_root / "1" / "cmdline")
         return bool(pid1_cmdline) and pid1_cmdline[0] == ROSETTA_PREFIX
+    if cmdline in QEMU_KEEPALIVE_CMDLINES:
+        pid1_cmdline = _read_proc_cmdline(proc_root / "1" / "cmdline")
+        return bool(pid1_cmdline) and pid1_cmdline[0] == QEMU_PREFIX
     return False
 
 
