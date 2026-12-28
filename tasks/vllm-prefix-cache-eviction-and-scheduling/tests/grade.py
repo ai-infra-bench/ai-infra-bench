@@ -31,6 +31,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import float_reward
+import interactive_session
 import verifier_lib
 
 TOKEN_PRIME = 29989
@@ -1081,7 +1082,7 @@ class _CausalTraceValidator:
 
 
 def _run_trace_interactive(
-    session: verifier_lib.InteractiveWorkerSession,
+    session: interactive_session.InteractiveWorkerSession,
     trace: dict[str, Any],
     *,
     check_invariants: bool,
@@ -1148,7 +1149,7 @@ def _run_worker_suite(
     run_determinism_repeat: bool,
     use_setpriv: bool | None = None,
 ) -> dict[str, Any]:
-    with verifier_lib.InteractiveWorkerSession(
+    with interactive_session.InteractiveWorkerSession(
         worker_script,
         snapshot_dir,
         python_bin=python_bin,
