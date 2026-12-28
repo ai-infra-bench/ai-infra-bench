@@ -1,0 +1,17 @@
+diff --git a/helion/_compiler/triton/reduction_split.py b/helion/_compiler/triton/reduction_split.py
+index e6bfede..6458d63 100644
+--- a/helion/_compiler/triton/reduction_split.py
++++ b/helion/_compiler/triton/reduction_split.py
+@@ -499,12 +499,6 @@ def _unsplit_config(config: Config) -> Config:
+                 )
+             except exc.InvalidConfig:
+                 rows = None
+-            if max_numel is not None and rows is not None and rows * chunk > max_numel:
+-                raise exc.InvalidConfig(
+-                    f"reduction_splits: the unsplit kernel of a fused prologue "
+-                    f"or epilogue has no tile of {rows} rows within the "
+-                    f"{max_numel} elements a tile holds"
+-                )
+     unsplit = Config(**values)  # pyrefly: ignore[bad-argument-type]
+     env.config_spec.normalize(unsplit)
+     return unsplit

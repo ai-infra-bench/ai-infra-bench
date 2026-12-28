@@ -117,7 +117,7 @@ os.umask(0o022)
 # moved aside in constant time, anything else is unlinked, and honest zeros are
 # written, so a later failure still leaves reward 0 instead of a planted value.
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, data in (('reward.json', b'{"reward":0}\n'), ('reward.txt', b'0\n')):
+for name, data in (('reward.json', b'{"reward":0.0}\n'), ('reward.txt', b'0.0\n')):
     entry = logs / name
     try:
         mode = entry.lstat().st_mode
@@ -169,46 +169,34 @@ stop_agent() {
   /usr/local/bin/python -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
 }
 pytest_rc=0
-integrity_rc=0
 cleanup_rc=0
 stop_agent || cleanup_rc=$?
 if [ "$cleanup_rc" -eq 0 ]; then
   # Trusted Python runs isolated (-I) and never imports TRL: candidate code runs only in the harness, as agent.
+  # Run all 55 tests without early stop (-x) so Mode B rubric grading observes every milestone.
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 6000 \
     /usr/local/bin/python -I -m pytest --noconftest -c /dev/null --rootdir=/tests \
       -p no:cacheprovider -v --junitxml=/logs/verifier/junit.xml \
       /tests/test_head_loss_precision.py || pytest_rc=$?
   stop_agent || cleanup_rc=$?
-  /usr/local/bin/python -I /tests/check_junit.py /logs/verifier/junit.xml 55 || integrity_rc=$?
 else
   echo "agent processes are still running; not grading"
 fi
-if [ "$cleanup_rc" -eq 0 ] && [ "$pytest_rc" -eq 0 ] && [ "$integrity_rc" -eq 0 ]; then reward=1; else reward=0; fi
-# Final rewards: temp file plus atomic rename, never following a planted link.
-env -i PATH=/usr/local/bin:/usr/bin:/bin \
-  /usr/local/bin/python -I - "$reward" "$pytest_rc" "$integrity_rc" "$cleanup_rc" <<'FINAL'
-import os
+# Grade JUnit XML and atomically publish reward.txt, rubric.json (when Hard Gate passes), and reward.json.
+if ! env -i PATH=/usr/local/bin:/usr/bin:/bin \
+  /usr/local/bin/python -I /tests/check_junit.py \
+    /logs/verifier/junit.xml 55 \
+    --reward-path /logs/verifier/reward.txt \
+    --pytest-rc "$pytest_rc" \
+    --cleanup-rc "$cleanup_rc"; then
+  env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/local/bin/python -I - <<'FALLBACK'
 import sys
-
-reward, pytest_rc, integrity, cleanup = sys.argv[1:5]
-final = {
-    'reward.json': '{"reward":%s,"pytest_exit_code":%s,"integrity_exit_code":%s,"cleanup_exit_code":%s}\n'
-    % (reward, pytest_rc, integrity, cleanup),
-    'reward.txt': reward + '\n',
-}
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, text in final.items():
-    tmp = f'/logs/verifier/.{name}.tmp'
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, flags, 0o644)
-    with os.fdopen(fd, 'w') as stream:
-        stream.write(text)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, f'/logs/verifier/{name}')
-FINAL
+from pathlib import Path
+sys.path.insert(0, "/tests")
+from float_reward import write_float_reward_atomic
+write_float_reward_atomic(Path("/logs/verifier/reward.txt"), 0.0, rubric=None)
+FALLBACK
+fi
 chmod -R a+rX /logs/verifier
 exit 0

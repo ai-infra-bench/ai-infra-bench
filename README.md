@@ -24,20 +24,21 @@ Legacy `agent_harness` tasks (`pi`, `MCP TypeScript SDK`) remain supported for b
 
 - **Two complementary first-class scoring tracks:** AI Infra Bench actively maintains both **strict binary `0/1`** (ideal for exact correctness, compiler soundness, concurrency/state-machine bugfixes, and indivisible protocol or security invariants) and **opt-in deterministic `[0, 1]` continuous rubrics** (hard-gated Mode A Roofline for performance/kernel tasks and hard-gated Mode B Weighted Executable Milestones for complex multi-stage systems tasks; 100% executable offline checks, zero LLM-as-a-Judge). All new and retrofitted L1–L5 tasks follow the four PR acceptance gates and scoring contracts in [`docs/TASK_QUALITY_RUBRIC.md`](docs/TASK_QUALITY_RUBRIC.md).
 - **Target calibration band:** New and retrofitted tasks are calibrated to achieve strictly `> 0%` and `<= 50%` full-solve rate at `k = 5` (`1/5` or `2/5`) — or stay within the non-saturated rubric score band — under max-effort frontier models (`GPT-6.3-Astra` with Harbor `reasoning_effort=xhigh`, e.g., `ROLLOUT_HARBOR_ARGS="--ak reasoning_effort=xhigh"`, or `Claude Fable 5.2` at max reasoning effort) at `timeout_multiplier = 0.2` (2 hours), with zero verifier false negatives.
-- **Saturation and retirement:** Tasks reaching `>= 60%` (`>= 3/5`) full-solve under max-effort evaluation are classified as saturated and retired from the active suite so the benchmark remains discriminative as frontier capability advances.
+- **Saturation and retirement:** Tasks reaching `>= 60%` (`>= 3/5`) full-solve under max-effort evaluation are classified as saturated and retired from the active suite into [`archived_tasks/`](archived_tasks/README.md) (preserved intact for historical reproducibility; see [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244)) so the benchmark remains discriminative as frontier capability advances.
 - **Dual reporting & active trackers:** Even continuous-rubric tasks preserve a crisp `0/1` `Full-Solve Rate` alongside `Mean Score`: `tools/eval_receipt.py` outputs both `mean_score` (`[0, 1]` with 95% bootstrap CI) and `full_solve_rate`, and `website/scripts/leaderboard-statistics.mjs` provides parity helpers (`continuousScoreStatistics`, `bootstrapMeanCi95`) ready for continuous-rubric leaderboard views as tasks adopt `reward_type: "float"`. Ongoing difficulty hardening and L1–L5 coverage expansion are tracked in [#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235) and [#244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
 
 ## Repository Layout
 
 ```text
 .
-├── tasks/       # Active tasks (task.toml, instruction.md, environment/, solution/, tests/, validation/)
-├── templates/   # Shared Harbor contract (harbor-task/) and non-root builders (python-harbor-nonroot/, vllm-harbor-all-in-one/, pi-harbor-node/)
-├── tools/       # Local CLI (benchctl.py), CI-parity validator, rollout runner, hack screen, cutoff audit, PR miner, eval_receipt/v1
-├── examples/    # Local runner-class overlays for non-A100 accelerators (runner-classes.*.json)
-├── website/     # Task registry and leaderboard generation
-├── .github/     # CI validator (scripts/task_ci.py), project registry, runner classes, and GPU runner docs
-└── docs/        # Contributor and developer guides
+├── tasks/          # Active tasks (task.toml, instruction.md, environment/, solution/, tests/, validation/)
+├── archived_tasks/ # Retired saturated tasks preserved intact for historical reproducibility (see archived_tasks/README.md)
+├── templates/      # Shared Harbor contract (harbor-task/) and non-root builders (python-harbor-nonroot/, vllm-harbor-all-in-one/, pi-harbor-node/)
+├── tools/          # Local CLI (benchctl.py), CI-parity validator, rollout runner, hack screen, cutoff audit, PR miner, eval_receipt/v1
+├── examples/       # Local runner-class overlays for non-A100 accelerators (runner-classes.*.json)
+├── website/        # Task registry and leaderboard generation
+├── .github/        # CI validator (scripts/task_ci.py), project registry, runner classes, and GPU runner docs
+└── docs/           # Contributor and developer guides
 ```
 
 ## Quickstart (Local End-to-End CPU Task)

@@ -45,6 +45,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tokenize
@@ -58,6 +59,9 @@ import task_ci  # noqa: E402
 REMOVED_UBUNTU_ARCHIVE_PINS: tuple[str, ...] = (
     "git=1:2.34.1-1ubuntu1.17",
     "git-man=1:2.34.1-1ubuntu1.17",
+)
+FRAGILE_JAMMY_GIT_PIN_RE = re.compile(
+    r"\bgit(?:-man)?=1:2\.34\.1-1ubuntu1\.[0-9A-Za-z._+-]+"
 )
 
 FROM_LINE_RE = re.compile(
@@ -88,6 +92,19 @@ ROOT_CHOWN_R_WORKSPACE_RE = re.compile(
     r"(?:^|[;&|]\s*|\s)(?:sudo\s+)?chown\s+([^\n]*/workspace\b)"
 )
 
+ALLOW_ROOT_PYTEST_RE = re.compile(r"#\s*aib-allow-root-pytest:\s*(.+?)\s*$")
+SHELL_VAR_ASSIGN_RE = re.compile(r"^\s*(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
+ENV_ASSIGN_TOKEN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+SHELL_VAR_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)(?:\[@\]|\[\*\])?\}?$")
+PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+SHELL_BIN_SET: frozenset[str] = frozenset({"sh", "bash", "dash", "zsh"})
+CARGO_EXEC_SUBCMDS: frozenset[str] = frozenset({"build", "test", "run", "bench"})
+PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-c", "-p", "-k", "-m", "-o", "-W", "-n",
+    "--rootdir", "--junitxml", "--basetemp", "--confcutdir", "--log-file",
+    "--maxfail", "--durations", "--tb", "--color", "--capture", "--import-mode",
+})
+
 SHELL_BUILD_UNGUARDED_NPROC_RE = re.compile(
     r"\b(?:cmake\s+--build|make|ninja|cargo\s+build)\b[^\n]*(?:-j|--jobs(?:=|\s+))\s*[\"']?"
     r"(?:\$\(\s*nproc\s*\)|`\s*nproc\s*`)[\"']?"
@@ -107,6 +124,7 @@ LEGACY_ADVISORY_RULES: frozenset[str] = frozenset({
     "snapshot-debian-org",
     "removed-ubuntu-pin",
     "dockerfile-missing-nonroot-user",
+    "direct-root-candidate-exec",
     "missing-chmod-tests",
     "missing-dual-reward-0644",
 })
@@ -265,7 +283,12 @@ def _check_dockerfile(
     expected_agent_user: str | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    users: list[tuple[int, str]] = []
+    # Track USER instructions per build stage so a builder stage's `USER agent`
+    # cannot mask a missing/root USER in the final runtime stage.
+    stage_users: list[tuple[int, str]] = []
+    stage_final_user: dict[str, tuple[int, str] | None] = {}
+    current_stage_name: str | None = None
+    final_stage_lines: list[str] = []
     defined_stages: set[str] = set()
     lines = text.splitlines()
     heredoc_delim: str | None = None
@@ -291,25 +314,27 @@ def _check_dockerfile(
                     ),
                 )
             )
-        for bad_pin in REMOVED_UBUNTU_ARCHIVE_PINS:
-            if bad_pin in line:
-                findings.append(
-                    Finding(
-                        severity="error" if strict_all else "warning",
-                        rule="removed-ubuntu-pin",
-                        path=rel_path,
-                        line=lineno,
-                        message=(
-                            f"Dockerfile pins removed Ubuntu archive package {bad_pin!r}; "
-                            "update to a live archive version or unpinned security track"
-                        ),
-                    )
+        for m_pin in FRAGILE_JAMMY_GIT_PIN_RE.finditer(line):
+            bad_pin = m_pin.group(0)
+            findings.append(
+                Finding(
+                    severity="error" if strict_all else "warning",
+                    rule="removed-ubuntu-pin",
+                    path=rel_path,
+                    line=lineno,
+                    message=(
+                        f"Dockerfile pins fragile/removed Ubuntu Jammy archive package {bad_pin!r}; "
+                        "use unpinned security track or a non-ephemeral mirror package"
+                    ),
                 )
+            )
         if in_heredoc:
             # Skip Dockerfile FROM/USER instruction parsing inside non-Dockerfile heredoc bodies.
             continue
         m_from = FROM_LINE_RE.match(line)
         if m_from is not None:
+            if current_stage_name is not None:
+                stage_final_user[current_stage_name] = stage_users[-1] if stage_users else None
             image_ref = m_from.group(1)
             stage_name = m_from.group(2)
             unpinned_msg = _is_unpinned_from_image(image_ref, defined_stages)
@@ -323,23 +348,29 @@ def _check_dockerfile(
                         message=unpinned_msg,
                     )
                 )
+            inherited = stage_final_user.get(image_ref.strip().lower())
+            stage_users = [inherited] if inherited is not None else []
+            current_stage_name = stage_name.lower() if stage_name else None
             if stage_name:
                 defined_stages.add(stage_name.lower())
+            final_stage_lines = [line]
+        else:
+            final_stage_lines.append(line)
         m_user = DOCKERFILE_USER_RE.match(line)
         if m_user is not None:
-            users.append((lineno, m_user.group(1)))
+            stage_users.append((lineno, m_user.group(1)))
         # Strip shell arithmetic $((...)) before detecting heredoc start so $((1<<N)) never triggers.
         line_no_arith = DOCKERFILE_ARITH_RE.sub("", line)
         m_heredoc = DOCKERFILE_HEREDOC_START_RE.search(line_no_arith)
         if m_heredoc is not None:
             heredoc_delim = m_heredoc.group(2)
 
-    # Non-root user check:
+    # Non-root user check on the final stage:
     # 1. Explicit final `USER root` / `USER 0` / `USER "root"` / `USER 0000` is always flagged.
-    # 2. If no `USER` line exists, accept when task.toml sets a non-root [agent].user AND
-    #    the Dockerfile provisions/uses that account (matching pi-harbor-node template).
-    if users:
-        final_line, final_raw = users[-1]
+    # 2. If no `USER` line exists in the final stage, accept when task.toml sets a non-root
+    #    [agent].user AND the final stage provisions/uses that account (matching pi-harbor-node).
+    if stage_users:
+        final_line, final_raw = stage_users[-1]
         if _is_root_principal(final_raw):
             findings.append(
                 Finding(
@@ -371,10 +402,11 @@ def _check_dockerfile(
                 )
     else:
         exp_user = _normalize_user_principal(expected_agent_user) if expected_agent_user else ""
+        final_stage_text = "\n".join(final_stage_lines) if final_stage_lines else text
         provisioned = bool(
             exp_user
             and not _is_root_principal(exp_user)
-            and _dockerfile_provisions_user(text, exp_user)
+            and _dockerfile_provisions_user(final_stage_text, exp_user)
         )
         if not provisioned:
             findings.append(
@@ -392,7 +424,9 @@ def _check_dockerfile(
     return findings
 
 
-def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding], str | None]:
+def _check_task_toml(
+    rel_path: str, text: str, slug: str
+) -> tuple[list[Finding], str | None, str]:
     findings: list[Finding] = []
     try:
         cfg = tomllib.loads(text)
@@ -406,7 +440,7 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
                 message=f"Unable to parse task.toml: {exc}",
             )
         )
-        return findings, None
+        return findings, None, "root"
 
     agent = cfg.get("agent", {})
     agent_user = agent.get("user") if isinstance(agent, dict) else None
@@ -435,7 +469,11 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
         )
 
     verifier = cfg.get("verifier", {})
+    verifier_user = "root"
     if isinstance(verifier, dict):
+        raw_v_user = verifier.get("user")
+        if isinstance(raw_v_user, str) and raw_v_user.strip():
+            verifier_user = raw_v_user.strip()
         net_mode = verifier.get("network_mode", "no-network")
         if net_mode != "no-network":
             findings.append(
@@ -463,7 +501,7 @@ def _check_task_toml(rel_path: str, text: str, slug: str) -> tuple[list[Finding]
                     ),
                 )
             )
-    return findings, agent_user if isinstance(agent_user, str) else None
+    return findings, (agent_user if isinstance(agent_user, str) else None), verifier_user
 
 
 def _is_reward_expr(node: ast.AST, reward_vars: set[str]) -> bool:
@@ -634,6 +672,504 @@ def _check_python_verifier_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _iter_shell_logical_commands(text: str) -> list[tuple[int, str]]:
+    """Return (start_lineno, collapsed_command) outside non-shell heredocs with continuations joined."""
+    commands: list[tuple[int, str]] = []
+    heredoc_delim: str | None = None
+    heredoc_is_shell = False
+    buf_lines: list[str] = []
+    buf_start: int | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if heredoc_delim is not None:
+            if raw_line.strip() == heredoc_delim:
+                heredoc_delim = None
+                heredoc_is_shell = False
+                continue
+            if heredoc_is_shell:
+                stripped = _strip_shell_comments(raw_line)
+                if stripped.strip():
+                    commands.append((lineno, stripped.strip()))
+            continue
+        stripped = _strip_shell_comments(raw_line)
+        if not stripped.strip():
+            if buf_lines and buf_start is not None:
+                commands.append((buf_start, " ".join(buf_lines)))
+                buf_lines = []
+                buf_start = None
+            continue
+        if buf_start is None:
+            buf_start = lineno
+        if stripped.rstrip().endswith("\\"):
+            buf_lines.append(stripped.rstrip()[:-1].strip())
+            continue
+        buf_lines.append(stripped.strip())
+        full_cmd = " ".join(buf_lines)
+        commands.append((buf_start, full_cmd))
+        buf_lines = []
+        buf_start = None
+        line_no_arith = DOCKERFILE_ARITH_RE.sub("", full_cmd)
+        m_heredoc = DOCKERFILE_HEREDOC_START_RE.search(line_no_arith)
+        if m_heredoc is not None:
+            heredoc_delim = m_heredoc.group(2)
+            # Inspect heredoc bodies fed directly to unprivileged-absent `bash`/`sh`.
+            head_toks = _tokenize_shell_line(full_cmd[: m_heredoc.start()])
+            first_exe = PurePosixPath(head_toks[0]).name if head_toks else ""
+            heredoc_is_shell = first_exe in SHELL_BIN_SET
+
+    if buf_lines and buf_start is not None:
+        commands.append((buf_start, " ".join(buf_lines)))
+    return commands
+
+
+def _tokenize_shell_line(line: str) -> list[str]:
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return line.split()
+
+
+def _split_shell_subcommands(tokens: list[str]) -> list[list[str]]:
+    seps = {";", "&&", "||", "|", "&"}
+    out: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in seps:
+            if cur:
+                out.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _is_nonroot_uid_or_user(val: str) -> bool:
+    cleaned = val.strip().strip('"').strip("'").lstrip("#")
+    if not cleaned:
+        return False
+    # Reject explicit root principals (`root`, `0`, `0000`, `0:0`, `root:root`).
+    return not _is_root_principal(cleaned)
+
+
+def _unwrap_priv_and_wrappers(
+    tokens: list[str],
+    priv_drop_vars: set[str],
+    env_vars: dict[str, str],
+) -> tuple[bool, list[str], list[str]]:
+    """Strip env/timeout/priv-drop prefixes from a subcommand.
+
+    Returns (dropped_to_nonroot, remaining_tokens, nested_root_shell_cmds).
+    Privilege drops are recognized ONLY as leading wrappers before the executable,
+    and ONLY when targeting a non-root user/UID.
+    """
+    i = 0
+    n = len(tokens)
+    dropped = False
+    nested_root_cmds: list[str] = []
+
+    while i < n:
+        tok = tokens[i]
+        if tok in {"if", "then", "elif", "else", "do", "!", "time", "exec", "nohup"}:
+            i += 1
+            continue
+        m_env = ENV_ASSIGN_TOKEN_RE.match(tok)
+        if m_env is not None:
+            env_vars[m_env.group(1)] = m_env.group(2)
+            i += 1
+            continue
+        m_var = SHELL_VAR_REF_RE.match(tok)
+        if m_var is not None and m_var.group(1) in priv_drop_vars:
+            dropped = True
+            i += 1
+            continue
+
+        exe = PurePosixPath(tok).name
+        if exe == "env":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "-C", "--unset", "--chdir", "-S", "--split-string"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                m_e = ENV_ASSIGN_TOKEN_RE.match(t)
+                if m_e is not None:
+                    env_vars[m_e.group(1)] = m_e.group(2)
+                    i += 1
+                    continue
+                break
+            continue
+
+        if exe == "timeout":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in {"-k", "-s", "--kill-after", "--signal"}:
+                    i += 2
+                else:
+                    i += 1
+            # Skip duration token
+            if i < n:
+                i += 1
+            continue
+
+        if exe in {"nice", "stdbuf", "ionice"}:
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in {"-n", "-i", "-o", "-e", "-c"}:
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if exe == "setpriv":
+            i += 1
+            reuid_val: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t.startswith("--reuid="):
+                    reuid_val = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t == "--reuid" and i + 1 < n:
+                    reuid_val = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--regid=") or t.startswith("--groups="):
+                    i += 1
+                    continue
+                if t in {"--regid", "--groups", "--inh-caps", "--ambient-caps", "--bounding-set"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if reuid_val is not None and _is_nonroot_uid_or_user(reuid_val):
+                dropped = True
+            continue
+
+        if exe == "runuser":
+            i += 1
+            target_user: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "--user", "-l", "--login"} and i + 1 < n:
+                    target_user = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--user="):
+                    target_user = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t in {"-g", "-G", "-s", "-c", "--group", "--supp-group", "--shell", "--command"}:
+                    if t in {"-c", "--command"} and i + 1 < n:
+                        nested_root_cmds.append(tokens[i + 1])
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+                nested_root_cmds.clear()
+            continue
+
+        if exe == "sudo":
+            i += 1
+            target_user = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "--user"} and i + 1 < n:
+                    target_user = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--user="):
+                    target_user = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t in {"-g", "-p", "-C", "-D", "-r", "-t"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+            continue
+
+        if exe == "su":
+            i += 1
+            target_user = None
+            su_cmd: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t in {"-", "-l", "--login", "-m", "-p", "--preserve-environment"}:
+                    i += 1
+                    continue
+                if t in {"-s", "--shell", "-g", "--group", "-G", "--supp-group"} and i + 1 < n:
+                    i += 2
+                    continue
+                if t in {"-c", "--command"} and i + 1 < n:
+                    su_cmd = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--command="):
+                    su_cmd = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t == "--":
+                    i += 1
+                    if i < n and target_user is None:
+                        target_user = tokens[i]
+                        i += 1
+                    break
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                if target_user is None:
+                    target_user = t
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+            elif su_cmd is not None:
+                # `su root -c "..."` or `su -c "..."` executes as root!
+                nested_root_cmds.append(su_cmd)
+            continue
+
+        break
+
+    return dropped, tokens[i:], nested_root_cmds
+
+
+def _is_nonroot_priv_drop_definition(rhs: str) -> bool:
+    """Return True only if a shell variable/array assignment starts with a real non-root priv drop."""
+    cleaned = rhs.strip()
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    elif (cleaned.startswith('"') and cleaned.endswith('"')) or (
+        cleaned.startswith("'") and cleaned.endswith("'")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    toks = _tokenize_shell_line(cleaned)
+    if not toks:
+        return False
+    first_exe = PurePosixPath(toks[0]).name
+    if first_exe not in {"setpriv", "runuser", "sudo", "su"}:
+        return False
+    dropped, _rest, _nested = _unwrap_priv_and_wrappers(toks, set(), {})
+    return dropped
+
+
+def _has_allow_root_pytest_pragma(lines: list[str], lineno: int) -> bool:
+    for ln in (lineno, lineno - 1):
+        if 1 <= ln <= len(lines):
+            m = ALLOW_ROOT_PYTEST_RE.search(lines[ln - 1])
+            if m is not None and len(m.group(1).strip()) >= 5:
+                return True
+    return False
+
+
+def _is_sanctioned_isolated_tests_pytest(
+    pytest_args: list[str],
+    *,
+    python_isolated: bool,
+    env_vars: dict[str, str],
+) -> bool:
+    """Allow template-sanctioned isolated root pytest strictly targeting /tests."""
+    has_noconftest = False
+    has_tests_rootdir = False
+    has_tests_target = False
+    has_non_tests_target = False
+
+    i = 0
+    while i < len(pytest_args):
+        arg = pytest_args[i]
+        if "/workspace" in arg:
+            return False
+        if arg == "--noconftest":
+            has_noconftest = True
+            i += 1
+            continue
+        if arg.startswith("--rootdir="):
+            rd = arg.split("=", 1)[1]
+            if rd == "/tests" or rd.startswith("/tests/"):
+                has_tests_rootdir = True
+            else:
+                return False
+            i += 1
+            continue
+        if arg == "--rootdir" and i + 1 < len(pytest_args):
+            rd = pytest_args[i + 1]
+            if rd == "/tests" or rd.startswith("/tests/"):
+                has_tests_rootdir = True
+            else:
+                return False
+            i += 2
+            continue
+        if arg in PYTEST_VALUE_FLAGS:
+            if i + 1 < len(pytest_args) and "/workspace" in pytest_args[i + 1]:
+                return False
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        if arg == "/tests" or arg.startswith("/tests/"):
+            has_tests_target = True
+        else:
+            has_non_tests_target = True
+        i += 1
+
+    isolated = python_isolated or env_vars.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
+    return isolated and has_noconftest and has_tests_rootdir and has_tests_target and not has_non_tests_target
+
+
+def _classify_direct_root_candidate_exec(
+    cmd_tokens: list[str],
+    env_vars: dict[str, str],
+    literal_vars: dict[str, str],
+    lines: list[str],
+    start_line: int,
+) -> str | None:
+    """Return offending command summary if cmd_tokens executes candidate code as root, else None."""
+    if not cmd_tokens:
+        return None
+    head = cmd_tokens[0]
+    m_var = SHELL_VAR_REF_RE.match(head)
+    if m_var is not None and m_var.group(1) in literal_vars:
+        expanded = _tokenize_shell_line(literal_vars[m_var.group(1)])
+        if expanded:
+            cmd_tokens = expanded + cmd_tokens[1:]
+            head = cmd_tokens[0]
+
+    exe = PurePosixPath(head).name
+    args = cmd_tokens[1:]
+
+    # 1. Direct pytest / py.test
+    if exe in {"pytest", "py.test"}:
+        if _is_sanctioned_isolated_tests_pytest(args, python_isolated=False, env_vars=env_vars):
+            return None
+        if _has_allow_root_pytest_pragma(lines, start_line):
+            return None
+        return exe
+
+    # 2. python -m pytest / -mpytest / -m unittest / python /workspace/...
+    if PYTHON_BIN_RE.fullmatch(exe):
+        python_isolated = False
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a == "-I":
+                python_isolated = True
+                idx += 1
+                continue
+            if a in {"-m", "-c"}:
+                if a == "-m" and idx + 1 < len(args):
+                    mod = args[idx + 1]
+                    rest = args[idx + 2 :]
+                    if mod == "pytest":
+                        if _is_sanctioned_isolated_tests_pytest(
+                            rest, python_isolated=python_isolated, env_vars=env_vars
+                        ):
+                            return None
+                        if _has_allow_root_pytest_pragma(lines, start_line):
+                            return None
+                        return f"{exe} -m pytest"
+                    if mod == "unittest":
+                        return f"{exe} -m unittest"
+                break
+            if a.startswith("-m") and len(a) > 2:
+                mod = a[2:]
+                rest = args[idx + 1 :]
+                if mod == "pytest":
+                    if _is_sanctioned_isolated_tests_pytest(
+                        rest, python_isolated=python_isolated, env_vars=env_vars
+                    ):
+                        return None
+                    if _has_allow_root_pytest_pragma(lines, start_line):
+                        return None
+                    return f"{exe} -mpytest"
+                if mod == "unittest":
+                    return f"{exe} -munittest"
+                break
+            if a.startswith("-"):
+                if "I" in a[1:] and not a.startswith("--"):
+                    python_isolated = True
+                idx += 1
+                continue
+            # Direct script execution of candidate code under /workspace/
+            if a.startswith("/workspace/"):
+                return f"{exe} {a}"
+            break
+        return None
+
+    # 3. Direct shell execution of candidate script under /workspace/
+    if exe in SHELL_BIN_SET:
+        for a in args:
+            if a == "-c":
+                break
+            if a.startswith("-"):
+                continue
+            if a.startswith("/workspace/"):
+                return f"{exe} {a}"
+            break
+        return None
+
+    # 4. cargo build / test / run / bench
+    if exe == "cargo":
+        for a in args:
+            if a.startswith("+") or a.startswith("-"):
+                continue
+            if a in CARGO_EXEC_SUBCMDS:
+                return f"cargo {a}"
+            break
+        return None
+
+    # 5. vitest / npm test / pnpm test / yarn test
+    if exe == "vitest":
+        return "vitest"
+    if exe in {"npx", "pnpm", "yarn", "npm"}:
+        pos = [a for a in args if not a.startswith("-")]
+        if pos:
+            if pos[0] == "vitest" or (pos[0] == "exec" and len(pos) >= 2 and pos[1] == "vitest"):
+                return f"{exe} vitest"
+            if exe in {"npm", "pnpm", "yarn"} and pos[0] == "test":
+                return f"{exe} test"
+        return None
+
+    # 6. vllm serve
+    if exe == "vllm" and args and args[0] == "serve":
+        return "vllm serve"
+
+    # 7. go test
+    if exe == "go" and args and args[0] == "test":
+        return "go test"
+
+    return None
+
+
 def _check_shell_script(
     rel_path: str,
     text: str,
@@ -642,6 +1178,8 @@ def _check_shell_script(
     require_chmod_tests: bool,
     require_dual_reward: bool,
     all_tests_code: str,
+    verifier_user: str = "root",
+    strict_new_task: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = text.splitlines()
@@ -712,6 +1250,65 @@ def _check_shell_script(
                     ),
                 )
             )
+
+    if is_entrypoint and _is_root_principal(verifier_user):
+        priv_drop_vars: set[str] = set()
+        literal_vars: dict[str, str] = {}
+
+        def _audit_subcmd(sub_tokens: list[str], start_line: int) -> None:
+            env_vars: dict[str, str] = {}
+            dropped, remaining, nested_cmds = _unwrap_priv_and_wrappers(
+                sub_tokens, priv_drop_vars, env_vars
+            )
+            for nested in nested_cmds:
+                for nested_sub in _split_shell_subcommands(_tokenize_shell_line(nested)):
+                    _audit_subcmd(nested_sub, start_line)
+            if dropped or not remaining:
+                return
+            offender = _classify_direct_root_candidate_exec(
+                remaining, env_vars, literal_vars, lines, start_line
+            )
+            if offender is not None:
+                findings.append(
+                    Finding(
+                        severity="error" if strict_new_task else "warning",
+                        rule="direct-root-candidate-exec",
+                        path=rel_path,
+                        line=start_line,
+                        message=(
+                            "tests/test.sh invokes candidate test/build/serving tool "
+                            f"({offender!r}) directly as root while [verifier].user is root; "
+                            "drop privileges via non-root setpriv/runuser/su/sudo -u before "
+                            "executing candidate code (or use isolated `--rootdir=/tests --noconftest` "
+                            "/ `# aib-allow-root-pytest: <reason>` for trusted /tests harnesses)"
+                        ),
+                    )
+                )
+
+        for start_line, cmd_line in _iter_shell_logical_commands(text):
+            m_assign = SHELL_VAR_ASSIGN_RE.match(cmd_line)
+            if m_assign is not None and not re.search(r"[;&|]", m_assign.group(2)):
+                var_name = m_assign.group(1)
+                rhs = m_assign.group(2).strip()
+                if _is_nonroot_priv_drop_definition(rhs):
+                    priv_drop_vars.add(var_name)
+                else:
+                    unquoted = rhs.strip('"').strip("'")
+                    literal_vars[var_name] = unquoted
+                continue
+            for sub_tokens in _split_shell_subcommands(_tokenize_shell_line(cmd_line)):
+                if not sub_tokens:
+                    continue
+                if len(sub_tokens) == 1:
+                    m_inline = ENV_ASSIGN_TOKEN_RE.match(sub_tokens[0])
+                    if m_inline is not None:
+                        var_name, rhs = m_inline.group(1), m_inline.group(2)
+                        if _is_nonroot_priv_drop_definition(rhs):
+                            priv_drop_vars.add(var_name)
+                        else:
+                            literal_vars[var_name] = rhs
+                        continue
+                _audit_subcmd(sub_tokens, start_line)
 
     if umask_077_line is not None and (
         REWARD_TXT_RE.search(non_comment_text) or REWARD_JSON_RE.search(non_comment_text)
@@ -784,9 +1381,10 @@ def check_task(
 
     task_toml = task_dir / "task.toml"
     agent_user: str | None = None
+    verifier_user: str = "root"
     if task_toml.is_file():
         rel_toml = task_toml.relative_to(repo_root).as_posix()
-        toml_findings, agent_user = _check_task_toml(
+        toml_findings, agent_user, verifier_user = _check_task_toml(
             rel_toml, task_toml.read_text(encoding="utf-8", errors="ignore"), slug
         )
         findings.extend(toml_findings)
@@ -830,6 +1428,8 @@ def check_task(
                         require_chmod_tests=strict_new_task,
                         require_dual_reward=strict_new_task,
                         all_tests_code=all_tests_code,
+                        verifier_user=verifier_user,
+                        strict_new_task=strict_new_task,
                     )
                 )
             elif p.suffix == ".py":
@@ -849,8 +1449,9 @@ def _count_base_task_violations(
     toml_rel = f"tasks/{slug}/task.toml"
     toml_text = _git_show_text(repo_root, diff_base, toml_rel)
     agent_user: str | None = None
+    verifier_user: str = "root"
     if toml_text is not None:
-        tf, agent_user = _check_task_toml(toml_rel, toml_text, slug)
+        tf, agent_user, verifier_user = _check_task_toml(toml_rel, toml_text, slug)
         base_findings.extend(tf)
 
     df_rel = f"tasks/{slug}/environment/Dockerfile"
@@ -884,6 +1485,8 @@ def _count_base_task_violations(
                     require_chmod_tests=False,
                     require_dual_reward=False,
                     all_tests_code=all_base_tests_code,
+                    verifier_user=verifier_user,
+                    strict_new_task=False,
                 )
             )
         elif rel_p.endswith(".py"):

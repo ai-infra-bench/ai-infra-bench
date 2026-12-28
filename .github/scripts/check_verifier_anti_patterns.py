@@ -79,6 +79,8 @@ RULE_ALIASES: dict[str, str] = {
     "pseudo_gpu_stub": "pseudo_gpu_stub",
     "short-timing-window": "short_timing_window",
     "short_timing_window": "short_timing_window",
+    "stage-split-perf-no-output-check": "stage_split_perf_no_output_check",
+    "stage_split_perf_no_output_check": "stage_split_perf_no_output_check",
 }
 
 VERIFIER_ALLOW_RE = re.compile(
@@ -128,6 +130,46 @@ PERF_METRIC_RE = re.compile(
 )
 PERF_WARMUP_OR_STATS_RE = re.compile(
     r"(?:warmup|warm_up|median|percentile|quantile|statistics\.|np\.median|trimmed|iqr|stdev|mean)",
+    re.IGNORECASE,
+)
+
+STAGE_PERF_INVOCATION_RE = re.compile(
+    r"--stage(?:=|\s+)['\"]?(?:performance|perf)['\"]?(?=$|[\s;|&)'\"])"
+)
+SHELL_SIMPLE_VAR_RE = re.compile(
+    r"^\s*(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?(performance|perf)['\"]?\s*$"
+)
+PERF_STAGE_OUTPUT_VERIFY_RE = re.compile(
+    r"\b(?:allclose|assert_close|assert_allclose|assert_array_almost_equal|"
+    r"assert_array_equal|assert_equal|array_equal|isclose|torch\.equal|"
+    r"output_digest|case_digest|expected_digest|expected_output|expected_tensor|"
+    r"expected_result|verify_output|check_output|compare_output|validate_output|"
+    r"assert_output|output_hash|output_sha256|validate_performance|sha256|blake2b|"
+    r"checksum|ref_output|ref_out|reference_output)\b"
+)
+PERF_OUTPUT_CALL_NAMES: frozenset[str] = frozenset({
+    "allclose",
+    "assert_close",
+    "assert_allclose",
+    "assert_array_almost_equal",
+    "assert_array_equal",
+    "assert_equal",
+    "array_equal",
+    "isclose",
+    "equal",
+    "verify_output",
+    "check_output",
+    "compare_output",
+    "validate_output",
+    "assert_output",
+    "validate_performance",
+    "sha256",
+    "blake2b",
+})
+TIMING_ONLY_IDENT_RE = re.compile(
+    r"^(?:t\d*|dt|t_start|t_end|start|end|elapsed|duration|latency|time|timing|timings|"
+    r"ms|us|ns|sec|seconds|speedup|throughput|samples|rounds|warmup|median|mean|p\d+|"
+    r"ratio|budget|threshold|limit|max_ms|min_speedup|perf_counter|monotonic|statistics|np|math)$",
     re.IGNORECASE,
 )
 
@@ -209,6 +251,200 @@ def _git_show_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
         stderr=subprocess.DEVNULL,
     )
     return proc.stdout if proc.returncode == 0 else None
+
+
+def _git_list_tree(repo_root: Path, rev: str, prefix: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", rev, prefix],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _strip_shell_comments_text(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _find_stage_perf_invocations_in_sh(text: str) -> list[int]:
+    """Return 1-based line numbers of unexempted `--stage performance|perf` calls in a shell script."""
+    lines = text.splitlines()
+    hits: list[int] = []
+    stage_vars: dict[str, str] = {}
+    for lineno, raw in enumerate(lines, start=1):
+        stripped = raw.lstrip()
+        if stripped.startswith("#"):
+            continue
+        code = raw.split("#", 1)[0]
+        m_var = SHELL_SIMPLE_VAR_RE.match(code)
+        if m_var is not None:
+            stage_vars[m_var.group(1)] = m_var.group(2)
+            continue
+        expanded = code
+        for var_name, var_val in stage_vars.items():
+            expanded = re.sub(rf"\$\{{?{re.escape(var_name)}\}}?(?=$|[\s;|&)'\"])", var_val, expanded)
+        if STAGE_PERF_INVOCATION_RE.search(expanded):
+            if not _has_allow_comment(lines, lineno, "stage_split_perf_no_output_check", is_cpp=False):
+                hits.append(lineno)
+    return hits
+
+
+def _collect_docstring_constant_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                ids.add(id(node.body[0].value))
+    return ids
+
+
+def _find_stage_perf_invocations_in_py(text: str) -> list[int]:
+    """Return 1-based line numbers of unexempted `--stage performance|perf` invocations in Python."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    lines = text.splitlines()
+    py_comments = _extract_python_comments(text)
+    docstring_ids = _collect_docstring_constant_ids(tree)
+    hit_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            elts = node.elts
+            for idx in range(len(elts) - 1):
+                a, b = elts[idx], elts[idx + 1]
+                if (
+                    isinstance(a, ast.Constant)
+                    and a.value == "--stage"
+                    and isinstance(b, ast.Constant)
+                    and b.value in {"performance", "perf"}
+                ):
+                    hit_lines.add(getattr(node, "lineno", a.lineno))
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_ids
+        ):
+            if STAGE_PERF_INVOCATION_RE.search(node.value):
+                hit_lines.add(node.lineno)
+    return [
+        ln
+        for ln in sorted(hit_lines)
+        if not _has_allow_comment(
+            lines, ln, "stage_split_perf_no_output_check", is_cpp=False, py_comments=py_comments
+        )
+    ]
+
+
+def _ast_stmts_have_output_verification(stmts: list[ast.stmt]) -> bool:
+    """Return True if statements perform an executable output/digest verification (not unused names)."""
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                elif isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                if fn_name in PERF_OUTPUT_CALL_NAMES:
+                    return True
+            elif isinstance(node, ast.Assert):
+                # Accept `assert out == expected` (non-timing value equality/comparison),
+                # while rejecting pure timing assertions like `assert median(samples) < 1.0`.
+                if isinstance(node.test, ast.Compare) and any(
+                    isinstance(op, (ast.Eq, ast.NotEq)) for op in node.test.ops
+                ):
+                    ident_names = [
+                        sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)
+                    ]
+                    if ident_names and any(
+                        not TIMING_ONLY_IDENT_RE.fullmatch(nm) for nm in ident_names
+                    ):
+                        return True
+    return False
+
+
+def _py_perf_stage_has_output_verification(text: str) -> bool:
+    """Inspect performance-stage functions or `stage == 'performance'|'perf'` branches for output checks."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if re.search(r"(?:^|_)(?:perf|performance)(?:_|$)", node.name, re.IGNORECASE):
+                if _ast_stmts_have_output_verification(node.body):
+                    return True
+        elif isinstance(node, ast.If):
+            test_src = ast.unparse(node.test)
+            if re.search(r"['\"](?:performance|perf)['\"]", test_src):
+                if _ast_stmts_have_output_verification(node.body):
+                    return True
+    return False
+
+
+def _check_stage_split_perf_rule(
+    test_contents: dict[str, str],
+    *,
+    severity: str,
+) -> list[Finding]:
+    """Flag `--stage performance` / `--stage perf` invocations lacking output verification."""
+    invocations: list[tuple[str, int]] = []
+    invoking_paths: set[str] = set()
+    for rel_path, text in sorted(test_contents.items()):
+        if rel_path.endswith(".sh"):
+            for ln in _find_stage_perf_invocations_in_sh(text):
+                invocations.append((rel_path, ln))
+                invoking_paths.add(rel_path)
+        elif rel_path.endswith(".py"):
+            for ln in _find_stage_perf_invocations_in_py(text):
+                invocations.append((rel_path, ln))
+                invoking_paths.add(rel_path)
+
+    if not invocations:
+        return []
+
+    # Check 1: Does any invoking script verify performance stage outputs/digests/observations?
+    for inv_path in invoking_paths:
+        raw = test_contents[inv_path]
+        code = _strip_shell_comments_text(raw) if inv_path.endswith(".sh") else raw
+        if inv_path.endswith(".py"):
+            try:
+                code = ast.unparse(ast.parse(raw))
+            except SyntaxError:
+                code = _strip_shell_comments_text(raw)
+        if PERF_STAGE_OUTPUT_VERIFY_RE.search(code):
+            return []
+
+    # Check 2: Does any Python performance-stage function/branch verify outputs?
+    for rel_path, text in sorted(test_contents.items()):
+        if rel_path.endswith(".py") and _py_perf_stage_has_output_verification(text):
+            return []
+
+    return [
+        Finding(
+            severity=severity,
+            rule="stage_split_perf_no_output_check",
+            path=rel_path,
+            line=ln,
+            message=(
+                "Stage-split `--stage performance`/`--stage perf` invocation lacks output "
+                "correctness verification (digest/allclose/expected output check) in the "
+                "performance stage or parent scorer"
+            ),
+        )
+        for rel_path, ln in invocations
+    ]
 
 
 def _extract_python_comments(text: str) -> dict[int, str]:
@@ -652,16 +888,23 @@ def _check_task_level_rules(
         return findings
 
     all_text_chunks: list[str] = []
+    test_contents: dict[str, str] = {}
     for p in sorted(tests_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
         if p.suffix in {".py", ".sh"} or p.suffix in CPP_EXTENSIONS:
             try:
-                all_text_chunks.append(p.read_text(encoding="utf-8", errors="ignore"))
+                raw = p.read_text(encoding="utf-8", errors="ignore")
+                all_text_chunks.append(raw)
+                if p.suffix in {".py", ".sh"}:
+                    test_contents[p.relative_to(repo_root).as_posix()] = raw
             except OSError:
                 pass
     combined = "\n".join(all_text_chunks)
     rel_tests = tests_dir.relative_to(repo_root).as_posix()
+
+    # Rule 9: stage-split --stage performance / --stage perf without output verification
+    findings.extend(_check_stage_split_perf_rule(test_contents, severity=severity))
 
     # Rule 7b: gpus >= 1 must reference real GPU execution in tests/
     if gpus >= 1 and not REAL_GPU_EXEC_RE.search(combined):
@@ -848,16 +1091,39 @@ def run_verifier_anti_patterns(
                             )
                         else:
                             findings.append(f)
-                # Task-level checks reported as warnings on untouched legacy tasks
-                findings.extend(
-                    _check_task_level_rules(
-                        task_dir,
-                        repo_root=repo_root,
-                        gpus=gpus,
-                        task_type=task_type,
-                        severity="warning",
-                    )
+                # Task-level checks: diff-ratchet stage_split_perf_no_output_check so newly
+                # introduced unverified `--stage performance|perf` invocations fail closed in PRs.
+                base_test_paths = _git_list_tree(repo_root, diff_base, f"tasks/{slug}/tests")
+                base_test_contents: dict[str, str] = {}
+                for b_rel in base_test_paths:
+                    if b_rel.endswith((".sh", ".py")):
+                        b_txt = _git_show_text(repo_root, diff_base, b_rel)
+                        if b_txt is not None:
+                            base_test_contents[b_rel] = b_txt
+                base_stage_count = len(
+                    _check_stage_split_perf_rule(base_test_contents, severity="error")
                 )
+
+                task_level = _check_task_level_rules(
+                    task_dir,
+                    repo_root=repo_root,
+                    gpus=gpus,
+                    task_type=task_type,
+                    severity="warning",
+                )
+                stage_seen = 0
+                for f in task_level:
+                    if f.rule == "stage_split_perf_no_output_check":
+                        stage_seen += 1
+                        if stage_seen > base_stage_count:
+                            f = Finding(
+                                severity="error",
+                                rule=f.rule,
+                                path=f.path,
+                                line=f.line,
+                                message=f"Newly introduced anti-pattern: {f.message}",
+                            )
+                    findings.append(f)
     else:
         tasks_root = repo_root / "tasks"
         if tasks:
