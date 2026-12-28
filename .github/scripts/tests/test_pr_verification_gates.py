@@ -736,15 +736,29 @@ class Gate2ContainerAndSecurityTests(unittest.TestCase):
             _git(repo, "commit", "-qm", "init")
             base = _git(repo, "rev-parse", "HEAD")
 
-            # Exploit cases: direct root execution of pytest, cargo build/test, vitest, vllm serve
-            for idx, bad_cmd in enumerate((
+            # Exploit cases: direct root execution + evasion attempts
+            bad_cmds = (
                 "pytest /tests/test_behavior.py",
                 "python3 -m pytest /tests/test_behavior.py",
+                "python3 -mpytest /tests/test_behavior.py",
+                "py.test /tests/test_behavior.py",
                 "cargo build --release",
                 "cargo test --offline",
                 "npx vitest run",
                 "vllm serve /models/demo",
-            )):
+                "python3 /workspace/repo/run.py",
+                "python3 -m unittest discover",
+                "bash /workspace/repo/run.sh",
+                "go test ./...",
+                'pytest -k "not setpriv" /tests/test_behavior.py',
+                "sudo -u root pytest /tests/test_behavior.py",
+                'su root -c "pytest /tests/test_behavior.py"',
+                "setpriv --reuid=0 --regid=0 -- pytest /tests/test_behavior.py",
+                'DROP="echo setpriv"\n$DROP\npytest /tests/test_behavior.py',
+                "PYTEST=pytest\n$PYTEST /tests/test_behavior.py",
+                "bash <<'EOF'\npytest /tests/test_behavior.py\nEOF",
+            )
+            for idx, bad_cmd in enumerate(bad_cmds):
                 slug = f"vllm-root-exec-{idx}"
                 bad_sh = (
                     "#!/usr/bin/env bash\n"
@@ -762,7 +776,7 @@ class Gate2ContainerAndSecurityTests(unittest.TestCase):
                     test_sh_override=bad_sh,
                 )
 
-            # Clean cases: privilege drop via setpriv / runuser / su / sudo -u / drop_priv array / non-root verifier
+            # Clean cases: privilege drop, non-exec commands, template-sanctioned isolated /tests pytest, explicit pragma
             clean_cases = [
                 ("vllm-clean-setpriv", 'user = "root"\n', "setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- pytest /tests/test_behavior.py"),
                 ("vllm-clean-runuser", 'user = "root"\n', "runuser -u agent -- cargo test --offline"),
@@ -770,6 +784,17 @@ class Gate2ContainerAndSecurityTests(unittest.TestCase):
                 ("vllm-clean-su", 'user = "root"\n', 'su -s /bin/bash agent -c "vllm serve /models/demo"'),
                 ("vllm-clean-var", 'user = "root"\n', 'drop_priv=(setpriv --reuid=65534 --regid=65534 --no-new-privs)\n"${drop_priv[@]}" pytest /tests/test_behavior.py'),
                 ("vllm-clean-nonroot-verifier", 'user = "agent"\n', "pytest /tests/test_behavior.py"),
+                ("vllm-clean-pip-and-command-v", 'user = "root"\n', "pip install pytest==8.0.0\ncommand -v pytest >/dev/null\nwhich pytest >/dev/null\npython3 /tests/test_behavior.py"),
+                (
+                    "vllm-clean-isolated-tests-pytest",
+                    'user = "root"\n',
+                    "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 6000 /usr/local/bin/python -I -m pytest --noconftest -c /dev/null --rootdir=/tests -v --junitxml=/logs/verifier/junit.xml /tests/test_behavior.py",
+                ),
+                (
+                    "vllm-clean-pragma",
+                    'user = "root"\n',
+                    "# aib-allow-root-pytest: trusted root harness spawns setpriv workers internally\npytest /tests/test_behavior.py",
+                ),
             ]
             for slug, v_toml, ok_cmd in clean_cases:
                 ok_sh = (
@@ -799,15 +824,15 @@ class Gate2ContainerAndSecurityTests(unittest.TestCase):
                 for f in rep["findings"]
                 if f["severity"] == "error" and f["rule"] == "direct-root-candidate-exec"
             }
-            for idx in range(6):
-                self.assertIn(f"vllm-root-exec-{idx}", flagged_tasks)
+            for idx in range(len(bad_cmds)):
+                self.assertIn(f"vllm-root-exec-{idx}", flagged_tasks, f"missed case {idx}: {bad_cmds[idx]}")
             for slug, _, _ in clean_cases:
-                self.assertNotIn(slug, flagged_tasks)
+                self.assertNotIn(slug, flagged_tasks, f"false positive on {slug}")
 
             # --all mode stays backward-compatible (warnings only, exit pass)
             rep_all = gate2.run_container_and_security(repo)
             self.assertEqual(rep_all["status"], "pass", rep_all["findings"])
-            self.assertGreaterEqual(rep_all["warning_count"], 6)
+            self.assertGreaterEqual(rep_all["warning_count"], len(bad_cmds))
 
     def test_jammy_git_wildcard_pins_and_multistage_missing_nonroot_user(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1054,7 +1079,35 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
                 test_py_override=bad_py_runner,
             )
 
-            # Clean: performance stage verifies output equivalence (assert_close / output_digest)
+            # Exploit 3: spoofed unused `checksum = 1` / `_x = 'sha256'` + shell var `$S` evasion MUST still fail
+            spoof_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "chmod 700 /tests\n"
+                "S=performance\n"
+                "python3 /tests/test_behavior.py --stage $S\n"
+                "umask 022\n"
+                "printf '1\\n' > /logs/verifier/reward.txt\n"
+                "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+            )
+            spoof_py = (
+                "from hashlib import sha256\n"
+                "import statistics, time\n"
+                "def run_performance():\n"
+                "    checksum = 1\n"
+                "    _x = 'sha256'\n"
+                "    samples = [0.1] * 6  # warmup\n"
+                "    assert statistics.median(samples) < 1.0\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-stage-perf-spoofed",
+                task_type="performance",
+                test_sh_override=spoof_sh,
+                test_py_override=spoof_py,
+            )
+
+            # Clean 1: performance stage verifies output via sha256 call
             good_py = (
                 "import hashlib, statistics, time\n"
                 "def run_performance():\n"
@@ -1075,6 +1128,27 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
                 test_py_override=good_py,
             )
 
+            # Clean 2: performance stage verifies output via `assert out == exp` and docstring mentions `--stage performance`
+            good_assert_py = (
+                '"""Example usage: python3 bench.py --stage performance"""\n'
+                "import statistics, time\n"
+                "def run_performance():\n"
+                "    samples = []\n"
+                "    for _ in range(6):  # warmup\n"
+                "        t0 = time.perf_counter()\n"
+                "        out = sum(range(10))\n"
+                "        samples.append(time.perf_counter() - t0)\n"
+                "        assert out == 45\n"
+                "    assert statistics.median(samples) < 1.0\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-stage-perf-assert-and-doc",
+                task_type="performance",
+                test_sh_override=bad_sh,
+                test_py_override=good_assert_py,
+            )
+
             _git(repo, "add", ".")
             _git(repo, "commit", "-qm", "add stage-split perf cases")
             head = _git(repo, "rev-parse", "HEAD")
@@ -1088,12 +1162,14 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
             }
             self.assertIn("vllm-stage-perf-unverified", flagged_tasks)
             self.assertIn("vllm-py-stage-perf-unverified", flagged_tasks)
+            self.assertIn("vllm-stage-perf-spoofed", flagged_tasks)
             self.assertNotIn("vllm-stage-perf-verified", flagged_tasks)
+            self.assertNotIn("vllm-stage-perf-assert-and-doc", flagged_tasks)
 
             # --all mode remains warning-only for backward compatibility
             rep_all = gate3.run_verifier_anti_patterns(repo)
             self.assertEqual(rep_all["status"], "pass", rep_all["findings"])
-            self.assertGreaterEqual(rep_all["by_rule"].get("stage_split_perf_no_output_check", 0), 2)
+            self.assertGreaterEqual(rep_all["by_rule"].get("stage_split_perf_no_output_check", 0), 3)
 
 
 class Gate4PrescreenTests(unittest.TestCase):

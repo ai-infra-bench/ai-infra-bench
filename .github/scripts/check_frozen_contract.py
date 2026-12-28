@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Frozen harness contract lockfile verifier and generator (G1-02).
 
-Computes deterministic AST + canonical JSON hashes of public contract signatures
-and constants across the trusted evaluation harness:
+Computes deterministic AST, canonical JSON, and exact file SHA-256 hashes
+across the trusted evaluation harness and CI guard workflows:
   - .github/scripts/task_ci.py
   - .github/scripts/ci_gpu_docker.py
   - .github/scripts/gpu_pool.py
   - tools/eval_receipt.py
   - .github/runner-classes.json
+  - .github/workflows/frozen-contract-guard.yml
+  - .github/workflows/task-validation.yml
+  - .github/workflows/ci-runner-tests.yml
 
 Usage:
   python3 .github/scripts/check_frozen_contract.py --check
@@ -34,6 +37,9 @@ CONTRACT_TARGETS: tuple[str, ...] = (
     ".github/scripts/ci_gpu_docker.py",
     ".github/scripts/gpu_pool.py",
     ".github/scripts/task_ci.py",
+    ".github/workflows/ci-runner-tests.yml",
+    ".github/workflows/frozen-contract-guard.yml",
+    ".github/workflows/task-validation.yml",
     "tools/eval_receipt.py",
 )
 
@@ -144,6 +150,16 @@ def extract_json_contract(path: Path) -> dict[str, Any]:
     }
 
 
+def extract_file_sha256_contract(path: Path) -> dict[str, Any]:
+    """Compute exact byte SHA-256 hash for frozen workflow contract files."""
+    raw = path.read_bytes()
+    return {
+        "kind": "file_sha256",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+    }
+
+
 def build_lock_payload(
     repo_root: Path,
     targets: Sequence[str] = CONTRACT_TARGETS,
@@ -158,6 +174,8 @@ def build_lock_payload(
             entries[rel_path] = extract_python_contract(full_path)
         elif full_path.suffix == ".json":
             entries[rel_path] = extract_json_contract(full_path)
+        elif full_path.suffix in {".yml", ".yaml"}:
+            entries[rel_path] = extract_file_sha256_contract(full_path)
         else:
             raise ValueError(f"unsupported contract target type: {rel_path}")
     return {

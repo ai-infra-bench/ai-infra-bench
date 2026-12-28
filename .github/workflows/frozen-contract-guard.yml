@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: frozen-contract-guard-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 jobs:
   guard-harness-paths:
@@ -80,9 +80,14 @@ jobs:
                 const role = perm.role_name || perm.permission;
                 return ['admin', 'maintain'].includes(role) || perm.permission === 'admin';
               } catch (err) {
-                if (authorAssociation && MAINTAINER_ASSOCIATIONS.has(authorAssociation)) {
+                const status = err && typeof err.status === 'number' ? err.status : null;
+                if (
+                  (status === 403 || status === 404) &&
+                  authorAssociation &&
+                  MAINTAINER_ASSOCIATIONS.has(authorAssociation)
+                ) {
                   core.info(
-                    `Collaborator permission API unavailable (${err.status || err.message}); ` +
+                    `Collaborator permission API returned HTTP ${status} on read-only token; ` +
                     `falling back to author_association=${authorAssociation} for @${username}.`
                   );
                   return true;
@@ -97,10 +102,7 @@ jobs:
             // verification in ci-runner-tests.yml.
             const author = pr.user && pr.user.login;
             const sender = context.payload.sender && context.payload.sender.login;
-            const senderAssoc =
-              (context.payload.sender && context.payload.sender.author_association) || null;
-            const authorAssoc =
-              pr.author_association || (sender && sender === author ? senderAssoc : null);
+            const authorAssoc = pr.author_association || null;
             if (await isMaintainer(author, authorAssoc)) {
               core.info(
                 `Author @${author} holds repository maintainer/admin role; bypass allowed for ${headSha}.`
@@ -113,7 +115,7 @@ jobs:
             // Any subsequent push, reopen, or unrelated event must re-authenticate via
             // a commit-bound maintainer APPROVED review or a fresh maintainer label action.
             const labelSenderAssoc =
-              senderAssoc || (sender && sender === author ? pr.author_association : null);
+              sender && sender === author ? authorAssoc : null;
             if (
               context.payload.action === 'labeled' &&
               context.payload.label &&

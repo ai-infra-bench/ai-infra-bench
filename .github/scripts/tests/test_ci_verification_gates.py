@@ -192,6 +192,7 @@ class FrozenContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
             (repo / ".github" / "scripts").mkdir(parents=True)
+            (repo / ".github" / "workflows").mkdir(parents=True)
             (repo / "tools").mkdir(parents=True)
             (repo / ".github" / "runner-classes.json").write_text('{"schema_version": "v1", "accelerators": {}}\n')
             (repo / ".github" / "scripts" / "task_ci.py").write_text(
@@ -199,6 +200,9 @@ class FrozenContractTests(unittest.TestCase):
             )
             (repo / ".github" / "scripts" / "ci_gpu_docker.py").write_text("class Env:\n    def start(self): pass\n")
             (repo / ".github" / "scripts" / "gpu_pool.py").write_text("POOL_LABEL = 'x'\ndef main(): pass\n")
+            (repo / ".github" / "workflows" / "frozen-contract-guard.yml").write_text("name: Guard\n")
+            (repo / ".github" / "workflows" / "task-validation.yml").write_text("name: Validate\n")
+            (repo / ".github" / "workflows" / "ci-runner-tests.yml").write_text("name: CI\n")
             (repo / "tools" / "eval_receipt.py").write_text("WILSON_Z_95 = 1.96\ndef verify_receipt(r): pass\n")
             lock_path = repo / ".github" / "harness_contract.lock"
 
@@ -229,6 +233,14 @@ class FrozenContractTests(unittest.TestCase):
             self.assertFalse(res_json["ok"])
             self.assertEqual(res_json["diffs"][0]["target"], ".github/runner-classes.json")
 
+            # Mutating frozen-contract-guard.yml fails immediately
+            (repo / ".github" / "runner-classes.json").write_text('{"schema_version": "v1", "accelerators": {}}\n')
+            (repo / ".github" / "workflows" / "frozen-contract-guard.yml").write_text("name: Tampered\n")
+            res_wf = frozen.check_lock(repo, lock_path)
+            self.assertFalse(res_wf["ok"])
+            self.assertEqual(res_wf["diffs"][0]["reason"], "CONTRACT_DRIFT")
+            self.assertEqual(res_wf["diffs"][0]["target"], ".github/workflows/frozen-contract-guard.yml")
+
     def test_frozen_contract_guard_workflow_invariants_truncation_and_commit_binding(self):
         import yaml
 
@@ -246,7 +258,10 @@ class FrozenContractTests(unittest.TestCase):
             {"opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"},
         )
         self.assertIn("concurrency", doc)
-        self.assertTrue(doc["concurrency"]["cancel-in-progress"])
+        self.assertEqual(
+            doc["concurrency"]["cancel-in-progress"],
+            "${{ github.event.action == 'synchronize' }}",
+        )
         self.assertNotIn("actions/checkout", text)
         steps = doc["jobs"]["guard-harness-paths"]["steps"]
         self.assertEqual(len(steps), 1)
@@ -256,12 +271,18 @@ class FrozenContractTests(unittest.TestCase):
         self.assertIn("contents: read", text)
         self.assertIn("pull-requests: read", text)
         self.assertIn("allow-harness-change", text)
-        # Safe read-only fork fallback via author_association (OWNER / MEMBER).
+        # Safe read-only fork fallback via author_association (OWNER / MEMBER) gated strictly on HTTP 403/404.
         self.assertIn("MAINTAINER_ASSOCIATIONS", script_body)
         self.assertIn("'OWNER'", script_body)
         self.assertIn("'MEMBER'", script_body)
+        self.assertIn("status === 403 || status === 404", script_body)
         self.assertIn("pr.author_association", script_body)
         self.assertIn("rev.author_association", script_body)
+        self.assertNotIn("sender.author_association", script_body)
+        # CODEOWNERS protects /.github/ and /tools/
+        codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("/.github/", codeowners)
+        self.assertIn("/tools/", codeowners)
         # Fail-closed on GitHub's 3,000-file pulls.listFiles cap
         self.assertIn("pr.changed_files", text)
         self.assertIn("3000", text)

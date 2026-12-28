@@ -136,12 +136,41 @@ PERF_WARMUP_OR_STATS_RE = re.compile(
 STAGE_PERF_INVOCATION_RE = re.compile(
     r"--stage(?:=|\s+)['\"]?(?:performance|perf)['\"]?(?=$|[\s;|&)'\"])"
 )
+SHELL_SIMPLE_VAR_RE = re.compile(
+    r"^\s*(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?(performance|perf)['\"]?\s*$"
+)
 PERF_STAGE_OUTPUT_VERIFY_RE = re.compile(
-    r"\b(?:allclose|assert_close|assert_allclose|array_equal|isclose|torch\.equal|"
+    r"\b(?:allclose|assert_close|assert_allclose|assert_array_almost_equal|"
+    r"assert_array_equal|assert_equal|array_equal|isclose|torch\.equal|"
     r"output_digest|case_digest|expected_digest|expected_output|expected_tensor|"
     r"expected_result|verify_output|check_output|compare_output|validate_output|"
     r"assert_output|output_hash|output_sha256|validate_performance|sha256|blake2b|"
     r"checksum|ref_output|ref_out|reference_output)\b"
+)
+PERF_OUTPUT_CALL_NAMES: frozenset[str] = frozenset({
+    "allclose",
+    "assert_close",
+    "assert_allclose",
+    "assert_array_almost_equal",
+    "assert_array_equal",
+    "assert_equal",
+    "array_equal",
+    "isclose",
+    "equal",
+    "verify_output",
+    "check_output",
+    "compare_output",
+    "validate_output",
+    "assert_output",
+    "validate_performance",
+    "sha256",
+    "blake2b",
+})
+TIMING_ONLY_IDENT_RE = re.compile(
+    r"^(?:t\d*|dt|t_start|t_end|start|end|elapsed|duration|latency|time|timing|timings|"
+    r"ms|us|ns|sec|seconds|speedup|throughput|samples|rounds|warmup|median|mean|p\d+|"
+    r"ratio|budget|threshold|limit|max_ms|min_speedup|perf_counter|monotonic|statistics|np|math)$",
+    re.IGNORECASE,
 )
 
 CPP_POW2_RE = re.compile(
@@ -245,15 +274,37 @@ def _find_stage_perf_invocations_in_sh(text: str) -> list[int]:
     """Return 1-based line numbers of unexempted `--stage performance|perf` calls in a shell script."""
     lines = text.splitlines()
     hits: list[int] = []
+    stage_vars: dict[str, str] = {}
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.lstrip()
         if stripped.startswith("#"):
             continue
         code = raw.split("#", 1)[0]
-        if STAGE_PERF_INVOCATION_RE.search(code):
+        m_var = SHELL_SIMPLE_VAR_RE.match(code)
+        if m_var is not None:
+            stage_vars[m_var.group(1)] = m_var.group(2)
+            continue
+        expanded = code
+        for var_name, var_val in stage_vars.items():
+            expanded = re.sub(rf"\$\{{?{re.escape(var_name)}\}}?(?=$|[\s;|&)'\"])", var_val, expanded)
+        if STAGE_PERF_INVOCATION_RE.search(expanded):
             if not _has_allow_comment(lines, lineno, "stage_split_perf_no_output_check", is_cpp=False):
                 hits.append(lineno)
     return hits
+
+
+def _collect_docstring_constant_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                ids.add(id(node.body[0].value))
+    return ids
 
 
 def _find_stage_perf_invocations_in_py(text: str) -> list[int]:
@@ -264,6 +315,7 @@ def _find_stage_perf_invocations_in_py(text: str) -> list[int]:
         return []
     lines = text.splitlines()
     py_comments = _extract_python_comments(text)
+    docstring_ids = _collect_docstring_constant_ids(tree)
     hit_lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -277,7 +329,11 @@ def _find_stage_perf_invocations_in_py(text: str) -> list[int]:
                     and b.value in {"performance", "perf"}
                 ):
                     hit_lines.add(getattr(node, "lineno", a.lineno))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_ids
+        ):
             if STAGE_PERF_INVOCATION_RE.search(node.value):
                 hit_lines.add(node.lineno)
     return [
@@ -289,6 +345,34 @@ def _find_stage_perf_invocations_in_py(text: str) -> list[int]:
     ]
 
 
+def _ast_stmts_have_output_verification(stmts: list[ast.stmt]) -> bool:
+    """Return True if statements perform an executable output/digest verification (not unused names)."""
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                elif isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                if fn_name in PERF_OUTPUT_CALL_NAMES:
+                    return True
+            elif isinstance(node, ast.Assert):
+                # Accept `assert out == expected` (non-timing value equality/comparison),
+                # while rejecting pure timing assertions like `assert median(samples) < 1.0`.
+                if isinstance(node.test, ast.Compare) and any(
+                    isinstance(op, (ast.Eq, ast.NotEq)) for op in node.test.ops
+                ):
+                    ident_names = [
+                        sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)
+                    ]
+                    if ident_names and any(
+                        not TIMING_ONLY_IDENT_RE.fullmatch(nm) for nm in ident_names
+                    ):
+                        return True
+    return False
+
+
 def _py_perf_stage_has_output_verification(text: str) -> bool:
     """Inspect performance-stage functions or `stage == 'performance'|'perf'` branches for output checks."""
     try:
@@ -296,25 +380,17 @@ def _py_perf_stage_has_output_verification(text: str) -> bool:
     except SyntaxError:
         return False
 
-    def _body_has_output_check(stmts: list[ast.stmt]) -> bool:
-        body_code = "\n".join(ast.unparse(s) for s in stmts)
-        return bool(PERF_STAGE_OUTPUT_VERIFY_RE.search(body_code))
-
-    checked_any_perf_scope = False
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if re.search(r"(?:^|_)(?:perf|performance)(?:_|$)", node.name, re.IGNORECASE):
-                checked_any_perf_scope = True
-                if _body_has_output_check(node.body):
+                if _ast_stmts_have_output_verification(node.body):
                     return True
         elif isinstance(node, ast.If):
             test_src = ast.unparse(node.test)
             if re.search(r"['\"](?:performance|perf)['\"]", test_src):
-                checked_any_perf_scope = True
-                if _body_has_output_check(node.body):
+                if _ast_stmts_have_output_verification(node.body):
                     return True
-    # Only return True when an actual perf-stage function/branch explicitly checks outputs.
-    return False if checked_any_perf_scope else False
+    return False
 
 
 def _check_stage_split_perf_rule(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import ctypes
 import errno
 import hashlib
@@ -554,129 +553,17 @@ class VerifierLibSecurityTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "unexpected directory"):
                     verifier_lib.sanitize_verifier_log_dir(tmp)
 
-    def _verify_task_verifier_lib_invariants(
-        self, task_source: str, template_source: str
-    ) -> list[str]:
-        """Verify a task's verifier_lib.py preserves all required template security invariants.
-
-        Allows additive helpers (such as O_CLOEXEC pipe observation wrappers or
-        additional optional keyword parameters with defaults) while failing if any
-        core security primitive, required parameter, or critical hardening invariant
-        is removed or weakened.
-        """
-        errors: list[str] = []
-        tmpl_tree = ast.parse(template_source)
-        try:
-            task_tree = ast.parse(task_source)
-        except SyntaxError as exc:
-            return [f"SyntaxError: {exc}"]
-
-        tmpl_funcs = {
-            node.name: node
-            for node in tmpl_tree.body
-            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
-        }
-        task_funcs = {
-            node.name: node
-            for node in task_tree.body
-            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
-        }
-
-        required_tokens_by_func: dict[str, tuple[str, ...]] = {
-            "is_verified_keepalive": ("ppid != 1", "keepalive_max_delta_ticks"),
-            "terminate_agent_processes": ("consecutive_clean >= 2", "SIGKILL"),
-            "copy_tree_nofollow": ("O_NOFOLLOW", "O_NONBLOCK", "fstat"),
-            "run_unprivileged_observation_worker": (
-                "setpriv",
-                "--no-new-privs",
-                "O_NOFOLLOW",
-                "run_nonce",
-                "-I",
-            ),
-            "sanitize_verifier_log_dir": ("O_NOFOLLOW", "O_DIRECTORY", "fchown", "fchmod"),
-            "write_reward_atomic": ("fsync", "replace"),
-            "apply_landlock_readonly": ("_LANDLOCK_RESTRICT_SELF", "_PR_SET_NO_NEW_PRIVS", "abi < 3"),
-        }
-        required_int_constants_by_func: dict[str, tuple[int, ...]] = {
-            "copy_tree_nofollow": (0o444, 0o555),
-            "write_reward_atomic": (0o644,),
-        }
-
-        for name, tmpl_fn in sorted(tmpl_funcs.items()):
-            task_fn = task_funcs.get(name)
-            if task_fn is None:
-                errors.append(f"missing required public primitive: {name}")
-                continue
-            tmpl_pos = [a.arg for a in tmpl_fn.args.posonlyargs + tmpl_fn.args.args]
-            task_pos = [a.arg for a in task_fn.args.posonlyargs + task_fn.args.args]
-            if task_pos[: len(tmpl_pos)] != tmpl_pos:
-                errors.append(
-                    f"{name}: positional parameters {task_pos} do not preserve template prefix {tmpl_pos}"
-                )
-            tmpl_kw = {a.arg for a in tmpl_fn.args.kwonlyargs}
-            task_kw = {a.arg for a in task_fn.args.kwonlyargs} | set(task_pos)
-            missing_kw = sorted(tmpl_kw - task_kw)
-            if missing_kw:
-                errors.append(f"{name}: missing required keyword parameters {missing_kw}")
-
-            # Strip leading docstring and comments via AST unparsing so comments or
-            # docstrings cannot spoof a missing security invariant.
-            fn_body_nodes = list(task_fn.body)
-            if (
-                fn_body_nodes
-                and isinstance(fn_body_nodes[0], ast.Expr)
-                and isinstance(fn_body_nodes[0].value, ast.Constant)
-                and isinstance(fn_body_nodes[0].value.value, str)
-            ):
-                fn_body_nodes = fn_body_nodes[1:]
-            fn_code = "\n".join(ast.unparse(stmt) for stmt in fn_body_nodes)
-            for token in required_tokens_by_func.get(name, ()):
-                if token not in fn_code:
-                    errors.append(f"{name}: missing required security invariant token {token!r}")
-            fn_ints = {
-                node.value
-                for stmt in fn_body_nodes
-                for node in ast.walk(stmt)
-                if isinstance(node, ast.Constant) and type(node.value) is int
-            }
-            for mode_val in required_int_constants_by_func.get(name, ()):
-                if mode_val not in fn_ints:
-                    errors.append(
-                        f"{name}: missing required security permission mode {oct(mode_val)}"
-                    )
-        return errors
-
     def test_task_verifier_libs_match_template(self):
-        template_source = (TEMPLATE_DIR / "verifier_lib.py").read_text(encoding="utf-8")
+        template_bytes = (TEMPLATE_DIR / "verifier_lib.py").read_bytes()
         for task_lib in sorted((REPO_ROOT / "tasks").glob("*/tests/verifier_lib.py")):
             with self.subTest(task=task_lib.parents[1].name):
-                task_source = task_lib.read_text(encoding="utf-8")
-                errors = self._verify_task_verifier_lib_invariants(task_source, template_source)
-                self.assertEqual(errors, [], f"{task_lib}: {errors}")
+                self.assertEqual(task_lib.read_bytes(), template_bytes)
 
-    def test_verifier_lib_invariant_check_allows_additive_cloexec_pipe_and_rejects_weakening(self):
-        template_source = (TEMPLATE_DIR / "verifier_lib.py").read_text(encoding="utf-8")
-        # 1. Additive O_CLOEXEC pipe helper in a task's verifier_lib.py MUST be allowed.
-        extended_source = (
-            template_source
-            + "\n\ndef run_unprivileged_observation_worker_pipe(worker_script, snapshot_dir, payload):\n"
-            "    return os.pipe2(os.O_CLOEXEC)\n"
-        )
-        self.assertEqual(
-            self._verify_task_verifier_lib_invariants(extended_source, template_source),
-            [],
-        )
-
-        # 2. Removing a core security invariant (e.g. O_NOFOLLOW / O_NONBLOCK in copy_tree_nofollow) MUST fail.
-        weakened_source = template_source.replace("os.O_NOFOLLOW", "0").replace("os.O_NONBLOCK", "0")
-        errors = self._verify_task_verifier_lib_invariants(weakened_source, template_source)
-        self.assertTrue(any("copy_tree_nofollow" in e and "O_NOFOLLOW" in e for e in errors), errors)
-        self.assertTrue(any("copy_tree_nofollow" in e and "O_NONBLOCK" in e for e in errors), errors)
-
-        # 3. Dropping a required primitive function MUST fail.
-        stripped_source = template_source.replace("def sanitize_verifier_log_dir(", "def _removed_sanitize(")
-        errors2 = self._verify_task_verifier_lib_invariants(stripped_source, template_source)
-        self.assertTrue(any("sanitize_verifier_log_dir" in e for e in errors2), errors2)
+    def test_task_verifier_pipes_match_template(self):
+        template_bytes = (TEMPLATE_DIR / "verifier_pipe.py").read_bytes()
+        for task_pipe in sorted((REPO_ROOT / "tasks").glob("*/tests/verifier_pipe.py")):
+            with self.subTest(task=task_pipe.parents[1].name):
+                self.assertEqual(task_pipe.read_bytes(), template_bytes)
 
 
 class VerifierPipeTests(unittest.TestCase):
@@ -801,6 +688,68 @@ class VerifierPipeTests(unittest.TestCase):
                 verifier_pipe.run_unprivileged_observation_worker_pipe(
                     hang_worker, snap, {}, use_setpriv=False, timeout_sec=0.5
                 )
+
+    def test_pipe_worker_cleanup_does_not_chmod_symlink_target_and_supports_work_dir_reuse(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+            victim = tmp / "victim_dir"
+            victim.mkdir()
+            os.chmod(victim, 0o755)
+            victim_mode_before = stat.S_IMODE(victim.stat().st_mode)
+
+            # Worker plants a symlink to victim_dir inside its scratch dir (cwd/HOME)
+            symlink_worker = tmp / "symlink_worker.py"
+            symlink_worker.write_text(
+                "import argparse, json, os\n"
+                "from pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input', required=True)\n"
+                "p.add_argument('--output-fd', type=int, required=True)\n"
+                "args = p.parse_args()\n"
+                "payload = json.loads(Path(args.input).read_text())\n"
+                "link_path = Path(os.environ['HOME']) / 'escape_dir_link'\n"
+                "if not link_path.exists() and not link_path.is_symlink():\n"
+                "    link_path.symlink_to(payload['victim'])\n"
+                "obs = {'run_nonce': payload['run_nonce'], 'val': payload['seq']}\n"
+                "os.write(args.output_fd, json.dumps(obs).encode('utf-8'))\n"
+                "os.close(args.output_fd)\n",
+                encoding="utf-8",
+            )
+
+            # 1. Owned TemporaryDirectory cleanup must NOT chmod the symlinked victim_dir.
+            res1 = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                symlink_worker,
+                snap,
+                {"victim": str(victim), "seq": 1},
+                use_setpriv=False,
+            )
+            self.assertEqual(res1["observations"]["val"], 1)
+            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), victim_mode_before)
+
+            # 2. Reusing a caller-supplied work_dir across consecutive runs succeeds cleanly.
+            shared_work = tmp / "reused_work"
+            try:
+                r_a = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    symlink_worker,
+                    snap,
+                    {"victim": str(victim), "seq": 2},
+                    work_dir=shared_work,
+                    use_setpriv=False,
+                )
+                r_b = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    symlink_worker,
+                    snap,
+                    {"victim": str(victim), "seq": 3},
+                    work_dir=shared_work,
+                    use_setpriv=False,
+                )
+                self.assertEqual(r_a["observations"]["val"], 2)
+                self.assertEqual(r_b["observations"]["val"], 3)
+                self.assertEqual(stat.S_IMODE(victim.stat().st_mode), victim_mode_before)
+            finally:
+                verifier_pipe._chmod_dirs_nofollow(shared_work, 0o700)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux")

@@ -45,6 +45,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tokenize
@@ -91,19 +92,18 @@ ROOT_CHOWN_R_WORKSPACE_RE = re.compile(
     r"(?:^|[;&|]\s*|\s)(?:sudo\s+)?chown\s+([^\n]*/workspace\b)"
 )
 
-DIRECT_ROOT_CANDIDATE_EXEC_RE = re.compile(
-    r"(?:^|[;&|]\s*|\s)(?:"
-    r"(?:(?:/[^\s'\"]+/)?python(?:3(?:\.\d+)?)?\s+(?:-[A-Za-z]+\s+)*-m\s+)?pytest\b"
-    r"|(?:(?:/[^\s'\"]+/)?cargo\s+(?:build|test)\b)"
-    r"|(?:(?:npx|pnpm(?:\s+exec)?|yarn|(?:/[^\s'\"]+/)?node_modules/\.bin/)?\s*vitest\b)"
-    r"|(?:(?:/[^\s'\"]+/)?vllm\s+serve\b)"
-    r")"
-)
-PRIV_DROP_RE = re.compile(
-    r"(?:\bsetpriv\b|\brunuser\b|\bsudo\s+(?:[^\n]*\s+)?-u\b|\bsu\s+(?:-|[^\s]+\s+-c\b|[^\s]+)|--reuid=|\buid=65534\b)"
-)
+ALLOW_ROOT_PYTEST_RE = re.compile(r"#\s*aib-allow-root-pytest:\s*(.+?)\s*$")
 SHELL_VAR_ASSIGN_RE = re.compile(r"^\s*(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
-NON_EXEC_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|logger)\b")
+ENV_ASSIGN_TOKEN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+SHELL_VAR_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)(?:\[@\]|\[\*\])?\}?$")
+PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+SHELL_BIN_SET: frozenset[str] = frozenset({"sh", "bash", "dash", "zsh"})
+CARGO_EXEC_SUBCMDS: frozenset[str] = frozenset({"build", "test", "run", "bench"})
+PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-c", "-p", "-k", "-m", "-o", "-W", "-n",
+    "--rootdir", "--junitxml", "--basetemp", "--confcutdir", "--log-file",
+    "--maxfail", "--durations", "--tb", "--color", "--capture", "--import-mode",
+})
 
 SHELL_BUILD_UNGUARDED_NPROC_RE = re.compile(
     r"\b(?:cmake\s+--build|make|ninja|cargo\s+build)\b[^\n]*(?:-j|--jobs(?:=|\s+))\s*[\"']?"
@@ -673,9 +673,10 @@ def _check_python_verifier_file(rel_path: str, text: str) -> list[Finding]:
 
 
 def _iter_shell_logical_commands(text: str) -> list[tuple[int, str]]:
-    """Return (start_lineno, collapsed_command) outside heredocs with backslash continuations joined."""
+    """Return (start_lineno, collapsed_command) outside non-shell heredocs with continuations joined."""
     commands: list[tuple[int, str]] = []
     heredoc_delim: str | None = None
+    heredoc_is_shell = False
     buf_lines: list[str] = []
     buf_start: int | None = None
 
@@ -683,6 +684,12 @@ def _iter_shell_logical_commands(text: str) -> list[tuple[int, str]]:
         if heredoc_delim is not None:
             if raw_line.strip() == heredoc_delim:
                 heredoc_delim = None
+                heredoc_is_shell = False
+                continue
+            if heredoc_is_shell:
+                stripped = _strip_shell_comments(raw_line)
+                if stripped.strip():
+                    commands.append((lineno, stripped.strip()))
             continue
         stripped = _strip_shell_comments(raw_line)
         if not stripped.strip():
@@ -705,10 +712,462 @@ def _iter_shell_logical_commands(text: str) -> list[tuple[int, str]]:
         m_heredoc = DOCKERFILE_HEREDOC_START_RE.search(line_no_arith)
         if m_heredoc is not None:
             heredoc_delim = m_heredoc.group(2)
+            # Inspect heredoc bodies fed directly to unprivileged-absent `bash`/`sh`.
+            head_toks = _tokenize_shell_line(full_cmd[: m_heredoc.start()])
+            first_exe = PurePosixPath(head_toks[0]).name if head_toks else ""
+            heredoc_is_shell = first_exe in SHELL_BIN_SET
 
     if buf_lines and buf_start is not None:
         commands.append((buf_start, " ".join(buf_lines)))
     return commands
+
+
+def _tokenize_shell_line(line: str) -> list[str]:
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return line.split()
+
+
+def _split_shell_subcommands(tokens: list[str]) -> list[list[str]]:
+    seps = {";", "&&", "||", "|", "&"}
+    out: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in seps:
+            if cur:
+                out.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _is_nonroot_uid_or_user(val: str) -> bool:
+    cleaned = val.strip().strip('"').strip("'").lstrip("#")
+    if not cleaned:
+        return False
+    # Reject explicit root principals (`root`, `0`, `0000`, `0:0`, `root:root`).
+    return not _is_root_principal(cleaned)
+
+
+def _unwrap_priv_and_wrappers(
+    tokens: list[str],
+    priv_drop_vars: set[str],
+    env_vars: dict[str, str],
+) -> tuple[bool, list[str], list[str]]:
+    """Strip env/timeout/priv-drop prefixes from a subcommand.
+
+    Returns (dropped_to_nonroot, remaining_tokens, nested_root_shell_cmds).
+    Privilege drops are recognized ONLY as leading wrappers before the executable,
+    and ONLY when targeting a non-root user/UID.
+    """
+    i = 0
+    n = len(tokens)
+    dropped = False
+    nested_root_cmds: list[str] = []
+
+    while i < n:
+        tok = tokens[i]
+        if tok in {"if", "then", "elif", "else", "do", "!", "time", "exec", "nohup"}:
+            i += 1
+            continue
+        m_env = ENV_ASSIGN_TOKEN_RE.match(tok)
+        if m_env is not None:
+            env_vars[m_env.group(1)] = m_env.group(2)
+            i += 1
+            continue
+        m_var = SHELL_VAR_REF_RE.match(tok)
+        if m_var is not None and m_var.group(1) in priv_drop_vars:
+            dropped = True
+            i += 1
+            continue
+
+        exe = PurePosixPath(tok).name
+        if exe == "env":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "-C", "--unset", "--chdir", "-S", "--split-string"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                m_e = ENV_ASSIGN_TOKEN_RE.match(t)
+                if m_e is not None:
+                    env_vars[m_e.group(1)] = m_e.group(2)
+                    i += 1
+                    continue
+                break
+            continue
+
+        if exe == "timeout":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in {"-k", "-s", "--kill-after", "--signal"}:
+                    i += 2
+                else:
+                    i += 1
+            # Skip duration token
+            if i < n:
+                i += 1
+            continue
+
+        if exe in {"nice", "stdbuf", "ionice"}:
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in {"-n", "-i", "-o", "-e", "-c"}:
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if exe == "setpriv":
+            i += 1
+            reuid_val: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t.startswith("--reuid="):
+                    reuid_val = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t == "--reuid" and i + 1 < n:
+                    reuid_val = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--regid=") or t.startswith("--groups="):
+                    i += 1
+                    continue
+                if t in {"--regid", "--groups", "--inh-caps", "--ambient-caps", "--bounding-set"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if reuid_val is not None and _is_nonroot_uid_or_user(reuid_val):
+                dropped = True
+            continue
+
+        if exe == "runuser":
+            i += 1
+            target_user: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "--user", "-l", "--login"} and i + 1 < n:
+                    target_user = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--user="):
+                    target_user = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t in {"-g", "-G", "-s", "-c", "--group", "--supp-group", "--shell", "--command"}:
+                    if t in {"-c", "--command"} and i + 1 < n:
+                        nested_root_cmds.append(tokens[i + 1])
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+                nested_root_cmds.clear()
+            continue
+
+        if exe == "sudo":
+            i += 1
+            target_user = None
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "--user"} and i + 1 < n:
+                    target_user = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--user="):
+                    target_user = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t in {"-g", "-p", "-C", "-D", "-r", "-t"}:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+            continue
+
+        if exe == "su":
+            i += 1
+            target_user = None
+            su_cmd: str | None = None
+            while i < n:
+                t = tokens[i]
+                if t in {"-", "-l", "--login", "-m", "-p", "--preserve-environment"}:
+                    i += 1
+                    continue
+                if t in {"-s", "--shell", "-g", "--group", "-G", "--supp-group"} and i + 1 < n:
+                    i += 2
+                    continue
+                if t in {"-c", "--command"} and i + 1 < n:
+                    su_cmd = tokens[i + 1]
+                    i += 2
+                    continue
+                if t.startswith("--command="):
+                    su_cmd = t.split("=", 1)[1]
+                    i += 1
+                    continue
+                if t == "--":
+                    i += 1
+                    if i < n and target_user is None:
+                        target_user = tokens[i]
+                        i += 1
+                    break
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                if target_user is None:
+                    target_user = t
+                    i += 1
+                    continue
+                break
+            if target_user is not None and _is_nonroot_uid_or_user(target_user):
+                dropped = True
+            elif su_cmd is not None:
+                # `su root -c "..."` or `su -c "..."` executes as root!
+                nested_root_cmds.append(su_cmd)
+            continue
+
+        break
+
+    return dropped, tokens[i:], nested_root_cmds
+
+
+def _is_nonroot_priv_drop_definition(rhs: str) -> bool:
+    """Return True only if a shell variable/array assignment starts with a real non-root priv drop."""
+    cleaned = rhs.strip()
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    elif (cleaned.startswith('"') and cleaned.endswith('"')) or (
+        cleaned.startswith("'") and cleaned.endswith("'")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    toks = _tokenize_shell_line(cleaned)
+    if not toks:
+        return False
+    first_exe = PurePosixPath(toks[0]).name
+    if first_exe not in {"setpriv", "runuser", "sudo", "su"}:
+        return False
+    dropped, _rest, _nested = _unwrap_priv_and_wrappers(toks, set(), {})
+    return dropped
+
+
+def _has_allow_root_pytest_pragma(lines: list[str], lineno: int) -> bool:
+    for ln in (lineno, lineno - 1):
+        if 1 <= ln <= len(lines):
+            m = ALLOW_ROOT_PYTEST_RE.search(lines[ln - 1])
+            if m is not None and len(m.group(1).strip()) >= 5:
+                return True
+    return False
+
+
+def _is_sanctioned_isolated_tests_pytest(
+    pytest_args: list[str],
+    *,
+    python_isolated: bool,
+    env_vars: dict[str, str],
+) -> bool:
+    """Allow template-sanctioned isolated root pytest strictly targeting /tests."""
+    has_noconftest = False
+    has_tests_rootdir = False
+    has_tests_target = False
+    has_non_tests_target = False
+
+    i = 0
+    while i < len(pytest_args):
+        arg = pytest_args[i]
+        if "/workspace" in arg:
+            return False
+        if arg == "--noconftest":
+            has_noconftest = True
+            i += 1
+            continue
+        if arg.startswith("--rootdir="):
+            rd = arg.split("=", 1)[1]
+            if rd == "/tests" or rd.startswith("/tests/"):
+                has_tests_rootdir = True
+            else:
+                return False
+            i += 1
+            continue
+        if arg == "--rootdir" and i + 1 < len(pytest_args):
+            rd = pytest_args[i + 1]
+            if rd == "/tests" or rd.startswith("/tests/"):
+                has_tests_rootdir = True
+            else:
+                return False
+            i += 2
+            continue
+        if arg in PYTEST_VALUE_FLAGS:
+            if i + 1 < len(pytest_args) and "/workspace" in pytest_args[i + 1]:
+                return False
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        if arg == "/tests" or arg.startswith("/tests/"):
+            has_tests_target = True
+        else:
+            has_non_tests_target = True
+        i += 1
+
+    isolated = python_isolated or env_vars.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
+    return isolated and has_noconftest and has_tests_rootdir and has_tests_target and not has_non_tests_target
+
+
+def _classify_direct_root_candidate_exec(
+    cmd_tokens: list[str],
+    env_vars: dict[str, str],
+    literal_vars: dict[str, str],
+    lines: list[str],
+    start_line: int,
+) -> str | None:
+    """Return offending command summary if cmd_tokens executes candidate code as root, else None."""
+    if not cmd_tokens:
+        return None
+    head = cmd_tokens[0]
+    m_var = SHELL_VAR_REF_RE.match(head)
+    if m_var is not None and m_var.group(1) in literal_vars:
+        expanded = _tokenize_shell_line(literal_vars[m_var.group(1)])
+        if expanded:
+            cmd_tokens = expanded + cmd_tokens[1:]
+            head = cmd_tokens[0]
+
+    exe = PurePosixPath(head).name
+    args = cmd_tokens[1:]
+
+    # 1. Direct pytest / py.test
+    if exe in {"pytest", "py.test"}:
+        if _is_sanctioned_isolated_tests_pytest(args, python_isolated=False, env_vars=env_vars):
+            return None
+        if _has_allow_root_pytest_pragma(lines, start_line):
+            return None
+        return exe
+
+    # 2. python -m pytest / -mpytest / -m unittest / python /workspace/...
+    if PYTHON_BIN_RE.fullmatch(exe):
+        python_isolated = False
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a == "-I":
+                python_isolated = True
+                idx += 1
+                continue
+            if a in {"-m", "-c"}:
+                if a == "-m" and idx + 1 < len(args):
+                    mod = args[idx + 1]
+                    rest = args[idx + 2 :]
+                    if mod == "pytest":
+                        if _is_sanctioned_isolated_tests_pytest(
+                            rest, python_isolated=python_isolated, env_vars=env_vars
+                        ):
+                            return None
+                        if _has_allow_root_pytest_pragma(lines, start_line):
+                            return None
+                        return f"{exe} -m pytest"
+                    if mod == "unittest":
+                        return f"{exe} -m unittest"
+                break
+            if a.startswith("-m") and len(a) > 2:
+                mod = a[2:]
+                rest = args[idx + 1 :]
+                if mod == "pytest":
+                    if _is_sanctioned_isolated_tests_pytest(
+                        rest, python_isolated=python_isolated, env_vars=env_vars
+                    ):
+                        return None
+                    if _has_allow_root_pytest_pragma(lines, start_line):
+                        return None
+                    return f"{exe} -mpytest"
+                if mod == "unittest":
+                    return f"{exe} -munittest"
+                break
+            if a.startswith("-"):
+                if "I" in a[1:] and not a.startswith("--"):
+                    python_isolated = True
+                idx += 1
+                continue
+            # Direct script execution of candidate code under /workspace/
+            if a.startswith("/workspace/"):
+                return f"{exe} {a}"
+            break
+        return None
+
+    # 3. Direct shell execution of candidate script under /workspace/
+    if exe in SHELL_BIN_SET:
+        for a in args:
+            if a == "-c":
+                break
+            if a.startswith("-"):
+                continue
+            if a.startswith("/workspace/"):
+                return f"{exe} {a}"
+            break
+        return None
+
+    # 4. cargo build / test / run / bench
+    if exe == "cargo":
+        for a in args:
+            if a.startswith("+") or a.startswith("-"):
+                continue
+            if a in CARGO_EXEC_SUBCMDS:
+                return f"cargo {a}"
+            break
+        return None
+
+    # 5. vitest / npm test / pnpm test / yarn test
+    if exe == "vitest":
+        return "vitest"
+    if exe in {"npx", "pnpm", "yarn", "npm"}:
+        pos = [a for a in args if not a.startswith("-")]
+        if pos:
+            if pos[0] == "vitest" or (pos[0] == "exec" and len(pos) >= 2 and pos[1] == "vitest"):
+                return f"{exe} vitest"
+            if exe in {"npm", "pnpm", "yarn"} and pos[0] == "test":
+                return f"{exe} test"
+        return None
+
+    # 6. vllm serve
+    if exe == "vllm" and args and args[0] == "serve":
+        return "vllm serve"
+
+    # 7. go test
+    if exe == "go" and args and args[0] == "test":
+        return "go test"
+
+    return None
 
 
 def _check_shell_script(
@@ -794,20 +1253,22 @@ def _check_shell_script(
 
     if is_entrypoint and _is_root_principal(verifier_user):
         priv_drop_vars: set[str] = set()
-        for start_line, cmd_line in _iter_shell_logical_commands(text):
-            m_assign = SHELL_VAR_ASSIGN_RE.match(cmd_line)
-            if m_assign is not None and PRIV_DROP_RE.search(m_assign.group(2)):
-                priv_drop_vars.add(m_assign.group(1))
-                continue
-            if NON_EXEC_PREFIX_RE.match(cmd_line):
-                continue
-            m_exec = DIRECT_ROOT_CANDIDATE_EXEC_RE.search(cmd_line)
-            if m_exec is None:
-                continue
-            uses_priv_drop = bool(PRIV_DROP_RE.search(cmd_line)) or any(
-                re.search(rf"\$\{{?{re.escape(var)}\b", cmd_line) for var in priv_drop_vars
+        literal_vars: dict[str, str] = {}
+
+        def _audit_subcmd(sub_tokens: list[str], start_line: int) -> None:
+            env_vars: dict[str, str] = {}
+            dropped, remaining, nested_cmds = _unwrap_priv_and_wrappers(
+                sub_tokens, priv_drop_vars, env_vars
             )
-            if not uses_priv_drop:
+            for nested in nested_cmds:
+                for nested_sub in _split_shell_subcommands(_tokenize_shell_line(nested)):
+                    _audit_subcmd(nested_sub, start_line)
+            if dropped or not remaining:
+                return
+            offender = _classify_direct_root_candidate_exec(
+                remaining, env_vars, literal_vars, lines, start_line
+            )
+            if offender is not None:
                 findings.append(
                     Finding(
                         severity="error" if strict_new_task else "warning",
@@ -816,12 +1277,38 @@ def _check_shell_script(
                         line=start_line,
                         message=(
                             "tests/test.sh invokes candidate test/build/serving tool "
-                            f"({m_exec.group(0).strip()!r}) directly as root while "
-                            "[verifier].user is root; drop privileges via setpriv/runuser/su/sudo -u "
-                            "(or uid=65534) before executing candidate code"
+                            f"({offender!r}) directly as root while [verifier].user is root; "
+                            "drop privileges via non-root setpriv/runuser/su/sudo -u before "
+                            "executing candidate code (or use isolated `--rootdir=/tests --noconftest` "
+                            "/ `# aib-allow-root-pytest: <reason>` for trusted /tests harnesses)"
                         ),
                     )
                 )
+
+        for start_line, cmd_line in _iter_shell_logical_commands(text):
+            m_assign = SHELL_VAR_ASSIGN_RE.match(cmd_line)
+            if m_assign is not None and not re.search(r"[;&|]", m_assign.group(2)):
+                var_name = m_assign.group(1)
+                rhs = m_assign.group(2).strip()
+                if _is_nonroot_priv_drop_definition(rhs):
+                    priv_drop_vars.add(var_name)
+                else:
+                    unquoted = rhs.strip('"').strip("'")
+                    literal_vars[var_name] = unquoted
+                continue
+            for sub_tokens in _split_shell_subcommands(_tokenize_shell_line(cmd_line)):
+                if not sub_tokens:
+                    continue
+                if len(sub_tokens) == 1:
+                    m_inline = ENV_ASSIGN_TOKEN_RE.match(sub_tokens[0])
+                    if m_inline is not None:
+                        var_name, rhs = m_inline.group(1), m_inline.group(2)
+                        if _is_nonroot_priv_drop_definition(rhs):
+                            priv_drop_vars.add(var_name)
+                        else:
+                            literal_vars[var_name] = rhs
+                        continue
+                _audit_subcmd(sub_tokens, start_line)
 
     if umask_077_line is not None and (
         REWARD_TXT_RE.search(non_comment_text) or REWARD_JSON_RE.search(non_comment_text)

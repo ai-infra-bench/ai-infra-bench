@@ -7,10 +7,14 @@ worker-writable output file:
 - All pipe ends are created with O_CLOEXEC so unrelated parent descriptors never
   leak across execve into untrusted candidate code.
 - Only the single observation write end is explicitly inherited via `pass_fds`.
-- Candidate stdout/stderr noise cannot forge or corrupt the observation channel,
-  and concurrent non-blocking selector polling avoids pipe-buffer deadlocks.
+- Separates observation transport from stdout/stderr noise (with concurrent
+  non-blocking selector polling to avoid pipe-buffer deadlocks) without relying
+  on a worker-writable output file. Because candidate code runs in-process
+  inside the worker, callers must still keep all grading in the root parent and
+  run `verifier_lib.terminate_agent_processes` afterward (e.g., to reap any
+  grandchild that called `setsid()`).
 - Output size (`max_output_bytes`), wall-clock timeout (`timeout_sec`, killing
-  the isolated process group), and per-run nonce binding (`run_nonce`) are
+  the worker's process group), and per-run nonce binding (`run_nonce`) are
   enforced fail-closed in the parent.
 """
 
@@ -24,6 +28,7 @@ import secrets
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -93,6 +98,49 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _chmod_dirs_nofollow(root_dir: Path, mode: int = 0o700) -> None:
+    """Restore owner permissions on real directories under root_dir without following symlinks."""
+    open_dir_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+
+    def _walk_fd(dir_fd: int) -> None:
+        try:
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                return
+            os.fchmod(dir_fd, mode)
+        except OSError:
+            return
+        try:
+            names = os.listdir(dir_fd)
+        except OSError:
+            return
+        for name in names:
+            try:
+                lst = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(lst.st_mode):
+                # Never follow symlinks or chmod non-directories.
+                continue
+            try:
+                child_fd = os.open(name, open_dir_flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                _walk_fd(child_fd)
+            finally:
+                os.close(child_fd)
+
+    try:
+        root_fd = os.open(str(root_dir), open_dir_flags)
+    except OSError:
+        return
+    try:
+        _walk_fd(root_fd)
+    finally:
+        os.close(root_fd)
+
+
 def run_unprivileged_observation_worker_pipe(
     worker_script: Path,
     candidate_snapshot_dir: Path,
@@ -151,11 +199,13 @@ def run_unprivileged_observation_worker_pipe(
 
         run_nonce = secrets.token_hex(16)
         payload = {"run_nonce": run_nonce, **input_payload}
-        os.chmod(in_dir, 0o755)
+        _chmod_dirs_nofollow(in_dir, 0o755)
         input_path = in_dir / "input.json"
+        if input_path.exists() or input_path.is_symlink():
+            input_path.unlink()
         input_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.chmod(input_path, 0o444)
-        os.chmod(in_dir, 0o555)
+        _chmod_dirs_nofollow(in_dir, 0o555)
 
         if running_as_root and use_setpriv:
             os.chown(scratch_dir, unpriv_uid, unpriv_gid)
@@ -340,14 +390,5 @@ def run_unprivileged_observation_worker_pipe(
             except OSError:
                 pass
         if owned_tmp is not None:
-            for root, dirs, _files in os.walk(staging, topdown=True):
-                try:
-                    os.chmod(root, 0o700)
-                except OSError:
-                    pass
-                for d in dirs:
-                    try:
-                        os.chmod(Path(root) / d, 0o700)
-                    except OSError:
-                        pass
+            _chmod_dirs_nofollow(staging, 0o700)
             owned_tmp.cleanup()
