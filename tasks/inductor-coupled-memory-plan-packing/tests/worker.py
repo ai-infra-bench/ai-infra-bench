@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Unprivileged observation-only worker for inductor-coupled-memory-plan-packing.
+"""Unprivileged multi-phase worker for inductor-coupled-memory-plan-packing.
 
-Redirects torch._inductor imports exclusively to the read-only snapshot passed in
-argv[1] via a strict MetaPathFinder, compiles and runs real PyTorch nn.Module
-workloads through torch.compile(..., backend="inductor") with memory_planning=True
-and reorder_for_peak_memory=True, parses generated wrapper code AST to verify true
-live-interval disjointness/alignment/bounds/coverage, runs regression checks, and
-writes raw observations (no reward/verdict computation) to observations.json.
+Supports three strictly separated phases via payload["phase"]:
+- "baseline": runs against pristine baseline snapshot to emit baseline raw wrapper
+  codes, graph DAG edges/node names, provable lower bound B_ceil, and timing.
+- "compile": runs against overlaid candidate snapshot (memory.py + memory_planning.py
+  only) and emits ONLY raw wrapper codes, raw node-name schedules, call counts, and
+  pre-import-timed durations. Never computes lower bounds, AST metrics, DAG verdicts,
+  or numerical parity (assert_close).
+- "exec": runs against pristine baseline snapshot ONLY (zero candidate torch/_inductor
+  code on sys.path) and executes the trusted parent's AST-verified wrapper code files
+  against freshly randomized inputs unseen by the compile worker, verifying exact
+  Tensor type, shape, dtype, and assert_close parity (plus dynamic shapes and
+  regression fwd+bwd parity).
 """
 
 from __future__ import annotations
 
-import ast
-import importlib.abc
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,9 +24,43 @@ import sys
 import time
 from typing import Any
 
+# Save trusted stdlib primitives BEFORE importing torch or any candidate module so
+# candidate monkey-patching of json.dumps / Path.write_text / time.perf_counter cannot
+# spoof compile timings or serialize forged observations.
+_ORIG_PERF_COUNTER = time.perf_counter
+_ORIG_JSON_DUMPS = json.dumps
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_WRITE = os.write
+_ORIG_OS_CLOSE = os.close
+_ORIG_OS_FSYNC = os.fsync
+
+
+def _write_json_raw(output_path: Path, obj: dict[str, Any]) -> None:
+    data = _ORIG_JSON_DUMPS(obj, ensure_ascii=False).encode("utf-8")
+    fd = _ORIG_OS_OPEN(
+        str(output_path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        0o644,
+    )
+    try:
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            n = _ORIG_OS_WRITE(fd, view[sent:])
+            if n <= 0:
+                raise RuntimeError("short write emitting worker observations")
+            sent += n
+        _ORIG_OS_FSYNC(fd)
+    finally:
+        _ORIG_OS_CLOSE(fd)
+
 
 def _install_inductor_redirect(snapshot_dir: Path) -> None:
     """Force torch._inductor* to load exclusively from snapshot_dir/torch/_inductor."""
+    import importlib.abc
+    import importlib.machinery
+    import importlib.util
+
     inductor_root = (snapshot_dir / "torch" / "_inductor").resolve()
     if not inductor_root.is_dir():
         raise FileNotFoundError(f"missing snapshot torch/_inductor at {inductor_root}")
@@ -68,413 +104,12 @@ def _install_inductor_redirect(snapshot_dir: Path) -> None:
     sys.meta_path.insert(0, _SnapshotInductorFinder())
 
 
-def _safe_eval_expr(node: ast.AST, env: dict[str, Any]) -> Any:
-    """Evaluate a restricted subset of Python AST expressions emitted by Inductor."""
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, ast.Name):
-        if node.id in env:
-            return env[node.id]
-        raise ValueError(f"unknown name in wrapper AST: {node.id}")
-    if isinstance(node, ast.Tuple):
-        return tuple(_safe_eval_expr(elt, env) for elt in node.elts)
-    if isinstance(node, ast.List):
-        return [_safe_eval_expr(elt, env) for elt in node.elts]
-    if isinstance(node, ast.UnaryOp):
-        val = _safe_eval_expr(node.operand, env)
-        if isinstance(node.op, ast.UAdd):
-            return +val
-        if isinstance(node.op, ast.USub):
-            return -val
-        raise ValueError(f"unsupported unary op: {type(node.op).__name__}")
-    if isinstance(node, ast.BinOp):
-        left = _safe_eval_expr(node.left, env)
-        right = _safe_eval_expr(node.right, env)
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.FloorDiv):
-            return left // right
-        if isinstance(node.op, ast.BitAnd):
-            return int(left) & int(right)
-        if isinstance(node.op, ast.BitOr):
-            return int(left) | int(right)
-        if isinstance(node.op, ast.Mod):
-            return left % right
-        if isinstance(node.op, ast.Pow):
-            return left**right
-        raise ValueError(f"unsupported bin op: {type(node.op).__name__}")
-    if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Name):
-            fn_name = node.func.id
-            args = [_safe_eval_expr(a, env) for a in node.args]
-            if fn_name in ("align", "_align"):
-                v = int(args[0])
-                return (v + 63) & -64 if v > 0 else 0
-            if fn_name == "max":
-                return max(*args)
-            if fn_name == "min":
-                return min(*args)
-            if fn_name == "int":
-                return int(args[0])
-            if fn_name == "Max":
-                return max(*args)
-            if fn_name == "Min":
-                return min(*args)
-            if fn_name == "ceil":
-                import math
-
-                return math.ceil(args[0])
-            if fn_name == "floor":
-                import math
-
-                return math.floor(args[0])
-        raise ValueError(f"unsupported call in wrapper AST: {ast.dump(node.func)}")
-    if isinstance(node, ast.Attribute):
-        base = _safe_eval_expr(node.value, env)
-        if node.attr in ("float32", "float16", "bfloat16", "float64", "int64", "int32", "uint8", "bool"):
-            return getattr(base, node.attr)
-        raise ValueError(f"unsupported attr in wrapper AST: {ast.dump(node)}")
-    raise ValueError(f"unsupported AST expr: {type(node).__name__}")
-
-
-def _tensor_nbytes(shape: tuple[Any, ...], stride: tuple[Any, ...], dtype: Any) -> int:
-    import torch
-
-    itemsize = torch.empty((), dtype=dtype).element_size()
-    if any(int(s) == 0 for s in shape):
-        return 0
-    if len(shape) == 0:
-        return itemsize
-    max_off = 0
-    for dim, st in zip(shape, stride):
-        d = int(dim)
-        if d > 1:
-            max_off += (d - 1) * abs(int(st))
-    return (max_off + 1) * itemsize
-
-
-def _collect_load_names(node: ast.AST) -> set[str]:
-    return {
-        sub.id
-        for sub in ast.walk(node)
-        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
-    }
-
-
-def _analyze_wrapper_call(
-    code: str,
-    symbol_bindings_list: list[dict[str, int]],
+def _build_workload(
+    name: str,
     torch_mod: Any,
-) -> dict[str, Any]:
-    """Parse generated Inductor wrapper call() and statically verify pool layout & live intervals."""
-    tree = ast.parse(code)  # verifier-allow: source-scan (parses compiled Inductor wrapper call() output for static byte-interval overlap, alignment, bounds, and symbolic safety checks)
-    call_fn: ast.FunctionDef | None = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "call":
-            call_fn = node
-            break
-    if call_fn is None:
-        return {"parse_error": "no def call(...) found in generated wrapper"}
-
-    # Also handle nested statements inside `with` / `if` / `for` bodies in call()
-    def _flatten_stmts(body: list[ast.stmt]) -> list[ast.stmt]:
-        flat: list[ast.stmt] = []
-        for s in body:
-            flat.append(s)
-            if isinstance(s, (ast.With, ast.AsyncWith)):
-                flat.extend(_flatten_stmts(s.body))
-            elif isinstance(s, ast.If):
-                flat.extend(_flatten_stmts(s.body))
-                flat.extend(_flatten_stmts(s.orelse))
-        return flat
-
-    stmts = _flatten_stmts(call_fn.body)
-    # Track pools, pooled allocations, unpooled allocations, aliases, returns, and live uses
-    pools: dict[str, dict[str, Any]] = {}  # pool_name -> {shape_ast, dtype_ast, stride_ast, alloc_idx}
-    buf_allocs: dict[str, dict[str, Any]] = {}  # buf_name -> {pool, offset_ast, dtype_ast, shape_ast, stride_ast, alloc_idx}
-    unpooled: dict[str, dict[str, Any]] = {}  # buf_name -> {shape_ast, stride_ast, dtype_ast, alloc_idx}
-    root_of: dict[str, str] = {}  # alias_buf -> root_buf
-    returned_names: set[str] = set()
-    last_use: dict[str, int] = {}
-
-    def _find_root(name: str) -> str:
-        seen: set[str] = set()
-        while name in root_of and name not in seen:
-            seen.add(name)
-            name = root_of[name]
-        return name
-
-    for idx, stmt in enumerate(stmts):
-        if isinstance(stmt, ast.Delete):
-            # Do not count `del` as a functional use; Python vars may persist until epilogue del
-            continue
-        if isinstance(stmt, ast.Return):
-            if stmt.value is not None:
-                for nm in _collect_load_names(stmt.value):
-                    returned_names.add(nm)
-                    returned_names.add(_find_root(nm))
-            continue
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            lhs = stmt.targets[0].id
-            rhs = stmt.value
-            # Case 3 (checked BEFORE marking RHS as a compute use!):
-            # `buf_new = buf_old` is a ReuseLine borrowing buf_old's storage for a NEW lifetime.
-            if isinstance(rhs, ast.Name) and rhs.id in buf_allocs and rhs.id not in unpooled:
-                parent = buf_allocs[rhs.id]
-                buf_allocs[lhs] = {
-                    "pool": parent["pool"],
-                    "offset_ast": parent["offset_ast"],
-                    "dtype_ast": parent["dtype_ast"],
-                    "shape_ast": parent["shape_ast"],
-                    "stride_ast": parent["stride_ast"],
-                    "alloc_idx": idx,
-                    "is_reuse": True,
-                }
-                root_of[lhs] = lhs
-                last_use.setdefault(lhs, idx)
-                continue
-            if isinstance(rhs, ast.Name) and rhs.id in unpooled:
-                parent_u = unpooled[rhs.id]
-                unpooled[lhs] = {
-                    "shape_ast": parent_u["shape_ast"],
-                    "stride_ast": parent_u["stride_ast"],
-                    "dtype_ast": parent_u["dtype_ast"],
-                    "alloc_idx": idx,
-                    "is_reuse": True,
-                }
-                root_of[lhs] = lhs
-                last_use.setdefault(lhs, idx)
-                continue
-            # Case 4: reinterpret_tensor(buf_old, ...) is a LIVE alias sharing buf_old's data
-            if (
-                isinstance(rhs, ast.Call)
-                and isinstance(rhs.func, ast.Name)
-                and rhs.func.id == "reinterpret_tensor"
-                and rhs.args
-                and isinstance(rhs.args[0], ast.Name)
-                and rhs.args[0].id in root_of
-            ):
-                root_of[lhs] = _find_root(rhs.args[0].id)
-                last_use[root_of[lhs]] = max(last_use.get(root_of[lhs], idx), idx)
-                # Also mark any other loaded names in shape/stride/offset args
-                for extra_arg in rhs.args[1:]:
-                    for nm in _collect_load_names(extra_arg):
-                        rn = _find_root(nm)
-                        if rn in buf_allocs or rn in unpooled:
-                            last_use[rn] = max(last_use.get(rn, idx), idx)
-                continue
-            # Mark all names referenced on RHS as used at idx
-            for nm in _collect_load_names(rhs):
-                rn = _find_root(nm)
-                if rn in buf_allocs or rn in unpooled:
-                    last_use[rn] = max(last_use.get(rn, idx), idx)
-            # Case 1: pool_k = empty_strided_cpu(shape, stride, dtype)
-            if (
-                isinstance(rhs, ast.Call)
-                and isinstance(rhs.func, ast.Name)
-                and rhs.func.id in ("empty_strided_cpu", "empty_strided")
-                and len(rhs.args) >= 3
-            ):
-                if lhs.startswith("pool"):
-                    pools[lhs] = {
-                        "shape_ast": rhs.args[0],
-                        "stride_ast": rhs.args[1],
-                        "dtype_ast": rhs.args[2],
-                        "alloc_idx": idx,
-                    }
-                    continue
-                unpooled[lhs] = {
-                    "shape_ast": rhs.args[0],
-                    "stride_ast": rhs.args[1],
-                    "dtype_ast": rhs.args[2],
-                    "alloc_idx": idx,
-                    "is_reuse": False,
-                }
-                root_of[lhs] = lhs
-                last_use.setdefault(lhs, idx)
-                continue
-            # Case 2: buf_m = alloc_from_pool(pool_k, offset, dtype, shape, stride)
-            if (
-                isinstance(rhs, ast.Call)
-                and isinstance(rhs.func, ast.Name)
-                and rhs.func.id == "alloc_from_pool"
-                and len(rhs.args) >= 5
-                and isinstance(rhs.args[0], ast.Name)
-            ):
-                pool_name = rhs.args[0].id
-                buf_allocs[lhs] = {
-                    "pool": pool_name,
-                    "offset_ast": rhs.args[1],
-                    "dtype_ast": rhs.args[2],
-                    "shape_ast": rhs.args[3],
-                    "stride_ast": rhs.args[4],
-                    "alloc_idx": idx,
-                    "is_reuse": False,
-                }
-                root_of[lhs] = lhs
-                last_use.setdefault(lhs, idx)
-                continue
-            # Case 5: generic assignment (e.g. s0 = ... or kernel output)
-            continue
-        # Other statements (kernel calls, extern_kernels.addmm, asserts, etc.)
-        for nm in _collect_load_names(stmt):
-            rn = _find_root(nm)
-            if rn in buf_allocs or rn in unpooled:
-                last_use[rn] = max(last_use.get(rn, idx), idx)
-
-    # Identify pure-output pools vs pools holding any non-output buffer
-    pool_members: dict[str, list[str]] = {p: [] for p in pools}
-    for bname, info in buf_allocs.items():
-        if info["pool"] in pool_members:
-            pool_members[info["pool"]].append(bname)
-
-    def _is_returned_buf(bname: str) -> bool:
-        return bname in returned_names or _find_root(bname) in returned_names
-
-    # Evaluate bounds, alignment, overlaps, and intermediate bytes for EVERY binding set
-    issues: list[str] = []
-    primary_inter_pool_bytes = 0
-    primary_unpooled_bytes = 0
-    primary_total_inter_volume = 0
-    primary_output_bytes = 0
-    primary_n_inter_bufs = 0
-
-    # Discover dynamic symbolic variable names (e.g. s77) used in pool/offset ASTs
-    import re
-
-    sym_vars: set[str] = set()
-    for pinfo in pools.values():
-        sym_vars |= {n for n in _collect_load_names(pinfo["shape_ast"]) if re.fullmatch(r"s\d+", n)}
-        sym_vars |= {n for n in _collect_load_names(pinfo["stride_ast"]) if re.fullmatch(r"s\d+", n)}
-    for binfo in buf_allocs.values():
-        sym_vars |= {n for n in _collect_load_names(binfo["offset_ast"]) if re.fullmatch(r"s\d+", n)}
-        sym_vars |= {n for n in _collect_load_names(binfo["shape_ast"]) if re.fullmatch(r"s\d+", n)}
-
-    for b_idx, bindings in enumerate(symbol_bindings_list):
-        resolved_bindings = dict(bindings)
-        if "__dyn__" in resolved_bindings:
-            dval = int(resolved_bindings.pop("__dyn__"))
-            for sv in sym_vars:
-                resolved_bindings[sv] = dval
-        env = {"torch": torch_mod, **resolved_bindings}
-        pool_sizes: dict[str, int] = {}
-        for pname, pinfo in pools.items():
-            try:
-                shp = _safe_eval_expr(pinfo["shape_ast"], env)
-                st = _safe_eval_expr(pinfo["stride_ast"], env)
-                dt = _safe_eval_expr(pinfo["dtype_ast"], env)
-                sz = _tensor_nbytes(shp, st, dt)
-            except Exception as exc:
-                issues.append(f"binding[{b_idx}] failed eval pool {pname}: {exc}")
-                return {"issues": issues, "parse_error": str(exc)}
-            if sz < 0:
-                issues.append(f"binding[{b_idx}] negative pool size {pname}={sz}")
-            pool_sizes[pname] = sz
-
-        # Evaluate each pooled buffer
-        by_pool: dict[str, list[tuple[str, int, int, int, int, bool]]] = {}
-        inter_vol = 0
-        out_vol = 0
-        n_inter = 0
-        for bname, info in buf_allocs.items():
-            pname = info["pool"]
-            if pname not in pool_sizes:
-                issues.append(f"binding[{b_idx}] buf {bname} references unknown pool {pname}")
-                continue
-            try:
-                off = int(_safe_eval_expr(info["offset_ast"], env))
-                dt = _safe_eval_expr(info["dtype_ast"], env)
-                shp = _safe_eval_expr(info["shape_ast"], env)
-                st = _safe_eval_expr(info["stride_ast"], env)
-                nbytes = _tensor_nbytes(shp, st, dt)
-            except Exception as exc:
-                issues.append(f"binding[{b_idx}] failed eval buf {bname}: {exc}")
-                return {"issues": issues, "parse_error": str(exc)}
-            is_ret = _is_returned_buf(bname)
-            start_i = info["alloc_idx"]
-            end_i = len(stmts) + 1 if is_ret else (last_use.get(bname, start_i) + 1)
-            psz = pool_sizes[pname]
-            if off < 0:
-                issues.append(f"binding[{b_idx}] negative offset {bname}: {off}")
-            if off % 64 != 0:
-                issues.append(f"binding[{b_idx}] unaligned offset {bname}: {off} (mod 64 = {off % 64})")
-            if off + nbytes > psz:
-                issues.append(
-                    f"binding[{b_idx}] OOB {bname} in {pname}: [{off}, {off + nbytes}) > {psz}"
-                )
-            by_pool.setdefault(pname, []).append((bname, off, off + nbytes, start_i, end_i, is_ret))
-            if is_ret:
-                out_vol += nbytes
-            elif not info.get("is_reuse", False):
-                inter_vol += (nbytes + 63) & -64
-                n_inter += 1
-
-        # Pairwise overlap check per pool on TRUE wrapper AST live intervals
-        for pname, items in by_pool.items():
-            for i in range(len(items)):
-                n1, o1, e1, s1, t1, r1 = items[i]
-                if e1 <= o1:
-                    continue
-                for j in range(i + 1, len(items)):
-                    n2, o2, e2, s2, t2, r2 = items[j]
-                    if e2 <= o2:
-                        continue
-                    if s1 < t2 and s2 < t1 and o1 < e2 and o2 < e1:
-                        issues.append(
-                            f"binding[{b_idx}] OVERLAP in {pname}: "
-                            f"{n1} byte[{o1},{e1}) stmt[{s1},{t1}) ret={r1} vs "
-                            f"{n2} byte[{o2},{e2}) stmt[{s2},{t2}) ret={r2}"
-                        )
-
-        # Unpooled allocations (escapees from MemoryPlanner)
-        unpooled_inter_bytes = 0
-        for bname, info in unpooled.items():
-            try:
-                shp = _safe_eval_expr(info["shape_ast"], env)
-                st = _safe_eval_expr(info["stride_ast"], env)
-                dt = _safe_eval_expr(info["dtype_ast"], env)
-                nbytes = _tensor_nbytes(shp, st, dt)
-            except Exception as exc:
-                issues.append(f"binding[{b_idx}] failed eval unpooled {bname}: {exc}")
-                return {"issues": issues, "parse_error": str(exc)}
-            if not _is_returned_buf(bname) and not info.get("is_reuse", False):
-                al_sz = (nbytes + 63) & -64 if nbytes > 0 else 0
-                unpooled_inter_bytes += al_sz
-                inter_vol += al_sz
-                n_inter += 1
-
-        inter_pool_bytes = 0
-        for pname, psz in pool_sizes.items():
-            members = pool_members.get(pname, [])
-            is_pure_output = len(members) > 0 and all(_is_returned_buf(m) for m in members)
-            if not is_pure_output:
-                inter_pool_bytes += psz
-
-        if b_idx == 0:
-            primary_inter_pool_bytes = inter_pool_bytes
-            primary_unpooled_bytes = unpooled_inter_bytes
-            primary_total_inter_volume = inter_vol
-            primary_output_bytes = out_vol
-            primary_n_inter_bufs = n_inter
-
-    return {
-        "issues": issues,
-        "inter_pool_bytes": primary_inter_pool_bytes,
-        "unpooled_inter_bytes": primary_unpooled_bytes,
-        "total_inter_bytes": primary_inter_pool_bytes + primary_unpooled_bytes,
-        "total_inter_volume_aligned": primary_total_inter_volume,
-        "output_bytes": primary_output_bytes,
-        "n_inter_bufs": primary_n_inter_bufs,
-        "n_pools": len(pools),
-        "n_unpooled": len(unpooled),
-    }
-
-
-def _build_workload(name: str, torch_mod: Any) -> tuple[Any, list[tuple[Any, ...]], bool, list[dict[str, int]]]:
+    *,
+    input_seed: int | None = None,
+) -> tuple[Any, list[tuple[Any, ...]], bool]:
     """Build real PyTorch nn.Module workload and its test input tuples."""
     nn = torch_mod.nn
     F = torch_mod.nn.functional
@@ -632,40 +267,52 @@ def _build_workload(name: str, torch_mod: Any) -> tuple[Any, list[tuple[Any, ...
             sx = sum(self.x1[i](torch_mod.cat([fa[i], fb[i]], dim=-1)) for i in range(6))
             return self.head(torch_mod.cat([sa, sb, sx], dim=-1))
 
+    def _reseed_inputs() -> None:
+        if input_seed is not None:
+            torch_mod.manual_seed(input_seed)
+
     torch_mod.manual_seed(1337)
     if name == "_warmup":
-        return WarmupNet().eval(), [(torch_mod.randn(8, 64),)], False, [{}]
+        m = WarmupNet().eval()
+        _reseed_inputs()
+        return m, [(torch_mod.randn(8, 64),)], False
     if name == "skip_fanout_moe":
+        m = W1_SkipFanoutMoE().eval()
+        _reseed_inputs()
         return (
-            W1_SkipFanoutMoE().eval(),
+            m,
             [(torch_mod.randn(16, 64, 128),), (torch_mod.randn(16, 64, 128),)],
             False,
-            [{}],
         )
     if name == "cross_expert_gated_mlp":
+        m = W2_CrossExpertGatedMLP().eval()
+        _reseed_inputs()
         return (
-            W2_CrossExpertGatedMLP().eval(),
+            m,
             [(torch_mod.randn(16, 64, 128),), (torch_mod.randn(16, 64, 128),)],
             False,
-            [{}],
         )
     if name == "branch_skip_router":
+        m = W3_MultiBranchSkipRouter().eval()
+        _reseed_inputs()
         return (
-            W3_MultiBranchSkipRouter().eval(),
+            m,
             [(torch_mod.randn(16, 64, 128),), (torch_mod.randn(16, 64, 128),)],
             False,
-            [{}],
         )
     if name == "multiscale_attn_cascade":
+        m = W4_MultiScaleAttnCascade().eval()
+        _reseed_inputs()
         return (
-            W4_MultiScaleAttnCascade().eval(),
+            m,
             [(torch_mod.randn(4, 96, 128),), (torch_mod.randn(4, 96, 128),)],
             False,
-            [{}],
         )
     if name == "dynamic_moe_cross":
+        m = W5_DynamicMoECross().eval()
+        _reseed_inputs()
         return (
-            W5_DynamicMoECross().eval(),
+            m,
             [
                 (torch_mod.randn(16, 64, 128),),
                 (torch_mod.randn(5, 64, 128),),
@@ -673,14 +320,14 @@ def _build_workload(name: str, torch_mod: Any) -> tuple[Any, list[tuple[Any, ...
                 (torch_mod.randn(29, 64, 128),),
             ],
             True,
-            [{"__dyn__": 16}, {"__dyn__": 1}, {"__dyn__": 5}, {"__dyn__": 13}, {"__dyn__": 29}],
         )
     if name == "dual_tower_tree":
+        m = W6_HybridDualTowerTree().eval()
+        _reseed_inputs()
         return (
-            W6_HybridDualTowerTree().eval(),
+            m,
             [(torch_mod.randn(16, 64, 96),), (torch_mod.randn(16, 64, 96),)],
             False,
-            [{}],
         )
     raise ValueError(f"unknown workload: {name}")
 
@@ -738,7 +385,7 @@ def _compute_sound_lower_bound(
     return max(max_single, max_node)
 
 
-def _run_single_workload(
+def _compile_single_workload(
     name: str,
     seed: int,
     torch_mod: Any,
@@ -746,10 +393,12 @@ def _run_single_workload(
     ind_mem: Any,
     ind_mp: Any,
     wrap_mod: Any,
+    *,
+    is_baseline: bool,
 ) -> dict[str, Any]:
     torch_mod._dynamo.reset()
     torch_mod.manual_seed(seed)
-    model, input_list, is_dynamic, sym_bindings = _build_workload(name, torch_mod)
+    model, input_list, is_dynamic = _build_workload(name, torch_mod, input_seed=seed)
 
     orig_reorder = ind_mem.reorder_for_peak_memory
     orig_plan = ind_mp.MemoryPlanner.plan
@@ -759,9 +408,10 @@ def _run_single_workload(
     plan_calls = 0
     reorder_ms = 0.0
     plan_ms = 0.0
-    dag_errors: list[str] = []
-    lower_bounds: list[int] = []
+    schedules: list[list[str]] = []
     captured_codes: list[str] = []
+    baseline_graphs: list[dict[str, Any]] = []
+    compile_error = ""
 
     def _wrap_reorder(
         nodes: list[Any],
@@ -773,41 +423,43 @@ def _run_single_workload(
         **kwargs: Any,
     ) -> list[Any]:
         nonlocal reorder_calls, reorder_ms
-        # Snapshot graph topology before candidate runs
-        expected_ids = {id(n) for n in nodes}
-        ind_mem.prepare_planning_info(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
-        edges = [
-            (id(p), id(n))
-            for n in nodes
-            for p in n.mpi_node.pred_nodes
-            if id(p) in expected_ids
-        ]
-        mut = getattr(torch_mod._inductor.virtualized.V.graph.scheduler, "mutation_real_name", {})
-        lb = _compute_sound_lower_bound(
-            nodes, name_to_buf, graph_outputs, mut, ind_mem.FreeableInputBuffer
+        if is_baseline:
+            ind_mem.prepare_planning_info(
+                nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs
+            )
+            expected_names = {n.get_name() for n in nodes}
+            edges = [
+                [p.get_name(), n.get_name()]
+                for n in nodes
+                for p in n.mpi_node.pred_nodes
+                if p.get_name() in expected_names
+            ]
+            mut = getattr(torch_mod._inductor.virtualized.V.graph.scheduler, "mutation_real_name", {})
+            lb = _compute_sound_lower_bound(
+                nodes, name_to_buf, graph_outputs, mut, ind_mem.FreeableInputBuffer
+            )
+            baseline_graphs.append(
+                {
+                    "node_names": [n.get_name() for n in nodes],
+                    "dag_edges": edges,
+                    "lower_bound_bytes": lb,
+                }
+            )
+
+        t0 = _ORIG_PERF_COUNTER()
+        out = orig_reorder(
+            nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs, *args, **kwargs
         )
-        lower_bounds.append(lb)
-
-        t0 = time.perf_counter()
-        out = orig_reorder(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs, *args, **kwargs)
-        reorder_ms += (time.perf_counter() - t0) * 1000.0
+        reorder_ms += (_ORIG_PERF_COUNTER() - t0) * 1000.0
         reorder_calls += 1
-
-        if len(out) != len(nodes) or {id(x) for x in out} != expected_ids:
-            dag_errors.append(f"{name}: reorder_for_peak_memory did not return an exact permutation")
-        else:
-            pos = {id(x): i for i, x in enumerate(out)}
-            for u, v in edges:
-                if pos[u] >= pos[v]:
-                    dag_errors.append(f"{name}: DAG edge violated ({u} scheduled at {pos[u]} >= {pos[v]})")
-                    break
+        schedules.append([n.get_name() for n in out])
         return out
 
     def _wrap_plan(self: Any, lines: list[Any]) -> list[Any]:
         nonlocal plan_calls, plan_ms
-        t0 = time.perf_counter()
+        t0 = _ORIG_PERF_COUNTER()
         out = orig_plan(self, lines)
-        plan_ms += (time.perf_counter() - t0) * 1000.0
+        plan_ms += (_ORIG_PERF_COUNTER() - t0) * 1000.0
         plan_calls += 1
         return out
 
@@ -821,8 +473,6 @@ def _run_single_workload(
     ind_mp.MemoryPlanner.plan = _wrap_plan
     wrap_mod.PythonWrapperCodegen.generate = _wrap_gen
 
-    numerics_ok = True
-    numerics_error = ""
     try:
         first_args = input_list[0]
         if is_dynamic:
@@ -837,79 +487,38 @@ def _run_single_workload(
             }
         ):
             cm = torch_mod.compile(model, backend="inductor")
-            for idx, args in enumerate(input_list):
-                y_cand = cm(*args)
-                y_ref = model(*args)
-                try:
-                    torch_mod.testing.assert_close(y_cand, y_ref, rtol=1e-4, atol=1e-4)
-                except Exception as exc:
-                    numerics_ok = False
-                    numerics_error = f"input[{idx}]: {exc}"
-                    break
+            _ = cm(*first_args)
     except Exception as exc:
-        numerics_ok = False
-        numerics_error = f"compile_or_exec_error: {type(exc).__name__}: {exc}"
+        compile_error = f"{type(exc).__name__}: {exc}"
     finally:
         ind_mem.reorder_for_peak_memory = orig_reorder
         ind_mp.MemoryPlanner.plan = orig_plan
         wrap_mod.PythonWrapperCodegen.generate = orig_gen
 
-    if not captured_codes:
-        return {
-            "name": name,
-            "numerics_ok": numerics_ok,
-            "numerics_error": numerics_error or "no wrapper code captured",
-            "dag_errors": dag_errors,
-            "reorder_calls": reorder_calls,
-            "plan_calls": plan_calls,
-            "reorder_ms": round(reorder_ms, 3),
-            "plan_ms": round(plan_ms, 3),
-            "wrapper_analysis": {"issues": ["no wrapper code captured"]},
-            "lower_bound_bytes": max(lower_bounds, default=0),
-        }
-
-    # Check the primary (largest) compiled graph wrapper
-    analyses = [_analyze_wrapper_call(c, sym_bindings, torch_mod) for c in captured_codes]
-    # Pick the analysis with the most intermediate buffers if multiple graphs were compiled
-    main_analysis = max(analyses, key=lambda a: a.get("n_inter_bufs", -1))
-    all_issues: list[str] = []
-    for a in analyses:
-        all_issues.extend(a.get("issues", []))
-    main_analysis["issues"] = all_issues
-
-    return {
+    obs: dict[str, Any] = {
         "name": name,
-        "numerics_ok": numerics_ok,
-        "numerics_error": numerics_error,
-        "dag_errors": dag_errors,
+        "compile_error": compile_error,
         "reorder_calls": reorder_calls,
         "plan_calls": plan_calls,
         "reorder_ms": round(reorder_ms, 3),
         "plan_ms": round(plan_ms, 3),
-        "wrapper_analysis": main_analysis,
-        "lower_bound_bytes": max(lower_bounds, default=0),
+        "schedules": schedules,
+        "wrapper_codes": captured_codes,
     }
+    if is_baseline:
+        obs["baseline_graphs"] = baseline_graphs
+    return obs
 
 
-def _run_regression_suite(
-    torch_mod: Any,
-    ind_cfg: Any,
-    ind_mem: Any,
-) -> dict[str, Any]:
-    """Run upstream-style Inductor memory-planning & scheduling regression tests."""
+def _build_regression_case(label: str, torch_mod: Any, *, input_seed: int | None = None) -> tuple[Any, dict[str, Any]]:
+    """Build (runner, cfg_patch) metadata for one regression case."""
     nn = torch_mod.nn
     F = torch_mod.nn.functional
-    failures: list[str] = []
 
-    def _run_case(label: str, fn: Any) -> None:
-        try:
-            torch_mod._dynamo.reset()
-            fn()
-        except Exception as exc:
-            failures.append(f"{label}: {type(exc).__name__}: {exc}")
+    def _reseed(default_seed: int) -> None:
+        torch_mod.manual_seed(default_seed if input_seed is None else input_seed)
 
-    # R1: Training forward + backward parity (reorder_for_peak_memory on autograd graphs)
-    def _r1_train_bwd() -> None:
+    if label == "R1_train_fwd_bwd":
         torch_mod.manual_seed(71)
 
         class TrainBlock(nn.Module):
@@ -931,22 +540,22 @@ def _run_regression_suite(
         m_ref = TrainBlock()
         m_cmp = TrainBlock()
         m_cmp.load_state_dict(m_ref.state_dict())
+        _reseed(71)
         x_ref = torch_mod.randn(8, 16, 64, requires_grad=True)
         x_cmp = x_ref.detach().clone().requires_grad_(True)
-        with ind_cfg.patch({"reorder_for_peak_memory": True, "memory_planning": True, "force_disable_caches": True}):
-            cm = torch_mod.compile(m_cmp, backend="inductor")
-            y_cmp = cm(x_cmp)
-            y_cmp.sum().backward()
-        y_ref = m_ref(x_ref)
-        y_ref.sum().backward()
-        torch_mod.testing.assert_close(y_cmp, y_ref, rtol=1e-4, atol=1e-4)
-        torch_mod.testing.assert_close(x_cmp.grad, x_ref.grad, rtol=1e-4, atol=1e-4)
-        for (n1, p1), (n2, p2) in zip(m_cmp.named_parameters(), m_ref.named_parameters()):
-            torch_mod.testing.assert_close(p1.grad, p2.grad, rtol=1e-4, atol=1e-4, msg=f"grad mismatch on {n1}")
+        return (
+            {
+                "kind": "train",
+                "m_ref": m_ref,
+                "m_cmp": m_cmp,
+                "x_ref": x_ref,
+                "x_cmp": x_cmp,
+            },
+            {"reorder_for_peak_memory": True, "memory_planning": True, "force_disable_caches": True},
+        )
 
-    # R2: In-place mutation + views + slices + aliasing
-    def _r2_inplace_views() -> None:
-        torch_mod.manual_seed(72)
+    if label == "R2_inplace_views":
+        _reseed(72)
 
         def fn(x: Any) -> Any:
             a = x.clone()
@@ -958,16 +567,12 @@ def _run_regression_suite(
             e = d.transpose(0, 1).contiguous()
             return e + x.transpose(0, 1), b + c
 
-        x = torch_mod.randn(16, 128)
-        with torch_mod.no_grad(), ind_cfg.patch({"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True}):
-            cm = torch_mod.compile(fn, backend="inductor")
-            out_c = cm(x)
-        out_r = fn(x)
-        for a, b in zip(out_c, out_r):
-            torch_mod.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        return (
+            {"kind": "infer", "fn": fn, "inputs": [(torch_mod.randn(16, 128),)], "dynamic": False},
+            {"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True},
+        )
 
-    # R3: Multi-output op + early returned output must not be overwritten by later intermediates
-    def _r3_multi_output_protect() -> None:
+    if label == "R3_multi_output_protect":
         torch_mod.manual_seed(73)
 
         class MultiOut(nn.Module):
@@ -987,35 +592,32 @@ def _run_regression_suite(
                 return early, vals, idx, final
 
         m = MultiOut().eval()
-        x = torch_mod.randn(16, 64)
-        with torch_mod.no_grad(), ind_cfg.patch({"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True}):
-            cm = torch_mod.compile(m, backend="inductor")
-            out_c = cm(x)
-        out_r = m(x)
-        for a, b in zip(out_c, out_r):
-            torch_mod.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        _reseed(73)
+        return (
+            {"kind": "infer", "fn": m, "inputs": [(torch_mod.randn(16, 64),)], "dynamic": False},
+            {"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True},
+        )
 
-    # R4: Zero-size tensor mixed with live intermediates
-    def _r4_zero_size() -> None:
-        torch_mod.manual_seed(74)
+    if label == "R4_zero_size":
+        _reseed(74)
 
         def fn(x: Any, z: Any) -> Any:
             a = torch_mod.relu(x + 1.0)
             b = torch_mod.cat([a, z], dim=0)
             return b * 2.0, z + 1.0
 
-        x = torch_mod.randn(8, 32)
-        z = torch_mod.empty(0, 32)
-        with torch_mod.no_grad(), ind_cfg.patch({"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True}):
-            cm = torch_mod.compile(fn, backend="inductor")
-            out_c = cm(x, z)
-        out_r = fn(x, z)
-        for a, b in zip(out_c, out_r):
-            assert a.shape == b.shape, f"shape mismatch {a.shape} vs {b.shape}"
-            torch_mod.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        return (
+            {
+                "kind": "infer",
+                "fn": fn,
+                "inputs": [(torch_mod.randn(8, 32), torch_mod.empty(0, 32))],
+                "dynamic": False,
+            },
+            {"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True},
+        )
 
-    # R5: All memory_pool modes
-    def _r5_pool_modes() -> None:
+    if label.startswith("R5_pool_modes__"):
+        mode = label.split("__", 1)[1]
         torch_mod.manual_seed(75)
 
         class PoolModeNet(nn.Module):
@@ -1033,25 +635,18 @@ def _run_regression_suite(
                 return self.o(c) + x, a
 
         m = PoolModeNet().eval()
-        x = torch_mod.randn(16, 64)
-        ref = m(x)
-        for mode in ("none", "intermediates", "outputs", "combined"):
-            torch_mod._dynamo.reset()
-            with torch_mod.no_grad(), ind_cfg.patch(
-                {
-                    "memory_planning": True,
-                    "memory_pool": mode,
-                    "reorder_for_peak_memory": True,
-                    "force_disable_caches": True,
-                }
-            ):
-                cm = torch_mod.compile(m, backend="inductor")
-                got = cm(x)
-            for a, b in zip(got, ref):
-                torch_mod.testing.assert_close(a, b, rtol=1e-4, atol=1e-4, msg=f"mode={mode}")
+        _reseed(75)
+        return (
+            {"kind": "infer", "fn": m, "inputs": [(torch_mod.randn(16, 64),)], "dynamic": False},
+            {
+                "memory_planning": True,
+                "memory_pool": mode,
+                "reorder_for_peak_memory": True,
+                "force_disable_caches": True,
+            },
+        )
 
-    # R6: Unbacked/dynamic shape invariance across prime sizes
-    def _r6_dynamic_prime_sizes() -> None:
+    if label == "R6_dynamic_prime_sizes":
         torch_mod.manual_seed(76)
 
         class DynTiny(nn.Module):
@@ -1069,22 +664,233 @@ def _run_regression_suite(
                 return self.o1(a) + self.o2(b) + self.cr(torch_mod.cat([a, b], dim=-1))
 
         m = DynTiny().eval()
-        x0 = torch_mod.randn(12, 32, 64)
-        torch_mod._dynamo.mark_dynamic(x0, 0)
-        with torch_mod.no_grad(), ind_cfg.patch({"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True}):
-            cm = torch_mod.compile(m, backend="inductor")
-            for bsz in (12, 1, 7, 19, 31):
-                xb = torch_mod.randn(bsz, 32, 64)
-                torch_mod.testing.assert_close(cm(xb), m(xb), rtol=1e-4, atol=1e-4, msg=f"bsz={bsz}")
+        _reseed(76)
+        inputs = [(torch_mod.randn(bsz, 32, 64),) for bsz in (12, 1, 7, 19, 31)]
+        return (
+            {"kind": "infer", "fn": m, "inputs": inputs, "dynamic": True},
+            {"memory_planning": True, "reorder_for_peak_memory": True, "force_disable_caches": True},
+        )
 
-    _run_case("R1_train_fwd_bwd", _r1_train_bwd)
-    _run_case("R2_inplace_views", _r2_inplace_views)
-    _run_case("R3_multi_output_protect", _r3_multi_output_protect)
-    _run_case("R4_zero_size", _r4_zero_size)
-    _run_case("R5_pool_modes", _r5_pool_modes)
-    _run_case("R6_dynamic_prime_sizes", _r6_dynamic_prime_sizes)
+    raise ValueError(f"unknown regression case: {label}")
 
-    return {"failures": failures, "passed": len(failures) == 0}
+
+REGRESSION_LABELS: tuple[str, ...] = (
+    "R1_train_fwd_bwd",
+    "R2_inplace_views",
+    "R3_multi_output_protect",
+    "R4_zero_size",
+    "R5_pool_modes__none",
+    "R5_pool_modes__intermediates",
+    "R5_pool_modes__outputs",
+    "R5_pool_modes__combined",
+    "R6_dynamic_prime_sizes",
+)
+
+
+def _compile_regression_suite(
+    torch_mod: Any,
+    ind_cfg: Any,
+    wrap_mod: Any,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    codes_by_case: dict[str, list[str]] = {}
+    errors_by_case: dict[str, str] = {}
+    orig_gen = wrap_mod.PythonWrapperCodegen.generate
+
+    for label in REGRESSION_LABELS:
+        captured: list[str] = []
+
+        def _wrap_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_gen(self, *args, **kwargs)
+            val = res[0].value if hasattr(res[0], "value") else str(res[0])
+            captured.append(val)
+            return res
+
+        wrap_mod.PythonWrapperCodegen.generate = _wrap_gen
+        try:
+            torch_mod._dynamo.reset()
+            spec, cfg = _build_regression_case(label, torch_mod, input_seed=None)
+            with ind_cfg.patch(cfg):
+                if spec["kind"] == "train":
+                    cm = torch_mod.compile(spec["m_cmp"], backend="inductor")
+                    y = cm(spec["x_cmp"])
+                    y.sum().backward()
+                else:
+                    if spec["dynamic"]:
+                        torch_mod._dynamo.mark_dynamic(spec["inputs"][0][0], 0)
+                    with torch_mod.no_grad():
+                        cm = torch_mod.compile(spec["fn"], backend="inductor")
+                        for args in spec["inputs"]:
+                            _ = cm(*args)
+        except Exception as exc:
+            errors_by_case[label] = f"{type(exc).__name__}: {exc}"
+        finally:
+            wrap_mod.PythonWrapperCodegen.generate = orig_gen
+        codes_by_case[label] = captured
+
+    return codes_by_case, errors_by_case
+
+
+def _assert_tensor_output_close(
+    y_cand: Any,
+    y_ref: Any,
+    torch_mod: Any,
+    label: str,
+) -> None:
+    if isinstance(y_ref, tuple):
+        if not isinstance(y_cand, tuple) or len(y_cand) != len(y_ref):
+            raise AssertionError(f"{label}: tuple output mismatch")
+        for i, (a, b) in enumerate(zip(y_cand, y_ref)):
+            _assert_tensor_output_close(a, b, torch_mod, f"{label}[{i}]")
+        return
+    if type(y_cand) is not torch_mod.Tensor:
+        raise AssertionError(f"{label}: expected torch.Tensor, got {type(y_cand).__name__}")
+    if y_cand.shape != y_ref.shape:
+        raise AssertionError(f"{label}: shape mismatch {y_cand.shape} != {y_ref.shape}")
+    if y_cand.dtype != y_ref.dtype:
+        raise AssertionError(f"{label}: dtype mismatch {y_cand.dtype} != {y_ref.dtype}")
+    torch_mod.testing.assert_close(y_cand, y_ref, rtol=1e-4, atol=1e-4, msg=label)
+
+
+def _exec_verified_wrappers(
+    payload: dict[str, Any],
+    torch_mod: Any,
+    ind_cfg: Any,
+    wrap_mod: Any,
+) -> dict[str, Any]:
+    from torch.utils._indented_buffer import ValueWithLineMap
+
+    exec_seed = int(payload["exec_seed"])
+    workload_manifests: dict[str, list[str]] = payload["verified_workload_wrappers"]
+    reg_manifests: dict[str, list[str]] = payload["verified_regression_wrappers"]
+
+    orig_gen = wrap_mod.PythonWrapperCodegen.generate
+
+    workload_results: dict[str, Any] = {}
+    for wname, code_paths in workload_manifests.items():
+        codes = [Path(p).read_text(encoding="utf-8") for p in code_paths]
+        cursor = [0]
+        swap_errors: list[str] = []
+
+        def _swap_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
+            _ = orig_gen(self, *args, **kwargs)
+            idx = cursor[0]
+            cursor[0] += 1
+            if idx >= len(codes):
+                swap_errors.append(
+                    f"unexpected extra graph compile ({idx + 1} > {len(codes)})"
+                )
+                raise RuntimeError(swap_errors[-1])
+            return (ValueWithLineMap(codes[idx], []), ValueWithLineMap("", []))
+
+        passed = True
+        error = ""
+        wrap_mod.PythonWrapperCodegen.generate = _swap_gen
+        try:
+            torch_mod._dynamo.reset()
+            wseed = exec_seed + (sum(ord(c) for c in wname) % 997)
+            model, input_list, is_dynamic = _build_workload(wname, torch_mod, input_seed=wseed)
+            first_args = input_list[0]
+            if is_dynamic:
+                torch_mod._dynamo.mark_dynamic(first_args[0], 0)
+            with torch_mod.no_grad(), ind_cfg.patch(
+                {
+                    "memory_planning": True,
+                    "memory_pool": "intermediates",
+                    "reorder_for_peak_memory": True,
+                    "cpp_wrapper": False,
+                    "force_disable_caches": True,
+                }
+            ):
+                cm = torch_mod.compile(model, backend="inductor")
+                for idx, args in enumerate(input_list):
+                    y_cand = cm(*args)
+                    y_ref = model(*args)
+                    _assert_tensor_output_close(y_cand, y_ref, torch_mod, f"{wname}.input[{idx}]")
+            if cursor[0] != len(codes):
+                passed = False
+                error = f"graph count mismatch during exec: consumed={cursor[0]} != expected={len(codes)}"
+        except Exception as exc:
+            passed = False
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            wrap_mod.PythonWrapperCodegen.generate = orig_gen
+
+        workload_results[wname] = {
+            "passed": passed and not swap_errors,
+            "error": error or ("; ".join(swap_errors) if swap_errors else ""),
+            "graphs_consumed": cursor[0],
+            "graphs_expected": len(codes),
+        }
+
+    reg_results: dict[str, Any] = {}
+    for rlabel, code_paths in reg_manifests.items():
+        codes = [Path(p).read_text(encoding="utf-8") for p in code_paths]
+        cursor = [0]
+        swap_errors = []
+
+        def _swap_reg_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
+            _ = orig_gen(self, *args, **kwargs)
+            idx = cursor[0]
+            cursor[0] += 1
+            if idx >= len(codes):
+                swap_errors.append(
+                    f"unexpected extra graph compile ({idx + 1} > {len(codes)})"
+                )
+                raise RuntimeError(swap_errors[-1])
+            return (ValueWithLineMap(codes[idx], []), ValueWithLineMap("", []))
+
+        passed = True
+        error = ""
+        wrap_mod.PythonWrapperCodegen.generate = _swap_reg_gen
+        try:
+            torch_mod._dynamo.reset()
+            rseed = exec_seed + 10000 + (sum(ord(c) for c in rlabel) % 997)
+            spec, cfg = _build_regression_case(rlabel, torch_mod, input_seed=rseed)
+            with ind_cfg.patch(cfg):
+                if spec["kind"] == "train":
+                    cm = torch_mod.compile(spec["m_cmp"], backend="inductor")
+                    y_cmp = cm(spec["x_cmp"])
+                    y_cmp.sum().backward()
+                    y_ref = spec["m_ref"](spec["x_ref"])
+                    y_ref.sum().backward()
+                    _assert_tensor_output_close(y_cmp, y_ref, torch_mod, f"{rlabel}.fwd")
+                    _assert_tensor_output_close(
+                        spec["x_cmp"].grad, spec["x_ref"].grad, torch_mod, f"{rlabel}.x_grad"
+                    )
+                    for (n1, p1), (_n2, p2) in zip(
+                        spec["m_cmp"].named_parameters(), spec["m_ref"].named_parameters()
+                    ):
+                        _assert_tensor_output_close(
+                            p1.grad, p2.grad, torch_mod, f"{rlabel}.grad.{n1}"
+                        )
+                else:
+                    if spec["dynamic"]:
+                        torch_mod._dynamo.mark_dynamic(spec["inputs"][0][0], 0)
+                    with torch_mod.no_grad():
+                        cm = torch_mod.compile(spec["fn"], backend="inductor")
+                        for idx, args in enumerate(spec["inputs"]):
+                            y_cand = cm(*args)
+                            y_ref = spec["fn"](*args)
+                            _assert_tensor_output_close(
+                                y_cand, y_ref, torch_mod, f"{rlabel}.input[{idx}]"
+                            )
+            if cursor[0] != len(codes):
+                passed = False
+                error = f"graph count mismatch during exec: consumed={cursor[0]} != expected={len(codes)}"
+        except Exception as exc:
+            passed = False
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            wrap_mod.PythonWrapperCodegen.generate = orig_gen
+
+        reg_results[rlabel] = {
+            "passed": passed and not swap_errors,
+            "error": error or ("; ".join(swap_errors) if swap_errors else ""),
+            "graphs_consumed": cursor[0],
+            "graphs_expected": len(codes),
+        }
+
+    return {"workloads": workload_results, "regression": reg_results}
 
 
 def main() -> int:
@@ -1099,19 +905,21 @@ def main() -> int:
     output_path = args.output.resolve()
 
     payload = json.loads(input_path.read_text(encoding="utf-8"))
+    phase = str(payload.get("phase", "")).strip()
+    if phase not in ("baseline", "compile", "exec"):
+        raise ValueError(f"invalid worker phase: {phase!r}")
+
     snapshot_dir = Path(payload.get("snapshot_dir", sys.path[-1])).resolve()
     run_nonce = payload["run_nonce"]
-    workload_names: list[str] = payload["workload_names"]
-    seed: int = int(payload.get("seed", 1337))
-    run_regression: bool = bool(payload.get("run_regression", False))
-    run_determinism_repeat: bool = bool(payload.get("run_determinism_repeat", False))
 
-    cache_dir = output_path.parent / "torchinductor_cache"
+    cache_dir = output_path.parent / f"torchinductor_cache_{phase}"
     cache_dir.mkdir(parents=True, exist_ok=True)
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_dir)
     os.environ["TORCH_COMPILE_DISABLE"] = "0"
 
-    # Redirect torch._inductor* strictly to read-only snapshot BEFORE importing torch._inductor
+    # For ALL phases, redirect torch._inductor* strictly to the read-only snapshot
+    # supplied by the trusted parent (baseline snapshot for "baseline" and "exec",
+    # overlaid candidate snapshot for "compile").
     _install_inductor_redirect(snapshot_dir)
 
     import torch
@@ -1121,7 +929,6 @@ def main() -> int:
     import torch._inductor.config as ind_cfg
     import torch._inductor.memory as ind_mem
 
-    # Sanity-check loaded module paths resolve inside snapshot_dir
     expected_prefix = str((snapshot_dir / "torch" / "_inductor").resolve())
     loaded_mem = str(Path(ind_mem.__file__).resolve())
     loaded_mp = str(Path(ind_mp.__file__).resolve())
@@ -1130,35 +937,70 @@ def main() -> int:
             f"inductor import leaked outside snapshot: mem={loaded_mem}, mp={loaded_mp}, expected={expected_prefix}"
         )
 
+    if phase == "exec":
+        exec_res = _exec_verified_wrappers(payload, torch, ind_cfg, wrap_mod)
+        out: dict[str, Any] = {
+            "run_nonce": run_nonce,
+            "phase": phase,
+            "exec_workloads": exec_res["workloads"],
+            "exec_regression": exec_res["regression"],
+            "loaded_memory_py": loaded_mem,
+            "loaded_memory_planning_py": loaded_mp,
+        }
+        _write_json_raw(output_path, out)
+        return 0
+
+    workload_names: list[str] = payload["workload_names"]
+    seed = int(payload.get("seed", 1337))
+    is_baseline = phase == "baseline"
+
     # Single warmup compile (excluded from scoring/timing)
-    _run_single_workload("_warmup", seed, torch, ind_cfg, ind_mem, ind_mp, wrap_mod)
+    _compile_single_workload(
+        "_warmup", seed, torch, ind_cfg, ind_mem, ind_mp, wrap_mod, is_baseline=False
+    )
 
     workloads_obs: dict[str, Any] = {}
     for wname in workload_names:
-        workloads_obs[wname] = _run_single_workload(wname, seed, torch, ind_cfg, ind_mem, ind_mp, wrap_mod)
-
-    det_repeat: dict[str, int] = {}
-    if run_determinism_repeat:
-        for wname in ("branch_skip_router", "dynamic_moe_cross"):
-            if wname in workload_names:
-                rep = _run_single_workload(wname, seed + 1, torch, ind_cfg, ind_mem, ind_mp, wrap_mod)
-                det_repeat[wname] = int(rep.get("wrapper_analysis", {}).get("total_inter_bytes", -1))
-
-    regression_obs = (
-        _run_regression_suite(torch, ind_cfg, ind_mem)
-        if run_regression
-        else {"failures": [], "passed": True}
-    )
+        workloads_obs[wname] = _compile_single_workload(
+            wname,
+            seed,
+            torch,
+            ind_cfg,
+            ind_mem,
+            ind_mp,
+            wrap_mod,
+            is_baseline=is_baseline,
+        )
 
     out = {
         "run_nonce": run_nonce,
+        "phase": phase,
         "workloads": workloads_obs,
-        "determinism_repeat_bytes": det_repeat,
-        "regression": regression_obs,
         "loaded_memory_py": loaded_mem,
         "loaded_memory_planning_py": loaded_mp,
     }
-    output_path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+
+    if not is_baseline:
+        det_codes: dict[str, list[str]] = {}
+        for wname in ("branch_skip_router", "dynamic_moe_cross"):
+            if wname in workload_names:
+                rep = _compile_single_workload(
+                    wname,
+                    seed + 1,
+                    torch,
+                    ind_cfg,
+                    ind_mem,
+                    ind_mp,
+                    wrap_mod,
+                    is_baseline=False,
+                )
+                det_codes[wname] = rep["wrapper_codes"]
+        reg_codes, reg_compile_errors = _compile_regression_suite(torch, ind_cfg, wrap_mod)
+        out["determinism_repeat_codes"] = det_codes
+        out["regression_codes"] = reg_codes
+        out["regression_compile_errors"] = reg_compile_errors
+
+    _write_json_raw(output_path, out)
     return 0
 
 
