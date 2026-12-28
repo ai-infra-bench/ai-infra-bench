@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-text = Path(sys.argv[1]).read_text()
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 summaries = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", text)
 passed = sum(int(row[1]) for row in summaries)
 valid = len(summaries) == 2 and passed >= 673 and all(

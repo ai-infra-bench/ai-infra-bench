@@ -271,9 +271,9 @@ for dirpath, dirnames, filenames in os.walk(dst_root, followlinks=False):
                 os.chmod(entry, 0o755 if (st.st_mode & 0o111) else 0o644)
 
 bin_dir = stage / "bin"
-bin_dir.mkdir(mode=0o700)
+bin_dir.mkdir(mode=0o755)
 os.chown(bin_dir, 0, 0)
-os.chmod(bin_dir, 0o700)
+os.chmod(bin_dir, 0o755)
 
 agent = pwd.getpwnam("agent")
 for subdir in ("target", "cargo", "home", "tmp"):
@@ -334,18 +334,26 @@ cmd = [
     "--message-format=json-render-diagnostics",
 ]
 
-proc = subprocess.run(
-    cmd,
-    cwd=str(stage / "src" / "rust"),
-    env=env,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-    timeout=1800,
-    user=agent.pw_uid,
-    group=agent.pw_gid,
-    extra_groups=[],
-)
+try:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(stage / "src" / "rust"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        timeout=1800,
+        user=agent.pw_uid,
+        group=agent.pw_gid,
+        extra_groups=[],
+    )
+except subprocess.TimeoutExpired as exc:
+    stderr = exc.stderr
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    build_log.write_text((stderr or "") + "\n[verifier] build timed out after 1800s\n", encoding="utf-8")
+    raise SystemExit(124)
 build_log.write_text(proc.stderr, encoding="utf-8")
 if proc.returncode != 0:
     raise SystemExit(proc.returncode)
@@ -442,24 +450,42 @@ cmd = [
     "--test-threads=2",
 ]
 
-proc = subprocess.run(
-    cmd,
-    cwd=str(stage / "src" / "rust"),
-    env=env,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    timeout=1200,
-    user=agent.pw_uid,
-    group=agent.pw_gid,
-    extra_groups=[],
-)
+try:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(stage / "src" / "rust"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=1200,
+        user=agent.pw_uid,
+        group=agent.pw_gid,
+        extra_groups=[],
+    )
+except subprocess.TimeoutExpired as exc:
+    output = exc.stdout
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    log_path.write_text((output or "") + "\n[verifier] rust regression timed out after 1200s\n", encoding="utf-8")
+    raise SystemExit(124)
 log_path.write_text(proc.stdout, encoding="utf-8")
 raise SystemExit(proc.returncode)
 REGTEST
       stop_agent || cleanup_rc=$?
       if [ "$regression_rc" -eq 0 ]; then
         /usr/local/bin/python -I /tests/check_rust_regressions.py /logs/verifier/rust-regression.log || regression_rc=$?
+      fi
+      if [ "$regression_rc" -ne 0 ]; then
+        echo "rust regression check failed (rc=$regression_rc)"
+        if [ -f /logs/verifier/rust-regression.log ]; then
+          echo "=== rust-regression.log (last 120 lines) ==="
+          tail -n 120 /logs/verifier/rust-regression.log
+          echo "=== end rust-regression.log ==="
+        else
+          echo "rust-regression.log is missing"
+        fi
       fi
       if [ "$cleanup_rc" -eq 0 ]; then
         (
@@ -501,6 +527,8 @@ else
   pytest_rc=1
   integrity_rc=1
 fi
+
+echo "rc summary: stage=$stage_rc compile=$compile_rc regression=$regression_rc pytest=$pytest_rc integrity=$integrity_rc cleanup=$cleanup_rc"
 
 reward=0
 if [ "$cleanup_rc" -eq 0 ] && [ "$stage_rc" -eq 0 ] && [ "$compile_rc" -eq 0 ] \
