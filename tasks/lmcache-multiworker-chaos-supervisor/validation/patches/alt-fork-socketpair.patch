@@ -1,0 +1,825 @@
+diff --git a/lmcache/v1/cluster_supervisor/__init__.py b/lmcache/v1/cluster_supervisor/__init__.py
+new file mode 100644
+index 00000000..c04e3398
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__init__.py
+@@ -0,0 +1 @@
++"""Fork + socketpair multi-worker LMCache serving supervisor."""
+diff --git a/lmcache/v1/cluster_supervisor/__main__.py b/lmcache/v1/cluster_supervisor/__main__.py
+new file mode 100644
+index 00000000..3d454585
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__main__.py
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CLI entrypoint for the aiohttp + fork + socketpair LMCache supervisor."""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import os
++import tempfile
++
++from lmcache.v1.cluster_supervisor.supervisor import run_supervisor
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description="Fork-socketpair LMCache cluster supervisor.")
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=8090)
++    ap.add_argument(
++        "--l2-dir",
++        default=os.path.join(tempfile.gettempdir(), "lmcache-l2-shared"),
++    )
++    ap.add_argument("--workers", type=int, default=3)
++    ap.add_argument("--l1-mb", type=int, default=8)
++    ap.add_argument("--l2-budget-mb", type=int, default=24)
++    ns = ap.parse_args(argv)
++    asyncio.run(
++        run_supervisor(
++            host=ns.host,
++            port=ns.port,
++            l2_dir=ns.l2_dir,
++            workers=ns.workers,
++            l1_mb=ns.l1_mb,
++            l2_budget_mb=ns.l2_budget_mb,
++        )
++    )
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/lmcache/v1/cluster_supervisor/fork_worker.py b/lmcache/v1/cluster_supervisor/fork_worker.py
+new file mode 100644
+index 00000000..c49cdfa3
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/fork_worker.py
+@@ -0,0 +1,292 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Forked KV worker using LMCache posix_shm L1 ring buffer and shared FS L2."""
++
++from __future__ import annotations
++
++import base64
++from collections import OrderedDict
++import ctypes
++import fcntl
++import os
++import signal
++import socket
++import zlib
++
++import msgspec
++
++from lmcache.v1.cluster_supervisor.ipc_proto import (
++    OP_FETCH,
++    OP_READY,
++    OP_REPLY_ERR,
++    OP_REPLY_OK,
++    OP_STORE,
++    recv_msg_sync,
++    send_msg_sync,
++)
++from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.distributed.key_codec import encode_fs_filename
++from lmcache.v1.platform.posix_shm import (
++    shm_create_readwrite,
++    shm_munmap,
++    shm_unlink,
++)
++
++CHUNK_BYTES = 65536
++L2_MAGIC = b"LMC1"
++L2_TRAILER = 8
++
++
++class _PosixShmL1Ring:
++    """Direct POSIX SHM ring-slot L1 cache backed by LMCache posix_shm."""
++
++    def __init__(self, shm_name: str, total_bytes: int) -> None:
++        self.shm_name = shm_name
++        self.total_bytes = max(CHUNK_BYTES, total_bytes)
++        self.capacity = self.total_bytes // CHUNK_BYTES
++        shm_unlink(shm_name)
++        self._addr = shm_create_readwrite(shm_name, self.total_bytes)
++        self._buf = (ctypes.c_ubyte * self.total_bytes).from_address(self._addr)
++        self._view = memoryview(self._buf).cast("B")
++        self._free_slots: list[int] = list(range(self.capacity - 1, -1, -1))
++        self._lru: OrderedDict[str, int] = OrderedDict()
++
++    def put(self, fname: str, raw: bytes) -> None:
++        slot = self._lru.get(fname)
++        if slot is None:
++            if self._free_slots:
++                slot = self._free_slots.pop()
++            else:
++                _old_k, slot = self._lru.popitem(last=False)
++        off = slot * CHUNK_BYTES
++        self._view[off : off + CHUNK_BYTES] = raw
++        self._lru[fname] = slot
++        self._lru.move_to_end(fname)
++
++    def get(self, fname: str) -> bytes | None:
++        slot = self._lru.get(fname)
++        if slot is None:
++            return None
++        self._lru.move_to_end(fname)
++        off = slot * CHUNK_BYTES
++        return bytes(self._view[off : off + CHUNK_BYTES])
++
++    def close(self) -> None:
++        try:
++            self._view.release()
++        except Exception:
++            pass
++        if self._addr:
++            try:
++                shm_munmap(self._addr)
++            except Exception:
++                pass
++            self._addr = 0
++        try:
++            shm_unlink(self.shm_name)
++        except Exception:
++            pass
++
++
++def _make_fname(model_name: str, chunk_id: str, salt: str) -> str:
++    key = ObjectKey(
++        chunk_hash=bytes.fromhex(chunk_id),
++        model_name=model_name,
++        kv_rank=0,
++        cache_salt=salt,
++    )
++    return encode_fs_filename(key)
++
++
++def _read_l2_chunk(l2_dir: str, fname: str) -> bytes | None:
++    path = os.path.join(l2_dir, fname)
++    try:
++        with open(path, "rb") as fh:
++            blob = fh.read()
++    except OSError:
++        return None
++    if len(blob) == CHUNK_BYTES + L2_TRAILER and blob[CHUNK_BYTES : CHUNK_BYTES + 4] == L2_MAGIC:
++        raw = blob[:CHUNK_BYTES]
++        want_crc = int.from_bytes(blob[CHUNK_BYTES + 4 :], "little")
++        if (zlib.crc32(raw) & 0xFFFFFFFF) != want_crc:
++            return None
++        try:
++            os.utime(path, None)
++        except OSError:
++            pass
++        return raw
++    if len(blob) == CHUNK_BYTES:
++        try:
++            os.utime(path, None)
++        except OSError:
++            pass
++        return blob
++    return None
++
++
++def _write_l2_chunk(l2_dir: str, tmp_dir: str, fname: str, raw: bytes, pid: int, seq: int) -> None:
++    dst = os.path.join(l2_dir, fname)
++    try:
++        os.utime(dst, None)
++        return
++    except OSError:
++        pass
++    tmp = os.path.join(tmp_dir, f"{fname}.{pid}.{seq}.tmp")
++    trailer = L2_MAGIC + (zlib.crc32(raw) & 0xFFFFFFFF).to_bytes(4, "little")
++    try:
++        with open(tmp, "wb") as fh:
++            fh.write(raw)
++            fh.write(trailer)
++        os.replace(tmp, dst)
++    except OSError:
++        try:
++            os.unlink(tmp)
++        except OSError:
++            pass
++
++
++def _enforce_l2_budget_if_needed(l2_dir: str, lock_path: str, budget_bytes: int) -> None:
++    high = int(budget_bytes * 0.96)
++    low = int(budget_bytes * 0.80)
++    try:
++        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
++    except OSError:
++        return
++    try:
++        try:
++            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            return
++        entries: list[tuple[float, int, str]] = []
++        total = 0
++        try:
++            with os.scandir(l2_dir) as it:
++                for de in it:
++                    if not de.is_file(follow_symlinks=False):
++                        continue
++                    if not de.name.endswith(".data"):
++                        continue
++                    try:
++                        st = de.stat(follow_symlinks=False)
++                    except OSError:
++                        continue
++                    total += st.st_size
++                    entries.append((st.st_mtime, st.st_size, de.path))
++        except OSError:
++            return
++        if total > high:
++            entries.sort(key=lambda item: item[0])
++            for _mt, sz, path in entries:
++                if total <= low:
++                    break
++                try:
++                    os.unlink(path)
++                    total -= sz
++                except OSError:
++                    pass
++    finally:
++        try:
++            fcntl.flock(fd, fcntl.LOCK_UN)
++        except OSError:
++            pass
++        os.close(fd)
++
++
++def run_forked_worker(
++    *,
++    sock: socket.socket,
++    slot: int,
++    l2_dir: str,
++    l1_mb: int,
++    l2_budget_mb: int,
++    shm_name: str,
++) -> int:
++    stop = False
++
++    def _on_term(_s: int, _f: object) -> None:
++        nonlocal stop
++        stop = True
++
++    signal.signal(signal.SIGTERM, _on_term)
++    signal.signal(signal.SIGINT, _on_term)
++
++    os.makedirs(l2_dir, exist_ok=True)
++    tmp_dir = os.path.join(l2_dir, ".tmp")
++    os.makedirs(tmp_dir, exist_ok=True)
++    lock_path = os.path.join(l2_dir, ".l2_evict.lock")
++    budget_bytes = max(1, l2_budget_mb) * 1024 * 1024
++
++    l1 = _PosixShmL1Ring(shm_name, max(4, l1_mb) * 1024 * 1024)
++    pid = os.getpid()
++    seq = 0
++    writes_since_gc = 0
++
++    try:
++        send_msg_sync(sock, OP_READY, msgspec.json.encode({"pid": pid, "slot": slot}))
++        while not stop:
++            try:
++                op, body = recv_msg_sync(sock)
++            except (EOFError, OSError):
++                break
++            try:
++                req = msgspec.json.decode(body)
++                model_name = str(req.get("model_name", "llama-8b-kv"))
++                salt = str(req.get("salt", "default"))
++
++                if op == OP_STORE:
++                    chunks = req.get("chunks") or []
++                    for item in chunks:
++                        raw = base64.b64decode(item["payload_b64"])
++                        if len(raw) != CHUNK_BYTES:
++                            raise ValueError(f"bad chunk len {len(raw)}")
++                        fname = _make_fname(model_name, item["chunk_id"], salt)
++                        l1.put(fname, raw)
++                        seq += 1
++                        _write_l2_chunk(l2_dir, tmp_dir, fname, raw, pid, seq)
++                    writes_since_gc += len(chunks)
++                    if writes_since_gc >= 16:
++                        writes_since_gc = 0
++                        _enforce_l2_budget_if_needed(l2_dir, lock_path, budget_bytes)
++                    send_msg_sync(sock, OP_REPLY_OK, msgspec.json.encode({"stored": len(chunks)}))
++
++                elif op == OP_FETCH:
++                    chunk_ids = req.get("chunk_ids") or []
++                    out_items = []
++                    for cid in chunk_ids:
++                        fname = _make_fname(model_name, cid, salt)
++                        raw = l1.get(fname)
++                        if raw is not None:
++                            try:
++                                os.utime(os.path.join(l2_dir, fname), None)
++                            except OSError:
++                                pass
++                        else:
++                            raw = _read_l2_chunk(l2_dir, fname)
++                            if raw is not None:
++                                l1.put(fname, raw)
++                        if raw is not None:
++                            out_items.append(
++                                {
++                                    "chunk_id": cid,
++                                    "found": True,
++                                    "payload_b64": base64.b64encode(raw).decode("ascii"),
++                                }
++                            )
++                        else:
++                            out_items.append(
++                                {"chunk_id": cid, "found": False, "payload_b64": ""}
++                            )
++                    send_msg_sync(sock, OP_REPLY_OK, msgspec.json.encode({"chunks": out_items}))
++                else:
++                    send_msg_sync(sock, OP_REPLY_ERR, b"unknown_op")
++            except Exception as exc:
++                try:
++                    send_msg_sync(sock, OP_REPLY_ERR, str(exc).encode("utf-8", "ignore"))
++                except OSError:
++                    break
++    finally:
++        l1.close()
++        try:
++            sock.close()
++        except OSError:
++            pass
++    return 0
+diff --git a/lmcache/v1/cluster_supervisor/ipc_proto.py b/lmcache/v1/cluster_supervisor/ipc_proto.py
+new file mode 100644
+index 00000000..66e050e1
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/ipc_proto.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compact binary length-prefixed framing over AF_UNIX socketpair."""
++
++from __future__ import annotations
++
++import asyncio
++import socket
++import struct
++
++OP_READY = 1
++OP_STORE = 2
++OP_FETCH = 3
++OP_REPLY_OK = 4
++OP_REPLY_ERR = 5
++
++HDR = struct.Struct("!BI")
++
++
++def send_msg_sync(sock: socket.socket, op: int, payload: bytes) -> None:
++    sock.sendall(HDR.pack(op, len(payload)) + payload)
++
++
++def _recv_exact_sync(sock: socket.socket, n: int) -> bytes:
++    if n == 0:
++        return b""
++    buf = bytearray(n)
++    mv = memoryview(buf)
++    got = 0
++    while got < n:
++        chunk = sock.recv_into(mv[got:])
++        if chunk == 0:
++            raise EOFError("peer closed")
++        got += chunk
++    return bytes(buf)
++
++
++def recv_msg_sync(sock: socket.socket) -> tuple[int, bytes]:
++    hdr = _recv_exact_sync(sock, HDR.size)
++    op, size = HDR.unpack(hdr)
++    data = _recv_exact_sync(sock, size)
++    return op, data
++
++
++async def send_msg_async(writer: asyncio.StreamWriter, op: int, payload: bytes) -> None:
++    writer.write(HDR.pack(op, len(payload)))
++    if payload:
++        writer.write(payload)
++    await writer.drain()
++
++
++async def recv_msg_async(reader: asyncio.StreamReader) -> tuple[int, bytes]:
++    hdr = await reader.readexactly(HDR.size)
++    op, size = HDR.unpack(hdr)
++    data = await reader.readexactly(size) if size else b""
++    return op, data
+diff --git a/lmcache/v1/cluster_supervisor/supervisor.py b/lmcache/v1/cluster_supervisor/supervisor.py
+new file mode 100644
+index 00000000..19372980
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/supervisor.py
+@@ -0,0 +1,342 @@
++# SPDX-License-Identifier: Apache-2.0
++"""aiohttp coordinator supervising forked socketpair workers (zero worker TCP ports)."""
++
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass, field
++import os
++from pathlib import Path
++import signal
++import socket
++import time
++
++from aiohttp import web
++
++from lmcache.v1.cluster_supervisor.fork_worker import run_forked_worker
++from lmcache.v1.cluster_supervisor.ipc_proto import (
++    OP_FETCH,
++    OP_READY,
++    OP_REPLY_OK,
++    OP_STORE,
++    recv_msg_async,
++    send_msg_async,
++)
++from lmcache.v1.platform.posix_shm import shm_unlink
++
++
++def _pid_exists(pid: int) -> bool:
++    if pid <= 1:
++        return False
++    try:
++        os.kill(pid, 0)
++        return True
++    except OSError:
++        return False
++
++
++@dataclass
++class SocketpairSlot:
++    slot: int
++    shm_name: str
++    pid: int = 0
++    reader: asyncio.StreamReader | None = None
++    writer: asyncio.StreamWriter | None = None
++    ready: bool = False
++    rpc_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
++
++
++class SocketpairClusterSupervisor:
++    def __init__(
++        self,
++        *,
++        l2_dir: str,
++        workers: int = 3,
++        l1_mb: int = 8,
++        l2_budget_mb: int = 24,
++    ) -> None:
++        self.l2_dir = Path(l2_dir)
++        self.l2_dir.mkdir(parents=True, exist_ok=True)
++        self.workers = max(1, workers)
++        self.l1_mb = l1_mb
++        self.l2_budget_mb = l2_budget_mb
++        self._slots: list[SocketpairSlot] = [
++            SocketpairSlot(slot=i, shm_name=f"lmcache_l1_sp_{os.getpid()}_{i}")
++            for i in range(self.workers)
++        ]
++        self._rr = 0
++        self._closing = False
++        self._wake = asyncio.Event()
++        self._reaper_task: asyncio.Task[None] | None = None
++        self._gc_task: asyncio.Task[None] | None = None
++
++    def _close_slot_io(self, s: SocketpairSlot) -> None:
++        s.ready = False
++        if s.writer is not None:
++            try:
++                s.writer.close()
++            except Exception:
++                pass
++        s.reader = None
++        s.writer = None
++
++    async def _spawn_slot(self, s: SocketpairSlot) -> None:
++        self._close_slot_io(s)
++        shm_unlink(s.shm_name)
++        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
++        os.set_inheritable(parent_sock.fileno(), False)
++        os.set_inheritable(child_sock.fileno(), True)
++        child_fd = child_sock.fileno()
++
++        pid = os.fork()
++        if pid == 0:
++            try:
++                signal.set_wakeup_fd(-1)
++            except Exception:
++                pass
++            parent_sock.close()
++            keep = 3
++            if child_fd != keep:
++                os.dup2(child_fd, keep)
++                os.close(child_fd)
++            os.closerange(keep + 1, 4096)
++            sock_obj = socket.socket(fileno=keep)
++            sock_obj.setblocking(True)
++            rc = 0
++            try:
++                rc = run_forked_worker(
++                    sock=sock_obj,
++                    slot=s.slot,
++                    l2_dir=str(self.l2_dir),
++                    l1_mb=self.l1_mb,
++                    l2_budget_mb=self.l2_budget_mb,
++                    shm_name=s.shm_name,
++                )
++            except BaseException:
++                rc = 1
++            os._exit(rc)
++
++        child_sock.close()
++        parent_sock.setblocking(False)
++        reader, writer = await asyncio.open_unix_connection(sock=parent_sock, limit=64 << 20)
++        s.pid = pid
++        s.reader = reader
++        s.writer = writer
++        try:
++            op, _meta = await asyncio.wait_for(recv_msg_async(reader), timeout=8.0)
++            s.ready = op == OP_READY
++        except Exception:
++            s.ready = False
++
++    def _sweep_tmp_and_budget(self) -> None:
++        now = time.time()
++        tmp_dir = self.l2_dir / ".tmp"
++        if tmp_dir.is_dir():
++            for entry in list(tmp_dir.iterdir()):
++                try:
++                    st = entry.stat()
++                except OSError:
++                    continue
++                parts = entry.name.split(".")
++                dead = len(parts) >= 4 and parts[-3].isdigit() and not _pid_exists(int(parts[-3]))
++                if dead or (now - st.st_mtime) > 0.35:
++                    try:
++                        entry.unlink(missing_ok=True)
++                    except OSError:
++                        pass
++        entries: list[tuple[int, int, Path]] = []
++        total = 0
++        for p in self.l2_dir.iterdir():
++            if not p.is_file() or not p.name.endswith(".data"):
++                continue
++            try:
++                st = p.stat()
++            except OSError:
++                continue
++            total += st.st_size
++            entries.append((st.st_mtime_ns, st.st_size, p))
++        budget = self.l2_budget_mb * 1024 * 1024
++        high = int(budget * 0.94)
++        low = int(budget * 0.80)
++        if total > high:
++            entries.sort(key=lambda item: item[0])
++            cutoff_ns = time.time_ns() - 500_000_000
++            for mtime_ns, sz, p in entries:
++                if total <= low:
++                    break
++                try:
++                    cur = p.stat()
++                    if cur.st_mtime_ns != mtime_ns or cur.st_mtime_ns > cutoff_ns:
++                        continue
++                    p.unlink(missing_ok=True)
++                    total -= sz
++                except OSError:
++                    pass
++
++    async def _reap_loop(self) -> None:
++        while not self._closing:
++            self._wake.clear()
++            try:
++                for s in self._slots:
++                    if s.pid <= 0:
++                        continue
++                    try:
++                        wpid, _st = os.waitpid(s.pid, os.WNOHANG)
++                    except ChildProcessError:
++                        wpid = s.pid
++                    if wpid != 0:
++                        self._close_slot_io(s)
++                        shm_unlink(s.shm_name)
++                        s.pid = 0
++                        if not self._closing:
++                            await self._spawn_slot(s)
++            except Exception:
++                pass
++            try:
++                await asyncio.wait_for(self._wake.wait(), timeout=0.005)
++            except asyncio.TimeoutError:
++                pass
++
++    async def _gc_loop(self) -> None:
++        while not self._closing:
++            try:
++                await asyncio.to_thread(self._sweep_tmp_and_budget)
++            except Exception:
++                pass
++            await asyncio.sleep(0.20)
++
++    async def start(self) -> None:
++        self._closing = False
++        for s in self._slots:
++            await self._spawn_slot(s)
++        self._reaper_task = asyncio.create_task(self._reap_loop())
++        self._gc_task = asyncio.create_task(self._gc_loop())
++
++    async def stop(self) -> None:
++        self._closing = True
++        self._wake.set()
++        for t in (self._reaper_task, self._gc_task):
++            if t is not None:
++                t.cancel()
++                try:
++                    await t
++                except BaseException:
++                    pass
++        for s in self._slots:
++            self._close_slot_io(s)
++            if s.pid > 0:
++                try:
++                    os.kill(s.pid, signal.SIGTERM)
++                except OSError:
++                    pass
++        deadline = time.monotonic() + 3.0
++        for s in self._slots:
++            if s.pid <= 0:
++                shm_unlink(s.shm_name)
++                continue
++            while time.monotonic() < deadline:
++                try:
++                    wpid, _ = os.waitpid(s.pid, os.WNOHANG)
++                    if wpid != 0:
++                        break
++                except ChildProcessError:
++                    break
++                await asyncio.sleep(0.01)
++            else:
++                try:
++                    os.kill(s.pid, signal.SIGKILL)
++                    os.waitpid(s.pid, 0)
++                except OSError:
++                    pass
++            s.pid = 0
++            shm_unlink(s.shm_name)
++
++    def _ordered_ready_slots(self) -> list[SocketpairSlot]:
++        live = [s for s in self._slots if s.ready and s.writer is not None and s.reader is not None]
++        if not live:
++            return []
++        idx = self._rr % len(live)
++        self._rr += 1
++        return live[idx:] + live[:idx]
++
++    async def dispatch(self, op: int, body: bytes) -> bytes:
++        for attempt in range(6):
++            order = self._ordered_ready_slots()
++            if not order:
++                await asyncio.sleep(0.01)
++                continue
++            for s in order:
++                try:
++                    async with s.rpc_lock:
++                        if not s.ready or s.writer is None or s.reader is None:
++                            continue
++                        await send_msg_async(s.writer, op, body)
++                        rop, rdata = await asyncio.wait_for(recv_msg_async(s.reader), timeout=6.0)
++                        if rop == OP_REPLY_OK:
++                            return rdata
++                        raise RuntimeError(rdata.decode("utf-8", "ignore"))
++                except Exception:
++                    s.ready = False
++                    self._wake.set()
++                    continue
++            await asyncio.sleep(0.01 * (attempt + 1))
++        raise web.HTTPBadGateway(text="all workers unavailable")
++
++    def is_ready(self) -> bool:
++        return sum(1 for s in self._slots if s.ready and s.pid > 0) >= self.workers
++
++
++async def run_supervisor(
++    *,
++    host: str,
++    port: int,
++    l2_dir: str,
++    workers: int,
++    l1_mb: int,
++    l2_budget_mb: int,
++) -> None:
++    sup = SocketpairClusterSupervisor(
++        l2_dir=l2_dir, workers=workers, l1_mb=l1_mb, l2_budget_mb=l2_budget_mb
++    )
++    await sup.start()
++
++    async def handle_health(_req: web.Request) -> web.Response:
++        if not sup.is_ready():
++            return web.Response(status=503, text="warming")
++        return web.Response(status=200, body=b'{"status":"ok"}', content_type="application/json")
++
++    async def handle_store(req: web.Request) -> web.Response:
++        raw = await req.read()
++        out = await sup.dispatch(OP_STORE, raw)
++        return web.Response(status=200, body=out, content_type="application/json")
++
++    async def handle_fetch(req: web.Request) -> web.Response:
++        raw = await req.read()
++        out = await sup.dispatch(OP_FETCH, raw)
++        return web.Response(status=200, body=out, content_type="application/json")
++
++    app = web.Application(client_max_size=1 << 28)
++    app.add_routes(
++        [
++            web.get("/health", handle_health),
++            web.post("/v1/kv/store", handle_store),
++            web.post("/v1/kv/fetch", handle_fetch),
++        ]
++    )
++    runner = web.AppRunner(app, access_log=None)
++    await runner.setup()
++    site = web.TCPSite(runner, host, port)
++    await site.start()
++
++    stop_evt = asyncio.Event()
++    loop = asyncio.get_running_loop()
++    for sig in (signal.SIGTERM, signal.SIGINT):
++        try:
++            loop.add_signal_handler(sig, stop_evt.set)
++        except NotImplementedError:
++            pass
++    try:
++        await stop_evt.wait()
++    finally:
++        await runner.cleanup()
++        await sup.stop()
+diff --git a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+index 7b1c1d57..6f4691b7 100644
+--- a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+@@ -19,6 +19,7 @@ import ctypes
+ import errno
+ import os
+ import threading
++import secrets
+ import zlib
+ 
+ if TYPE_CHECKING:
+@@ -561,10 +562,11 @@ class FSL2Adapter(L2AdapterInterface):
+         """
+         fname = encode_fs_filename(key)
+         final = self._base_path / fname
++        tag = f"{fname}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+         if self._relative_tmp_dir is not None:
+-            tmp = self._base_path / self._relative_tmp_dir / fname
++            tmp = self._base_path / self._relative_tmp_dir / tag
+         else:
+-            tmp = final.with_suffix(".tmp")
++            tmp = self._base_path / tag
+         return final, tmp
+ 
+     # ---- O_DIRECT helpers -----------------------------------------------
+@@ -900,6 +902,10 @@ class FSL2Adapter(L2AdapterInterface):
+                         continue
+ 
+                     bitmap.set(i)
++                    try:
++                        os.utime(file_path, None)
++                    except OSError:
++                        pass
+                     logger.debug(
+                         "FSL2Adapter loaded key %s (%d bytes)",
+                         file_path.name,
+diff --git a/lmcache/v1/platform/torch_ops/mem_alloc.py b/lmcache/v1/platform/torch_ops/mem_alloc.py
+index f819b180..fdb5ef0e 100644
+--- a/lmcache/v1/platform/torch_ops/mem_alloc.py
++++ b/lmcache/v1/platform/torch_ops/mem_alloc.py
+@@ -170,6 +170,11 @@ def alloc_shm_pinned_ptr(size: int, shm_name: str = "") -> int:
+             pass
+ 
+     shm = shared_memory.SharedMemory(name=name, create=True, size=size)
++    from multiprocessing import resource_tracker
++    try:
++        resource_tracker.unregister(shm._name, "shared_memory")
++    except Exception:
++        pass
+ 
+     array_type = ctypes.c_uint8 * size
+     buf = array_type.from_buffer(shm.buf)
+@@ -203,7 +208,10 @@ def free_shm_pinned_ptr(ptr: int, size: int = 0, shm_name: str = "") -> None:
+     shm = _shm_registry.pop(ptr, None)
+     if shm is not None:
+         shm.close()
+-        shm.unlink()
++        try:
++            shm.unlink()
++        except FileNotFoundError:
++            pass
+ 
+ 
+ # Hugepage variants: non-CUDA platforms do not support hugepages, so these
