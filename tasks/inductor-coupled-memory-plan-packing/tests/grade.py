@@ -35,11 +35,24 @@ WORKLOAD_NAMES: tuple[str, ...] = (
 )
 
 
+# Upstream pytorch/pytorch@27e20e87 ships two relative root-level symlinks
+# (.dockerignore -> .gitignore and AGENTS.md -> CLAUDE.md). Allow only those
+# exact relative targets at repo top-level; reject any other symlink anywhere.
+UPSTREAM_ROOT_SYMLINKS: dict[str, str] = {
+    ".dockerignore": ".gitignore",
+    "AGENTS.md": "CLAUDE.md",
+}
+
+
 def _scan_for_unsafe_entries(root: Path, *, max_depth: int = 1) -> None:
     """Reject symlinks and special files placed in repo top-level / target tree."""
-    def _check_entry(entry: Path) -> None:
+    def _check_entry(entry: Path, *, allow_upstream_root: bool = False) -> None:
         st = entry.lstat()
         if stat.S_ISLNK(st.st_mode):
+            if allow_upstream_root and entry.name in UPSTREAM_ROOT_SYMLINKS:
+                target = os.readlink(entry)
+                if target == UPSTREAM_ROOT_SYMLINKS[entry.name]:
+                    return
             raise RuntimeError(f"symlink rejected in candidate repo: {entry}")
         if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
             raise RuntimeError(f"unsupported special file rejected in candidate repo: {entry}")
@@ -49,10 +62,10 @@ def _scan_for_unsafe_entries(root: Path, *, max_depth: int = 1) -> None:
     for child in sorted(root.iterdir()):
         if child.name == ".git":
             continue
-        _check_entry(child)
+        _check_entry(child, allow_upstream_root=True)
         if max_depth > 1 and child.is_dir():
             for sub in sorted(child.iterdir()):
-                _check_entry(sub)
+                _check_entry(sub, allow_upstream_root=False)
 
 
 def _snapshot_inductor_tree(repo_root: Path, dest_root: Path) -> None:
