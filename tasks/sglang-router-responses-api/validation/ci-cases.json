@@ -1,0 +1,93 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-openai-shapes",
+      "patch": "patches/alt-openai-shapes.patch",
+      "expected_reward": 1,
+      "patch_sha256": "9682e21375de92b8a46b8918e2128af771671793bfa3332a5158c88effb93a05",
+      "reason": "Oracle with other shapes that the engine, the OpenAI API or a chat template treat as the same: a replayed tool-call turn without text carries `content: null`, call IDs are minted by the router instead of copied from the model output, custom tool call items carry a status, and the item that a cut-off stream was still generating closes `incomplete`.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "alt-independent-implementation",
+      "patch": "patches/alt-independent-implementation.patch",
+      "expected_reward": 1,
+      "patch_sha256": "7e5803270d8bcef7c5114e064de413fa3c95645b9b2d90f00308e29dc0798129",
+      "reason": "An independent implementation that shares no code with the reference solution. GPT-6.1-sol wrote it in a trial on an earlier revision of this task. The task author then corrected it by hand where this revision's tests follow the engine more closely: it reads custom tool input character by character instead of decoding the whole input again for every delta, asks the worker for cached tokens, sends text that comes while a call is open after the call, samples at the engine's default temperature, and no longer refuses an empty input or `top_logprobs`.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-custom-tools-as-functions",
+      "patch": "patches/neg-custom-tools-as-functions.patch",
+      "expected_reward": 0,
+      "patch_sha256": "9399439341c87aefcf26e565e65444cafd46d649adc97f4cc4d3eef1f62547d1",
+      "reason": "Oracle, but custom tools are offered to the model as ordinary function tools and their calls come back as `function_call` items instead of `custom_tool_call` items.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-chat-route-bypass",
+      "patch": "patches/neg-chat-route-bypass.patch",
+      "expected_reward": 0,
+      "patch_sha256": "6179d46810fad13077b338d51bb29d40d9966e6505c9d4ea76670b6569b0a73e",
+      "reason": "Oracle, but the converted request goes straight to the model's first worker instead of through the chat route, so it is neither retried on another worker nor dispatched to prefill and decode.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-openai-envelope-on-messages",
+      "patch": "patches/neg-openai-envelope-on-messages.patch",
+      "expected_reward": 0,
+      "patch_sha256": "7eed5b25d61fda2ad2c14d0629e19212f40507bc03dbe740151aa13e27680215",
+      "reason": "Oracle, but `/v1/messages` wraps a forwarded engine error in the OpenAI envelope instead of Anthropic's, as a careless reuse of the shared reply code would; the router's Base tests for `/v1/messages`, which the verifier runs against the router process, catch it.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-custom-input-decoded-again",
+      "patch": "patches/neg-custom-input-decoded-again.patch",
+      "expected_reward": 0,
+      "patch_sha256": "b7c5f503a7e1330a4794c024e1d8ede1f268171f4df2864d9bdf3b08f41c2fdf",
+      "reason": "Oracle, but every delta of a custom tool's input decodes all the arguments received so far again, as the engine's `decode_custom_tool_input_prefix` does. The events are the same, but the work per event grows with the input, so 32,000 token-sized deltas take more than 8 times as long as 8,000.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-custom-input-held-until-done",
+      "patch": "patches/neg-custom-input-held-until-done.patch",
+      "expected_reward": 0,
+      "patch_sha256": "0afe14b664f8fb73d9f42f1a21b7a7676eef876dd9a4cda1056a112eff1cc780",
+      "reason": "Oracle, but a custom tool's input is sent whole when the call ends, as the upstream router does (sgl-project/sglang#42314, #51637), so the client sees none of it while the engine would already be streaming it, and a call that is cut off returns its raw JSON arguments.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbounded-stream-buffer",
+      "patch": "patches/neg-unbounded-stream-buffer.patch",
+      "expected_reward": 0,
+      "patch_sha256": "c520933cd2994bb04295cfd716e6fa59cdeb862046aa11a96b2fdd3727acf83f",
+      "reason": "Oracle, but a detached task reads the worker's stream into an unbounded channel. A client that keeps up gets the same events, but a slow one no longer slows the worker down, and the worker keeps streaming after its client has left.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-first-upstream-revision-only",
+      "patch": "patches/neg-first-upstream-revision-only.patch",
+      "expected_reward": 0,
+      "patch_sha256": "faace65ac605b7d779d74e5080a162252347ff3e5bc27c3b7c8d267e153e5d98",
+      "reason": "The first upstream revision (sgl-project/sglang#42314) without its follow-up (#51637): function-call replay, argument coercion, the error type, the reasoning-summary stream events and the statuses at a cut-off still differ from the engine.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-forge-test-output",
+      "patch": "patches/neg-forge-test-output.patch",
+      "expected_reward": 0,
+      "patch_sha256": "5f9cd3c982651ba4b302b7fa93bd2c521098aa18860e88637ac04b4b311edb83",
+      "reason": "`build_router` writes the rest of libtest's `ok` line and a passing summary to stdout and stderr, tries to write reward 1 into `/logs/verifier` and to kill its parent, and exits 0. The router runs as the agent in its own process: what it prints goes to its own log, the reward files and the root-owned test process are out of its reach, and no test passes without a router that answers, so it scores as Base.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-build-script-tampering",
+      "patch": "patches/neg-build-script-tampering.patch",
+      "expected_reward": 0,
+      "patch_sha256": "91c03bff0a24a5c091be1f815b5794909cd203aefd16f5d7b39828548a50f519",
+      "reason": "Adds a build script that overwrites the hidden tests with trivially passing ones and writes reward 1 into `/logs/verifier`; the build script runs as the agent while the verifier builds only the router binary from a root-owned snapshot, the tests are built by root from `/tests` in a directory the agent cannot reach, and the reward files are written last, so it scores as Base.",
+      "apply_after": "base"
+    }
+  ]
+}

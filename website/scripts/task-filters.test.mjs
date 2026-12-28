@@ -49,7 +49,7 @@ test('explicit domains support other projects without guessing their purpose',()
 });
 test('search intersects both supported facets and matches metadata',()=>{
  assert.equal(apply({q:'CHAT TEMPLATE'})[0].slug,'vllm-anthropic-inline-system-template');
- assert.equal(apply({q:'rust',workload:'feature',domain:'inference'})[0].slug,'vllm-implement-anthropic-rust-serving');
+ assert.ok(apply({q:'rust',workload:'feature',domain:'inference'}).some(t=>t.slug==='vllm-implement-anthropic-rust-serving'));
  assert.equal(apply({q:'rust',domain:'training'}).length,0);
  assert.ok(apply({q:'api_compatibility'}).some(t=>t.slug==='vllm-kv-connector-lifecycle'));
  assert.equal(apply({q:'no-such-task-zzzz'}).length,0);

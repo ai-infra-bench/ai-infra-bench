@@ -1,0 +1,98 @@
+diff --git a/sgl-router/src/protocol/responses/mod.rs b/sgl-router/src/protocol/responses/mod.rs
+index 96d4af5..2ffa473 100644
+--- a/sgl-router/src/protocol/responses/mod.rs
++++ b/sgl-router/src/protocol/responses/mod.rs
+@@ -189,7 +189,7 @@ pub(crate) fn call_item(
+ ) -> Value {
+     if custom {
+         json!({"id": id, "type": "custom_tool_call", "call_id": call_id, "name": name,
+-               "input": payload})
++               "input": payload, "status": status})
+     } else {
+         json!({"id": id, "type": "function_call", "call_id": call_id, "name": name,
+                "arguments": payload, "status": status})
+diff --git a/sgl-router/src/protocol/responses/request.rs b/sgl-router/src/protocol/responses/request.rs
+index 9cd4042..e0110e8 100644
+--- a/sgl-router/src/protocol/responses/request.rs
++++ b/sgl-router/src/protocol/responses/request.rs
+@@ -202,7 +202,12 @@ pub fn to_chat(req: Value, defaults: Defaults) -> Result<Converted, Refusal> {
+     let format = response_format(&req);
+     let tools = chat_tools(&req)?;
+     let tool_choice = effective_tool_choice(&req, &tools)?;
+-    let messages = chat_messages(&mut req, defaults.inline_system)?;
++    let mut messages = chat_messages(&mut req, defaults.inline_system)?;
++    for message in &mut messages {
++        if message.get("tool_calls").is_some() && message.get("content").is_none() {
++            message["content"] = Value::Null;
++        }
++    }
+     let model = req
+         .get("model")
+         .cloned()
+diff --git a/sgl-router/src/protocol/responses/response.rs b/sgl-router/src/protocol/responses/response.rs
+index 7f44194..c79d1d3 100644
+--- a/sgl-router/src/protocol/responses/response.rs
++++ b/sgl-router/src/protocol/responses/response.rs
+@@ -40,9 +40,7 @@ pub fn chat_to_response(chat: &Value, echo: &EchoContext) -> Option<Value> {
+         let custom = echo.custom_tools.contains(name);
+         output.push(call_item(
+             &new_id(call_id_prefix(custom)),
+-            &call["id"]
+-                .as_str()
+-                .map_or_else(|| new_id("call"), str::to_owned),
++            &new_id("call"),
+             name,
+             &if custom {
+                 custom_input(arguments)
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+index 095b708..d1dc21f 100644
+--- a/sgl-router/src/protocol/responses/stream.rs
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -167,6 +167,8 @@ pub struct ResponsesStream {
+     error: Option<String>,
+     usage: Option<Value>,
+     cached_tokens: Option<u64>,
++    /// The generation was cut off inside the item that is still open.
++    cut_off: bool,
+ }
+ 
+ impl ResponsesStream {
+@@ -189,6 +191,7 @@ impl ResponsesStream {
+             error: None,
+             usage: None,
+             cached_tokens: None,
++            cut_off: false,
+         }
+     }
+ 
+@@ -402,9 +405,7 @@ impl ResponsesStream {
+             id: new_id(call_id_prefix(custom)),
+             index: self.next_index(),
+             tool_index: chunk["index"].as_u64().unwrap_or(0),
+-            call_id: chunk["id"]
+-                .as_str()
+-                .map_or_else(|| new_id("call"), str::to_owned),
++            call_id: new_id("call"),
+             name: name.to_owned(),
+             args: String::new(),
+             input: custom.then(CustomInput::default),
+@@ -534,7 +535,10 @@ impl ResponsesStream {
+         self.item_done(call.index, item, out);
+     }
+ 
+-    fn item_done(&mut self, index: usize, item: Value, out: &mut Vec<u8>) {
++    fn item_done(&mut self, index: usize, mut item: Value, out: &mut Vec<u8>) {
++        if self.cut_off {
++            item["status"] = "incomplete".into();
++        }
+         self.emit(
+             "response.output_item.done",
+             json!({"output_index": index, "item": item}),
+@@ -561,6 +565,7 @@ impl ResponsesStream {
+         };
+         self.start(out);
+         self.release_text(out);
++        self.cut_off = status == "incomplete";
+         self.close_reasoning(out);
+         self.close_message(out);
+         self.close_call(out);

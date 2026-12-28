@@ -1,0 +1,23 @@
+diff --git a/sgl-router/src/protocol/responses/request.rs b/sgl-router/src/protocol/responses/request.rs
+index 9cd4042..03ac8bd 100644
+--- a/sgl-router/src/protocol/responses/request.rs
++++ b/sgl-router/src/protocol/responses/request.rs
+@@ -255,7 +255,7 @@ pub fn to_chat(req: Value, defaults: Defaults) -> Result<Converted, Refusal> {
+     let echo = EchoContext {
+         id: id.map_or_else(|| super::new_id("resp"), str::to_owned),
+         fields: echo_fields(&req, model, &effort, tool_choice, parallel_tool_calls),
+-        custom_tools: custom_tool_names(&req),
++        custom_tools: HashSet::new(),
+         can_call_tools,
+         reasoning_summary: reasoning_summary(&req).is_some(),
+         encrypted_reasoning,
+@@ -484,8 +484,7 @@ fn chat_tools(req: &Map<String, Value>) -> Result<Vec<Value>, Refusal> {
+     let mut out = Vec::new();
+     for (i, tool) in declared_tools(req).iter().enumerate() {
+         let (description, parameters) = match tool["type"].as_str() {
+-            Some("function") => (tool["description"].clone(), tool["parameters"].clone()),
+-            Some("custom") => (custom_tool_description(tool), custom_tool_parameters()),
++            Some("function" | "custom") => (tool["description"].clone(), tool["parameters"].clone()),
+             Some("shell") => {
+                 return refuse("tools", "Shell tools are not supported by this model");
+             }

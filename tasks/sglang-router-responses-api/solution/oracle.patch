@@ -1,0 +1,3767 @@
+diff --git a/sgl-router/Cargo.toml b/sgl-router/Cargo.toml
+index e577545..3774095 100644
+--- a/sgl-router/Cargo.toml
++++ b/sgl-router/Cargo.toml
+@@ -80,6 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+ futures = "0.3"
+ bytes = "1"
+ # Gzips the /internal/kv_snapshot body once per build and inflates a peer's (see `fetch_body` in state/kv_events/bootstrap/fetch.rs).
++base64 = "0.22"
+ flate2 = "1"
+ rand = "0.8"
+ tokio-stream = { version = "0.1", features = ["net"] }
+@@ -115,7 +116,6 @@ default = []
+ fips = ["dep:aws-lc-rs", "dep:rustls"]
+ 
+ [dev-dependencies]
+-base64 = "0.22"
+ dirs = "5"
+ http-body-util = "0.1"
+ # HTTP/2-only mock server for the proxy h2c forwarding tests (tests/proxy/h2c_forward.rs).
+diff --git a/sgl-router/README.md b/sgl-router/README.md
+index 96bf982..e1d0641 100644
+--- a/sgl-router/README.md
++++ b/sgl-router/README.md
+@@ -110,6 +110,7 @@ every flag.
+ | --- | --- |
+ | `POST /v1/chat/completions`, `POST /v1/completions` | OpenAI API, served [over `/generate`](#openai-over-generate) |
+ | `POST`/`PUT /generate` | SGLang [native generate](#native-generate), buffered or SSE |
++| `POST /v1/responses` | [OpenAI Responses](#openai-responses), stateless |
+ | `POST /v1/messages`, `/v1/messages/count_tokens` | [Anthropic Messages](#anthropic-messages) |
+ | `POST /v1/embeddings`, `/v1/classify`, `/v1/rerank` | [Embeddings, classify and rerank](#embeddings-classify-and-rerank) |
+ | `POST /v1/tokenize`, `/v1/detokenize` | Tokenize with the router's tokenizer |
+@@ -120,9 +121,9 @@ every flag.
+ | `GET /healthz`, `/readyz` | Liveness and readiness; `/health`, `/liveness`, and `/readiness` are aliases |
+ | `GET /metrics` | Prometheus metrics, see [monitoring/README.md](monitoring/README.md) |
+ 
+-Endpoints for features the router does not provide yet (the Responses and
+-Conversations APIs, `/v1/loads`) answer `501` with error code
+-`unsupported_endpoint`.
++Endpoints for features the router does not provide yet (the stored-response
++routes under `/v1/responses/`, the Conversations API, `/v1/loads`) answer
++`501` with error code `unsupported_endpoint`.
+ 
+ Both edges speak cleartext HTTP/2 where the peer does; see
+ [operations](#operations). With `--grpc-port`, the router also serves the
+@@ -298,6 +299,12 @@ per-model sections ([DeepSeek V4 and V4.1](REFERENCE.md#deepseek-v4-and-v41),
+ [Kimi-K3](REFERENCE.md#kimi-k3), [MiniMax-M3](REFERENCE.md#minimax-m3),
+ [StepFun](REFERENCE.md#stepfun)) for which chats forward `input_ids`.
+ 
++### OpenAI Responses
++
++`/v1/responses` is converted to a chat completion and back, so the openai
++SDK's `responses.*` and Codex work against the router. It is stateless: send
++the full conversation in `input`. See [OpenAI Responses](REFERENCE.md#openai-responses).
++
+ ### Anthropic Messages
+ 
+ `/v1/messages` is converted to a chat completion and back.
+diff --git a/sgl-router/REFERENCE.md b/sgl-router/REFERENCE.md
+index 0c18574..db4d6bc 100644
+--- a/sgl-router/REFERENCE.md
++++ b/sgl-router/REFERENCE.md
+@@ -10,6 +10,7 @@ design, policies and bucket configuration are in [ARCHITECTURE.md](ARCHITECTURE.
+ - [Native `/generate`](#native-generate)
+ - [OpenAI over /generate](#openai-over-generate)
+ - [Embeddings](#embeddings), [Classify](#classify), [Completions](#completions), [Rerank](#rerank)
++- [OpenAI Responses](#openai-responses)
+ - [Anthropic Messages](#anthropic-messages)
+ - Per-model rendering: [DeepSeek V4 and V4.1](#deepseek-v4-and-v41), [GLM-5.3](#glm-53), [Qwen3.8](#qwen38), [Kimi-K3](#kimi-k3), [MiniMax-M3](#minimax-m3), [StepFun](#stepfun)
+ - [HTTP/2](#http2)
+@@ -589,6 +590,60 @@ forwarded as sent, since the engine renders and tokenizes each query-document
+ pair. Routing is on load, with each pair's size estimated from its text. As for
+ embeddings, a PD fleet answers 400 and `--dp-aware` pins no rank.
+ 
++## OpenAI Responses
++
++`/v1/responses` converts each request to a chat completion at ingress, so it is
++routed exactly like `/v1/chat/completions`, and converts the reply (or stream)
++back to a Response object or the Responses event sequence. Both follow the
++engine's own `/v1/responses`, so a client cannot tell the two apart.
++
++Input: a string or input items: messages, `reasoning`, `function_call`,
++`custom_tool_call` and their outputs. Adjacent reasoning, assistant and call
++items form one assistant turn. `developer` is sent as `system`, its text
++labelled `Developer instructions:`. A developer item after the first turn stays
++in place only when every worker of the model reports `supports_inline_system`
++in `/server_info`; otherwise its text joins the leading system message.
++
++`instructions`, `max_output_tokens`, `reasoning.effort`, `text.format`, `tools`
++and `tool_choice` are translated. Fields that chat takes under the same name,
++such as `top_k`, `chat_template_kwargs` and `session_id`, are forwarded, and
++anything else is ignored. `model` works as on chat: any name reaches the served
++model, and it may select a LoRA adapter. When neither the request, the operator
++nor the model's generation config sets a `temperature`, the router sends 0.7,
++the default of the engine's `/v1/responses`; its chat route would sample at 1.0.
++The generation config is read from next to the tokenizer, so with
++`--no-tokenizer` the operator has to repeat a `temperature` the model sets.
++
++Tools: `function`, and freeform `custom` tools, shimmed into a function with
++one `input` string (a grammar is described to the model, not enforced). A call
++to one comes back as a `custom_tool_call`, with its input decoded as it
++streams. Built-in tools and `namespace` groups are accepted but not offered to
++the model.
++
++`usage` always counts cached prompt tokens, as the engine's Responses do. A
++worker without `--enable-cache-report` is asked for the count with
++`return_cached_tokens_details`, which its chat route answers and `/generate`
++[lowering](#openai-over-generate) does not, so those requests stay on chat.
++
++A message's `phase` is `commentary` when a call follows it and `final_answer`
++otherwise. Its first event already carries the phase, so while the model may
++still call a tool, a streamed message is held back until the call or the end.
++
++Reasoning items carry the trace in `content`; `reasoning.summary` mirrors it
++into `summary`, and `include: ["reasoning.encrypted_content"]` also packs it
++into `encrypted_content` in the engine's own encoding, so a `store: false`
++client (Codex) can replay reasoning across turns through either the router or
++the engine. Replayed items are read as `summary`, then `content`, then the
++blob.
++
++The router is stateless: `previous_response_id`, `conversation`, `background`,
++stored `prompt` templates and `item_reference` items are rejected with 400, as
++is `include: ["message.output_text.logprobs"]`. The stored-response routes under
++`/v1/responses/` answer 501. Every error uses the OpenAI `{"error": {...}}`
++envelope; 5xx messages are replaced with a generic one. A generation cut off by
++`max_output_tokens` ends `incomplete`; an engine abort or a broken stream ends
++`failed`.
++
+ ## Anthropic Messages
+ 
+ `/v1/messages` converts each request to a chat completion at ingress, so it is
+diff --git a/sgl-router/src/protocol/mod.rs b/sgl-router/src/protocol/mod.rs
+index bc210b6..21a2db9 100644
+--- a/sgl-router/src/protocol/mod.rs
++++ b/sgl-router/src/protocol/mod.rs
+@@ -4,4 +4,14 @@
+ //! Client protocols served by converting to and from chat completions.
+ 
+ pub(crate) mod anthropic;
++pub(crate) mod responses;
+ pub(crate) mod sse;
++
++/// OpenAI error `type` for an HTTP status.
++pub(crate) fn openai_error_type(status: u16) -> &'static str {
++    if (400..500).contains(&status) {
++        "invalid_request_error"
++    } else {
++        "server_error"
++    }
++}
+diff --git a/sgl-router/src/protocol/responses/mod.rs b/sgl-router/src/protocol/responses/mod.rs
+new file mode 100644
+index 0000000..96d4af5
+--- /dev/null
++++ b/sgl-router/src/protocol/responses/mod.rs
+@@ -0,0 +1,347 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! OpenAI Responses API (`/v1/responses`) over chat completions. The engine
++//! has its own `/v1/responses`; a client must not be able to tell the two
++//! apart, so what it does with a request and with the model's output is done
++//! here the same way.
++
++pub mod request;
++pub mod response;
++pub mod stream;
++
++use serde_json::{json, Value};
++
++pub(crate) use request::{to_chat, Defaults, EchoContext};
++
++pub(crate) use crate::protocol::anthropic::new_id;
++use crate::protocol::openai_error_type;
++
++pub(crate) fn now_secs() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++/// The cached prompt tokens that a chat reply or chunk reports in `sglext`,
++/// from every cache tier.
++pub(crate) fn cached_tokens(chat: &Value) -> Option<u64> {
++    let tiers = chat.pointer("/sglext/cached_tokens_details")?.as_object()?;
++    let tokens = ["device", "host", "storage"].map(|tier| tiers.get(tier)?.as_u64());
++    Some(tokens.into_iter().flatten().sum())
++}
++
++/// Chat `usage` → Responses `usage`; detail fields are always present.
++/// `cached` takes precedence over the count in `usage`, which only a worker
++/// with `--enable-cache-report` fills in.
++pub(crate) fn usage_from_chat(usage: Option<&Value>, cached: Option<u64>) -> Value {
++    let int = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
++    let u = usage.filter(|u| u.is_object());
++    let input = int(u.and_then(|u| u.get("prompt_tokens")));
++    let output = int(u.and_then(|u| u.get("completion_tokens")));
++    let reported = || int(u.and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens")));
++    let cached = cached.unwrap_or_else(reported);
++    // sglang reports `reasoning_tokens` at the top level; OpenAI nests it.
++    let reasoning = u
++        .and_then(|u| {
++            u.get("reasoning_tokens")
++                .filter(|v| !v.is_null())
++                .or_else(|| u.pointer("/completion_tokens_details/reasoning_tokens"))
++        })
++        .and_then(Value::as_u64)
++        .unwrap_or(0);
++    json!({
++        "input_tokens": input,
++        // Required by the OpenAI SDK; the engine does not report it.
++        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
++        "output_tokens": output,
++        "output_tokens_details": {"reasoning_tokens": reasoning},
++        "total_tokens": input + output,
++    })
++}
++
++/// The Response's `status` after a chat `finish_reason`.
++pub(crate) fn status_after(finish_reason: Option<&str>) -> &'static str {
++    match finish_reason {
++        Some("length") => "incomplete",
++        // `server_interrupted` is what Kimi-K3 calls an abort.
++        Some("abort" | "error" | "server_interrupted") => "failed",
++        _ => "completed",
++    }
++}
++
++pub(crate) fn response_object(
++    echo: &EchoContext,
++    created_at: u64,
++    status: &str,
++    output: Vec<Value>,
++    usage: Value,
++) -> Value {
++    let only_text = !output.is_empty() && output.iter().all(|item| item["type"] == "message");
++    let mut fields = echo.fields.clone();
++    fields.insert("id".into(), echo.id.clone().into());
++    fields.insert("object".into(), "response".into());
++    fields.insert("created_at".into(), created_at.into());
++    fields.insert("status".into(), status.into());
++    fields.insert("output".into(), Value::Array(output));
++    fields.insert("usage".into(), usage);
++    fields.insert(
++        "error".into(),
++        match status {
++            "failed" => json!({"code": "server_error", "message": "Generation aborted"}),
++            _ => Value::Null,
++        },
++    );
++    fields.insert(
++        "incomplete_details".into(),
++        match status {
++            "incomplete" => json!({"reason": "max_output_tokens"}),
++            _ => Value::Null,
++        },
++    );
++    if only_text && fields["text"].is_null() {
++        fields["text"] = json!({"format": {"type": "text"}});
++    }
++    Value::Object(fields)
++}
++
++/// The trace goes in `content`; `reasoning.summary` mirrors it into
++/// `summary`, and `include: ["reasoning.encrypted_content"]` packs it into
++/// `encrypted_content`.
++pub(crate) fn reasoning_item(id: &str, text: &str, echo: &EchoContext) -> Value {
++    let summary = if echo.reasoning_summary {
++        json!([{"type": "summary_text", "text": text}])
++    } else {
++        json!([])
++    };
++    let encrypted = echo
++        .encrypted_reasoning
++        .then(|| encode_reasoning_state(text));
++    json!({
++        "id": id,
++        "type": "reasoning",
++        "summary": summary,
++        "content": [{"type": "reasoning_text", "text": text}],
++        "encrypted_content": encrypted,
++        "status": "completed",
++    })
++}
++
++/// The engine's `reasoning.encrypted_content` blob: a prefix plus the
++/// zlib-compressed, URL-safe base64 trace. Encoded, not encrypted: it lets a
++/// `store: false` client replay reasoning without server-side state, and it
++/// is interchangeable with the engine's own.
++const REASONING_STATE_PREFIX: &str = "sglang-reasoning-v1.";
++
++pub(crate) fn encode_reasoning_state(text: &str) -> String {
++    use base64::Engine;
++    use std::io::Write;
++    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
++    let _ = z.write_all(text.as_bytes());
++    let packed = z.finish().unwrap_or_default();
++    format!(
++        "{REASONING_STATE_PREFIX}{}",
++        base64::engine::general_purpose::URL_SAFE.encode(packed)
++    )
++}
++
++/// `None` for a blob this engine family did not produce, or a damaged one.
++pub(crate) fn decode_reasoning_state(blob: &str) -> Option<String> {
++    use base64::Engine;
++    use std::io::Read;
++    let packed = base64::engine::general_purpose::URL_SAFE
++        .decode(blob.strip_prefix(REASONING_STATE_PREFIX)?)
++        .ok()?;
++    let mut text = String::new();
++    flate2::read::ZlibDecoder::new(&packed[..])
++        .read_to_string(&mut text)
++        .ok()?;
++    Some(text)
++}
++
++pub(crate) fn output_text_part(text: &str) -> Value {
++    json!({"type": "output_text", "text": text, "annotations": [], "logprobs": null})
++}
++
++/// `phase` is `commentary` when calls follow the message, `final_answer`
++/// when none do.
++pub(crate) fn message_item(id: &str, text: &str, phase: &str) -> Value {
++    json!({
++        "id": id,
++        "type": "message",
++        "role": "assistant",
++        "status": "completed",
++        "phase": phase,
++        "content": [output_text_part(text)],
++    })
++}
++
++/// A call as an output item. `payload` is the arguments of a function and the
++/// unwrapped input of a custom tool, whose item has no status.
++pub(crate) fn call_item(
++    id: &str,
++    call_id: &str,
++    name: &str,
++    payload: &str,
++    status: &str,
++    custom: bool,
++) -> Value {
++    if custom {
++        json!({"id": id, "type": "custom_tool_call", "call_id": call_id, "name": name,
++               "input": payload})
++    } else {
++        json!({"id": id, "type": "function_call", "call_id": call_id, "name": name,
++               "arguments": payload, "status": status})
++    }
++}
++
++pub(crate) fn call_id_prefix(custom: bool) -> &'static str {
++    if custom {
++        "ctc"
++    } else {
++        "fc"
++    }
++}
++
++/// A custom tool's raw input, unwrapped from `{"input": ...}`. A model that
++/// ignored the wrapper may have named its one string otherwise, or have sent
++/// the input itself.
++pub(crate) fn custom_input(arguments: &str) -> String {
++    let parsed: Option<serde_json::Map<String, Value>> = serde_json::from_str(arguments).ok();
++    let input = parsed.as_ref().and_then(|wrapper| {
++        let only = || wrapper.values().next().filter(|_| wrapper.len() == 1);
++        wrapper
++            .get("input")
++            .filter(|v| v.is_string())
++            .or_else(only)?
++            .as_str()
++    });
++    input.unwrap_or(arguments).to_owned()
++}
++
++/// An error's text as the client may see it: 5xx text can carry stack
++/// frames, paths or prompt fragments, 4xx text says what to change.
++pub(crate) fn client_message(message: &str, status: u16) -> &str {
++    if status >= 500 {
++        "Internal server error"
++    } else {
++        message
++    }
++}
++
++pub(crate) fn error_body(status: u16, message: &str, param: Value, code: Value) -> Vec<u8> {
++    let error = json!({"message": message, "type": openai_error_type(status),
++                       "param": param, "code": code});
++    serde_json::to_vec(&json!({ "error": error })).expect("serialize error")
++}
++
++/// An engine's non-2xx body, flat or already in an envelope, in OpenAI's.
++pub(crate) fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
++    let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
++    let error = match &parsed["error"] {
++        Value::Null => &parsed,
++        nested => nested,
++    };
++    let text = String::from_utf8_lossy(body);
++    let message = error["message"].as_str().or(error.as_str());
++    let code = match &error["code"] {
++        Value::Null => status.into(),
++        code => code.clone(),
++    };
++    error_body(
++        status,
++        client_message(message.unwrap_or(&text), status),
++        error["param"].clone(),
++        code,
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reasoning_state_round_trips_and_rejects_foreign_blobs() {
++        let blob = encode_reasoning_state("why: 42 ✓");
++        assert_eq!(blob, "sglang-reasoning-v1.eJwrz6i0UjAxUng0ZzIAF0wESg==");
++        assert_eq!(decode_reasoning_state(&blob).as_deref(), Some("why: 42 ✓"));
++        assert_eq!(decode_reasoning_state("gAAAAA"), None);
++        assert_eq!(decode_reasoning_state("sglang-reasoning-v1.@@"), None);
++        // The engine's own encoding (Python zlib.compress + urlsafe_b64encode).
++        assert_eq!(
++            decode_reasoning_state("sglang-reasoning-v1.eJzLyAQAATsA0g==").as_deref(),
++            Some("hi")
++        );
++    }
++
++    #[test]
++    fn usage_maps_and_defaults_details() {
++        let usage = json!({
++            "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
++            "prompt_tokens_details": {"cached_tokens": 4}, "reasoning_tokens": 3,
++        });
++        let u = usage_from_chat(Some(&usage), None);
++        assert_eq!(
++            u,
++            json!({"input_tokens": 10,
++                   "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0},
++                   "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 3},
++                   "total_tokens": 15})
++        );
++        let tiers = json!({"device": 5, "host": 2, "storage": 1, "storage_backend": "file"});
++        let cached = cached_tokens(&json!({"sglext": {"cached_tokens_details": tiers}}));
++        let u = usage_from_chat(Some(&usage), cached);
++        assert_eq!(u["input_tokens_details"]["cached_tokens"], 8);
++        let u = usage_from_chat(
++            Some(&json!({"prompt_tokens": 2, "completion_tokens": 1})),
++            None,
++        );
++        assert_eq!(u["input_tokens_details"]["cached_tokens"], 0);
++        assert_eq!(u["output_tokens_details"]["reasoning_tokens"], 0);
++        assert_eq!(u["total_tokens"], 3);
++    }
++
++    #[test]
++    fn custom_input_with_and_without_its_wrapper() {
++        for (arguments, want) in [
++            (r#"{"input": "a\nb"}"#, "a\nb"),
++            (r#"{"input": "a", "why": "b"}"#, "a"),
++            (r#"{"patch": "a"}"#, "a"),
++            (r#"{"input": 5}"#, r#"{"input": 5}"#),
++            (
++                r#"{"patch": "a", "why": "b"}"#,
++                r#"{"patch": "a", "why": "b"}"#,
++            ),
++            ("*** Begin Patch", "*** Begin Patch"),
++            (r#"{"input": "cut"#, r#"{"input": "cut"#),
++        ] {
++            assert_eq!(custom_input(arguments), want, "{arguments}");
++        }
++    }
++
++    #[test]
++    fn engine_errors_in_the_openai_envelope() {
++        let wrap = |body: &str, status| -> Value {
++            serde_json::from_slice(&wrap_error_body(body.as_bytes(), status)).unwrap()
++        };
++        let long = "x".repeat(600);
++        let flat = json!({"object": "error", "message": long, "type": "BadRequestError",
++                          "param": "text", "code": 400});
++        let want = json!({"error": {"message": long, "type": "invalid_request_error",
++                                    "param": "text", "code": 400}});
++        assert_eq!(wrap(&flat.to_string(), 400), want);
++        assert_eq!(wrap(&json!({ "error": flat }).to_string(), 400), want);
++        for body in [
++            "Traceback: /srv",
++            r#"{"error": {"message": "/srv"}}"#,
++            r#"{"error": "/srv"}"#,
++        ] {
++            assert_eq!(
++                wrap(body, 500),
++                json!({"error": {"message": "Internal server error", "type": "server_error",
++                                 "param": null, "code": 500}})
++            );
++        }
++    }
++}
+diff --git a/sgl-router/src/protocol/responses/request.rs b/sgl-router/src/protocol/responses/request.rs
+new file mode 100644
+index 0000000..9cd4042
+--- /dev/null
++++ b/sgl-router/src/protocol/responses/request.rs
+@@ -0,0 +1,1352 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! Responses request → chat request, as the engine builds it for its own
++//! `/v1/responses` (`_make_request` in `serving_responses.py`).
++
++use std::collections::HashSet;
++use std::fmt;
++
++use serde_json::{json, Map, Number, Value};
++
++/// What the reply needs to know about its request.
++#[derive(Debug, Clone)]
++pub struct EchoContext {
++    /// The Response's `id`.
++    pub id: String,
++    /// Repeated on every Response object.
++    pub fields: Map<String, Value>,
++    pub custom_tools: HashSet<String>,
++    /// The model may call a tool, so a message's `phase` is open until the
++    /// next call or the end of the response.
++    pub can_call_tools: bool,
++    /// `reasoning.summary` was set: the trace is mirrored into `summary`.
++    pub reasoning_summary: bool,
++    /// `include` has `reasoning.encrypted_content`: the trace is also packed
++    /// into `encrypted_content`, so a `store: false` client can replay it.
++    pub encrypted_reasoning: bool,
++}
++
++/// How this deployment fills in what a request leaves open.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct Defaults<'a> {
++    pub model: &'a str,
++    /// Set when the engine's Responses default is not its chat default.
++    pub temperature: Option<f64>,
++    /// Every worker renders a system message after the first, so `developer`
++    /// items stay where they are. Otherwise every system message joins the
++    /// leading one, where the engine's own `/v1/responses` puts it.
++    pub inline_system: bool,
++    /// Every worker counts cached tokens in chat's `usage`.
++    pub cache_report: bool,
++}
++
++#[derive(Debug)]
++pub struct Converted {
++    pub chat: Value,
++    pub echo: EchoContext,
++    pub stream: bool,
++}
++
++/// Why a request gets a 400, and the parameter at fault.
++#[derive(Debug)]
++pub struct Refusal {
++    pub param: Option<&'static str>,
++    pub message: String,
++}
++
++fn refuse<T>(
++    param: impl Into<Option<&'static str>>,
++    message: impl Into<String>,
++) -> Result<T, Refusal> {
++    Err(Refusal {
++        param: param.into(),
++        message: message.into(),
++    })
++}
++
++/// Fields that chat takes under the same name. The engine ignores every
++/// other field of a Responses request, `priority` included, so none is
++/// forwarded.
++const FORWARDED: &[&str] = &[
++    "temperature",
++    "top_p",
++    "top_k",
++    "min_p",
++    "frequency_penalty",
++    "presence_penalty",
++    "repetition_penalty",
++    "stop",
++    "chat_template_kwargs",
++    "session_id",
++    "extra_key",
++    "cache_salt",
++    "bootstrap_host",
++    "bootstrap_port",
++    "bootstrap_room",
++    "routed_dp_rank",
++    "disagg_prefill_dp_rank",
++];
++
++/// What the engine's request model takes in a field.
++enum Is {
++    Flag,
++    Integer,
++    Object,
++    OneOf(&'static [&'static str]),
++    Text,
++}
++
++type Checks = &'static [(&'static str, Is)];
++
++/// The fields that chat never sees or reads more loosely. The engine refuses
++/// a bad value in any other.
++const REQUEST: Checks = &[
++    ("background", Is::Flag),
++    ("max_output_tokens", Is::Integer),
++    ("max_tool_calls", Is::Integer),
++    ("metadata", Is::Object),
++    ("parallel_tool_calls", Is::Flag),
++    ("priority", Is::Integer),
++    ("reasoning", Is::Object),
++    ("request_id", Is::Text),
++    (
++        "service_tier",
++        Is::OneOf(&["auto", "default", "flex", "scale", "priority"]),
++    ),
++    ("store", Is::Flag),
++    ("stream", Is::Flag),
++    ("text", Is::Object),
++    ("top_logprobs", Is::Integer),
++    ("truncation", Is::OneOf(&["auto", "disabled"])),
++    ("user", Is::Text),
++];
++const REASONING: Checks = &[
++    (
++        "effort",
++        Is::OneOf(&[
++            "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
++        ]),
++    ),
++    ("summary", Is::OneOf(&["auto", "concise", "detailed"])),
++];
++const TEXT: Checks = &[
++    ("format", Is::Object),
++    ("verbosity", Is::OneOf(&["low", "medium", "high"])),
++];
++const TEXT_FORMAT: Checks = &[("strict", Is::Flag)];
++const TOOL: Checks = &[
++    ("defer_loading", Is::Flag),
++    ("description", Is::Text),
++    ("format", Is::Object),
++    ("name", Is::Text),
++    ("parameters", Is::Object),
++    ("strict", Is::Flag),
++];
++
++/// Fields the engine does not take as `null`, which is unset for the others.
++const NOT_NULL: &[&str] = &[
++    "frequency_penalty",
++    "model",
++    "presence_penalty",
++    "priority",
++    "request_id",
++    "service_tier",
++    "stream",
++    "tool_choice",
++    "tools",
++];
++
++/// `include` values the engine accepts; the others are a client error.
++const INCLUDE_VALUES: &[&str] = &[
++    "code_interpreter_call.outputs",
++    "computer_call_output.output.image_url",
++    "file_search_call.results",
++    "message.input_image.image_url",
++    "message.output_text.logprobs",
++    "reasoning.encrypted_content",
++];
++
++/// Tool types the engine accepts but does not offer to the model.
++const NOT_OFFERED: &[&str] = &[
++    "web_search",
++    "web_search_preview",
++    "code_interpreter",
++    "file_search",
++    "image_generation",
++    "computer_use_preview",
++    "local_shell",
++    "mcp",
++    "namespace",
++    "tool_search",
++];
++
++pub fn to_chat(req: Value, defaults: Defaults) -> Result<Converted, Refusal> {
++    let Value::Object(mut req) = req else {
++        return refuse(None, "request body must be a JSON object");
++    };
++    for key in NOT_NULL {
++        if req.get(*key) == Some(&Value::Null) {
++            return refuse(*key, format!("`{key}` must not be null"));
++        }
++    }
++    // The engine echoes these two even as `null`.
++    req.retain(|key, v| !v.is_null() || matches!(key.as_str(), "store" | "truncation"));
++    read_numbers(&mut req);
++    check_fields(&req)?;
++    refuse_stored_state(&req)?;
++    let encrypted_reasoning = include_encrypted_reasoning(&req)?;
++    let stream = flag(&req, "stream").unwrap_or(false);
++    let parallel_tool_calls = flag(&req, "parallel_tool_calls").unwrap_or(true);
++    let effort = reasoning_effort(&req);
++    let format = response_format(&req);
++    let tools = chat_tools(&req)?;
++    let tool_choice = effective_tool_choice(&req, &tools)?;
++    let messages = chat_messages(&mut req, defaults.inline_system)?;
++    let model = req
++        .get("model")
++        .cloned()
++        .unwrap_or_else(|| defaults.model.into());
++
++    let mut chat = Map::new();
++    chat.insert("model".into(), model.clone());
++    chat.insert("messages".into(), Value::Array(messages));
++    chat.insert("stream".into(), stream.into());
++    if stream {
++        chat.insert("stream_options".into(), json!({"include_usage": true}));
++    }
++    if !defaults.cache_report {
++        // The engine's Responses always count them.
++        chat.insert("return_cached_tokens_details".into(), true.into());
++    }
++    for key in FORWARDED {
++        if let Some(v) = req.get(*key) {
++            chat.insert((*key).into(), v.clone());
++        }
++    }
++    if let Some(t) = defaults.temperature {
++        chat.entry("temperature").or_insert_with(|| t.into());
++    }
++    if let Some(v) = req.get("max_output_tokens") {
++        chat.insert("max_completion_tokens".into(), v.clone());
++    }
++    if let Some(format) = format {
++        chat.insert("response_format".into(), format);
++    }
++    if !effort.is_null() {
++        chat.insert("reasoning_effort".into(), effort.clone());
++    }
++    let can_call_tools = !tools.is_empty() && tool_choice != "none";
++    if !tools.is_empty() {
++        chat.insert("tools".into(), Value::Array(tools));
++        let choice = match tool_choice.get("name") {
++            Some(name) => json!({"type": "function", "function": {"name": name}}),
++            None => tool_choice.clone(),
++        };
++        chat.insert("tool_choice".into(), choice);
++        chat.insert("parallel_tool_calls".into(), parallel_tool_calls.into());
++    }
++    // The engine names a request and its Response after `request_id`.
++    let id = req.get("request_id").and_then(Value::as_str);
++    if let Some(id) = id {
++        chat.insert("rid".into(), id.into());
++    }
++
++    let echo = EchoContext {
++        id: id.map_or_else(|| super::new_id("resp"), str::to_owned),
++        fields: echo_fields(&req, model, &effort, tool_choice, parallel_tool_calls),
++        custom_tools: custom_tool_names(&req),
++        can_call_tools,
++        reasoning_summary: reasoning_summary(&req).is_some(),
++        encrypted_reasoning,
++    };
++    Ok(Converted {
++        chat: Value::Object(chat),
++        echo,
++        stream,
++    })
++}
++
++fn refuse_stored_state(req: &Map<String, Value>) -> Result<(), Refusal> {
++    for param in ["previous_response_id", "conversation", "prompt"] {
++        if req.contains_key(param) {
++            return refuse(
++                param,
++                format!(
++                    "`{param}` is not supported: this endpoint stores nothing. Send the full \
++                     conversation in `input` instead."
++                ),
++            );
++        }
++    }
++    if flag(req, "background") == Some(true) {
++        return refuse("background", "`background: true` is not supported");
++    }
++    Ok(())
++}
++
++impl Is {
++    fn matches(&self, v: &Value) -> bool {
++        match self {
++            Is::Flag => as_flag(v).is_some(),
++            Is::Integer => as_integer(v).is_some(),
++            Is::Object => v.is_object(),
++            Is::OneOf(values) => v.as_str().is_some_and(|v| values.contains(&v)),
++            Is::Text => v.is_string(),
++        }
++    }
++}
++
++impl fmt::Display for Is {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Is::Flag => f.write_str("a boolean"),
++            Is::Integer => f.write_str("an integer"),
++            Is::Object => f.write_str("an object"),
++            Is::OneOf(values) => write!(f, "one of {}", values.join(", ")),
++            Is::Text => f.write_str("a string"),
++        }
++    }
++}
++
++/// Refuses what the engine's request model refuses and its chat would not.
++fn check_fields(req: &Map<String, Value>) -> Result<(), Refusal> {
++    check(req, REQUEST, None)?;
++    let text = req.get("text");
++    let nested = [
++        ("reasoning", req.get("reasoning"), REASONING),
++        ("text", text, TEXT),
++        ("text", text.and_then(|t| t.get("format")), TEXT_FORMAT),
++    ];
++    let tools = declared_tools(req);
++    let tools = tools.iter().map(|tool| ("tools", Some(tool), TOOL));
++    for (param, value, checks) in nested.into_iter().chain(tools) {
++        if let Some(Value::Object(fields)) = value {
++            check(fields, checks, Some(param))?;
++        }
++    }
++    if declared_tools(req)
++        .iter()
++        .any(|tool| tool.get("strict") == Some(&Value::Null))
++    {
++        return refuse("tools", "`tools`: `strict` must not be null");
++    }
++    Ok(())
++}
++
++fn check(
++    fields: &Map<String, Value>,
++    checks: Checks,
++    parent: Option<&'static str>,
++) -> Result<(), Refusal> {
++    for (key, is) in checks {
++        if fields
++            .get(*key)
++            .is_some_and(|v| !v.is_null() && !is.matches(v))
++        {
++            let place = parent.map_or_else(String::new, |parent| format!("`{parent}`: "));
++            return refuse(
++                parent.unwrap_or(key),
++                format!("{place}`{key}` must be {is}"),
++            );
++        }
++    }
++    Ok(())
++}
++
++/// The engine's pydantic also reads a number from its text.
++fn read_numbers(req: &mut Map<String, Value>) {
++    for key in [
++        "max_output_tokens",
++        "max_tool_calls",
++        "priority",
++        "temperature",
++        "top_logprobs",
++        "top_p",
++    ] {
++        let number = req.get(key).and_then(Value::as_str);
++        if let Some(n) = number.and_then(|s| serde_json::from_str::<Number>(s.trim()).ok()) {
++            req.insert(key.into(), n.into());
++        }
++    }
++    if let Some(n) = req.get("max_output_tokens").and_then(as_integer) {
++        req.insert("max_output_tokens".into(), n.into());
++    }
++}
++
++/// Whether `include` asks for `reasoning.encrypted_content`. Logprobs are
++/// not translated, so that value is refused.
++fn include_encrypted_reasoning(req: &Map<String, Value>) -> Result<bool, Refusal> {
++    let values = match req.get("include") {
++        None => return Ok(false),
++        Some(Value::Array(values)) => values,
++        Some(_) => return refuse("include", "`include` must be an array of strings"),
++    };
++    let mut encrypted = false;
++    for v in values {
++        match v.as_str().filter(|v| INCLUDE_VALUES.contains(v)) {
++            Some("message.output_text.logprobs") => {
++                return refuse("logprobs", "logprobs are not supported");
++            }
++            Some(v) => encrypted |= v == "reasoning.encrypted_content",
++            None => return refuse("include", format!("`include`: unexpected value {v}")),
++        }
++    }
++    Ok(encrypted)
++}
++
++/// An integer as the engine's pydantic reads it: a whole float and a boolean
++/// count too.
++fn as_integer(v: &Value) -> Option<i64> {
++    v.as_i64()
++        .or_else(|| v.as_bool().map(i64::from))
++        .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
++}
++
++/// A boolean as the engine's pydantic reads it: `1` and `"true"` are true as
++/// well.
++fn as_flag(v: &Value) -> Option<bool> {
++    let text = v
++        .as_str()
++        .map_or_else(|| v.to_string(), str::to_ascii_lowercase);
++    match text.as_str() {
++        "true" | "t" | "yes" | "y" | "on" | "1" | "1.0" => Some(true),
++        "false" | "f" | "no" | "n" | "off" | "0" | "0.0" => Some(false),
++        _ => None,
++    }
++}
++
++fn flag(req: &Map<String, Value>, key: &str) -> Option<bool> {
++    req.get(key).and_then(as_flag)
++}
++
++fn reasoning_summary(req: &Map<String, Value>) -> Option<&Value> {
++    req.get("reasoning")?
++        .get("summary")
++        .filter(|s| !s.is_null())
++}
++
++/// `medium` once the request has a `reasoning` object at all.
++fn reasoning_effort(req: &Map<String, Value>) -> Value {
++    match req.get("reasoning") {
++        None => Value::Null,
++        Some(reasoning) => reasoning
++            .get("effort")
++            .cloned()
++            .unwrap_or_else(|| "medium".into()),
++    }
++}
++
++/// `text.format` → `response_format`. A type that does not exist goes to the
++/// engine to refuse.
++fn response_format(req: &Map<String, Value>) -> Option<Value> {
++    let format = req.get("text")?.get("format").filter(|f| !f.is_null())?;
++    match format.get("type").and_then(Value::as_str) {
++        Some("text") => None,
++        Some("json_schema") => {
++            let mut json_schema = Map::new();
++            // The engine enforces the schema whatever `strict` says.
++            for key in ["name", "description", "schema"] {
++                if let Some(v) = format.get(key) {
++                    json_schema.insert(key.into(), v.clone());
++                }
++            }
++            Some(json!({"type": "json_schema", "json_schema": json_schema}))
++        }
++        _ => Some(format.clone()),
++    }
++}
++
++fn declared_tools(req: &Map<String, Value>) -> &[Value] {
++    req.get("tools")
++        .and_then(Value::as_array)
++        .map_or(&[], Vec::as_slice)
++}
++
++fn tool_name(tool: &Value) -> Option<&str> {
++    tool["name"].as_str().filter(|n| !n.is_empty())
++}
++
++fn custom_tool_names(req: &Map<String, Value>) -> HashSet<String> {
++    declared_tools(req)
++        .iter()
++        .filter(|t| t["type"] == "custom")
++        .filter_map(|t| tool_name(t).map(str::to_owned))
++        .collect()
++}
++
++/// The tools the model gets. A `custom` tool becomes a function with one
++/// string, which the reply turns back into the call's `input`.
++fn chat_tools(req: &Map<String, Value>) -> Result<Vec<Value>, Refusal> {
++    if req.get("tools").is_some_and(|t| !t.is_array()) {
++        return refuse("tools", "`tools` must be an array");
++    }
++    let mut out = Vec::new();
++    for (i, tool) in declared_tools(req).iter().enumerate() {
++        let (description, parameters) = match tool["type"].as_str() {
++            Some("function") => (tool["description"].clone(), tool["parameters"].clone()),
++            Some("custom") => (custom_tool_description(tool), custom_tool_parameters()),
++            Some("shell") => {
++                return refuse("tools", "Shell tools are not supported by this model");
++            }
++            Some(typ) if NOT_OFFERED.contains(&typ) => continue,
++            _ => {
++                return refuse(
++                    "tools",
++                    format!("tools[{i}]: unknown tool type {}", tool["type"]),
++                );
++            }
++        };
++        let Some(name) = tool_name(tool) else {
++            if tool["type"] == "custom" {
++                continue;
++            }
++            return refuse("tools", format!("tools[{i}]: a function needs a `name`"));
++        };
++        // The template renders these fields as they are, unset ones included.
++        let strict = as_flag(&tool["strict"]) == Some(true);
++        let function = json!({"name": name, "description": description,
++                              "parameters": parameters, "strict": strict});
++        out.push(json!({"type": "function", "function": function}));
++    }
++    Ok(out)
++}
++
++/// The grammar of a custom tool is described to the model, not enforced.
++fn custom_tool_description(tool: &Value) -> Value {
++    let mut parts = Vec::new();
++    if let Some(description) = tool["description"].as_str().filter(|d| !d.is_empty()) {
++        parts.push(description.to_owned());
++    }
++    let format = &tool["format"];
++    if format["type"] == "grammar" {
++        let syntax = format["syntax"].as_str().unwrap_or("lark");
++        let definition = format["definition"].as_str().unwrap_or("");
++        parts.push(format!(
++            "The payload must conform to this {syntax} grammar:\n{definition}"
++        ));
++    }
++    if parts.is_empty() {
++        return Value::Null;
++    }
++    parts.join("\n\n").into()
++}
++
++fn custom_tool_parameters() -> Value {
++    json!({
++        "type": "object",
++        "properties": {
++            "input": {
++                "type": "string",
++                "description": "The freeform text payload for this tool.",
++            }
++        },
++        "required": ["input"],
++        "additionalProperties": false,
++    })
++}
++
++/// `tool_choice` as far as the engine can honour it: of the object forms
++/// only a named function or custom tool, the others count as `auto`.
++fn effective_tool_choice(req: &Map<String, Value>, tools: &[Value]) -> Result<Value, Refusal> {
++    let choice = match req.get("tool_choice") {
++        None => return Ok("auto".into()),
++        Some(Value::Object(choice)) => choice,
++        Some(choice) => match choice.as_str() {
++            Some("required") if tools.is_empty() => {
++                return refuse(
++                    None,
++                    "tool_choice=\"required\" requires at least one tool with \
++                     type=\"function\" or type=\"custom\"; other built-in tool types cannot be \
++                     forced.",
++                );
++            }
++            Some("auto" | "none" | "required") => return Ok(choice.clone()),
++            _ => {
++                return refuse(
++                    "tool_choice",
++                    format!("`tool_choice` {choice} is not auto, none, required or a tool"),
++                );
++            }
++        },
++    };
++    let name = |v: &Value| v.as_str().filter(|n| !n.is_empty()).map(str::to_owned);
++    let nested = || choice.get("function")?.get("name").and_then(name);
++    let named = choice.get("name").and_then(name).or_else(nested);
++    match (choice.get("type").and_then(Value::as_str), named) {
++        (Some(typ @ ("function" | "custom")), Some(name)) => {
++            if !tools.iter().any(|t| t["function"]["name"] == *name) {
++                return refuse(
++                    "tool_choice",
++                    format!("Tool '{name}' is not declared in tools"),
++                );
++            }
++            Ok(json!({"type": typ, "name": name}))
++        }
++        _ => Ok("auto".into()),
++    }
++}
++
++fn chat_messages(req: &mut Map<String, Value>, inline_system: bool) -> Result<Vec<Value>, Refusal> {
++    let mut messages: Vec<Value> = Vec::new();
++    match req.get("instructions") {
++        None => {}
++        Some(Value::String(text)) if text.is_empty() => {}
++        Some(Value::String(text)) => messages.push(json!({"role": "system", "content": text})),
++        Some(_) => return refuse("instructions", "`instructions` must be a string"),
++    }
++    // Taken out, so large image parts are moved rather than copied.
++    match req.remove("input") {
++        None => return refuse("input", "`input` is required"),
++        Some(Value::String(text)) => messages.push(json!({"role": "user", "content": text})),
++        Some(Value::Array(items)) => {
++            for (i, item) in items.into_iter().enumerate() {
++                let Some(message) = chat_message(item, i)? else {
++                    continue;
++                };
++                match messages.last_mut() {
++                    Some(last) if is_same_turn(last, &message) => join_turn(last, message),
++                    _ => messages.push(message),
++                }
++            }
++        }
++        Some(_) => return refuse("input", "`input` must be a string or an array of items"),
++    }
++    if !inline_system {
++        coalesce_system(&mut messages);
++    }
++    Ok(messages)
++}
++
++/// One input item as a chat message; `None` for reasoning without a trace.
++fn chat_message(item: Value, i: usize) -> Result<Option<Value>, Refusal> {
++    let Value::Object(mut item) = item else {
++        return refuse("input", format!("input[{i}] must be an object"));
++    };
++    let typ = match item.get("type") {
++        Some(Value::String(typ)) => typ.clone(),
++        None | Some(Value::Null) if item.contains_key("role") => "message".to_owned(),
++        // Only an `id`: a reference to a stored item.
++        _ => {
++            return refuse(
++                "input",
++                format!("input[{i}] needs a `role` or a `type` that is a string"),
++            );
++        }
++    };
++    Ok(Some(match typ.as_str() {
++        "message" => {
++            if item.get("role").is_some_and(|r| r == "developer") {
++                // Templates know `system` but not `developer`.
++                item.insert("role".into(), "system".into());
++                if let Some(content) = item.get_mut("content") {
++                    *content = label_developer_content(content.take());
++                }
++            }
++            if let Some(Value::Array(parts)) = item.get_mut("content") {
++                for part in parts {
++                    *part = chat_part(part.take());
++                }
++            }
++            item.retain(|k, v| !v.is_null() && !matches!(k.as_str(), "id" | "status" | "type"));
++            Value::Object(item)
++        }
++        "function_call" => {
++            let arguments = object_arguments(item.get("arguments"));
++            tool_call_message(&item, arguments)
++        }
++        "custom_tool_call" => {
++            let input = item.get("input").and_then(Value::as_str).unwrap_or("");
++            // Spaced as the engine's `json.dumps` does.
++            tool_call_message(&item, format!("{{\"input\": {}}}", json!(input)))
++        }
++        "function_call_output" | "custom_tool_call_output" => {
++            let output = match item.remove("output") {
++                None => "".into(),
++                Some(Value::Array(parts)) => {
++                    let text = parts.iter().filter_map(|p| p["text"].as_str());
++                    text.collect::<String>().into()
++                }
++                Some(output) => output,
++            };
++            json!({"role": "tool", "tool_call_id": item.get("call_id"), "content": output})
++        }
++        "reasoning" => {
++            let text = reasoning_text(&item);
++            if text.is_empty() {
++                return Ok(None);
++            }
++            json!({"role": "assistant", "reasoning_content": text})
++        }
++        "item_reference" => {
++            return refuse(
++                "input",
++                format!(
++                    "input[{i}]: `item_reference` is not supported: this endpoint stores \
++                     nothing. Send the item itself instead."
++                ),
++            );
++        }
++        other => {
++            return refuse(
++                "input",
++                format!("input[{i}]: item type `{other}` is not supported"),
++            );
++        }
++    }))
++}
++
++fn tool_call_message(item: &Map<String, Value>, arguments: String) -> Value {
++    let id = item.get("call_id").filter(|id| !id.is_null());
++    json!({"role": "assistant", "tool_calls": [{
++        "id": id.or_else(|| item.get("id")),
++        "type": "function",
++        "function": {"name": item.get("name"), "arguments": arguments},
++    }]})
++}
++
++/// Anything but a JSON object becomes `{}`: the chat template parses the
++/// arguments, so a truncated call replayed as it was would fail the request.
++fn object_arguments(arguments: Option<&Value>) -> String {
++    match arguments {
++        Some(Value::String(s)) if serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) => {
++            s.clone()
++        }
++        Some(v @ Value::Object(_)) => v.to_string(),
++        _ => "{}".into(),
++    }
++}
++
++/// `summary`, else `content`, else the trace an earlier reply packed into
++/// `encrypted_content` (a `store: false` client may replay only the blob).
++fn reasoning_text(item: &Map<String, Value>) -> String {
++    for key in ["summary", "content"] {
++        let parts = item.get(key).and_then(Value::as_array);
++        let texts: Vec<&str> = parts
++            .into_iter()
++            .flatten()
++            .filter_map(|p| p["text"].as_str())
++            .filter(|t| !t.is_empty())
++            .collect();
++        if !texts.is_empty() {
++            return texts.join("\n");
++        }
++    }
++    item.get("encrypted_content")
++        .and_then(Value::as_str)
++        .and_then(super::decode_reasoning_state)
++        .unwrap_or_default()
++}
++
++/// A content part under its chat name. Parts chat knows by the same name,
++/// such as `video_url`, stay as they are.
++fn chat_part(part: Value) -> Value {
++    let Value::Object(mut part) = part else {
++        return part;
++    };
++    match part.get("type").and_then(Value::as_str) {
++        Some("input_text" | "output_text") => {
++            json!({"type": "text", "text": part.remove("text").unwrap_or_else(|| "".into())})
++        }
++        Some("input_image") => {
++            let mut image = image_object(&mut part);
++            for key in [
++                "min_dynamic_patch",
++                "max_dynamic_patch",
++                "max_long_side_pixel",
++            ] {
++                if let Some(v) = part.remove(key) {
++                    image.entry(key).or_insert(v);
++                }
++            }
++            json!({"type": "image_url", "image_url": image})
++        }
++        Some("image_url") => {
++            let image = image_object(&mut part);
++            part.insert("image_url".into(), Value::Object(image));
++            Value::Object(part)
++        }
++        _ => Value::Object(part),
++    }
++}
++
++/// `image_url` as an object with a `detail`.
++fn image_object(part: &mut Map<String, Value>) -> Map<String, Value> {
++    let mut image = match part.remove("image_url") {
++        Some(Value::Object(image)) => image,
++        url => Map::from_iter([("url".into(), url.unwrap_or(Value::Null))]),
++    };
++    let set = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
++    if !image.get("detail").is_some_and(set) {
++        let detail = part.get("detail").filter(|v| set(v)).cloned();
++        image.insert("detail".into(), detail.unwrap_or_else(|| "auto".into()));
++    }
++    image
++}
++
++/// Names a `developer` item's tier in its text: as one more unlabelled
++/// system block it would read as an instruction a later user message can
++/// override.
++const DEVELOPER_LABEL: &str = "Developer instructions:";
++
++fn label_developer_content(content: Value) -> Value {
++    match content {
++        Value::String(text) => format!("{DEVELOPER_LABEL}\n{text}").into(),
++        Value::Array(mut parts) => {
++            match parts.iter_mut().find(|p| p["text"].is_string()) {
++                Some(part) => {
++                    let text = part["text"].as_str().unwrap_or_default();
++                    part["text"] = format!("{DEVELOPER_LABEL}\n{text}").into();
++                }
++                None => parts.insert(0, json!({"type": "text", "text": DEVELOPER_LABEL})),
++            }
++            Value::Array(parts)
++        }
++        other => other,
++    }
++}
++
++/// Adjacent assistant messages are one turn, unless their phases differ:
++/// then only reasoning before a message, or calls after a `commentary`, join.
++fn is_same_turn(prev: &Value, next: &Value) -> bool {
++    let is_only = |m: &Value, key: &str| {
++        m.as_object()
++            .is_some_and(|m| m.len() == 2 && m.contains_key(key))
++    };
++    prev["role"] == "assistant"
++        && next["role"] == "assistant"
++        && (prev["phase"] == next["phase"]
++            || is_only(prev, "reasoning_content")
++            || (prev["phase"] == "commentary" && is_only(next, "tool_calls")))
++}
++
++fn join_turn(turn: &mut Value, mut next: Value) {
++    let is_blank = |v: &Value| v.is_null() || v == "";
++    if !next["phase"].is_null() {
++        turn["phase"] = next["phase"].take();
++    }
++    if !is_blank(&next["content"]) {
++        let (old, new) = (turn["content"].take(), next["content"].take());
++        turn["content"] = match (old, new) {
++            (old, new) if is_blank(&old) => new,
++            (Value::String(old), Value::String(new)) => format!("{old}\n\n{new}").into(),
++            (old, new) => {
++                let parts = |v: Value| match v {
++                    Value::Array(parts) => parts,
++                    text => vec![json!({"type": "text", "text": text})],
++                };
++                let mut all = parts(old);
++                all.extend(parts(new));
++                Value::Array(all)
++            }
++        };
++    }
++    if let Value::Array(calls) = next["tool_calls"].take() {
++        match &mut turn["tool_calls"] {
++            Value::Array(all) => all.extend(calls),
++            none => *none = Value::Array(calls),
++        }
++    }
++    if let Some(new) = next["reasoning_content"].as_str() {
++        turn["reasoning_content"] = match turn["reasoning_content"].as_str() {
++            Some(old) => format!("{old}\n{new}").into(),
++            None => new.into(),
++        };
++    }
++}
++
++/// Joins the text of every system message into one leading message, as the
++/// engine does for a model whose template renders only the first. The turns
++/// either side of a moved message stay apart, and its images are dropped.
++fn coalesce_system(messages: &mut Vec<Value>) {
++    let mut texts = Vec::new();
++    messages.retain(|m| {
++        if m["role"] != "system" {
++            return true;
++        }
++        match &m["content"] {
++            Value::String(text) => texts.push(text.clone()),
++            Value::Array(parts) => {
++                texts.extend(
++                    parts
++                        .iter()
++                        .filter_map(|p| p["text"].as_str().map(str::to_owned)),
++                );
++            }
++            _ => {}
++        }
++        false
++    });
++    if !texts.is_empty() {
++        messages.insert(0, json!({"role": "system", "content": texts.join("\n\n")}));
++    }
++}
++
++/// The request's part of a Response object: unset fields read as the
++/// engine's defaults, `null` for the ones the model decides.
++fn echo_fields(
++    req: &Map<String, Value>,
++    model: Value,
++    effort: &Value,
++    tool_choice: Value,
++    parallel_tool_calls: bool,
++) -> Map<String, Value> {
++    let effort = effort
++        .as_str()
++        .filter(|e| ["minimal", "low", "medium", "high"].contains(e));
++    let tools: Vec<Value> = declared_tools(req).iter().map(echo_tool).collect();
++    let mut fields = Map::new();
++    fields.insert("model".into(), model);
++    fields.insert(
++        "reasoning".into(),
++        json!({"effort": effort, "summary": null}),
++    );
++    let store = match flag(req, "store") {
++        Some(store) => store.into(),
++        None => req.get("store").cloned().unwrap_or(true.into()),
++    };
++    fields.insert("store".into(), store);
++    fields.insert("tools".into(), Value::Array(tools));
++    fields.insert("tool_choice".into(), tool_choice);
++    fields.insert("parallel_tool_calls".into(), parallel_tool_calls.into());
++    fields.insert("previous_response_id".into(), Value::Null);
++    for (key, default) in [
++        ("instructions", Value::Null),
++        ("max_output_tokens", Value::Null),
++        ("metadata", json!({})),
++        ("temperature", Value::Null),
++        ("text", Value::Null),
++        ("top_p", Value::Null),
++        ("truncation", "disabled".into()),
++        ("user", Value::Null),
++    ] {
++        fields.insert(key.into(), req.get(key).cloned().unwrap_or(default));
++    }
++    // `text` comes back without its unset fields.
++    if let Some(Value::Object(text)) = fields.get_mut("text") {
++        if let Some(Value::Object(format)) = text.get_mut("format") {
++            format.retain(|_, v| !v.is_null());
++        }
++        text.retain(|_, v| !v.is_null());
++    }
++    fields
++}
++
++fn echo_tool(tool: &Value) -> Value {
++    let mut echo = json!({
++        "type": null, "name": null, "description": null, "parameters": null, "strict": false,
++        "tools": null, "defer_loading": null, "format": null,
++    });
++    for (key, value) in tool.as_object().into_iter().flatten() {
++        echo[key.as_str()] = value.clone();
++    }
++    echo["strict"] = as_flag(&echo["strict"]).unwrap_or(false).into();
++    echo
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const DEFAULTS: Defaults = Defaults {
++        model: "served",
++        temperature: None,
++        inline_system: false,
++        cache_report: true,
++    };
++
++    fn chat(req: Value) -> Value {
++        to_chat(req, DEFAULTS).expect("converts").chat
++    }
++
++    fn messages(input: Value) -> Value {
++        chat(json!({"model": "m", "input": input}))["messages"].clone()
++    }
++
++    fn refusal(req: Value) -> Refusal {
++        to_chat(req.clone(), DEFAULTS).expect_err(&req.to_string())
++    }
++
++    #[test]
++    fn a_plain_request_and_its_defaults() {
++        let c = chat(json!({"input": "hi", "instructions": "be brief", "stop": null}));
++        assert_eq!(
++            c,
++            json!({"model": "served", "stream": false, "messages": [
++                {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]})
++        );
++        let defaults = Defaults {
++            temperature: Some(0.7),
++            ..DEFAULTS
++        };
++        let c = |req: Value| to_chat(req, defaults).unwrap().chat["temperature"].clone();
++        assert_eq!(c(json!({"input": "hi"})), 0.7);
++        assert_eq!(c(json!({"input": "hi", "temperature": 0})), 0);
++        let c = to_chat(json!({"input": "hi"}), Defaults::default())
++            .unwrap()
++            .chat;
++        assert_eq!(c["return_cached_tokens_details"], true);
++    }
++
++    #[test]
++    fn only_what_the_engine_uses_is_forwarded() {
++        let c = chat(json!({
++            "model": "m", "input": "x", "instructions": "", "stream": "true", "top_k": 20,
++            "chat_template_kwargs": {"thinking": true}, "max_output_tokens": 64,
++            "request_id": "resp_mine", "n": 2, "separate_reasoning": false, "top_logprobs": 3,
++            "metadata": {"k": "v"}, "stream_options": {"include_usage": false},
++        }));
++        assert_eq!(
++            c,
++            json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": true,
++                   "stream_options": {"include_usage": true}, "top_k": 20,
++                   "chat_template_kwargs": {"thinking": true}, "max_completion_tokens": 64,
++                   "rid": "resp_mine"})
++        );
++    }
++
++    #[test]
++    fn message_items_keep_their_shape() {
++        assert_eq!(
++            messages(json!([
++                {"role": "user", "content": "a"},
++                {"type": "message", "id": "msg_1", "status": "completed", "role": "user",
++                 "content": [
++                    {"type": "input_text", "text": "b"},
++                    {"type": "input_image", "image_url": "https://x/a.png"},
++                    {"type": "input_image", "image_url": "https://x/b.png", "detail": "low",
++                     "max_dynamic_patch": 4},
++                    {"type": "video_url", "video_url": {"url": "https://x/v.mp4"}}]},
++            ])),
++            json!([
++                {"role": "user", "content": "a"},
++                {"role": "user", "content": [
++                    {"type": "text", "text": "b"},
++                    {"type": "image_url",
++                     "image_url": {"url": "https://x/a.png", "detail": "auto"}},
++                    {"type": "image_url", "image_url": {"url": "https://x/b.png",
++                     "detail": "low", "max_dynamic_patch": 4}},
++                    {"type": "video_url", "video_url": {"url": "https://x/v.mp4"}}]},
++            ])
++        );
++    }
++
++    fn developer_items() -> Value {
++        json!({"model": "m", "instructions": "A", "input": [
++            {"role": "developer", "content": [
++                {"type": "input_text", "text": "B1"}, {"type": "input_text", "text": "B2"}]},
++            {"role": "system", "content": [{"type": "input_text", "text": "C"}]},
++            {"role": "user", "content": "hi"},
++            {"role": "developer", "content": [
++                {"type": "input_image", "image_url": "https://x/a.png"}]},
++            {"role": "user", "content": "go"},
++        ]})
++    }
++
++    #[test]
++    fn developer_is_labelled_system_and_joins_the_leading_system() {
++        assert_eq!(
++            chat(developer_items())["messages"],
++            json!([
++                {"role": "system", "content":
++                    "A\n\nDeveloper instructions:\nB1\n\nB2\n\nC\n\nDeveloper instructions:"},
++                {"role": "user", "content": "hi"},
++                {"role": "user", "content": "go"},
++            ])
++        );
++    }
++
++    #[test]
++    fn inline_system_keeps_developer_items_in_place() {
++        let defaults = Defaults {
++            inline_system: true,
++            ..DEFAULTS
++        };
++        let c = to_chat(developer_items(), defaults).unwrap().chat;
++        assert_eq!(
++            c["messages"][1],
++            json!({"role": "system", "content": [
++                {"type": "text", "text": "Developer instructions:\nB1"},
++                {"type": "text", "text": "B2"}]})
++        );
++        assert_eq!(
++            c["messages"][4],
++            json!({"role": "system", "content": [
++                {"type": "text", "text": "Developer instructions:"},
++                {"type": "image_url", "image_url": {"url": "https://x/a.png", "detail": "auto"}}]})
++        );
++    }
++
++    #[test]
++    fn items_of_one_assistant_turn_join() {
++        let blob = crate::protocol::responses::encode_reasoning_state("packed");
++        assert_eq!(
++            messages(json!([
++                {"role": "user", "content": "weather?"},
++                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}],
++                 "content": [{"type": "reasoning_text", "text": "c"}]},
++                {"type": "reasoning", "summary": [], "encrypted_content": blob},
++                {"type": "reasoning", "summary": [], "encrypted_content": "not-ours"},
++                {"role": "assistant", "content": "A."},
++                {"role": "assistant", "content": "B."},
++                {"type": "function_call", "call_id": "c1", "name": "f",
++                 "arguments": "{\"city\":\"bj\"}"},
++                {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch",
++                 "input": "*** \"P\""},
++                {"type": "function_call_output", "call_id": "c1", "output": "sunny"},
++                {"type": "custom_tool_call_output", "call_id": "c2", "output": [
++                    {"type": "input_text", "text": "o"},
++                    {"type": "input_image", "image_url": "https://x/a.png"},
++                    {"type": "input_text", "text": "k"}]},
++                {"role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
++            ])),
++            json!([
++                {"role": "user", "content": "weather?"},
++                {"role": "assistant", "reasoning_content": "s\npacked", "content": "A.\n\nB.",
++                 "tool_calls": [
++                    {"id": "c1", "type": "function",
++                     "function": {"name": "f", "arguments": "{\"city\":\"bj\"}"}},
++                    {"id": "c2", "type": "function",
++                     "function": {"name": "apply_patch",
++                                  "arguments": "{\"input\": \"*** \\\"P\\\"\"}"}}]},
++                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
++                {"role": "tool", "tool_call_id": "c2", "content": "ok"},
++                {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
++            ])
++        );
++    }
++
++    #[test]
++    fn phases_keep_assistant_messages_apart() {
++        let say =
++            |phase: &str, text: &str| json!({"role": "assistant", "phase": phase, "content": text});
++        let call = json!({"type": "function_call", "call_id": "c1", "name": "f"});
++        assert_eq!(
++            messages(json!([
++                say("commentary", "Let me look."),
++                call,
++                say("final_answer", "Done."),
++                say("final_answer", "Really."),
++                call,
++            ])),
++            json!([
++                {"role": "assistant", "phase": "commentary", "content": "Let me look.",
++                 "tool_calls": [{"id": "c1", "type": "function",
++                                 "function": {"name": "f", "arguments": "{}"}}]},
++                {"role": "assistant", "phase": "final_answer", "content": "Done.\n\nReally."},
++                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
++                 "function": {"name": "f", "arguments": "{}"}}]},
++            ])
++        );
++    }
++
++    #[test]
++    fn malformed_function_call_arguments_become_an_empty_object() {
++        for (arguments, want) in [
++            (json!("{\"city\":\"bj\"}"), "{\"city\":\"bj\"}"),
++            (json!({"city": "bj"}), "{\"city\":\"bj\"}"),
++            (json!("{\"city\":"), "{}"),
++            (json!("[1]"), "{}"),
++            (json!(""), "{}"),
++            (json!(5), "{}"),
++            (Value::Null, "{}"),
++        ] {
++            assert_eq!(object_arguments(Some(&arguments)), want, "{arguments}");
++        }
++    }
++
++    #[test]
++    fn tools_as_the_model_gets_them() {
++        let c = chat(json!({"model": "m", "input": "x", "tools": [
++            {"type": "function", "name": "f", "description": "d",
++             "parameters": {"type": "object"}, "strict": true},
++            {"type": "function", "name": "g"},
++            {"type": "web_search"},
++            {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "h"}]},
++            {"type": "custom", "name": "sql", "description": "Run SQL",
++             "format": {"type": "grammar", "syntax": "regex", "definition": "S.*"}},
++        ]}));
++        assert_eq!(
++            c["tools"],
++            json!([
++                {"type": "function", "function": {"name": "f", "description": "d",
++                 "parameters": {"type": "object"}, "strict": true}},
++                {"type": "function", "function": {"name": "g", "description": null,
++                 "parameters": null, "strict": false}},
++                {"type": "function", "function": {"name": "sql",
++                 "description": "Run SQL\n\nThe payload must conform to this regex grammar:\nS.*",
++                 "parameters": {"type": "object", "properties": {"input": {"type": "string",
++                    "description": "The freeform text payload for this tool."}},
++                    "required": ["input"], "additionalProperties": false}, "strict": false}},
++            ])
++        );
++        assert_eq!(c["tool_choice"], "auto");
++        let c = chat(
++            json!({"model": "m", "input": "x", "tools": [{"type": "web_search"}],
++                            "tool_choice": {"type": "web_search"}}),
++        );
++        assert!(c.get("tools").is_none() && c.get("tool_choice").is_none());
++    }
++
++    #[test]
++    fn tool_choice_as_the_engine_can_honour_it() {
++        let choose = |choice: Value| {
++            to_chat(
++                json!({"model": "m", "input": "x", "tool_choice": choice, "tools": [
++                    {"type": "function", "name": "f"}, {"type": "custom", "name": "sql"}]}),
++                DEFAULTS,
++            )
++        };
++        let named = |name: &str| json!({"type": "function", "function": {"name": name}});
++        for (choice, want) in [
++            (json!("none"), json!("none")),
++            (json!("required"), json!("required")),
++            (json!({"type": "function", "name": "f"}), named("f")),
++            (json!({"type": "custom", "name": "sql"}), named("sql")),
++            (named("f"), named("f")),
++            (json!({"type": "web_search"}), json!("auto")),
++            (
++                json!({"type": "allowed_tools", "mode": "required", "tools": []}),
++                json!("auto"),
++            ),
++        ] {
++            assert_eq!(
++                choose(choice.clone()).unwrap().chat["tool_choice"],
++                want,
++                "{choice}"
++            );
++        }
++        let missing = choose(json!({"type": "function", "name": "zzz"})).unwrap_err();
++        assert_eq!(missing.param, Some("tool_choice"));
++        assert_eq!(missing.message, "Tool 'zzz' is not declared in tools");
++    }
++
++    #[test]
++    fn text_format_and_reasoning() {
++        let c = |key: &str, value: Value| chat(json!({"model": "m", "input": "x", key: value}));
++        assert_eq!(
++            c(
++                "text",
++                json!({"format": {"type": "json_schema", "name": "s", "strict": false,
++                                        "schema": {"type": "object"}}})
++            )["response_format"],
++            json!({"type": "json_schema",
++                   "json_schema": {"name": "s", "schema": {"type": "object"}}})
++        );
++        for format in [
++            json!({"type": "json_object"}),
++            json!({"type": "not_a_format"}),
++        ] {
++            assert_eq!(
++                c("text", json!({"format": format}))["response_format"],
++                format
++            );
++        }
++        assert!(c("text", json!({"format": {"type": "text"}}))
++            .get("response_format")
++            .is_none());
++        for (reasoning, want) in [
++            (json!({"effort": "ultra"}), json!("ultra")),
++            (json!({"summary": "auto"}), json!("medium")),
++            (json!({"effort": null}), Value::Null),
++        ] {
++            assert_eq!(c("reasoning", reasoning)["reasoning_effort"], want);
++        }
++    }
++
++    #[test]
++    fn refuses_stored_state_and_what_the_engine_refuses() {
++        for (field, value, param) in [
++            (
++                "previous_response_id",
++                json!("resp_1"),
++                "previous_response_id",
++            ),
++            ("conversation", json!("conv_1"), "conversation"),
++            ("prompt", json!({"id": "pmpt_1"}), "prompt"),
++            ("background", json!(true), "background"),
++            ("input", Value::Null, "input"),
++            (
++                "input",
++                json!([{"type": "item_reference", "id": "msg_1"}]),
++                "input",
++            ),
++            ("input", json!([{"id": "msg_1"}]), "input"),
++            ("input", json!([{"type": "computer_call"}]), "input"),
++            ("stream", json!("maybe"), "stream"),
++            ("include", json!(["nope"]), "include"),
++            (
++                "include",
++                json!(["message.output_text.logprobs"]),
++                "logprobs",
++            ),
++            ("reasoning", json!({"summary": "long"}), "reasoning"),
++            ("reasoning", json!({"effort": "1"}), "reasoning"),
++            ("text", json!({"format": "text"}), "text"),
++            ("text", json!({"verbosity": "loud"}), "text"),
++            ("metadata", json!("x"), "metadata"),
++            ("user", json!(5), "user"),
++            ("max_tool_calls", json!(1.5), "max_tool_calls"),
++            ("priority", Value::Null, "priority"),
++            ("tools", Value::Null, "tools"),
++            (
++                "tools",
++                json!([{"type": "function", "name": "f", "strict": null}]),
++                "tools",
++            ),
++            ("tools", json!([{"type": "shell"}]), "tools"),
++            ("tools", json!([{"type": "hammer"}]), "tools"),
++            ("tools", json!([{"type": "function"}]), "tools"),
++        ] {
++            let mut req = json!({"model": "m", "input": "x"});
++            req[field] = value;
++            let refusal = refusal(req.clone());
++            assert_eq!(refusal.param, Some(param), "{req}: {}", refusal.message);
++        }
++        let required = json!({"model": "m", "input": "x", "tool_choice": "required",
++                              "tools": [{"type": "web_search"}]});
++        assert!(refusal(required).message.contains("at least one tool"));
++    }
++
++    #[test]
++    fn echo_defaults() {
++        let e = to_chat(json!({"model": "m", "input": "x"}), DEFAULTS)
++            .unwrap()
++            .echo;
++        assert!(e.id.starts_with("resp_"));
++        assert!(!e.encrypted_reasoning && !e.reasoning_summary && !e.can_call_tools);
++        assert_eq!(
++            Value::Object(e.fields),
++            json!({"model": "m", "instructions": null, "max_output_tokens": null,
++                   "metadata": {}, "parallel_tool_calls": true, "previous_response_id": null,
++                   "reasoning": {"effort": null, "summary": null}, "store": true,
++                   "temperature": null, "text": null, "tool_choice": "auto", "tools": [],
++                   "top_p": null, "truncation": "disabled", "user": null})
++        );
++    }
++
++    #[test]
++    fn reads_values_as_loosely_as_the_engine() {
++        let req = json!({"model": "m", "input": "x", "max_output_tokens": " 8 ",
++                         "temperature": "0.5", "store": "no", "parallel_tool_calls": 0,
++                         "tools": [{"type": "function", "name": "f", "strict": 1}]});
++        let Converted { chat, echo, .. } = to_chat(req, DEFAULTS).unwrap();
++        assert_eq!(chat["max_completion_tokens"], 8);
++        assert_eq!(chat["temperature"], 0.5);
++        assert_eq!(chat["parallel_tool_calls"], false);
++        assert_eq!(chat["tools"][0]["function"]["strict"], true);
++        assert_eq!(echo.fields["max_output_tokens"], 8);
++        assert_eq!(echo.fields["temperature"], 0.5);
++        assert_eq!(echo.fields["store"], false);
++        assert_eq!(echo.fields["tools"][0]["strict"], true);
++    }
++
++    #[test]
++    fn echo_nulls_like_the_engine() {
++        let nulls = json!({"model": "m", "input": "x", "store": null, "truncation": null,
++                           "text": {"format": {"type": "text", "name": null}, "verbosity": null}});
++        let fields = to_chat(nulls, DEFAULTS).unwrap().echo.fields;
++        assert!(fields["store"].is_null() && fields["truncation"].is_null());
++        assert_eq!(fields["text"], json!({"format": {"type": "text"}}));
++    }
++}
+diff --git a/sgl-router/src/protocol/responses/response.rs b/sgl-router/src/protocol/responses/response.rs
+new file mode 100644
+index 0000000..7f44194
+--- /dev/null
++++ b/sgl-router/src/protocol/responses/response.rs
+@@ -0,0 +1,163 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! Buffered chat completion → Response object.
++
++use serde_json::Value;
++
++use super::{
++    cached_tokens, call_id_prefix, call_item, custom_input, message_item, new_id, now_secs,
++    reasoning_item, response_object, status_after, usage_from_chat, EchoContext,
++};
++
++/// Output order: reasoning, message, calls. `None` when `chat` is no chat
++/// completion. An item is `completed` even when the generation was cut off
++/// or aborted inside it: only the Response's own status says so.
++pub fn chat_to_response(chat: &Value, echo: &EchoContext) -> Option<Value> {
++    let choice = chat.pointer("/choices/0")?;
++    let message = choice.get("message")?;
++    let text = |key: &str| message[key].as_str().filter(|s| !s.is_empty());
++    let calls = message["tool_calls"]
++        .as_array()
++        .map_or(&[][..], Vec::as_slice);
++
++    let mut output = Vec::new();
++    if let Some(trace) = text("reasoning_content") {
++        output.push(reasoning_item(&new_id("rs"), trace, echo));
++    }
++    if let Some(content) = text("content") {
++        let phase = if calls.is_empty() {
++            "final_answer"
++        } else {
++            "commentary"
++        };
++        output.push(message_item(&new_id("msg"), content, phase));
++    }
++    for call in calls {
++        let function = &call["function"];
++        let name = function["name"].as_str().unwrap_or("");
++        let arguments = function["arguments"].as_str().unwrap_or("");
++        let custom = echo.custom_tools.contains(name);
++        output.push(call_item(
++            &new_id(call_id_prefix(custom)),
++            &call["id"]
++                .as_str()
++                .map_or_else(|| new_id("call"), str::to_owned),
++            name,
++            &if custom {
++                custom_input(arguments)
++            } else {
++                arguments.to_owned()
++            },
++            "completed",
++            custom,
++        ));
++    }
++    Some(response_object(
++        echo,
++        chat["created"].as_u64().unwrap_or_else(now_secs),
++        status_after(choice["finish_reason"].as_str()),
++        output,
++        usage_from_chat(chat.get("usage"), cached_tokens(chat)),
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::protocol::responses::{to_chat, Defaults};
++    use serde_json::json;
++
++    fn convert(req: Value, message: Value, finish_reason: &str) -> Value {
++        let echo = to_chat(req, Defaults::default()).unwrap().echo;
++        let chat = json!({
++            "created": 100,
++            "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
++            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
++        });
++        chat_to_response(&chat, &echo).unwrap()
++    }
++
++    #[test]
++    fn reasoning_and_text() {
++        let r = convert(
++            json!({"model": "m", "input": "x", "request_id": "resp_mine",
++                   "reasoning": {"summary": "auto"}, "include": ["reasoning.encrypted_content"]}),
++            json!({"role": "assistant", "content": "OK", "reasoning_content": "hi"}),
++            "stop",
++        );
++        assert_eq!(
++            (&r["id"], &r["created_at"]),
++            (&json!("resp_mine"), &json!(100))
++        );
++        assert_eq!(r["status"], "completed");
++        assert_eq!((&r["error"], &r["text"]), (&Value::Null, &Value::Null));
++        assert_eq!(r["usage"]["total_tokens"], 5);
++        let mut output = r["output"].clone();
++        for item in output.as_array_mut().unwrap() {
++            assert!(item["id"].take().is_string());
++        }
++        assert_eq!(
++            output,
++            json!([
++                {"id": null, "type": "reasoning", "status": "completed",
++                 "summary": [{"type": "summary_text", "text": "hi"}],
++                 "content": [{"type": "reasoning_text", "text": "hi"}],
++                 "encrypted_content": super::super::encode_reasoning_state("hi")},
++                {"id": null, "type": "message", "role": "assistant", "status": "completed",
++                 "phase": "final_answer", "content": [{"type": "output_text", "text": "OK",
++                    "annotations": [], "logprobs": null}]},
++            ])
++        );
++    }
++
++    #[test]
++    fn calls_after_a_message() {
++        let r = convert(
++            json!({"model": "m", "input": "x", "tools": [
++                {"type": "function", "name": "f"}, {"type": "custom", "name": "apply_patch"}]}),
++            json!({"role": "assistant", "content": "Let me look.", "tool_calls": [
++                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
++                {"id": "c2", "type": "function",
++                 "function": {"name": "apply_patch", "arguments": "{\"input\": \"*** P\"}"}}]}),
++            "tool_calls",
++        );
++        let output = r["output"].as_array().unwrap();
++        assert_eq!(output.len(), 3);
++        assert_eq!(output[0]["phase"], "commentary");
++        assert!(output[1]["id"].as_str().unwrap().starts_with("fc_"));
++        assert_eq!(
++            (
++                &output[1]["call_id"],
++                &output[1]["arguments"],
++                &output[1]["status"]
++            ),
++            (&json!("c1"), &json!("{}"), &json!("completed"))
++        );
++        assert!(output[2]["id"].as_str().unwrap().starts_with("ctc_"));
++        assert_eq!(output[2]["type"], "custom_tool_call");
++        assert_eq!(output[2]["input"], "*** P");
++        assert!(output[2].get("status").is_none());
++    }
++
++    #[test]
++    fn cut_off_and_aborted_replies() {
++        let end = |message: Value, reason: &str| {
++            convert(json!({"model": "m", "input": "x"}), message, reason)
++        };
++        let cut = json!({"role": "assistant", "content": null, "reasoning_content": "lon"});
++        let r = end(cut, "length");
++        assert_eq!(r["status"], "incomplete");
++        assert_eq!(r["incomplete_details"]["reason"], "max_output_tokens");
++        assert_eq!(r["output"].as_array().unwrap().len(), 1);
++        assert_eq!(r["output"][0]["status"], "completed");
++        let r = end(json!({"role": "assistant", "content": ""}), "abort");
++        assert_eq!(r["status"], "failed");
++        assert_eq!(r["error"]["code"], "server_error");
++        assert_eq!(r["output"], json!([]));
++        let echo = to_chat(json!({"input": "x"}), Defaults::default())
++            .unwrap()
++            .echo;
++        assert!(chat_to_response(&json!({"choices": []}), &echo).is_none());
++    }
++}
+diff --git a/sgl-router/src/protocol/responses/stream.rs b/sgl-router/src/protocol/responses/stream.rs
+new file mode 100644
+index 0000000..095b708
+--- /dev/null
++++ b/sgl-router/src/protocol/responses/stream.rs
+@@ -0,0 +1,1021 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! Chat SSE → Responses events: created, in_progress, output items (added …
++//! done), then completed | incomplete | failed, in the order of the engine's
++//! own `/v1/responses` stream.
++
++use serde_json::{json, Map, Value};
++
++use super::{
++    cached_tokens, call_id_prefix, call_item, client_message, custom_input, message_item, new_id,
++    now_secs, output_text_part, reasoning_item, response_object, status_after, usage_from_chat,
++    EchoContext,
++};
++use crate::protocol::sse::{data_payload, write_event, Data, LineBuffer, SseTransducer};
++
++/// An open reasoning or message item.
++struct Text {
++    id: String,
++    index: usize,
++    text: String,
++}
++
++/// The open function or custom tool call.
++struct Call {
++    id: String,
++    index: usize,
++    /// The chat chunk's `index`: later arguments of the call repeat it.
++    tool_index: u64,
++    call_id: String,
++    name: String,
++    args: String,
++    /// For a custom tool: its input, decoded from `args`.
++    input: Option<CustomInput>,
++}
++
++/// Unwraps a custom tool's `{"input": "..."}` arguments as they stream. The
++/// engine decodes all of them again for every delta; this keeps its place, so
++/// a delta costs the same however long the input already is.
++#[derive(Default)]
++struct CustomInput {
++    stage: InputStage,
++    /// How much of the arguments is decoded.
++    at: usize,
++    /// The input so far, all of it sent.
++    sent: String,
++}
++
++/// What comes next in the arguments.
++#[derive(Clone, Copy, Default)]
++enum InputStage {
++    #[default]
++    Key,
++    Colon,
++    Quote,
++    Value,
++    End,
++}
++
++impl CustomInput {
++    /// Decodes what `args` gained since the last call and returns the input it adds.
++    fn advance(&mut self, args: &str) -> &str {
++        let from = self.sent.len();
++        loop {
++            let (token, next) = match self.stage {
++                InputStage::Key => ("\"input\"", InputStage::Colon),
++                InputStage::Colon => (":", InputStage::Quote),
++                InputStage::Quote => ("\"", InputStage::Value),
++                InputStage::Value => {
++                    self.value(args);
++                    break;
++                }
++                InputStage::End => break,
++            };
++            let rest = &args[self.at..];
++            let Some(i) = rest.find(token) else {
++                // The token may have started at the very end.
++                let mut seen = rest.len().saturating_sub(token.len() - 1);
++                while !rest.is_char_boundary(seen) {
++                    seen -= 1;
++                }
++                self.at += seen;
++                break;
++            };
++            self.at += i + token.len();
++            self.stage = next;
++        }
++        &self.sent[from..]
++    }
++
++    fn value(&mut self, args: &str) {
++        loop {
++            let rest = &args[self.at..];
++            let plain = rest.find(['"', '\\']).unwrap_or(rest.len());
++            self.sent.push_str(&rest[..plain]);
++            self.at += plain;
++            match rest.as_bytes().get(plain) {
++                None => return,
++                Some(b'"') => {
++                    self.stage = InputStage::End;
++                    return;
++                }
++                Some(_) => {
++                    let Some((c, len)) = unescape(&rest[plain..]) else {
++                        return;
++                    };
++                    self.sent.push(c);
++                    self.at += len;
++                }
++            }
++        }
++    }
++
++    /// Ends the input and returns what is still to be sent. Deltas cannot be
++    /// taken back, so an input that does not continue them gives way to them.
++    fn finish(&mut self, args: &str) -> String {
++        let input = custom_input(args);
++        let Some(rest) = input.strip_prefix(self.sent.as_str()).map(str::to_owned) else {
++            return String::new();
++        };
++        self.sent = input;
++        rest
++    }
++}
++
++/// The JSON escape that `s` starts with: its character and its length. `None`
++/// while the escape is incomplete.
++fn unescape(s: &str) -> Option<(char, usize)> {
++    let high_surrogate = |code: &str| {
++        matches!(
++            code.as_bytes(),
++            [b'd' | b'D', b'8' | b'9' | b'a' | b'b' | b'A' | b'B']
++        )
++    };
++    let len = match s.as_bytes().get(1)? {
++        b'u' if s.get(2..4).is_some_and(high_surrogate) => 12,
++        b'u' => 6,
++        _ => 2,
++    };
++    let escape = s.get(..len)?;
++    let c = serde_json::from_str(&format!("\"{escape}\"")).ok()?;
++    Some((c, len))
++}
++
++pub struct ResponsesStream {
++    echo: EchoContext,
++    created_at: u64,
++    seq: u64,
++    lines: LineBuffer,
++    started: bool,
++    terminal: bool,
++    reasoning: Option<Text>,
++    message: Option<Text>,
++    call: Option<Call>,
++    /// Text that arrived while a call was open. The worker sends the text of
++    /// a step before the rest of the same step's arguments, which precede it,
++    /// so the text waits for the next chunk.
++    held_text: String,
++    /// The events since a message opened, when a call may still follow it:
++    /// that decides the message's `phase`.
++    held_events: Vec<Value>,
++    next_index: usize,
++    /// Finished items.
++    output: Vec<Value>,
++    finish_reason: Option<String>,
++    /// The client's message for an in-band error.
++    error: Option<String>,
++    usage: Option<Value>,
++    cached_tokens: Option<u64>,
++}
++
++impl ResponsesStream {
++    pub fn new(echo: EchoContext) -> Self {
++        Self {
++            echo,
++            created_at: now_secs(),
++            seq: 0,
++            lines: LineBuffer::default(),
++            started: false,
++            terminal: false,
++            reasoning: None,
++            message: None,
++            call: None,
++            held_text: String::new(),
++            held_events: Vec::new(),
++            next_index: 0,
++            output: Vec::new(),
++            finish_reason: None,
++            error: None,
++            usage: None,
++            cached_tokens: None,
++        }
++    }
++
++    fn handle_line(&mut self, line: &[u8], out: &mut Vec<u8>) {
++        if self.terminal {
++            return;
++        }
++        let chunk = match data_payload(line) {
++            None => return,
++            Some(Data::Done) => return self.complete(out),
++            Some(Data::Invalid) => return self.fail_with("Stream processing error", out),
++            Some(Data::Json(chunk)) => chunk,
++        };
++        self.start(out);
++        let error = &chunk["error"];
++        if !error.is_null() {
++            let status = error["code"].as_u64().and_then(|c| u16::try_from(c).ok());
++            let message = error["message"].as_str().or(error.as_str());
++            let message = client_message(message.unwrap_or_default(), status.unwrap_or(500));
++            self.error = Some(message.to_owned());
++        }
++        if chunk["usage"].is_object() {
++            self.usage = Some(chunk["usage"].clone());
++        }
++        self.cached_tokens = cached_tokens(&chunk).or(self.cached_tokens);
++        if self.error.is_some() {
++            return;
++        }
++        let Some(choice) = chunk.pointer("/choices/0") else {
++            return;
++        };
++        let delta = &choice["delta"];
++        let text = |key: &str| delta[key].as_str().filter(|s| !s.is_empty());
++        let calls = delta["tool_calls"]
++            .as_array()
++            .map_or(&[][..], Vec::as_slice);
++        // SGLang names a call on its first chunk only, so a name always opens
++        // a new call, even when it repeats an `index` (Gemma 4) or an `id`
++        // (Kimi). The rest of the open call was generated first, then the
++        // text, then the new calls.
++        let opens = |call: &Value| {
++            let name = call["function"]["name"].as_str();
++            name.is_some_and(|name| !name.is_empty())
++        };
++        let (rest, new) = calls.split_at(calls.iter().position(opens).unwrap_or(calls.len()));
++        if let Some(reasoning) = text("reasoning_content") {
++            self.release_text(out);
++            self.reasoning_delta(reasoning, out);
++        }
++        for call in rest {
++            self.arguments_delta(call, out);
++        }
++        if let Some(content) = text("content") {
++            self.release_text(out);
++            if self.call.is_none() {
++                self.text_delta(content, out);
++            } else if !content.trim().is_empty() {
++                // A blank one is the parser's newline between two calls.
++                self.held_text.push_str(content);
++            }
++        }
++        for call in new {
++            if opens(call) {
++                self.release_text(out);
++                self.open_call(call, out);
++            } else {
++                self.arguments_delta(call, out);
++            }
++        }
++        if let Some(reason) = choice["finish_reason"].as_str() {
++            self.finish_reason = Some(reason.to_owned());
++        }
++    }
++
++    fn start(&mut self, out: &mut Vec<u8>) {
++        if self.started {
++            return;
++        }
++        self.started = true;
++        let response = response_object(
++            &self.echo,
++            self.created_at,
++            "in_progress",
++            Vec::new(),
++            Value::Null,
++        );
++        for event in ["response.created", "response.in_progress"] {
++            self.emit(event, json!({ "response": response }), out);
++        }
++    }
++
++    fn open_text(&mut self, prefix: &str) -> Text {
++        Text {
++            id: new_id(prefix),
++            index: self.next_index(),
++            text: String::new(),
++        }
++    }
++
++    fn next_index(&mut self) -> usize {
++        self.next_index += 1;
++        self.next_index - 1
++    }
++
++    /// Reasoning may come while a call is open, and leaves it open.
++    fn reasoning_delta(&mut self, delta: &str, out: &mut Vec<u8>) {
++        self.close_message(out);
++        let summary = self.echo.reasoning_summary;
++        // With `reasoning.summary` the trace streams as summary events; Codex
++        // renders only those live.
++        let (part_added, text_delta, part_index, part_type) = if summary {
++            (
++                "response.reasoning_summary_part.added",
++                "response.reasoning_summary_text.delta",
++                "summary_index",
++                "summary_text",
++            )
++        } else {
++            (
++                "response.content_part.added",
++                "response.reasoning_text.delta",
++                "content_index",
++                "reasoning_text",
++            )
++        };
++        let mut open = match self.reasoning.take() {
++            Some(open) => open,
++            None => {
++                let open = self.open_text("rs");
++                let item = json!({"id": open.id, "type": "reasoning", "summary": [], "content": [],
++                                  "encrypted_content": null, "status": "in_progress"});
++                self.emit(
++                    "response.output_item.added",
++                    json!({"output_index": open.index, "item": item}),
++                    out,
++                );
++                self.emit(
++                    part_added,
++                    json!({"item_id": open.id, "output_index": open.index, part_index: 0,
++                           "part": {"type": part_type, "text": ""}}),
++                    out,
++                );
++                open
++            }
++        };
++        open.text.push_str(delta);
++        self.emit(
++            text_delta,
++            json!({"item_id": open.id, "output_index": open.index, part_index: 0,
++                   "delta": delta}),
++            out,
++        );
++        self.reasoning = Some(open);
++    }
++
++    /// Text ends the open call.
++    fn text_delta(&mut self, delta: &str, out: &mut Vec<u8>) {
++        self.close_reasoning(out);
++        self.close_call(out);
++        let mut open = match self.message.take() {
++            Some(open) => open,
++            None => {
++                let open = self.open_text("msg");
++                let mut item = message_item(&open.id, "", "final_answer");
++                item["content"] = json!([]);
++                item["status"] = "in_progress".into();
++                self.emit(
++                    "response.output_item.added",
++                    json!({"output_index": open.index, "item": item}),
++                    out,
++                );
++                self.emit(
++                    "response.content_part.added",
++                    json!({"item_id": open.id, "output_index": open.index, "content_index": 0,
++                           "part": output_text_part("")}),
++                    out,
++                );
++                open
++            }
++        };
++        open.text.push_str(delta);
++        self.emit(
++            "response.output_text.delta",
++            json!({"item_id": open.id, "output_index": open.index, "content_index": 0,
++                   "delta": delta, "logprobs": []}),
++            out,
++        );
++        self.message = Some(open);
++    }
++
++    fn release_text(&mut self, out: &mut Vec<u8>) {
++        if !self.held_text.is_empty() {
++            let text = std::mem::take(&mut self.held_text);
++            self.text_delta(&text, out);
++        }
++    }
++
++    fn open_call(&mut self, chunk: &Value, out: &mut Vec<u8>) {
++        self.close_reasoning(out);
++        self.close_message(out);
++        self.close_call(out);
++        let output = self.output.iter_mut().rev();
++        for item in output.take_while(|item| item["call_id"].is_null()) {
++            if item["type"] == "message" {
++                item["phase"] = "commentary".into();
++            }
++        }
++        let name = chunk["function"]["name"].as_str().unwrap_or("");
++        let custom = self.echo.custom_tools.contains(name);
++        let call = Call {
++            id: new_id(call_id_prefix(custom)),
++            index: self.next_index(),
++            tool_index: chunk["index"].as_u64().unwrap_or(0),
++            call_id: chunk["id"]
++                .as_str()
++                .map_or_else(|| new_id("call"), str::to_owned),
++            name: name.to_owned(),
++            args: String::new(),
++            input: custom.then(CustomInput::default),
++        };
++        let item = call_item(&call.id, &call.call_id, name, "", "in_progress", custom);
++        self.emit(
++            "response.output_item.added",
++            json!({"output_index": call.index, "item": item}),
++            out,
++        );
++        self.release_events("commentary", out);
++        self.call = Some(call);
++        self.arguments_delta(chunk, out);
++    }
++
++    fn arguments_delta(&mut self, chunk: &Value, out: &mut Vec<u8>) {
++        let delta = chunk["function"]["arguments"].as_str().unwrap_or("");
++        if delta.is_empty() {
++            return;
++        }
++        let tool_index = chunk["index"].as_u64().unwrap_or(0);
++        // The call may be over: then its item is out and cannot change.
++        let Some(mut call) = self.call.take_if(|c| c.tool_index == tool_index) else {
++            return;
++        };
++        self.close_reasoning(out);
++        call.args.push_str(delta);
++        let (event, delta) = match &mut call.input {
++            Some(input) => (
++                "response.custom_tool_call_input.delta",
++                input.advance(&call.args),
++            ),
++            None => ("response.function_call_arguments.delta", delta),
++        };
++        if !delta.is_empty() {
++            let data = json!({"item_id": call.id, "output_index": call.index, "delta": delta});
++            self.emit(event, data, out);
++        }
++        self.call = Some(call);
++    }
++
++    fn close_reasoning(&mut self, out: &mut Vec<u8>) {
++        let Some(Text { id, index, text }) = self.reasoning.take() else {
++            return;
++        };
++        let (text_done, part_done, part_index, part_type) = if self.echo.reasoning_summary {
++            (
++                "response.reasoning_summary_text.done",
++                "response.reasoning_summary_part.done",
++                "summary_index",
++                "summary_text",
++            )
++        } else {
++            (
++                "response.reasoning_text.done",
++                "response.content_part.done",
++                "content_index",
++                "reasoning_text",
++            )
++        };
++        self.emit(
++            text_done,
++            json!({"item_id": id, "output_index": index, part_index: 0, "text": text}),
++            out,
++        );
++        self.emit(
++            part_done,
++            json!({"item_id": id, "output_index": index, part_index: 0,
++                   "part": {"type": part_type, "text": text}}),
++            out,
++        );
++        let item = reasoning_item(&id, &text, &self.echo);
++        self.item_done(index, item, out);
++    }
++
++    fn close_message(&mut self, out: &mut Vec<u8>) {
++        let Some(Text { id, index, text }) = self.message.take() else {
++            return;
++        };
++        self.emit(
++            "response.output_text.done",
++            json!({"item_id": id, "output_index": index, "content_index": 0, "text": text,
++                   "logprobs": []}),
++            out,
++        );
++        self.emit(
++            "response.content_part.done",
++            json!({"item_id": id, "output_index": index, "content_index": 0,
++                   "part": output_text_part(&text)}),
++            out,
++        );
++        self.item_done(index, message_item(&id, &text, "final_answer"), out);
++    }
++
++    fn close_call(&mut self, out: &mut Vec<u8>) {
++        let Some(call) = self.call.take() else {
++            return;
++        };
++        let common = |key: &str, value: &str| json!({"item_id": call.id, "output_index": call.index, key: value});
++        let custom = call.input.is_some();
++        let payload = match call.input {
++            Some(mut input) => {
++                let rest = input.finish(&call.args);
++                if !rest.is_empty() {
++                    let delta = common("delta", &rest);
++                    self.emit("response.custom_tool_call_input.delta", delta, out);
++                }
++                let done = common("input", &input.sent);
++                self.emit("response.custom_tool_call_input.done", done, out);
++                input.sent
++            }
++            None => {
++                let mut done = common("arguments", &call.args);
++                done["name"] = call.name.as_str().into();
++                self.emit("response.function_call_arguments.done", done, out);
++                call.args
++            }
++        };
++        let item = call_item(
++            &call.id,
++            &call.call_id,
++            &call.name,
++            &payload,
++            "completed",
++            custom,
++        );
++        self.item_done(call.index, item, out);
++    }
++
++    fn item_done(&mut self, index: usize, item: Value, out: &mut Vec<u8>) {
++        self.emit(
++            "response.output_item.done",
++            json!({"output_index": index, "item": item}),
++            out,
++        );
++        self.output.push(item);
++    }
++
++    /// Ends the response at upstream EOF or `[DONE]`.
++    fn complete(&mut self, out: &mut Vec<u8>) {
++        if self.terminal {
++            return;
++        }
++        let error = self.error.take();
++        let status = match (&error, &self.finish_reason) {
++            // The worker reports the usage of an aborted generation, but not
++            // of one that an exception ended.
++            (Some(message), _) if self.usage.is_none() => return self.fail_with(message, out),
++            (Some(_), _) => "failed",
++            (None, None) => {
++                return self.fail_with("upstream stream ended before the response completed", out)
++            }
++            (None, reason) => status_after(reason.as_deref()),
++        };
++        self.start(out);
++        self.release_text(out);
++        self.close_reasoning(out);
++        self.close_message(out);
++        self.close_call(out);
++        let mut response = response_object(
++            &self.echo,
++            self.created_at,
++            status,
++            std::mem::take(&mut self.output),
++            usage_from_chat(self.usage.as_ref(), self.cached_tokens),
++        );
++        if let Some(message) = error {
++            response["error"]["message"] = message.into();
++        }
++        self.end(response, out);
++    }
++
++    /// An exception ends the response at once: the engine closes no item and
++    /// reports no output then.
++    fn fail_with(&mut self, message: &str, out: &mut Vec<u8>) {
++        self.start(out);
++        self.release_text(out);
++        let mut response = response_object(
++            &self.echo,
++            self.created_at,
++            "failed",
++            Vec::new(),
++            Value::Null,
++        );
++        response["error"]["message"] = message.into();
++        self.end(response, out);
++    }
++
++    fn end(&mut self, response: Value, out: &mut Vec<u8>) {
++        let event = format!(
++            "response.{}",
++            response["status"].as_str().unwrap_or("failed")
++        );
++        self.emit(&event, json!({ "response": response }), out);
++        self.release_events("final_answer", out);
++        self.terminal = true;
++    }
++
++    fn emit(&mut self, event: &str, data: Value, out: &mut Vec<u8>) {
++        let mut ordered = Map::new();
++        ordered.insert("type".into(), event.into());
++        ordered.insert("sequence_number".into(), self.seq.into());
++        if let Value::Object(mut data) = data {
++            ordered.append(&mut data);
++        }
++        self.seq += 1;
++        let data = Value::Object(ordered);
++        let opens_message =
++            event == "response.output_item.added" && data["item"]["type"] == "message";
++        if self.held_events.is_empty() && !(self.echo.can_call_tools && opens_message) {
++            write_event(out, event, &data);
++        } else {
++            self.held_events.push(data);
++        }
++    }
++
++    fn release_events(&mut self, phase: &str, out: &mut Vec<u8>) {
++        for mut data in std::mem::take(&mut self.held_events) {
++            if data["item"]["type"] == "message" {
++                data["item"]["phase"] = phase.into();
++            }
++            write_event(out, data["type"].as_str().unwrap_or_default(), &data);
++        }
++    }
++}
++
++impl SseTransducer for ResponsesStream {
++    fn is_terminal(&self) -> bool {
++        self.terminal
++    }
++
++    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
++        let mut out = Vec::new();
++        let mut lines = std::mem::take(&mut self.lines);
++        lines.push(chunk, |line| self.handle_line(line, &mut out));
++        self.lines = lines;
++        out
++    }
++
++    fn finish(&mut self) -> Vec<u8> {
++        let mut out = Vec::new();
++        let mut lines = std::mem::take(&mut self.lines);
++        lines.flush(|line| self.handle_line(line, &mut out));
++        self.complete(&mut out);
++        out
++    }
++
++    fn fail(&mut self, message: &str) -> Vec<u8> {
++        let mut out = Vec::new();
++        if !self.terminal {
++            self.fail_with(message, &mut out);
++        }
++        out
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::protocol::responses::{to_chat, Defaults};
++
++    type Event = (String, Value);
++
++    fn stream(extra: Value) -> ResponsesStream {
++        let mut req = json!({"model": "m", "input": "x", "stream": true});
++        for (key, value) in extra.as_object().unwrap() {
++            req[key.as_str()] = value.clone();
++        }
++        ResponsesStream::new(to_chat(req, Defaults::default()).unwrap().echo)
++    }
++
++    fn tools() -> Value {
++        json!({"tools": [{"type": "function", "name": "f"},
++                         {"type": "custom", "name": "apply_patch"}]})
++    }
++
++    fn events(raw: &[u8]) -> Vec<Event> {
++        let text = std::str::from_utf8(raw).unwrap();
++        let events: Vec<Event> = text
++            .split("\n\n")
++            .filter(|b| !b.is_empty())
++            .map(|block| {
++                let (event, data) = block.split_once('\n').unwrap();
++                let data = data.strip_prefix("data: ").unwrap();
++                let event = event.strip_prefix("event: ").unwrap();
++                (event.to_owned(), serde_json::from_str(data).unwrap())
++            })
++            .collect();
++        for (i, (event, data)) in events.iter().enumerate() {
++            assert_eq!(data["type"], event.as_str());
++            assert_eq!(data["sequence_number"], i as u64, "{event}");
++        }
++        events
++    }
++
++    fn chunk(delta: Value, finish: Option<&str>) -> String {
++        let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
++        format!("data: {}\n\n", json!({"id": "c", "choices": [choice]}))
++    }
++
++    fn call(index: u64, name: Option<&str>, args: &str) -> Value {
++        let function = json!({"name": name, "arguments": args});
++        let id = name.map(|_| format!("call_{index}"));
++        json!({"tool_calls": [{"index": index, "id": id, "function": function}]})
++    }
++
++    /// Feeds each chunk in two halves, then ends the stream.
++    fn run(extra: Value, chunks: &[String]) -> Vec<Event> {
++        let mut s = stream(extra);
++        let mut raw = Vec::new();
++        for c in chunks {
++            let (a, b) = c.as_bytes().split_at(c.len() / 2);
++            raw.extend(s.feed(a));
++            raw.extend(s.feed(b));
++        }
++        raw.extend(s.finish());
++        events(&raw)
++    }
++
++    /// Every event after `in_progress` and before the end as `name[ detail]`,
++    /// without the `response.` and with the item's type, text or phase.
++    fn outline(events: &[Event]) -> Vec<String> {
++        let details = |d: &Value| {
++            let item = &d["item"];
++            [
++                &item["type"],
++                &item["phase"],
++                &d["delta"],
++                &d["arguments"],
++                &d["input"],
++            ]
++            .iter()
++            .filter_map(|v| v.as_str())
++            .fold(String::new(), |all, v| format!("{all} {v}"))
++        };
++        events[2..events.len() - 1]
++            .iter()
++            .map(|(event, d)| format!("{}{}", event.trim_start_matches("response."), details(d)))
++            .collect()
++    }
++
++    fn end(events: &[Event]) -> (&str, &Value) {
++        let (event, data) = events.last().unwrap();
++        (event, &data["response"])
++    }
++
++    #[test]
++    fn reasoning_then_text() {
++        let evs = run(
++            json!({}),
++            &[
++                chunk(json!({"role": "assistant", "content": ""}), None),
++                chunk(json!({"reasoning_content": "th"}), None),
++                chunk(json!({"reasoning_content": "ink"}), None),
++                chunk(json!({"content": "O"}), None),
++                chunk(json!({"content": "K"}), Some("stop")),
++                "data: {\"choices\": [], \"sglext\": {\"cached_tokens_details\": {\"device\": 2}}}\n\n"
++                    .into(),
++                "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 4}}\n\n"
++                    .into(),
++                "data: [DONE]\n\n".into(),
++            ],
++        );
++        assert_eq!(
++            (evs[0].0.as_str(), evs[1].0.as_str()),
++            ("response.created", "response.in_progress")
++        );
++        assert_eq!(evs[0].1["response"]["status"], "in_progress");
++        assert_eq!(evs[0].1["response"]["usage"], Value::Null);
++        assert_eq!(
++            outline(&evs),
++            [
++                "output_item.added reasoning",
++                "content_part.added",
++                "reasoning_text.delta th",
++                "reasoning_text.delta ink",
++                "reasoning_text.done",
++                "content_part.done",
++                "output_item.done reasoning",
++                "output_item.added message final_answer",
++                "content_part.added",
++                "output_text.delta O",
++                "output_text.delta K",
++                "output_text.done",
++                "content_part.done",
++                "output_item.done message final_answer",
++            ]
++        );
++        assert_eq!(evs[9].1["output_index"], 1);
++        let (event, response) = end(&evs);
++        assert_eq!(event, "response.completed");
++        assert_eq!(response["output"][0]["content"][0]["text"], "think");
++        assert_eq!(response["output"][1]["content"][0]["text"], "OK");
++        let usage = &response["usage"];
++        assert_eq!(usage["total_tokens"], 7);
++        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 2);
++    }
++
++    /// With `reasoning.summary`, the trace streams as summary events.
++    #[test]
++    fn reasoning_summary() {
++        let evs = run(
++            json!({"reasoning": {"summary": "auto"}}),
++            &[chunk(json!({"reasoning_content": "hm"}), Some("length"))],
++        );
++        assert_eq!(
++            outline(&evs),
++            [
++                "output_item.added reasoning",
++                "reasoning_summary_part.added",
++                "reasoning_summary_text.delta hm",
++                "reasoning_summary_text.done",
++                "reasoning_summary_part.done",
++                "output_item.done reasoning",
++            ]
++        );
++        for (_, data) in &evs[3..7] {
++            assert_eq!(data["summary_index"], 0);
++            assert!(data.get("content_index").is_none());
++        }
++        let (event, response) = end(&evs);
++        assert_eq!(event, "response.incomplete");
++        assert_eq!(response["output"][0]["summary"][0]["text"], "hm");
++        assert_eq!(response["output"][0]["status"], "completed");
++    }
++
++    /// A call ends the message before it, which makes that `commentary`, and
++    /// the call before it.
++    #[test]
++    fn a_message_and_two_calls() {
++        let evs = run(
++            tools(),
++            &[
++                chunk(json!({"content": "Let me look."}), None),
++                chunk(call(0, Some("f"), ""), None),
++                chunk(call(0, None, "{}"), None),
++                chunk(call(1, Some("apply_patch"), "{\"input\": \"*** "), None),
++                chunk(call(1, None, "P\"}"), Some("tool_calls")),
++            ],
++        );
++        assert_eq!(
++            outline(&evs),
++            [
++                "output_item.added message commentary",
++                "content_part.added",
++                "output_text.delta Let me look.",
++                "output_text.done",
++                "content_part.done",
++                "output_item.done message commentary",
++                "output_item.added function_call",
++                "function_call_arguments.delta {}",
++                "function_call_arguments.done {}",
++                "output_item.done function_call",
++                "output_item.added custom_tool_call",
++                "custom_tool_call_input.delta *** ",
++                "custom_tool_call_input.delta P",
++                "custom_tool_call_input.done *** P",
++                "output_item.done custom_tool_call",
++            ]
++        );
++        let output = &end(&evs).1["output"];
++        assert_eq!(output[0]["phase"], "commentary");
++        assert_eq!(
++            (&output[1]["call_id"], &output[1]["name"]),
++            (&json!("call_0"), &json!("f"))
++        );
++        assert_eq!(output[2]["input"], "*** P");
++    }
++
++    /// The worker sends a step's text before the same step's last arguments.
++    #[test]
++    fn text_during_a_call_waits_for_the_rest_of_it() {
++        let evs = run(
++            tools(),
++            &[
++                chunk(call(0, Some("f"), "{\"x\":"), None),
++                chunk(json!({"content": "\n"}), None),
++                chunk(json!({"content": "Now "}), None),
++                chunk(call(0, None, "1}"), None),
++                chunk(json!({"content": "wait."}), None),
++                chunk(call(0, None, "late"), Some("stop")),
++            ],
++        );
++        assert_eq!(
++            outline(&evs),
++            [
++                "output_item.added function_call",
++                "function_call_arguments.delta {\"x\":",
++                "function_call_arguments.delta 1}",
++                "function_call_arguments.done {\"x\":1}",
++                "output_item.done function_call",
++                "output_item.added message final_answer",
++                "content_part.added",
++                "output_text.delta Now ",
++                "output_text.delta wait.",
++                "output_text.done",
++                "content_part.done",
++                "output_item.done message final_answer",
++            ]
++        );
++    }
++
++    #[test]
++    fn reasoning_does_not_end_a_call() {
++        let evs = run(
++            tools(),
++            &[
++                chunk(call(0, Some("f"), "{"), None),
++                chunk(json!({"reasoning_content": "hm"}), None),
++                chunk(call(0, None, "}"), None),
++                // A repeated index with a name is a new call.
++                chunk(call(0, Some("f"), "{}"), Some("tool_calls")),
++            ],
++        );
++        let output = end(&evs).1["output"].as_array().unwrap();
++        let types: Vec<&Value> = output.iter().map(|i| &i["type"]).collect();
++        assert_eq!(types, ["reasoning", "function_call", "function_call"]);
++        assert_eq!(output[1]["arguments"], "{}");
++    }
++
++    /// Only a message that a call may follow is held back.
++    #[test]
++    fn a_message_is_held_only_while_its_phase_is_open() {
++        for (extra, held) in [
++            (json!({}), false),
++            (tools(), true),
++            (
++                json!({"tools": tools()["tools"], "tool_choice": "none"}),
++                false,
++            ),
++        ] {
++            let mut s = stream(extra.clone());
++            let raw = s.feed(chunk(json!({"content": "hi"}), None).as_bytes());
++            assert_eq!(events(&raw).len(), if held { 2 } else { 5 }, "{extra}");
++        }
++    }
++
++    #[test]
++    fn custom_input_decodes_at_any_split() {
++        let args = r#"{"input": "a\n\"\\\u00e9\ud83d\ude00\/é"}"#;
++        let chars: Vec<char> = args.chars().collect();
++        for step in 1..=chars.len() {
++            let mut input = CustomInput::default();
++            let (mut seen, mut sent) = (String::new(), String::new());
++            for piece in chars.chunks(step) {
++                seen.extend(piece);
++                sent.push_str(input.advance(&seen));
++            }
++            assert_eq!(sent, "a\n\"\\é😀/é", "{step} characters at a time");
++            assert_eq!(input.finish(&seen), "");
++        }
++        // Without the wrapper the arguments themselves are the input.
++        let mut input = CustomInput::default();
++        assert_eq!(input.advance("*** Begin Patch"), "");
++        assert_eq!(input.finish("*** Begin Patch"), "*** Begin Patch");
++        // A cut-off input keeps what was sent.
++        let mut input = CustomInput::default();
++        assert_eq!(input.advance(r#"{"input": "ab\"#), "ab");
++        assert_eq!(input.finish(r#"{"input": "ab\"#), "");
++        assert_eq!(input.sent, "ab");
++    }
++
++    #[test]
++    fn an_error_ends_the_response_once() {
++        let usage = "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 3}}\n\n";
++        for (error, want) in [
++            (r#"{"message": "too long", "code": 400}"#, "too long"),
++            (
++                r#"{"message": "/srv/x.py", "code": 500}"#,
++                "Internal server error",
++            ),
++            (r#""queue full at /srv/x.py""#, "Internal server error"),
++        ] {
++            for aborted in [false, true] {
++                let mut s = stream(json!({}));
++                let mut raw = s.feed(chunk(json!({"content": "par"}), None).as_bytes());
++                raw.extend(s.feed(format!("data: {{\"error\": {error}}}\n\n").as_bytes()));
++                raw.extend(s.feed(chunk(json!({"content": "more"}), None).as_bytes()));
++                if aborted {
++                    raw.extend(s.feed(usage.as_bytes()));
++                }
++                raw.extend(s.feed(b"data: [DONE]\n\n"));
++                assert!(s.is_terminal());
++                raw.extend(s.fail("again"));
++                raw.extend(s.finish());
++                let evs = events(&raw);
++                let (event, response) = end(&evs);
++                assert_eq!(event, "response.failed");
++                assert_eq!(response["error"]["message"], want);
++                // Only an abort closes the open item and reports what there is.
++                let output = response["output"].as_array().unwrap();
++                assert_eq!(
++                    (evs.len(), output.len()),
++                    if aborted { (9, 1) } else { (6, 0) }
++                );
++                assert_eq!(response["usage"].is_null(), !aborted);
++            }
++        }
++    }
++
++    #[test]
++    fn a_stream_that_does_not_finish_fails() {
++        let partial = chunk(json!({"content": "cut"}), None);
++        let invalid = "data: {not json\n\n".to_owned();
++        for chunks in [vec![partial.clone()], vec![partial.clone(), invalid]] {
++            assert_eq!(end(&run(json!({}), &chunks)).0, "response.failed");
++        }
++        let evs = run(json!({}), &[partial, chunk(json!({}), Some("abort"))]);
++        let (event, response) = end(&evs);
++        assert_eq!(event, "response.failed");
++        assert_eq!(response["error"]["message"], "Generation aborted");
++        assert_eq!(response["output"][0]["content"][0]["text"], "cut");
++    }
++}
+diff --git a/sgl-router/src/server/app.rs b/sgl-router/src/server/app.rs
+index 6ff8661..3b1b506 100644
+--- a/sgl-router/src/server/app.rs
++++ b/sgl-router/src/server/app.rs
+@@ -242,6 +242,15 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
+                 .layer(DefaultBodyLimit::max(max_body_bytes))
+                 .layer(middleware::from_fn(log_413)),
+         )
++        .route(
++            "/v1/responses",
++            post(crate::server::routes::responses::responses)
++                .layer(DefaultBodyLimit::max(max_body_bytes))
++                .layer(middleware::from_fn(log_413))
++                .layer(middleware::from_fn(
++                    crate::server::routes::responses::envelope_413,
++                )),
++        )
+         .route(
+             "/v1/messages",
+             messages_route(
+diff --git a/sgl-router/src/server/error.rs b/sgl-router/src/server/error.rs
+index ab37862..1dd9f2f 100644
+--- a/sgl-router/src/server/error.rs
++++ b/sgl-router/src/server/error.rs
+@@ -187,7 +187,7 @@ pub enum ApiError {
+     },
+ 
+     /// An endpoint of a feature this router does not provide yet
+-    /// (`/v1/responses`, `/v1/loads`, ...); `path` is the request path.
++    /// (`/v1/responses/{id}`, `/v1/loads`, ...); `path` is the request path.
+     #[error("{path} is not supported by sgl-router yet")]
+     UnsupportedEndpoint { path: String },
+ 
+@@ -314,10 +314,7 @@ impl IntoResponse for ApiError {
+     fn into_response(self) -> Response {
+         let status = self.class().status();
+         let code = self.error_code();
+-        let typ = match status.as_u16() {
+-            400..=499 => "invalid_request_error",
+-            _ => "server_error",
+-        };
++        let typ = crate::protocol::openai_error_type(status.as_u16());
+         let message = self.client_message();
+         let mut resp = (
+             status,
+@@ -820,7 +817,7 @@ mod tests {
+             (
+                 "unsupported endpoint",
+                 ApiError::UnsupportedEndpoint {
+-                    path: "/v1/responses".into(),
++                    path: "/v1/loads".into(),
+                 },
+                 StatusCode::NOT_IMPLEMENTED,
+                 "unsupported_endpoint",
+diff --git a/sgl-router/src/server/routes/messages.rs b/sgl-router/src/server/routes/messages.rs
+index c94146c..04b9ac7 100644
+--- a/sgl-router/src/server/routes/messages.rs
++++ b/sgl-router/src/server/routes/messages.rs
+@@ -9,12 +9,11 @@ use std::sync::Arc;
+ 
+ use axum::body::Body;
+ use axum::extract::{Request, State};
+-use axum::http::{header, HeaderMap, HeaderValue, Response, StatusCode};
++use axum::http::{header, HeaderMap, Response, StatusCode};
+ use axum::middleware::Next;
+ use axum::response::IntoResponse;
+ use bytes::Bytes;
+ 
+-use crate::discovery::ModelId;
+ use crate::off_worker;
+ use crate::protocol::anthropic::{
+     self, response::chat_to_message, stream::MessagesStream, EchoContext,
+@@ -22,18 +21,12 @@ use crate::protocol::anthropic::{
+ use crate::protocol::sse::transduce_body;
+ use crate::server::app_context::AppContext;
+ use crate::server::error::ApiError;
+-use crate::server::routes::chat::{
+-    chat_completions, enforce_minimax_m31_thinking, MAX_CHAT_BODY_BYTES,
++use crate::server::routes::chat::{chat_completions, enforce_minimax_m31_thinking};
++use crate::server::routes::reply::{
++    is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
+ };
+ use crate::server::routes::tokenize::served_tokenizer;
+ 
+-/// Cap on a buffered non-streaming upstream reply. Pinned to the compiled-in
+-/// request default, not the configured request cap: a reply grows with the
+-/// generated output, not with the prompt, so raising the request cap for large
+-/// prompts should not raise per-reply memory, and lowering it should not start
+-/// failing large replies.
+-const MAX_REPLY_BYTES: usize = MAX_CHAT_BODY_BYTES;
+-
+ pub(crate) async fn messages(
+     State(ctx): State<Arc<AppContext>>,
+     headers: HeaderMap,
+@@ -101,26 +94,11 @@ fn parse(
+     anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)
+ }
+ 
+-/// Whether every worker of the served model renders a system message after
+-/// the first; a worker that does not report it counts as no.
+-fn model_supports_inline_system(ctx: &AppContext) -> bool {
+-    let workers = ctx
+-        .registry
+-        .workers_for(&ModelId(ctx.config.model.id.clone()));
+-    !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system())
+-}
+-
+ /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
+ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Response<Body> {
+     let (mut parts, body) = resp.into_parts();
+-    let is_sse = parts
+-        .headers
+-        .get(header::CONTENT_TYPE)
+-        .and_then(|v| v.to_str().ok())
+-        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+-
+     if let Some((echo, true)) = &echo {
+-        if parts.status.is_success() && is_sse {
++        if parts.status.is_success() && is_sse(&parts) {
+             parts.headers.remove(header::CONTENT_LENGTH);
+             return Response::from_parts(
+                 parts,
+@@ -183,12 +161,3 @@ pub(crate) async fn envelope_413(req: Request, next: Next) -> Response<Body> {
+         anthropic::error_body(413, "request body is too large"),
+     )
+ }
+-
+-fn rebuild(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response<Body> {
+-    parts.headers.remove(header::CONTENT_LENGTH);
+-    parts.headers.insert(
+-        header::CONTENT_TYPE,
+-        HeaderValue::from_static("application/json"),
+-    );
+-    Response::from_parts(parts, Body::from(body))
+-}
+diff --git a/sgl-router/src/server/routes/mod.rs b/sgl-router/src/server/routes/mod.rs
+index 0622f10..a4b3d88 100644
+--- a/sgl-router/src/server/routes/mod.rs
++++ b/sgl-router/src/server/routes/mod.rs
+@@ -7,6 +7,8 @@ pub mod health;
+ pub mod messages;
+ pub mod metrics;
+ pub mod models;
++mod reply;
++pub mod responses;
+ pub mod tokenize;
+ pub mod unsupported;
+ pub mod worker_info;
+diff --git a/sgl-router/src/server/routes/reply.rs b/sgl-router/src/server/routes/reply.rs
+new file mode 100644
+index 0000000..2e72ffe
+--- /dev/null
++++ b/sgl-router/src/server/routes/reply.rs
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! Shared by the routes that convert a chat reply into another protocol.
++
++use axum::body::Body;
++use axum::http::response::Parts;
++use axum::http::{header, HeaderValue, Response};
++
++use crate::discovery::ModelId;
++use crate::server::app_context::AppContext;
++use crate::server::routes::chat::MAX_CHAT_BODY_BYTES;
++
++/// Cap on a buffered non-streaming upstream reply. Pinned to the compiled-in
++/// request default, not the configured request cap: a reply grows with the
++/// generated output, not with the prompt, so raising the request cap for large
++/// prompts should not raise per-reply memory, and lowering it should not start
++/// failing large replies.
++pub(super) const MAX_REPLY_BYTES: usize = MAX_CHAT_BODY_BYTES;
++
++/// Whether every worker of the served model renders a system message after
++/// the first; a worker that does not report it counts as no.
++pub(super) fn model_supports_inline_system(ctx: &AppContext) -> bool {
++    let workers = ctx
++        .registry
++        .workers_for(&ModelId(ctx.config.model.id.clone()));
++    !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system())
++}
++
++pub(super) fn is_sse(parts: &Parts) -> bool {
++    parts
++        .headers
++        .get(header::CONTENT_TYPE)
++        .and_then(|v| v.to_str().ok())
++        .is_some_and(|ct| ct.starts_with("text/event-stream"))
++}
++
++/// A JSON body on the upstream reply's status, headers and extensions.
++pub(super) fn rebuild(mut parts: Parts, body: Vec<u8>) -> Response<Body> {
++    parts.headers.remove(header::CONTENT_LENGTH);
++    parts.headers.insert(
++        header::CONTENT_TYPE,
++        HeaderValue::from_static("application/json"),
++    );
++    Response::from_parts(parts, Body::from(body))
++}
+diff --git a/sgl-router/src/server/routes/responses.rs b/sgl-router/src/server/routes/responses.rs
+new file mode 100644
+index 0000000..3eb6ef1
+--- /dev/null
++++ b/sgl-router/src/server/routes/responses.rs
+@@ -0,0 +1,164 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! `POST /v1/responses`: converted to chat and routed by [`chat_completions`];
++//! the reply is converted on the outer body.
++
++use std::sync::Arc;
++
++use axum::body::Body;
++use axum::extract::{Request, State};
++use axum::http::{header, HeaderMap, Response, StatusCode};
++use axum::middleware::Next;
++use axum::response::IntoResponse;
++use bytes::Bytes;
++use serde_json::Value;
++
++use crate::config::{ParamSpec, SamplingField};
++use crate::discovery::ModelId;
++use crate::off_worker;
++use crate::protocol::responses::{
++    self, response::chat_to_response, stream::ResponsesStream, Defaults, EchoContext,
++};
++use crate::protocol::sse::transduce_body;
++use crate::server::app_context::AppContext;
++use crate::server::error::ApiError;
++use crate::server::routes::chat::chat_completions;
++use crate::server::routes::reply::{
++    is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
++};
++
++/// The engine's `/v1/responses` samples at this temperature when neither the
++/// request nor the model sets one; its chat route samples at 1.0.
++const DEFAULT_TEMPERATURE: f64 = 0.7;
++
++pub(crate) async fn responses(
++    State(ctx): State<Arc<AppContext>>,
++    headers: HeaderMap,
++    body: Bytes,
++) -> Result<Response<Body>, ApiError> {
++    let defaults = Defaults {
++        model: &ctx.config.model.id,
++        temperature: default_temperature(&ctx),
++        inline_system: model_supports_inline_system(&ctx),
++        cache_report: reports_cached_tokens(&ctx),
++    };
++    // Input items carry base64 images: parse and rebuild off the async worker.
++    let prepared = off_worker::run_for_body(body.len(), || {
++        let req: Value = serde_json::from_slice(&body)
++            .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
++        let converted = match responses::to_chat(req, defaults) {
++            Ok(converted) => converted,
++            Err(refusal) => return Ok(Err(refusal)),
++        };
++        let chat_body = Bytes::from(
++            serde_json::to_vec(&converted.chat)
++                .map_err(|e| ApiError::Internal(anyhow::anyhow!("serialize chat request: {e}")))?,
++        );
++        Ok::<_, ApiError>(Ok((converted, chat_body)))
++    })?;
++    let (converted, chat_body) = match prepared {
++        Ok(prepared) => prepared,
++        Err(refusal) => {
++            let body = responses::error_body(
++                400,
++                &refusal.message,
++                refusal.param.into(),
++                StatusCode::BAD_REQUEST.as_u16().into(),
++            );
++            let (parts, _) = ApiError::BadRequest(refusal.message)
++                .into_response()
++                .into_parts();
++            return Ok(rebuild(parts, body));
++        }
++    };
++    let resp = chat_completions(State(ctx), headers, chat_body).await?;
++    Ok(adapt(resp, converted.echo, converted.stream).await)
++}
++
++/// Whether every worker of the served model runs with `--enable-cache-report`.
++fn reports_cached_tokens(ctx: &AppContext) -> bool {
++    let workers = ctx
++        .registry
++        .workers_for(&ModelId(ctx.config.model.id.clone()));
++    let mut settings = workers.iter().map(|w| w.openai_settings());
++    !workers.is_empty() && settings.all(|s| s.is_some_and(|s| s.enable_cache_report))
++}
++
++/// [`DEFAULT_TEMPERATURE`], unless the operator or the model sets one, which
++/// the chat route applies itself, or the operator's bounds exclude it, which
++/// the chat route enforces.
++fn default_temperature(ctx: &AppContext) -> Option<f64> {
++    let model = &ctx.config.model;
++    let contract = &model.sampling_overrides.params;
++    let allowed = match contract.get(&SamplingField::Temperature) {
++        None => true,
++        Some(ParamSpec::Range { lo, hi }) => (*lo..=*hi).contains(&DEFAULT_TEMPERATURE),
++        Some(ParamSpec::Exact(_)) => false,
++    };
++    let workers = ctx.registry.workers_for(&ModelId(model.id.clone()));
++    let from_model = workers.iter().all(|w| {
++        let source = w
++            .openai_settings()
++            .and_then(|s| s.sampling_defaults.as_deref());
++        source.unwrap_or("model") == "model"
++    });
++    let of_model = ctx
++        .tokenizers
++        .chat_model()
++        .generation_config
++        .get("temperature");
++    let set_by_model = from_model && of_model.is_some_and(|t| !t.is_null());
++    (allowed && !set_by_model).then_some(DEFAULT_TEMPERATURE)
++}
++
++/// The body limit answers before the handler runs, in plain text: gives that
++/// 413 the envelope too.
++pub(crate) async fn envelope_413(req: Request, next: Next) -> Response<Body> {
++    let reply = next.run(req).await;
++    let content_type = reply.headers().get(header::CONTENT_TYPE);
++    let is_json = content_type.is_some_and(|ct| ct.as_bytes().starts_with(b"application/json"));
++    if reply.status() != StatusCode::PAYLOAD_TOO_LARGE || is_json {
++        return reply;
++    }
++    let (parts, _) = reply.into_parts();
++    let body = responses::error_body(413, "request body is too large", Value::Null, 413.into());
++    rebuild(parts, body)
++}
++
++/// Keeps status, headers and extensions (access log); replaces the body.
++async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Response<Body> {
++    let (mut parts, body) = resp.into_parts();
++    if parts.status.is_success() && streaming && is_sse(&parts) {
++        parts.headers.remove(header::CONTENT_LENGTH);
++        return Response::from_parts(parts, transduce_body(body, ResponsesStream::new(echo)));
++    }
++
++    let bad_gateway = |mut parts: axum::http::response::Parts, message: &str| {
++        parts.status = StatusCode::BAD_GATEWAY;
++        let body = responses::error_body(502, message, Value::Null, 502.into());
++        rebuild(parts, body)
++    };
++    let status = parts.status.as_u16();
++    let bytes = match axum::body::to_bytes(body, MAX_REPLY_BYTES).await {
++        Ok(b) => b,
++        Err(e) => {
++            tracing::warn!(error = %e, "responses: failed to read upstream reply");
++            return bad_gateway(parts, "failed to read the upstream reply");
++        }
++    };
++    if !parts.status.is_success() {
++        return rebuild(parts, responses::wrap_error_body(&bytes, status));
++    }
++    // A non-streaming reply can be as large as a request body.
++    off_worker::run_for_body(bytes.len(), || {
++        let chat: Option<Value> = serde_json::from_slice(&bytes).ok();
++        match chat.and_then(|chat| chat_to_response(&chat, &echo)) {
++            Some(response) => rebuild(parts, serde_json::to_vec(&response).expect("serialize")),
++            None => {
++                tracing::warn!("responses: upstream reply is not a chat completion");
++                bad_gateway(parts, "upstream reply is not a valid chat completion")
++            }
++        }
++    })
++}
+diff --git a/sgl-router/src/server/routes/unsupported.rs b/sgl-router/src/server/routes/unsupported.rs
+index 0c6e858..de4da4b 100644
+--- a/sgl-router/src/server/routes/unsupported.rs
++++ b/sgl-router/src/server/routes/unsupported.rs
+@@ -9,9 +9,10 @@ use crate::server::error::ApiError;
+ use axum::http::Uri;
+ use axum::response::{IntoResponse, Response};
+ 
+-/// The OpenAI Responses and Conversations APIs, and the engine's `/v1/loads`.
++/// The stored-response routes of the OpenAI Responses API (the router is
++/// stateless; `POST /v1/responses` itself is served), the Conversations API,
++/// and the engine's `/v1/loads`.
+ pub(crate) const UNSUPPORTED_PATHS: &[&str] = &[
+-    "/v1/responses",
+     "/v1/responses/{*rest}",
+     "/v1/conversations",
+     "/v1/conversations/{*rest}",
+diff --git a/sgl-router/tests/proxy/main.rs b/sgl-router/tests/proxy/main.rs
+index 37fdd85..3360268 100644
+--- a/sgl-router/tests/proxy/main.rs
++++ b/sgl-router/tests/proxy/main.rs
+@@ -31,6 +31,7 @@ mod pd_protocol_binding;
+ mod radix_tree_routing;
+ mod reorg_launch;
+ mod rerank_routing;
++mod responses_api;
+ mod retry;
+ mod roundrobin_input_ids;
+ mod sampling_overrides;
+diff --git a/sgl-router/tests/proxy/responses_api.rs b/sgl-router/tests/proxy/responses_api.rs
+new file mode 100644
+index 0000000..8e8b9da
+--- /dev/null
++++ b/sgl-router/tests/proxy/responses_api.rs
+@@ -0,0 +1,305 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! `POST /v1/responses` end to end.
++
++use axum::body::Body;
++use axum::http::{Request, StatusCode};
++use serde_json::{json, Value};
++use sgl_router::config::{Cli, Config};
++use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
++use sgl_router::policies::factory::build_registry_with_defaults;
++use sgl_router::proxy::Proxy;
++use sgl_router::server::app::build_router;
++use sgl_router::server::app_context::AppContext;
++use sgl_router::tokenizer::TokenizerRegistry;
++use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
++use sglang_processor::openai::OpenAiSettings;
++use std::sync::Arc;
++use std::time::Duration;
++use tower::ServiceExt;
++
++use crate::common::mock_worker::MockWorker;
++use crate::common::streaming::collect_body;
++
++const MODEL: &str = "tiny";
++
++fn config(tokenizer: &str) -> Config {
++    <Cli as clap::Parser>::parse_from([
++        "sgl-router",
++        "--model-id",
++        MODEL,
++        "--tokenizer-path",
++        tokenizer,
++        "--worker-urls",
++        "http://placeholder:0",
++    ])
++    .into_config()
++    .expect("flags must parse")
++}
++
++fn build_ctx(url: String) -> Arc<AppContext> {
++    build_ctx_with(url, "tests/fixtures/tiny_tokenizer.json", None)
++}
++
++/// [`build_ctx`] whose worker reported `openai` settings.
++fn build_ctx_with(
++    url: String,
++    tokenizer: &str,
++    openai: Option<Arc<OpenAiSettings>>,
++) -> Arc<AppContext> {
++    let cfg = config(tokenizer);
++    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
++    let registry = Arc::new(WorkerRegistry::default());
++    let spec = WorkerSpec {
++        id: WorkerId(url.clone()),
++        url,
++        mode: WorkerMode::Plain,
++        model_ids: vec![ModelId(MODEL.into())],
++        ..Default::default()
++    };
++    let profile = EngineProfile {
++        openai,
++        ..WireProtocol::default().into()
++    };
++    let _ = registry.add_with_cb(spec, None, profile);
++    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
++    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
++    Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
++}
++
++async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
++    let req = Request::builder()
++        .method("POST")
++        .uri(path)
++        .header("content-type", "application/json")
++        .body(Body::from(serde_json::to_vec(&body).unwrap()))
++        .unwrap();
++    let res = build_router(ctx).oneshot(req).await.unwrap();
++    let status = res.status();
++    let ct = res
++        .headers()
++        .get("content-type")
++        .map(|v| v.to_str().unwrap().to_owned())
++        .unwrap_or_default();
++    (status, ct, collect_body(res.into_body()).await.to_vec())
++}
++
++fn captured(mock: &MockWorker) -> Value {
++    let b = mock.captured.lock().unwrap().last_body.clone().unwrap();
++    serde_json::from_slice(&b).unwrap()
++}
++
++#[tokio::test]
++async fn buffered_response_object() {
++    let mock = MockWorker::start(vec![]).await;
++    let ctx = build_ctx(mock.url.clone());
++    let (status, ct, body) = post(
++        ctx,
++        "/v1/responses",
++        json!({"model": MODEL, "input": "reply OK", "instructions": "be brief",
++               "max_output_tokens": 512}),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
++    assert!(ct.starts_with("application/json"));
++    let r: Value = serde_json::from_slice(&body).unwrap();
++    assert_eq!(r["object"], "response");
++    assert!(r["id"].as_str().unwrap().starts_with("resp_"));
++    assert_eq!(r["model"], MODEL);
++    assert_eq!(r["status"], "completed");
++    assert_eq!(r["instructions"], "be brief");
++    assert_eq!(r["max_output_tokens"], 512);
++    assert_eq!(r["output"][0]["type"], "message");
++    assert_eq!(r["output"][0]["content"][0]["text"], "ok");
++    assert!(r["usage"].is_object());
++
++    let sent = captured(&mock);
++    assert_eq!(
++        sent["messages"],
++        json!([{"role": "system", "content": "be brief"},
++               {"role": "user", "content": "reply OK"}])
++    );
++    assert_eq!(sent["max_completion_tokens"], 512);
++    assert!(sent.get("input").is_none());
++    assert!(sent.get("instructions").is_none());
++}
++
++#[tokio::test]
++async fn streaming_event_sequence() {
++    let mock = MockWorker::start(vec![
++        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"},\"finish_reason\":null}]}\n\n",
++        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"O\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"con",
++        "tent\":\"K\"},\"finish_reason\":\"stop\"}]}\n\n",
++        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
++        "data: [DONE]\n\n",
++    ])
++    .await;
++    let ctx = build_ctx(mock.url.clone());
++    let (status, ct, body) = post(
++        ctx,
++        "/v1/responses",
++        json!({"model": MODEL, "input": "reply OK", "stream": true}),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(ct.starts_with("text/event-stream"), "{ct}");
++
++    let text = String::from_utf8(body).unwrap();
++    let events: Vec<(String, Value)> = text
++        .split("\n\n")
++        .filter(|b| !b.is_empty())
++        .map(|b| {
++            let mut l = b.lines();
++            let ev = l
++                .next()
++                .unwrap()
++                .strip_prefix("event: ")
++                .unwrap()
++                .to_owned();
++            let data =
++                serde_json::from_str(l.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
++            (ev, data)
++        })
++        .collect();
++    for (i, (ev, data)) in events.iter().enumerate() {
++        assert_eq!(data["type"], ev.as_str());
++        assert_eq!(data["sequence_number"], i as u64);
++    }
++    assert_eq!(events[0].0, "response.created");
++    assert_eq!(events[1].0, "response.in_progress");
++    let deltas: String = events
++        .iter()
++        .filter(|(e, _)| e == "response.output_text.delta")
++        .map(|(_, d)| d["delta"].as_str().unwrap())
++        .collect();
++    assert_eq!(deltas, "OK");
++    let (last, done) = events.last().unwrap();
++    assert_eq!(last, "response.completed");
++    assert_eq!(done["response"]["output"][0]["type"], "reasoning");
++    assert_eq!(done["response"]["output"][1]["content"][0]["text"], "OK");
++    assert_eq!(done["response"]["usage"]["total_tokens"], 8);
++    assert!(!text.contains("[DONE]"));
++
++    assert_eq!(captured(&mock)["stream_options"]["include_usage"], true);
++}
++
++#[tokio::test]
++async fn engine_error_is_rewrapped() {
++    let message = format!("invalid json_schema: {}", "x".repeat(600));
++    let mock = MockWorker::start_returning_error(
++        StatusCode::BAD_REQUEST,
++        json!({"object": "error", "message": message, "type": "BadRequestError",
++               "param": null, "code": 400}),
++    )
++    .await;
++    for stream in [false, true] {
++        let (status, _, body) = post(
++            build_ctx(mock.url.clone()),
++            "/v1/responses",
++            json!({"model": MODEL, "input": "x", "stream": stream,
++                   "text": {"format": {"type": "json_schema", "name": "s", "schema": "nope"}}}),
++        )
++        .await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert_eq!(
++            serde_json::from_slice::<Value>(&body).unwrap(),
++            json!({"error": {"message": message, "type": "invalid_request_error",
++                             "param": null, "code": 400}})
++        );
++    }
++}
++
++#[tokio::test]
++async fn router_side_rejections_name_the_parameter() {
++    let mock = MockWorker::start(vec![]).await;
++    for (param, value) in [
++        ("previous_response_id", json!("resp_1")),
++        ("background", json!(true)),
++        ("include", json!(["nope"])),
++    ] {
++        let mut req = json!({"model": MODEL, "input": "x"});
++        req[param] = value;
++        let (status, _, body) = post(build_ctx(mock.url.clone()), "/v1/responses", req).await;
++        assert_eq!(status, StatusCode::BAD_REQUEST, "{param}");
++        let v: Value = serde_json::from_slice(&body).unwrap();
++        assert_eq!(v["error"]["param"], param);
++        assert_eq!(v["error"]["type"], "invalid_request_error");
++        assert!(!v["error"]["message"].as_str().unwrap().is_empty());
++    }
++    assert!(
++        mock.captured.lock().unwrap().last_body.is_none(),
++        "rejected requests must not reach the engine"
++    );
++}
++
++/// The engine's Responses route samples at 0.7 where its chat route samples
++/// at 1.0, unless the model's generation config is in use and sets another.
++#[tokio::test]
++async fn default_temperature_is_the_engines() {
++    let mock = MockWorker::start(vec![]).await;
++    let plain = "tests/fixtures/tiny_tokenizer.json";
++    let dir = tempfile::tempdir().unwrap();
++    let configured = dir.path().join("tokenizer.json");
++    std::fs::copy(plain, &configured).unwrap();
++    let config = configured.with_file_name("generation_config.json");
++    std::fs::write(config, r#"{"temperature": 0.6}"#).unwrap();
++    let configured = configured.to_str().unwrap();
++    let settings = |source: &str| {
++        Some(Arc::new(OpenAiSettings {
++            sampling_defaults: Some(source.into()),
++            ..Default::default()
++        }))
++    };
++    for (tokenizer, openai, want) in [
++        (plain, None, json!(0.7)),
++        (plain, settings("model"), json!(0.7)),
++        (configured, None, Value::Null),
++        (configured, settings("model"), Value::Null),
++        (configured, settings("openai"), json!(0.7)),
++    ] {
++        let ctx = build_ctx_with(mock.url.clone(), tokenizer, openai.clone());
++        let req = json!({"model": MODEL, "input": "x"});
++        let (status, _, _) = post(ctx, "/v1/responses", req).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(
++            captured(&mock)["temperature"],
++            want,
++            "{tokenizer} {openai:?}"
++        );
++    }
++}
++
++#[tokio::test]
++async fn truncated_upstream_reply_is_502() {
++    let mock = MockWorker::start_returning_partial_body(
++        StatusCode::OK,
++        br#"{"choices": [{"message": {"content": "cut"#,
++    )
++    .await;
++    let (status, _, body) = post(
++        build_ctx(mock.url.clone()),
++        "/v1/responses",
++        json!({"model": MODEL, "input": "x"}),
++    )
++    .await;
++    assert_eq!(status, StatusCode::BAD_GATEWAY);
++    let v: Value = serde_json::from_slice(&body).unwrap();
++    assert_eq!(v["error"]["type"], "server_error");
++}
++
++#[tokio::test]
++async fn oversized_body_uses_the_openai_envelope() {
++    let mock = MockWorker::start(vec![]).await;
++    let big = "x".repeat(sgl_router::server::routes::chat::MAX_CHAT_BODY_BYTES);
++    let (status, _, body) = post(
++        build_ctx(mock.url.clone()),
++        "/v1/responses",
++        json!({"model": MODEL, "input": big}),
++    )
++    .await;
++    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
++    let error = &serde_json::from_slice::<Value>(&body).unwrap()["error"];
++    assert_eq!(error["type"], "invalid_request_error");
++    assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
++}
