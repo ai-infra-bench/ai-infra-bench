@@ -192,6 +192,7 @@ class FrozenContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
             (repo / ".github" / "scripts").mkdir(parents=True)
+            (repo / ".github" / "workflows").mkdir(parents=True)
             (repo / "tools").mkdir(parents=True)
             (repo / ".github" / "runner-classes.json").write_text('{"schema_version": "v1", "accelerators": {}}\n')
             (repo / ".github" / "scripts" / "task_ci.py").write_text(
@@ -199,6 +200,9 @@ class FrozenContractTests(unittest.TestCase):
             )
             (repo / ".github" / "scripts" / "ci_gpu_docker.py").write_text("class Env:\n    def start(self): pass\n")
             (repo / ".github" / "scripts" / "gpu_pool.py").write_text("POOL_LABEL = 'x'\ndef main(): pass\n")
+            (repo / ".github" / "workflows" / "frozen-contract-guard.yml").write_text("name: Guard\n")
+            (repo / ".github" / "workflows" / "task-validation.yml").write_text("name: Validate\n")
+            (repo / ".github" / "workflows" / "ci-runner-tests.yml").write_text("name: CI\n")
             (repo / "tools" / "eval_receipt.py").write_text("WILSON_Z_95 = 1.96\ndef verify_receipt(r): pass\n")
             lock_path = repo / ".github" / "harness_contract.lock"
 
@@ -229,16 +233,56 @@ class FrozenContractTests(unittest.TestCase):
             self.assertFalse(res_json["ok"])
             self.assertEqual(res_json["diffs"][0]["target"], ".github/runner-classes.json")
 
+            # Mutating frozen-contract-guard.yml fails immediately
+            (repo / ".github" / "runner-classes.json").write_text('{"schema_version": "v1", "accelerators": {}}\n')
+            (repo / ".github" / "workflows" / "frozen-contract-guard.yml").write_text("name: Tampered\n")
+            res_wf = frozen.check_lock(repo, lock_path)
+            self.assertFalse(res_wf["ok"])
+            self.assertEqual(res_wf["diffs"][0]["reason"], "CONTRACT_DRIFT")
+            self.assertEqual(res_wf["diffs"][0]["target"], ".github/workflows/frozen-contract-guard.yml")
+
     def test_frozen_contract_guard_workflow_invariants_truncation_and_commit_binding(self):
+        import yaml
+
         wf_path = REPO_ROOT / ".github" / "workflows" / "frozen-contract-guard.yml"
         self.assertTrue(wf_path.is_file())
         text = wf_path.read_text(encoding="utf-8")
-        self.assertIn("pull_request_target:", text)
+        doc = yaml.safe_load(text)
+        # PyYAML 1.1 parses bare `on:` as boolean True.
+        triggers = doc.get("on", doc.get(True))
+        self.assertIsInstance(triggers, dict)
+        self.assertIn("pull_request", triggers)
+        self.assertNotIn("pull_request_target", triggers)
+        self.assertEqual(
+            set(triggers["pull_request"]["types"]),
+            {"opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"},
+        )
+        self.assertIn("concurrency", doc)
+        self.assertEqual(
+            doc["concurrency"]["cancel-in-progress"],
+            "${{ github.event.action == 'synchronize' }}",
+        )
         self.assertNotIn("actions/checkout", text)
-        self.assertNotIn("${{", text)
+        steps = doc["jobs"]["guard-harness-paths"]["steps"]
+        self.assertEqual(len(steps), 1)
+        script_body = steps[0]["with"]["script"]
+        # Zero GitHub Actions template interpolation inside the JS script body.
+        self.assertNotIn("${{", script_body)
         self.assertIn("contents: read", text)
         self.assertIn("pull-requests: read", text)
         self.assertIn("allow-harness-change", text)
+        # Safe read-only fork fallback via author_association (OWNER / MEMBER) gated strictly on HTTP 403/404.
+        self.assertIn("MAINTAINER_ASSOCIATIONS", script_body)
+        self.assertIn("'OWNER'", script_body)
+        self.assertIn("'MEMBER'", script_body)
+        self.assertIn("status === 403 || status === 404", script_body)
+        self.assertIn("pr.author_association", script_body)
+        self.assertIn("rev.author_association", script_body)
+        self.assertNotIn("sender.author_association", script_body)
+        # CODEOWNERS protects /.github/ and /tools/
+        codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("/.github/", codeowners)
+        self.assertIn("/tools/", codeowners)
         # Fail-closed on GitHub's 3,000-file pulls.listFiles cap
         self.assertIn("pr.changed_files", text)
         self.assertIn("3000", text)
@@ -296,7 +340,36 @@ jobs:
 """
         self.assertEqual(action_pins.audit_workflow_text("good.yml", good_wf, "0.22.0", strict=True), [])
 
+        canonical_read_wf = f"""name: CanonicalRead
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@{sha}
+        with:
+          persist-credentials: false
+      - name: Install Harbor from canonical file
+        run: |
+          HARBOR_VERSION="$(tr -d '[:space:]' < .github/HARBOR_VERSION)"
+          python -m pip install "harbor==${{HARBOR_VERSION}}"
+"""
+        self.assertEqual(
+            action_pins.audit_workflow_text("canonical.yml", canonical_read_wf, "0.22.0", strict=True),
+            [],
+        )
+
         adversarial_cases = [
+            (
+                "non_canonical_harbor_file_read",
+                'name: T\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n          HARBOR_VERSION="$(cat /tmp/other)"\n          pip install "harbor==${HARBOR_VERSION}"\n',
+                "HARBOR_VERSION_DRIFT",
+            ),
+            (
+                "injected_canonical_harbor_read",
+                'name: T\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n          HARBOR_VERSION="$(cat .github/HARBOR_VERSION; echo 9.9.9)"\n          pip install "harbor==${HARBOR_VERSION}"\n',
+                "HARBOR_VERSION_DRIFT",
+            ),
             (
                 "quoted_uses_key",
                 'name: T\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - "uses": evil/action@main\n',

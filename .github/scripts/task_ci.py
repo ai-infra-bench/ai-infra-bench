@@ -920,6 +920,7 @@ def matrix_entry(task_dir: Path, mode: str) -> dict[str, Any]:
         "platform": runner["platform"],
         "data_proxy_url": runner.get("data_proxy_url", ""),
         "approval_environment": approval_environment,
+        "timeout_minutes": 120 if gpus == 0 else 240,
     }
     if gpus > 0:
         entry["device_backend"] = runner.get("device_backend", "nvidia")

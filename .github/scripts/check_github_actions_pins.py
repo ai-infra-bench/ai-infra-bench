@@ -46,6 +46,9 @@ HARBOR_VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9._+-]*$")
 SHELL_HARBOR_ASSIGN_RE = re.compile(
     r"(?:^|[;\s&|(])(?:export\s+)?HARBOR_VERSION\s*=\s*['\"]?([^'\"\s;#&|)]+)['\"]?"
 )
+SHELL_CANONICAL_HARBOR_READ_RE = re.compile(
+    r"""(?:^|[;\s&|(])(?:export\s+)?HARBOR_VERSION\s*=\s*["']?\$\(\s*(?:cat\s+\.github/HARBOR_VERSION|tr\s+-d\s+['"]?\[:space:\]['"]?\s*<\s*\.github/HARBOR_VERSION)\s*\)["']?(?=$|[\s;|&)])"""
+)
 SHELL_HARBOR_PIN_RE = re.compile(r"\bharbor==([0-9][A-Za-z0-9._+-]*)")
 SHELL_HARBOR_VAR_REF_RE = re.compile(
     r"""\bharbor==(?:"?\$\{?HARBOR_VERSION\}?"?|'\$\{?HARBOR_VERSION\}?')"""
@@ -290,7 +293,13 @@ def _check_run_script(
 
     # 1. Check inline shell HARBOR_VERSION=... assignments
     shell_var_pinned = env_harbor_pinned
+    canonical_read_spans = [
+        (m.start(), m.end()) for m in SHELL_CANONICAL_HARBOR_READ_RE.finditer(joined)
+    ]
     for m in SHELL_HARBOR_ASSIGN_RE.finditer(joined):
+        if any(start <= m.start() < end for start, end in canonical_read_spans):
+            shell_var_pinned = True
+            continue
         assigned = m.group(1)
         if assigned != expected_harbor_version:
             findings.append(
