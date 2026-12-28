@@ -265,7 +265,7 @@ def prescreen_task(task_dir: Path) -> TaskPrescreen:
         try:
             manifest = json.loads(ci_cases_path.read_text(encoding="utf-8"))
             reward_type = str(manifest.get("reward_type", "binary"))
-            if "rubric" in manifest or reward_type == "float":
+            if "rubric" in manifest or reward_type in ("float", "rubric"):
                 has_rubric = True
         except (OSError, json.JSONDecodeError):
             pass
