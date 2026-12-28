@@ -10,10 +10,12 @@ import type { TaskSummary } from "@/app/lib/tasks";
 import { formatLabel, formatTaskHardware } from "@/app/lib/task-format";
 import {
   availableDomains,
+  availableScoringModes,
   DOMAIN_LABELS,
   filterTasks,
   paginateTasks,
   readFilters,
+  SCORING_LABELS,
   workloadKey,
   writeFilters,
   type FilterState,
@@ -148,8 +150,24 @@ export function CatalogueBrowser({
       domain: option.value as FilterState["domain"],
     }).length,
   }));
+  const scoringModes = availableScoringModes(tasks);
+  const scoringOptions = [
+    { value: "all", label: "All" },
+    ...scoringModes.map((value) => ({
+      value,
+      label: SCORING_LABELS[value],
+    })),
+  ].map((option) => ({
+    ...option,
+    count: filterTasks(tasks, {
+      ...state,
+      scoring: option.value as FilterState["scoring"],
+    }).length,
+  }));
   const facetCount =
-    Number(state.workload !== "all") + Number(state.domain !== "all");
+    Number(state.workload !== "all") +
+    Number(state.domain !== "all") +
+    Number(state.scoring !== "all");
   const update = (patch: Partial<FilterState>, pageChange = false) => {
     const next = { ...state, page: 1, ...patch };
     const url =
@@ -225,6 +243,16 @@ export function CatalogueBrowser({
                 update({ domain: domain as FilterState["domain"] })
               }
             />
+            {scoringModes.length > 1 && (
+              <ChoiceFacet
+                label="Scoring"
+                value={state.scoring}
+                options={scoringOptions}
+                onChange={(scoring) =>
+                  update({ scoring: scoring as FilterState["scoring"] })
+                }
+              />
+            )}
           </div>
         </aside>
         <div className="explorer-content">

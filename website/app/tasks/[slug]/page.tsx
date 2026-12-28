@@ -3,7 +3,7 @@ import { notFound } from 'next/navigation';
 import { SiteFooter } from '@/app/components/site-footer';
 import { SiteHeader } from '@/app/components/site-header';
 import { TaskContentTabs } from '@/app/components/task-content-tabs';
-import { formatLabel, formatTaskTitle } from '@/app/lib/task-format';
+import { formatLabel, formatScoringMode, formatTaskTitle } from '@/app/lib/task-format';
 import { getTask, tasks, type ManifestSection, type ManifestValue } from '@/app/lib/tasks';
 
 type TaskPageProps = {
@@ -20,6 +20,8 @@ const metadataLabels: Record<string, string> = {
   gpus: 'GPUs',
   memory_mb: 'Memory',
   network_mode: 'Network',
+  oracle_target: 'Oracle target',
+  scoring: 'Scoring',
   storage_mb: 'Storage',
   task_version: 'Task version',
   timeout_sec: 'Timeout',
@@ -98,9 +100,13 @@ export default async function TaskPage({ params }: TaskPageProps) {
   const next = index < tasks.length - 1 ? tasks[index + 1] : null;
   const compute = { ...task.manifest.environment };
 
-  const taskKeys = ['task_type', 'keywords'];
+  const taskKeys = ['task_type', 'scoring', 'oracle_target', 'keywords'];
   const taskMetadata: ManifestSection = {
     task_type: task.taskType,
+    scoring: formatScoringMode(task.rewardType),
+    ...(typeof task.oracleExpectedReward === 'number'
+      ? { oracle_target: task.oracleExpectedReward }
+      : {}),
     keywords: task.keywords.slice(1),
   };
   const metadataGroups = [

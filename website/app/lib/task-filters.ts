@@ -22,16 +22,34 @@ export function availableDomains(tasks: TaskSummary[]) {
   );
 }
 
+export type ScoringMode = "binary" | "continuous";
+export const SCORING_LABELS: Record<ScoringMode, string> = {
+  binary: "Binary 0/1",
+  continuous: "Continuous [0, 1]",
+};
+export function taskScoringMode(
+  task: Pick<TaskSummary, "rewardType">,
+): ScoringMode {
+  return task.rewardType === "float" ? "continuous" : "binary";
+}
+export function availableScoringModes(tasks: TaskSummary[]): ScoringMode[] {
+  return (Object.keys(SCORING_LABELS) as ScoringMode[]).filter((mode) =>
+    tasks.some((task) => taskScoringMode(task) === mode),
+  );
+}
+
 export type FilterState = {
   q: string;
   workload: string;
   domain: "all" | TaskDomain;
+  scoring: "all" | ScoringMode;
   page: number;
 };
 export const DEFAULT_FILTERS: FilterState = {
   q: "",
   workload: "all",
   domain: "all",
+  scoring: "all",
   page: 1,
 };
 export function workloadKey(value: string | null) {
@@ -57,6 +75,8 @@ export function filterTasks(tasks: TaskSummary[], state: FilterState) {
         return false;
       const domain = taskDomain(task);
       if (state.domain !== "all" && domain !== state.domain) return false;
+      const scoringMode = taskScoringMode(task);
+      if (state.scoring !== "all" && scoringMode !== state.scoring) return false;
       const haystack = text(
         [
           task.name,
@@ -67,6 +87,7 @@ export function filterTasks(tasks: TaskSummary[], state: FilterState) {
           task.gpus > 0 ? "GPU" : "CPU",
           ...task.gpuTypes,
           domain ? DOMAIN_LABELS[domain] : "",
+          scoringMode === "continuous" ? "continuous float rubric" : "binary",
         ].join(" "),
       );
       return words.every((word) => haystack.includes(word));
@@ -98,12 +119,14 @@ export function readFilters(search: string, tasks: TaskSummary[]): FilterState {
   const workloads = new Set(tasks.map((t) => workloadKey(t.taskType)));
   const workload = workloadKey(params.get("type"));
   const domain = params.get("domain") as TaskDomain;
+  const scoring = params.get("scoring") as ScoringMode;
   const rawPage = params.get("page") ?? "1",
     page = /^\d+$/.test(rawPage) ? Number(rawPage) : 1;
   return {
     q: params.get("q") ?? "",
     workload: workloads.has(workload) ? workload : "all",
     domain: availableDomains(tasks).includes(domain) ? domain : "all",
+    scoring: availableScoringModes(tasks).includes(scoring) ? scoring : "all",
     page: Number.isSafeInteger(page) && page > 0 ? page : 1,
   };
 }
@@ -114,6 +137,7 @@ export function writeFilters(state: FilterState, existingSearch = "") {
     "q",
     "type",
     "domain",
+    "scoring",
     "page",
     "subsystem",
     "result",
@@ -124,10 +148,16 @@ export function writeFilters(state: FilterState, existingSearch = "") {
   if (state.q) params.set("q", state.q);
   if (state.workload !== "all") params.set("type", state.workload);
   if (state.domain !== "all") params.set("domain", state.domain);
+  if (state.scoring !== "all") params.set("scoring", state.scoring);
   if (state.page > 1) params.set("page", String(state.page));
   const query = params.toString();
   return query ? "?" + query : "";
 }
 export function hasFilters(state: FilterState) {
-  return Boolean(state.q || state.workload !== "all" || state.domain !== "all");
+  return Boolean(
+    state.q ||
+      state.workload !== "all" ||
+      state.domain !== "all" ||
+      state.scoring !== "all",
+  );
 }

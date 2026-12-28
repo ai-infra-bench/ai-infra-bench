@@ -9,6 +9,7 @@ import remarkRehype from 'remark-rehype';
 import { createHighlighter } from 'shiki';
 import { unified } from 'unified';
 import { loadProjectsRegistry, resolveProjectRepository } from './project-registry.mjs';
+import { extractTaskScoring } from './task-scoring.mjs';
 
 const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tasksDir = path.resolve(projectDir, '..', 'tasks');
@@ -300,6 +301,13 @@ for (const entry of entries) {
     await readTextFiles(path.join(taskDir, 'environment')),
     ['Dockerfile'],
   );
+  let ciCasesManifest = null;
+  try {
+    ciCasesManifest = JSON.parse(await readFile(path.join(taskDir, 'validation', 'ci-cases.json'), 'utf8'));
+  } catch {
+    ciCasesManifest = null;
+  }
+  const scoring = extractTaskScoring(ciCasesManifest);
   const instructionDocuments = [];
   for (const [installedPath, name] of Object.entries(INSTRUCTION_DOCUMENTS[entry.name] ?? {})) {
     const file = environmentFiles.find((candidate) => candidate.name === name);
@@ -319,6 +327,8 @@ for (const entry of entries) {
     keywords,
     ...(getValue(metadata, 'domain') ? { domain: getValue(metadata, 'domain') } : {}),
     taskType: getValue(metadata, 'task_type'),
+    rewardType: scoring.rewardType,
+    ...(scoring.oracleExpectedReward !== null ? { oracleExpectedReward: scoring.oracleExpectedReward } : {}),
     // The leading keyword identifies the project; task manifests omit repository.
     repository: resolveProjectRepository(keywords, projectRegistry, entry.name),
     baseCommit: getValue(metadata, 'base_commit'),
@@ -371,6 +381,8 @@ const taskIndex = tasks.map((task) => ({
   keywords: task.keywords,
   ...(task.domain ? { domain: task.domain } : {}),
   taskType: task.taskType,
+  rewardType: task.rewardType,
+  ...(task.oracleExpectedReward !== undefined ? { oracleExpectedReward: task.oracleExpectedReward } : {}),
   repository: task.repository,
   gpus: task.gpus,
   gpuTypes: task.gpuTypes,

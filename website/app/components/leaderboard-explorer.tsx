@@ -9,6 +9,14 @@ import {
 } from "@radix-ui/react-icons";
 import { withRouteBasePath } from "@/app/lib/base-path";
 import { modelColor } from "@/app/lib/leaderboard-chart";
+import {
+  attemptDotClass,
+  formatMeanScore,
+  formatMeanScoreCi95,
+  hasContinuousLeaderboard,
+  type LeaderboardConfiguration,
+  type LeaderboardData,
+} from "@/app/lib/leaderboard-scoring";
 import { formatTaskTitle } from "@/app/lib/task-format";
 import { tasks as activeTasks } from "@/app/lib/tasks";
 
@@ -16,55 +24,8 @@ const ACTIVE_TASK_SLUGS = new Set(activeTasks.map((task) => task.slug));
 const ARCHIVED_TASK_BASE_URL =
   "https://github.com/ai-infra-bench/ai-infra-bench/tree/main/archived_tasks/";
 
-type TaskResult = {
-  task: string;
-  attempts: number;
-  passes: number;
-  costUsd: number;
-  costObservedAttempts: number;
-};
-type Configuration = {
-  id: string;
-  model: string;
-  effort: string;
-  batchLabel: string;
-  agent: string;
-  agentVersion: string;
-  status: string;
-  metrics: {
-    passAverage: number | null;
-    passAverageStd: number | null;
-    repetitionPassRates: number[] | null;
-    passAtK: number | null;
-    passedTrials: number;
-    validTrials: number;
-    expectedTrials: number;
-    tasksPassed: number;
-    taskCount: number;
-    completeTasks: number;
-    totalCostUsd: number | null;
-    costObservedTrials: number;
-    averageCostUsd: number | null;
-    averageTurns: number | null;
-    averageToolCalls: number | null;
-    averageOutputTokens: number | null;
-    averageDurationMinutes: number | null;
-  };
-  tasks: TaskResult[];
-};
-
-type LeaderboardData = {
-  release: {
-    expectedAttempts: number;
-    validTrials: number;
-    expectedTrials: number;
-    status: string;
-    batches?: { release: string; label: string }[];
-  };
-  configurations: Configuration[];
-};
-
 type SortKey =
+  | "meanScore"
   | "passAverage"
   | "totalCostUsd"
   | "averageTurns"
@@ -82,7 +43,7 @@ function money(value: number | null) {
   return value === null ? "N/A" : "$" + value.toFixed(2);
 }
 
-function passAverage(configuration: Configuration) {
+function passAverage(configuration: LeaderboardConfiguration) {
   const { passAverage: mean, passAverageStd: std } = configuration.metrics;
   if (mean === null) return "N/A";
   return (
@@ -102,6 +63,18 @@ function passAverage(configuration: Configuration) {
   );
 }
 
+function meanScoreCell(configuration: LeaderboardConfiguration) {
+  const { meanScore, meanScoreCi95 } = configuration.metrics;
+  if (meanScore === null || meanScore === undefined) return "N/A";
+  const ci = formatMeanScoreCi95(meanScoreCi95);
+  return (
+    <span className="mean-score-cell">
+      <span className="stat-rate">{formatMeanScore(meanScore)}</span>
+      {ci && <span className="stat-ci">{ci}</span>}
+    </span>
+  );
+}
+
 export function LeaderboardExplorer({
   data,
   headingLevel = "h2",
@@ -111,7 +84,12 @@ export function LeaderboardExplorer({
 }) {
   const Heading = headingLevel;
   const BreakdownHeading = headingLevel === "h2" ? "h3" : "h4";
-  const [sortKey, setSortKey] = useState<SortKey>("passAverage");
+  const showContinuous = hasContinuousLeaderboard(data);
+  const fullSolveThreshold =
+    data.release.scoringSummary?.fullSolveThreshold ?? 1.0;
+  const [sortKey, setSortKey] = useState<SortKey>(
+    showContinuous ? "meanScore" : "passAverage",
+  );
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
   const [expanded, setExpanded] = useState<string | null>(null);
   const attempts = data.release.expectedAttempts;
@@ -166,8 +144,8 @@ export function LeaderboardExplorer({
   const sorted = useMemo(() => {
     const sign = sortDirection === "desc" ? -1 : 1;
     return [...data.configurations].sort((a, b) => {
-      const left = a.metrics[sortKey];
-      const right = b.metrics[sortKey];
+      const left = a.metrics[sortKey] ?? null;
+      const right = b.metrics[sortKey] ?? null;
       if (left === null) return right === null ? a.id.localeCompare(b.id) : 1;
       if (right === null) return -1;
       return (left - right) * sign || a.id.localeCompare(b.id);
@@ -187,12 +165,20 @@ export function LeaderboardExplorer({
     }
   };
 
-  const columns: { key: SortKey; label: string }[] = [
-    { key: "passAverage", label: "Pass avg" },
-    { key: "averageTurns", label: "Avg turns" },
-    { key: "averageToolCalls", label: "Avg tools" },
-    { key: "totalCostUsd", label: "Cost" },
-  ];
+  const columns: { key: SortKey; label: string }[] = showContinuous
+    ? [
+        { key: "meanScore", label: "Mean score (95% CI)" },
+        { key: "passAverage", label: "Full-solve" },
+        { key: "averageTurns", label: "Avg turns" },
+        { key: "averageToolCalls", label: "Avg tools" },
+        { key: "totalCostUsd", label: "Cost" },
+      ]
+    : [
+        { key: "passAverage", label: "Pass avg" },
+        { key: "averageTurns", label: "Avg turns" },
+        { key: "averageToolCalls", label: "Avg tools" },
+        { key: "totalCostUsd", label: "Cost" },
+      ];
 
   return (
     <>
@@ -202,6 +188,8 @@ export function LeaderboardExplorer({
             <Heading id="ledger-title">Results</Heading>
             <p>
               Each configuration is evaluated four times per task.
+              {showContinuous &&
+                " Dual reporting shows mean score on [0, 1] with 95% bootstrap CI alongside full-solve rate."}
             </p>
           </div>
         </div>
@@ -254,11 +242,18 @@ export function LeaderboardExplorer({
                       className={sortKey === column.key ? "is-active" : ""}
                       onClick={() => changeSort(column.key)}
                       title={
-                        column.key === "passAverage"
-                          ? "Successful valid runs / valid runs. ± is the sample standard deviation across " +
-                            attempts +
-                            " repetition pass rates (ddof=1). Each repetition uses its observed task count."
-                          : undefined
+                        column.key === "meanScore"
+                          ? "Mean reward across valid trials on [0, 1], with deterministic 95% bootstrap confidence interval (seed=42, 2000 resamples)."
+                          : column.key === "passAverage"
+                            ? (showContinuous
+                                ? "Full-solve runs (reward >= " +
+                                  fullSolveThreshold.toFixed(1) +
+                                  ") / valid runs. "
+                                : "Successful valid runs / valid runs. ") +
+                              "± is the sample standard deviation across " +
+                              attempts +
+                              " repetition pass rates (ddof=1). Each repetition uses its observed task count."
+                            : undefined
                       }
                     >
                       <span>{column.label}</span>
@@ -339,6 +334,19 @@ export function LeaderboardExplorer({
                       <td className="column-text">
                         {configuration.agent} {configuration.agentVersion}
                       </td>
+                      {showContinuous && (
+                        <td
+                          title={
+                            metrics.meanScoreCi95
+                              ? "95% bootstrap CI: " +
+                                (formatMeanScoreCi95(metrics.meanScoreCi95, 4) ??
+                                  "N/A")
+                              : undefined
+                          }
+                        >
+                          {meanScoreCell(configuration)}
+                        </td>
+                      )}
                       <td
                         title={
                           metrics.repetitionPassRates
@@ -409,26 +417,38 @@ export function LeaderboardExplorer({
                                       (_, attempt) => (
                                         <i
                                           key={attempt}
-                                          className={
-                                            attempt < task.passes
-                                              ? "is-pass"
-                                              : attempt < task.attempts
-                                                ? "is-fail"
-                                                : "is-missing"
-                                          }
+                                          className={attemptDotClass(
+                                            task,
+                                            attempt,
+                                            fullSolveThreshold,
+                                          )}
                                         />
                                       ),
                                     )}
                                   </span>
                                   <strong
-                                    title={`${money(task.costUsd)} cost for ${task.costObservedAttempts}/${task.attempts} attempts`}
+                                    title={
+                                      (task.scores?.length
+                                        ? "Scores: " +
+                                          task.scores
+                                            .map((score) => score.toFixed(2))
+                                            .join(", ") +
+                                          " · "
+                                        : "") +
+                                      `${money(task.costUsd)} cost for ${task.costObservedAttempts}/${task.attempts} attempts`
+                                    }
                                   >
                                     <span aria-hidden="true">
-                                      {task.passes}/{task.attempts}
+                                      {task.rewardType === "float" &&
+                                      typeof task.meanScore === "number"
+                                        ? `${task.meanScore.toFixed(2)} (${task.passes}/${task.attempts})`
+                                        : `${task.passes}/${task.attempts}`}
                                     </span>
                                     <span className="sr-only">
-                                      {task.passes} of {task.attempts} runs
-                                      passed
+                                      {task.rewardType === "float" &&
+                                      typeof task.meanScore === "number"
+                                        ? `Mean score ${task.meanScore.toFixed(2)}; ${task.passes} of ${task.attempts} runs achieved full solve`
+                                        : `${task.passes} of ${task.attempts} runs passed`}
                                     </span>
                                   </strong>
                                 </div>

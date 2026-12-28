@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { assertArchiveCoverage, assertTrialIdentity, assertValidOutcome, manifestPathParts, recordedMetric } from './leaderboard-archive.mjs';
+import { bootstrapMeanCi95 } from './leaderboard-statistics.mjs';
 
 const manifest = { task: 'task-a', model: 'model-a', reasoning_effort: 'high', agent: 'codex', agent_version: '0.153.4', trial_name: 'trial-a', status: 'valid', reward: 1, task_checksum: 'task-hash', started_at: '2026-09-08T00:00:00Z', finished_at: '2026-09-08T00:01:00Z' };
 function fixture(m = manifest) {
@@ -114,4 +115,152 @@ test('moved archive, independent manifest location and partial statistics work e
   await mkdir(path.join(archive, 'task-a/model-a/high/codex-0.153.4/unlisted-trial'));
   await assert.rejects(assertArchiveCoverage(archive, all), /1 unlisted/);
   assert.notEqual(command().status, 0); assert.equal(await readFile(output, 'utf8'), saved);
+});
+
+test('assertValidOutcome allows continuous float/rubric rewards while keeping binary strict', () => {
+  for (const rewardType of ['float', 'rubric']) {
+    for (const reward of [0, 0.0, 0.25, 0.667, 1, 1.0]) {
+      const m = { ...manifest, reward_type: rewardType, reward };
+      const { result, trajectory } = fixture(m);
+      assertValidOutcome(m, result, trajectory);
+    }
+    for (const badReward of [-0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY, '0.5', null, undefined]) {
+      const m = { ...manifest, reward_type: rewardType, reward: badReward };
+      const { result, trajectory } = fixture(m);
+      assert.throws(() => assertValidOutcome(m, result, trajectory), /continuous reward/);
+    }
+  }
+  const unsupported = { ...manifest, reward_type: 'percentile', reward: 0.5 };
+  const f = fixture(unsupported);
+  assert.throws(() => assertValidOutcome(unsupported, f.result, f.trajectory), /unsupported reward_type/);
+});
+
+test('generate-leaderboard-data computes dual reporting for mixed binary and continuous float suites', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'leaderboard-continuous-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archive = path.join(root, 'archive', 'mixed'), manifests = path.join(root, 'manifests', 'mixed');
+  const specs = [
+    { task: 'bin-task', rewardType: 'binary', rewards: [1, 0] },
+    { task: 'cont-task', rewardType: 'float', rewards: [1.0, 0.5] },
+  ];
+  for (const spec of specs) {
+    for (const [index, reward] of spec.rewards.entries()) {
+      const m = {
+        ...manifest,
+        task: spec.task,
+        trial_name: `${spec.task}-${index}`,
+        reward_type: spec.rewardType,
+        reward,
+        source_job: 'mixed-job',
+        started_at: `2026-09-10T0${index}:00:00Z`,
+        finished_at: `2026-09-10T0${index}:01:00Z`,
+      };
+      const parts = manifestPathParts(m);
+      const trial = path.join(archive, ...parts);
+      const mf = path.join(manifests, ...parts.slice(0, -1), `${parts.at(-1)}.json`);
+      await mkdir(trial, { recursive: true });
+      await mkdir(path.join(trial, 'agent'));
+      await mkdir(path.dirname(mf), { recursive: true });
+      const f = fixture(m);
+      await writeFile(mf, JSON.stringify(m));
+      await writeFile(path.join(trial, 'result.json'), JSON.stringify(f.result));
+      await writeFile(path.join(trial, 'config.json'), JSON.stringify(f.config));
+      await writeFile(path.join(trial, 'agent/trajectory.json'), JSON.stringify(f.trajectory));
+    }
+  }
+  const configFile = path.join(root, 'source.json');
+  const output = path.join(root, 'data.json');
+  await writeFile(configFile, JSON.stringify({
+    release: 'mixed',
+    archiveDirectory: archive,
+    manifestDirectory: manifests,
+    expectedAttempts: 2,
+  }));
+  const run = spawnSync(
+    process.execPath,
+    [new URL('./generate-leaderboard-data.mjs', import.meta.url).pathname, '--source', configFile, '--output', output],
+    { encoding: 'utf8' },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  const data = JSON.parse(await readFile(output, 'utf8'));
+  const expectedBoot = bootstrapMeanCi95([1, 1.0, 0, 0.5]);
+
+  assert.equal(data.release.hasContinuousTasks, true);
+  assert.equal(data.release.binaryTaskCount, 1);
+  assert.equal(data.release.continuousTaskCount, 1);
+  assert.equal(data.release.scoringSummary.hasContinuousTasks, true);
+  assert.equal(data.release.scoringSummary.fullSolveThreshold, 1);
+
+  const metrics = data.configurations[0].metrics;
+  assert.equal(metrics.hasContinuousTasks, true);
+  assert.equal(metrics.binaryTaskCount, 1);
+  assert.equal(metrics.continuousTaskCount, 1);
+  assert.equal(metrics.passedTrials, 2);
+  assert.equal(metrics.validTrials, 4);
+  assert.equal(metrics.passAverage, 50);
+  assert.equal(metrics.fullSolveRate, 50);
+  assert.equal(metrics.meanScore, 0.625);
+  assert.deepEqual(metrics.meanScoreCi95, [expectedBoot.ci95Low, expectedBoot.ci95High]);
+  assert.equal(metrics.meanScoreCi95[0] <= metrics.meanScore && metrics.meanScore <= metrics.meanScoreCi95[1], true);
+
+  const contTask = data.configurations[0].tasks.find(item => item.task === 'cont-task');
+  const binTask = data.configurations[0].tasks.find(item => item.task === 'bin-task');
+  assert.equal(contTask.rewardType, 'float');
+  assert.equal(contTask.meanScore, 0.75);
+  assert.deepEqual(contTask.scores, [1, 0.5]);
+  assert.equal(contTask.passes, 1);
+  assert.equal(binTask.rewardType, 'binary');
+  assert.equal(binTask.meanScore, 0.5);
+  assert.equal(binTask.scores, undefined);
+});
+
+test('generate-leaderboard-data marks purely binary suites with hasContinuousTasks=false', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'leaderboard-binary-only-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archive = path.join(root, 'archive', 'bin'), manifests = path.join(root, 'manifests', 'bin');
+  for (const [index, reward] of [1, 0].entries()) {
+    const m = {
+      ...manifest,
+      task: 'bin-only',
+      trial_name: `bin-only-${index}`,
+      reward,
+      source_job: 'bin-job',
+      started_at: `2026-09-10T0${index}:00:00Z`,
+      finished_at: `2026-09-10T0${index}:01:00Z`,
+    };
+    const parts = manifestPathParts(m);
+    const trial = path.join(archive, ...parts);
+    const mf = path.join(manifests, ...parts.slice(0, -1), `${parts.at(-1)}.json`);
+    await mkdir(trial, { recursive: true });
+    await mkdir(path.join(trial, 'agent'));
+    await mkdir(path.dirname(mf), { recursive: true });
+    const f = fixture(m);
+    await writeFile(mf, JSON.stringify(m));
+    await writeFile(path.join(trial, 'result.json'), JSON.stringify(f.result));
+    await writeFile(path.join(trial, 'config.json'), JSON.stringify(f.config));
+    await writeFile(path.join(trial, 'agent/trajectory.json'), JSON.stringify(f.trajectory));
+  }
+  const configFile = path.join(root, 'source.json');
+  const output = path.join(root, 'data.json');
+  await writeFile(configFile, JSON.stringify({
+    release: 'bin',
+    archiveDirectory: archive,
+    manifestDirectory: manifests,
+    expectedAttempts: 2,
+  }));
+  const run = spawnSync(
+    process.execPath,
+    [new URL('./generate-leaderboard-data.mjs', import.meta.url).pathname, '--source', configFile, '--output', output],
+    { encoding: 'utf8' },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  const data = JSON.parse(await readFile(output, 'utf8'));
+  assert.equal(data.release.hasContinuousTasks, false);
+  assert.equal(data.release.binaryTaskCount, 1);
+  assert.equal(data.release.continuousTaskCount, 0);
+  const metrics = data.configurations[0].metrics;
+  assert.equal(metrics.hasContinuousTasks, false);
+  assert.equal(metrics.meanScore, 0.5);
+  assert.equal(metrics.fullSolveRate, 50);
+  assert.equal(metrics.passAverage, 50);
 });

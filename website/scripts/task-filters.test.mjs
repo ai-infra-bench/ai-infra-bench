@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {DEFAULT_FILTERS,filterTasks,paginateTasks,readFilters,writeFilters,workloadKey,taskDomain,availableDomains} from '../app/lib/task-filters.ts';
+import {DEFAULT_FILTERS,filterTasks,paginateTasks,readFilters,writeFilters,workloadKey,taskDomain,availableDomains,taskScoringMode,availableScoringModes} from '../app/lib/task-filters.ts';
 import {formatProjectName} from '../app/lib/task-format.ts';
 import {loadProjectsRegistry} from './project-registry.mjs';
 const tasks=JSON.parse(readFileSync(new URL('../app/generated/task-index.json',import.meta.url),'utf8'));
@@ -94,4 +94,23 @@ test('retired filters and sort cannot silently affect current results',()=>{
  assert.deepEqual(readFilters(legacy,tasks),DEFAULT_FILTERS);
  assert.equal(writeFilters(DEFAULT_FILTERS,legacy),'');
  assert.deepEqual(apply({}).map(t=>t.slug),tasks.map(t=>t.slug).sort((a,b)=>a.localeCompare(b,'en')));
+});
+test('scoring mode facet filters binary vs continuous tasks and round trips via URL',()=>{
+ const mixed=[
+  {...tasks[0],slug:'bin-task',rewardType:'binary'},
+  {...tasks[1],slug:'cont-task',rewardType:'float',oracleExpectedReward:0.667},
+  {...tasks[2],slug:'legacy-task',rewardType:undefined},
+ ];
+ assert.equal(taskScoringMode(mixed[0]),'binary');
+ assert.equal(taskScoringMode(mixed[1]),'continuous');
+ assert.equal(taskScoringMode(mixed[2]),'binary');
+ assert.deepEqual(availableScoringModes(mixed),['binary','continuous']);
+ assert.deepEqual(filterTasks(mixed,{...DEFAULT_FILTERS,scoring:'continuous'}).map(t=>t.slug),['cont-task']);
+ assert.deepEqual(filterTasks(mixed,{...DEFAULT_FILTERS,scoring:'binary'}).map(t=>t.slug),['bin-task','legacy-task']);
+ assert.deepEqual(filterTasks(mixed,{...DEFAULT_FILTERS,q:'float'}).map(t=>t.slug),['cont-task']);
+ const state={...DEFAULT_FILTERS,scoring:'continuous',page:1};
+ assert.equal(writeFilters(state),'?scoring=continuous');
+ assert.deepEqual(readFilters('?scoring=continuous',mixed),state);
+ assert.deepEqual(readFilters('?scoring=unknown',mixed),DEFAULT_FILTERS);
+ assert.deepEqual(readFilters('?scoring=continuous',[mixed[0]]),DEFAULT_FILTERS);
 });

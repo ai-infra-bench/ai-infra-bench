@@ -10,6 +10,8 @@ export type SourceFileRecord = {
   url: string;
 };
 
+export type TaskRewardType = 'binary' | 'float';
+
 export type TaskSummary = {
   slug: string;
   name: string;
@@ -18,6 +20,8 @@ export type TaskSummary = {
   keywords: string[];
   domain?: string | null;
   taskType: string | null;
+  rewardType?: TaskRewardType;
+  oracleExpectedReward?: number | null;
   repository: string | null;
   gpus: number;
   gpuTypes: string[];

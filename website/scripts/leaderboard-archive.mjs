@@ -53,7 +53,18 @@ export function assertTrialIdentity(manifest, result, config, trajectory) {
 
 export function assertValidOutcome(manifest, result, trajectory) {
   const reward = result.verifier_result?.rewards?.reward;
-  if (reward !== 0 && reward !== 1) throw new Error(`${manifest.trial_name}: missing or non-binary reward`);
+  const rewardType = manifest.reward_type ?? 'binary';
+  if (rewardType !== 'binary' && rewardType !== 'float' && rewardType !== 'rubric') {
+    throw new Error(`${manifest.trial_name}: unsupported reward_type ${rewardType}`);
+  }
+  const isContinuous = rewardType === 'float' || rewardType === 'rubric';
+  if (isContinuous) {
+    if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0 || reward > 1) {
+      throw new Error(`${manifest.trial_name}: missing or out-of-range continuous reward`);
+    }
+  } else if (reward !== 0 && reward !== 1) {
+    throw new Error(`${manifest.trial_name}: missing or non-binary reward`);
+  }
   if (manifest.reward !== reward) throw new Error(`${manifest.trial_name}: reward differs from manifest`);
   const budgetTimeout = result.exception_info?.exception_type === 'AgentTimeoutError';
   if ((manifest.budget_timeout !== undefined || budgetTimeout) && manifest.budget_timeout !== budgetTimeout) {
