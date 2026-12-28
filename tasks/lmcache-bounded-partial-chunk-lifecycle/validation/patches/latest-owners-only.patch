@@ -1,0 +1,11 @@
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -817,8 +817,6 @@
+             return
+ 
+         owners = self._ctx.get_read_owners(key.request_id)
+-        if owners is not None and any(k not in owners for k in obj_keys):
+-            owners = None  # locate read-locked copies across the local pools
+         finish_lookup_read(self._ctx, key, obj_keys, owners)
+ 
+     @request_handler(HandlerType.BLOCKING)
