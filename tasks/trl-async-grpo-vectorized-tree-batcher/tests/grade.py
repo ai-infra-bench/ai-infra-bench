@@ -63,8 +63,14 @@ TIMED_ROUNDS = 5
 SPEEDUP_FLOOR = 1.50
 SPEEDUP_CEIL = 66.0
 MAX_CPU_PROBE_DRIFT = 0.05
-MAX_PROBE_ATTEMPTS = 5
+MAX_PROBE_ATTEMPTS = 8
 MAX_FRAME_BYTES = 32 * 1024 * 1024
+
+# Distinct unprivileged UIDs/GIDs isolate the trusted baseline worker from the untrusted candidate worker.
+BASELINE_UNPRIV_UID = 65533
+BASELINE_UNPRIV_GID = 65533
+CANDIDATE_UNPRIV_UID = 65534
+CANDIDATE_UNPRIV_GID = 65534
 
 _WORKER_BOOTSTRAP = """
 import runpy
@@ -273,6 +279,10 @@ class _PipeWorkerSession:
                             self._stderr_tail = (self._stderr_tail + chunk)[-4096:]
                     else:
                         if not chunk:
+                            try:
+                                self.proc.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired:
+                                pass
                             self._drain_stderr()
                             err_text = self._stderr_tail.decode("utf-8", errors="replace")
                             raise RuntimeError(
@@ -438,13 +448,15 @@ def main() -> int:
             "TRANSFORMERS_OFFLINE": "1",
         }
 
-        # 3. Launch persistent isolated baseline and candidate workers over O_CLOEXEC pipes.
+        # 3. Launch persistent isolated baseline (uid=65533) and candidate (uid=65534) workers over O_CLOEXEC pipes.
         base_worker = _PipeWorkerSession(
             mode="baseline",
             worker_script=base_code_dir / "worker_runner.py",
             code_snapshot_dir=base_code_dir,
             scratch_dir=staging_root / "base_scratch",
             extra_env=common_env,
+            unpriv_uid=BASELINE_UNPRIV_UID,
+            unpriv_gid=BASELINE_UNPRIV_GID,
         )
         base_worker.wait_ready(timeout_sec=120.0)
 
@@ -455,6 +467,8 @@ def main() -> int:
                 code_snapshot_dir=cand_snapshot,
                 scratch_dir=staging_root / "cand_scratch",
                 extra_env=common_env,
+                unpriv_uid=CANDIDATE_UNPRIV_UID,
+                unpriv_gid=CANDIDATE_UNPRIV_GID,
             )
             cand_worker.wait_ready(timeout_sec=120.0)
         except Exception as exc:
@@ -578,7 +592,7 @@ def main() -> int:
             if probe_drift <= MAX_CPU_PROBE_DRIFT:
                 break
             if attempt < MAX_PROBE_ATTEMPTS:
-                time.sleep(1.5)
+                time.sleep(min(3.0, 0.5 * attempt))
 
         if probe_drift > MAX_CPU_PROBE_DRIFT:
             return _fail_closed(
@@ -654,7 +668,8 @@ def main() -> int:
             cand_worker.close()
         if base_worker is not None:
             base_worker.close()
-        verifier_lib.terminate_agent_processes(65534, max_rounds=40)
+        verifier_lib.terminate_agent_processes(CANDIDATE_UNPRIV_UID, max_rounds=40)
+        verifier_lib.terminate_agent_processes(BASELINE_UNPRIV_UID, max_rounds=40)
         for root_dir, dirs, _ in os.walk(staging_root, topdown=True, followlinks=False):
             try:
                 os.chmod(root_dir, 0o700)
