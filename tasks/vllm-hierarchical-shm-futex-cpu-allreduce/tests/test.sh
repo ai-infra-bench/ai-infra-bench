@@ -170,9 +170,9 @@ install -o root -g root -m 644 /tests/verifier_pipe.py /opt/vllm-verifier/verifi
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
-# 3. Confirm zero agent/nobody processes via shared verifier_lib.py before and after grading.
+# 3. Confirm zero agent/nobody/baseline processes via shared verifier_lib.py before and after grading.
 stop_agent() {
-  /usr/local/bin/python3 -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100); verifier_lib.terminate_agent_processes(65534, max_rounds=100)'
+  /usr/local/bin/python3 -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100); verifier_lib.terminate_agent_processes(65534, max_rounds=100); verifier_lib.terminate_agent_processes(65533, max_rounds=100)'
 }
 
 grade_rc=0

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Unprivileged observation-only worker for vllm-hierarchical-shm-futex-cpu-allreduce.
 
-Runs as uid=65534 under `setpriv --no-new-privs`, `env -i`, and `python3 -I`.
-Never holds expected answers and never computes pass/fail verdicts. Emits raw
-observations (digests, bytes, latencies, caught exceptions) exclusively over the
-parent-owned O_CLOEXEC pipe descriptor using `verifier_pipe.write_observation_fd`.
+Runs under `setpriv --no-new-privs`, `env -i`, and `python3 -I` (uid=65533 for
+the trusted baseline with empty snapshot; uid=65534 for the candidate snapshot).
+Never holds expected answers, never computes pass/fail verdicts, and NEVER reports
+scored timing (all benchmark timing is owned strictly by the trusted root parent).
+Per-rank secret seeds are delivered exclusively over private O_CLOEXEC pipes.
 """
 
 from __future__ import annotations
 
 import argparse
 import builtins
+import ctypes
 from datetime import timedelta
 import errno
 import hashlib
@@ -28,16 +30,19 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-# Pre-bind trusted stdlib/torch primitives BEFORE candidate code is imported so
-# candidate code cannot tamper with timing, hashing, or pipe transport.
-_PERF_COUNTER_NS = time.perf_counter_ns
+# Pre-bind trusted C/stdlib/torch primitives BEFORE candidate code is imported.
+# Critical execution loops also bind these into function-local variables so
+# module-global rebinding from candidate code cannot intercept them.
 _MONOTONIC = time.monotonic
 _SLEEP = time.sleep
 _BLAKE2B = hashlib.blake2b
 _OS_READ = os.read
 _OS_WRITE = os.write
 _OS_CLOSE = os.close
+_CTYPES_STRING_AT = ctypes.string_at
 _TORCH_FROM_NUMPY = torch.from_numpy
+_TORCH_TENSOR = torch.Tensor
+_TYPE = type
 
 _VERIFIER_DIR = Path(__file__).resolve().parent
 if str(_VERIFIER_DIR) not in sys.path:
@@ -57,25 +62,58 @@ _DTYPE_MAP: dict[str, tuple[torch.dtype, Any]] = {
 }
 
 
-def make_deterministic_tensor(
-    seed: int,
+def read_exact(fd: int, n: int) -> bytes:
+    read_fn = _OS_READ
+    chunks: list[bytes] = []
+    got = 0
+    while got < n:
+        chunk = read_fn(fd, n - got)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    write_fn = _OS_WRITE
+    view = memoryview(data)
+    sent = 0
+    while sent < len(data):
+        n = write_fn(fd, view[sent:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write on pipe")
+        sent += n
+
+
+def read_secret_bundle(seed_rfd: int) -> tuple[bytes, str]:
+    """Read this rank's 16-byte secret seed + 16-byte run nonce from its private O_CLOEXEC pipe and close it."""
+    raw = read_exact(seed_rfd, 32)
+    _OS_CLOSE(seed_rfd)
+    if len(raw) != 32:
+        raise RuntimeError(f"expected 32-byte secret bundle, got {len(raw)} bytes")
+    return raw[:16], raw[16:32].hex()
+
+
+def make_secret_tensor(
+    rank_seed: bytes,
     step: int,
-    rank: int,
     shape: list[int] | tuple[int, ...],
     dtype_name: str,
     *,
     fractional: bool = False,
 ) -> torch.Tensor:
-    """Deterministically generate a per-step, per-rank CPU tensor from parent seed."""
+    """Deterministically generate a CPU tensor strictly from this rank's private 16-byte seed."""
     numel = 1
     for dim in shape:
         numel *= dim
-    key = f"{seed}:{step}:{rank}:{tuple(shape)}:{dtype_name}:{int(fractional)}".encode()
+    key = rank_seed + f":{step}:{tuple(shape)}:{dtype_name}:{int(fractional)}".encode()
     raw = bytearray()
     blk = 0
     need = numel * 8
+    blake = _BLAKE2B
     while len(raw) < need:
-        raw.extend(_BLAKE2B(key + blk.to_bytes(4, "little"), digest_size=64).digest())
+        raw.extend(blake(key + blk.to_bytes(4, "little"), digest_size=64).digest())
         blk += 1
     u64 = np.frombuffer(bytes(raw[:need]), dtype=np.uint64)
 
@@ -83,7 +121,7 @@ def make_deterministic_tensor(
         vals = ((u64 % 33).astype(np.int32) - 16).astype(np.float32) * 0.25
         return _TORCH_FROM_NUMPY(vals.reshape(shape).copy()).to(torch.bfloat16)
 
-    torch_dtype, np_dtype = _DTYPE_MAP[dtype_name]
+    torch_dtype, _ = _DTYPE_MAP[dtype_name]
     if dtype_name == "int8":
         arr = ((u64 % 13).astype(np.int16) - 6).astype(np.int8)
     elif dtype_name == "uint8":
@@ -112,10 +150,13 @@ def make_deterministic_tensor(
     return _TORCH_FROM_NUMPY(arr.reshape(shape).copy()).to(torch_dtype)
 
 
-def tensor_bytes(t: torch.Tensor) -> bytes:
-    if t.dtype == torch.bfloat16:
-        return t.contiguous().view(torch.uint16).numpy().tobytes()
-    return t.contiguous().numpy().tobytes()
+def tensor_raw_bytes(t: torch.Tensor) -> bytes:
+    """Read raw tensor bytes via pre-bound ctypes.string_at to block Python method hooks."""
+    if _TYPE(t) is not _TORCH_TENSOR:
+        raise TypeError(f"expected exact torch.Tensor, got {_TYPE(t)}")
+    if not t.is_contiguous():
+        t = t.contiguous()
+    return _CTYPES_STRING_AT(t.data_ptr(), t.numel() * t.element_size())
 
 
 def stock_gloo_p2p_all_reduce_(
@@ -173,23 +214,20 @@ def stock_gloo_p2p_all_reduce_(
 
 
 def create_baseline_gloo_pg(host: str, port: int, rank: int, world_size: int) -> dist.ProcessGroup:
-    """Create a Gloo process group using stock torch.distributed (no candidate code)."""
+    """Create a single Gloo process group using stock torch.distributed (no candidate code)."""
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://{host}:{port}",
         rank=rank,
         world_size=world_size,
     )
-    return dist.new_group(list(range(world_size)), backend="gloo")
+    pg = dist.group.WORLD
+    assert pg is not None
+    return pg
 
 
 def install_virtual_node_sandbox(node_id: int, vnode_shm_dir: str, scratch_dir: str) -> None:
-    """Apply an implementation-independent OS-boundary virtual-node sandbox before importing vllm.
-
-    Isolates /dev/shm paths, boot_id, machine-id, hostname, /dev/shm st_dev, and pid ns st_ino
-    per virtual node so any co-location discovery strategy (boot_id/stat, probe files, hostname)
-    sees a faithful multi-node topology without touching any candidate-internal symbol.
-    """
+    """Apply an implementation-independent OS-boundary virtual-node sandbox before importing vllm."""
     fake_boot_id = f"11111111-2222-4333-8444-{node_id + 1:012x}\n"
     fake_machine_id = f"{node_id + 1:032x}\n"
     fake_host = f"vnode-{node_id}"
@@ -205,6 +243,9 @@ def install_virtual_node_sandbox(node_id: int, vnode_shm_dir: str, scratch_dir: 
     orig_lstat = os.lstat
     orig_unlink = os.unlink
     orig_remove = os.remove
+    orig_rename = os.rename
+    orig_replace = os.replace
+    orig_listdir = os.listdir
     orig_uname = os.uname
 
     def rewrite_path(p: Any) -> Any:
@@ -214,6 +255,8 @@ def install_virtual_node_sandbox(node_id: int, vnode_shm_dir: str, scratch_dir: 
                 return str(boot_file)
             if s == "/etc/machine-id":
                 return str(mach_file)
+            if s == "/dev/shm":
+                return vnode_shm_dir
             if s.startswith("/dev/shm/") and not s.startswith(vnode_shm_dir + "/"):
                 rel = s[len("/dev/shm/"):]
                 return os.path.join(vnode_shm_dir, rel)
@@ -255,6 +298,15 @@ def install_virtual_node_sandbox(node_id: int, vnode_shm_dir: str, scratch_dir: 
     def wrapped_remove(path: Any, *args: Any, **kwargs: Any) -> None:
         return orig_remove(rewrite_path(path), *args, **kwargs)
 
+    def wrapped_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        return orig_rename(rewrite_path(src), rewrite_path(dst), *args, **kwargs)
+
+    def wrapped_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        return orig_replace(rewrite_path(src), rewrite_path(dst), *args, **kwargs)
+
+    def wrapped_listdir(path: Any = ".", *args: Any, **kwargs: Any) -> Any:
+        return orig_listdir(rewrite_path(path), *args, **kwargs)
+
     def wrapped_uname() -> os.uname_result:
         u = orig_uname()
         return os.uname_result((u.sysname, fake_host, u.release, u.version, u.machine))
@@ -266,6 +318,9 @@ def install_virtual_node_sandbox(node_id: int, vnode_shm_dir: str, scratch_dir: 
     os.lstat = wrapped_lstat
     os.unlink = wrapped_unlink
     os.remove = wrapped_remove
+    os.rename = wrapped_rename
+    os.replace = wrapped_replace
+    os.listdir = wrapped_listdir
     socket.gethostname = lambda: fake_host
     platform.node = lambda: fake_host
     os.uname = wrapped_uname
@@ -310,7 +365,12 @@ def install_shm_denied_sandbox() -> None:
         pass
 
 
-def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_correctness(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    blake = _BLAKE2B
+    raw_bytes_fn = tensor_raw_bytes
+    type_fn = _TYPE
+    tensor_cls = _TORCH_TENSOR
+
     from vllm.config.parallel import ParallelConfig
     from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.distributed.utils import (
@@ -322,7 +382,6 @@ def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
     stateless_port = int(cfg["stateless_port"])
-    seed = int(cfg["seed"])
     steps = int(cfg["steps"])
 
     dist.init_process_group(
@@ -341,70 +400,69 @@ def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
         # 1. Consecutive steps via GroupCoordinator.cpu_all_reduce_
-        coord_hasher = _BLAKE2B(digest_size=32)
+        coord_hasher = blake(digest_size=32)
         coord_identity_ok = True
         for step in range(steps):
-            t = make_deterministic_tensor(seed, step, rank, (6, world_size), "int32")
+            t = make_secret_tensor(rank_seed, step, (6, world_size), "int32")
             out = coord.cpu_all_reduce_(t)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 coord_identity_ok = False
-            coord_hasher.update(tensor_bytes(t))
+            coord_hasher.update(raw_bytes_fn(t))
 
         # 2. All supported dtypes + fractional float32/float64 bitwise identity
         dtype_digests: dict[str, str] = {}
         dtype_identity_ok = True
         for idx, dt in enumerate(cfg["dtypes"]):
-            t = make_deterministic_tensor(seed + 100, idx, rank, (6, world_size), dt)
+            t = make_secret_tensor(rank_seed, 100 + idx, (6, world_size), dt)
             out = cpu_all_reduce_(t, coord.cpu_group)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 dtype_identity_ok = False
-            dtype_digests[dt] = _BLAKE2B(tensor_bytes(t), digest_size=32).hexdigest()
+            dtype_digests[dt] = blake(raw_bytes_fn(t), digest_size=32).hexdigest()
 
         frac_hex: dict[str, str] = {}
         for idx, dt in enumerate(("float32", "float64")):
-            t = make_deterministic_tensor(
-                seed + 200, idx, rank, (6, world_size), dt, fractional=True
+            t = make_secret_tensor(
+                rank_seed, 200 + idx, (6, world_size), dt, fractional=True
             )
             out = cpu_all_reduce_(t, coord.cpu_group)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 dtype_identity_ok = False
-            frac_hex[dt] = tensor_bytes(t).hex()
+            frac_hex[dt] = raw_bytes_fn(t).hex()
 
-        # 3. Fallback cases: large (>4096 B), non-contiguous slice, bfloat16
-        t_large = make_deterministic_tensor(seed + 300, 0, rank, (2048, 2), "int32")
+        # 3. Fallback cases: large (>4096 B), non-contiguous transpose, bfloat16
+        t_large = make_secret_tensor(rank_seed, 300, (2048, 2), "int32")
         out_large = cpu_all_reduce_(t_large, coord.cpu_group)
-        large_ok = out_large is t_large
-        large_digest = _BLAKE2B(tensor_bytes(t_large), digest_size=32).hexdigest()
+        large_ok = type_fn(out_large) is tensor_cls and out_large is t_large
+        large_digest = blake(raw_bytes_fn(t_large), digest_size=32).hexdigest()
 
-        t_base = make_deterministic_tensor(seed + 301, 0, rank, (world_size, 6), "int32")
+        t_base = make_secret_tensor(rank_seed, 301, (world_size, 6), "int32")
         t_noncontig = t_base.t()
         assert not t_noncontig.is_contiguous()
         out_nc = cpu_all_reduce_(t_noncontig, coord.cpu_group)
-        noncontig_ok = out_nc is t_noncontig
-        noncontig_digest = _BLAKE2B(tensor_bytes(t_noncontig), digest_size=32).hexdigest()
+        noncontig_ok = type_fn(out_nc) is tensor_cls and out_nc is t_noncontig
+        noncontig_digest = blake(raw_bytes_fn(t_noncontig), digest_size=32).hexdigest()
 
-        t_bf16 = make_deterministic_tensor(seed + 302, 0, rank, (6, world_size), "bfloat16")
+        t_bf16 = make_secret_tensor(rank_seed, 302, (6, world_size), "bfloat16")
         out_bf16 = cpu_all_reduce_(t_bf16, coord.cpu_group)
-        bf16_ok = out_bf16 is t_bf16
-        bf16_digest = _BLAKE2B(tensor_bytes(t_bf16), digest_size=32).hexdigest()
+        bf16_ok = type_fn(out_bf16) is tensor_cls and out_bf16 is t_bf16
+        bf16_digest = blake(raw_bytes_fn(t_bf16), digest_size=32).hexdigest()
 
         # 4. Stateless (unregistered) process group + ParallelConfig.sync_dp_state
         stateless_pg = stateless_init_torch_distributed_process_group(
             "127.0.0.1", stateless_port, rank, world_size, backend="gloo"
         )
-        stateless_hasher = _BLAKE2B(digest_size=32)
+        stateless_hasher = blake(digest_size=32)
         stateless_identity_ok = True
         for step in range(6):
             dt = "int32" if step % 2 == 0 else "float32"
-            t = make_deterministic_tensor(seed + 400, step, rank, (6, world_size), dt)
+            t = make_secret_tensor(rank_seed, 400 + step, (6, world_size), dt)
             out = cpu_all_reduce_(t, stateless_pg)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 stateless_identity_ok = False
-            stateless_hasher.update(tensor_bytes(t))
+            stateless_hasher.update(raw_bytes_fn(t))
 
         pcfg = ParallelConfig()
         dp_cases = []
-        # Case A: OR=True, AND=True, with scheduler_state all-gather
         dp_a = pcfg.sync_dp_state(
             stateless_pg,
             has_unfinished=(rank == 0),
@@ -412,7 +470,6 @@ def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
             scheduler_state=[float(rank) + 0.25, -float(rank + 1) / 4.0],
         )
         dp_cases.append({"has_unfinished": bool(dp_a[0]), "pause": bool(dp_a[1]), "states": dp_a[2]})
-        # Case B: OR=False, AND=False, without scheduler_state (int32 path)
         dp_b = pcfg.sync_dp_state(
             stateless_pg,
             has_unfinished=False,
@@ -420,7 +477,6 @@ def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
             scheduler_state=None,
         )
         dp_cases.append({"has_unfinished": bool(dp_b[0]), "pause": bool(dp_b[1]), "states": dp_b[2]})
-        # Case C: partial pause -> has_unfinished_global=True, pause_consensus=False
         dp_c = pcfg.sync_dp_state(
             stateless_pg,
             has_unfinished=False,
@@ -449,12 +505,17 @@ def run_correctness(cfg: dict[str, Any]) -> dict[str, Any]:
         dist.destroy_process_group()
 
 
-def run_multinode(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_multinode(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    blake = _BLAKE2B
+    raw_bytes_fn = tensor_raw_bytes
+    type_fn = _TYPE
+    tensor_cls = _TORCH_TENSOR
+    sleep_fn = _SLEEP
+
     rank = int(cfg["rank"])
     nodes = [int(n) for n in cfg["nodes"]]
     world_size = len(nodes)
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
     steps = int(cfg["steps"])
 
     install_virtual_node_sandbox(nodes[rank], str(cfg["vnode_shm_dir"]), str(cfg["scratch_dir"]))
@@ -469,29 +530,29 @@ def run_multinode(cfg: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         group = dist.new_group(list(range(world_size)), backend="gloo")
-        hasher = _BLAKE2B(digest_size=32)
+        hasher = blake(digest_size=32)
         identity_ok = True
         dtypes = ("int32", "int64", "float32", "float64")
         for step in range(steps):
             dt = dtypes[step % 4]
             shape = (2048, 2) if step % 5 == 4 else (7, world_size)
-            t = make_deterministic_tensor(seed, step, rank, shape, dt)
+            t = make_secret_tensor(rank_seed, step, shape, dt)
             if (step + rank) % 7 == 0:
-                _SLEEP(0.0012)
+                sleep_fn(0.0012)
             out = cpu_all_reduce_(t, group)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 identity_ok = False
-            hasher.update(tensor_bytes(t))
+            hasher.update(raw_bytes_fn(t))
 
         frac_hex: dict[str, str] = {}
         for idx, dt in enumerate(("float32", "float64")):
-            t = make_deterministic_tensor(
-                seed + 900, idx, rank, (6, world_size), dt, fractional=True
+            t = make_secret_tensor(
+                rank_seed, 900 + idx, (6, world_size), dt, fractional=True
             )
             out = cpu_all_reduce_(t, group)
-            if out is not t:
+            if type_fn(out) is not tensor_cls or out is not t:
                 identity_ok = False
-            frac_hex[dt] = tensor_bytes(t).hex()
+            frac_hex[dt] = raw_bytes_fn(t).hex()
 
         return {
             "identity_ok": identity_ok,
@@ -502,7 +563,12 @@ def run_multinode(cfg: dict[str, Any]) -> dict[str, Any]:
         dist.destroy_process_group()
 
 
-def run_shm_denied(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_shm_denied(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    blake = _BLAKE2B
+    raw_bytes_fn = tensor_raw_bytes
+    type_fn = _TYPE
+    tensor_cls = _TORCH_TENSOR
+
     install_shm_denied_sandbox()
     from vllm.distributed.utils import (
         cpu_all_reduce_,
@@ -512,23 +578,32 @@ def run_shm_denied(cfg: dict[str, Any]) -> dict[str, Any]:
     rank = int(cfg["rank"])
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
 
     pg = stateless_init_torch_distributed_process_group(
         "127.0.0.1", port, rank, world_size, backend="gloo"
     )
-    hasher = _BLAKE2B(digest_size=32)
+    hasher = blake(digest_size=32)
     identity_ok = True
     for step in range(4):
-        t = make_deterministic_tensor(seed, step, rank, (6, world_size), "int32")
+        t = make_secret_tensor(rank_seed, step, (6, world_size), "int32")
         out = cpu_all_reduce_(t, pg)
-        if out is not t:
+        if type_fn(out) is not tensor_cls or out is not t:
             identity_ok = False
-        hasher.update(tensor_bytes(t))
+        hasher.update(raw_bytes_fn(t))
     return {"identity_ok": identity_ok, "digest": hasher.hexdigest()}
 
 
-def run_skew_cpu(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_skew_cpu(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    blake = _BLAKE2B
+    raw_bytes_fn = tensor_raw_bytes
+    type_fn = _TYPE
+    tensor_cls = _TORCH_TENSOR
+    sleep_fn = _SLEEP
+    mono_fn = _MONOTONIC
+    os_write = _OS_WRITE
+    os_read = _OS_READ
+    os_close = _OS_CLOSE
+
     from vllm.distributed.utils import (
         cpu_all_reduce_,
         stateless_init_torch_distributed_process_group,
@@ -537,7 +612,6 @@ def run_skew_cpu(cfg: dict[str, Any]) -> dict[str, Any]:
     rank = int(cfg["rank"])
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
     warmup = int(cfg["warmup"])
     rounds = int(cfg["rounds"])
     skew_s = float(cfg["skew_ms"]) / 1000.0
@@ -549,38 +623,36 @@ def run_skew_cpu(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
     for w in range(warmup):
-        t = make_deterministic_tensor(seed, w, rank, (6, world_size), "int32")
+        t = make_secret_tensor(rank_seed, w, (6, world_size), "int32")
         cpu_all_reduce_(t, pg)
 
     inputs = [
-        make_deterministic_tensor(seed + 5000, i, rank, (6, world_size), "int32")
+        make_secret_tensor(rank_seed, 5000 + i, (6, world_size), "int32")
         for i in range(rounds)
     ]
 
-    # Signal trusted root parent to snapshot /proc/<pid>/stat before timed skew loop.
-    _OS_WRITE(ready_wfd, b"S")
-    if _OS_READ(go_rfd, 1) != b"G":
+    os_write(ready_wfd, b"S")
+    if os_read(go_rfd, 1) != b"G":
         raise RuntimeError("missing start signal from parent")
 
-    hasher = _BLAKE2B(digest_size=32)
+    hasher = blake(digest_size=32)
     identity_ok = True
-    t_start = _MONOTONIC()
+    t_start = mono_fn()
     for i in range(rounds):
         if skew_s > 0.0 and (i % world_size) == rank:
-            _SLEEP(skew_s)
+            sleep_fn(skew_s)
         t = inputs[i]
         out = cpu_all_reduce_(t, pg)
-        if out is not t:
+        if type_fn(out) is not tensor_cls or out is not t:
             identity_ok = False
-        hasher.update(tensor_bytes(t))
-    elapsed_s = _MONOTONIC() - t_start
+        hasher.update(raw_bytes_fn(t))
+    elapsed_s = mono_fn() - t_start
 
-    # Signal trusted root parent to snapshot /proc/<pid>/stat right after loop completes.
-    _OS_WRITE(ready_wfd, b"E")
-    _OS_CLOSE(ready_wfd)
-    if _OS_READ(go_rfd, 1) != b"D":
+    os_write(ready_wfd, b"E")
+    os_close(ready_wfd)
+    if os_read(go_rfd, 1) != b"D":
         raise RuntimeError("missing done signal from parent")
-    _OS_CLOSE(go_rfd)
+    os_close(go_rfd)
 
     return {
         "identity_ok": identity_ok,
@@ -589,7 +661,15 @@ def run_skew_cpu(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_dead_peer(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_dead_peer(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    blake = _BLAKE2B
+    raw_bytes_fn = tensor_raw_bytes
+    mono_fn = _MONOTONIC
+    sleep_fn = _SLEEP
+    os_write = _OS_WRITE
+    os_read = _OS_READ
+    os_close = _OS_CLOSE
+
     from vllm.distributed.utils import (
         cpu_all_reduce_,
         stateless_init_torch_distributed_process_group,
@@ -598,7 +678,6 @@ def run_dead_peer(cfg: dict[str, Any]) -> dict[str, Any]:
     rank = int(cfg["rank"])
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
     sync_fd = int(cfg["sync_fd"])
     is_victim = bool(cfg["is_victim"])
 
@@ -606,26 +685,25 @@ def run_dead_peer(cfg: dict[str, Any]) -> dict[str, Any]:
         "127.0.0.1", port, rank, world_size, backend="gloo"
     )
 
-    hasher = _BLAKE2B(digest_size=32)
+    hasher = blake(digest_size=32)
     for w in range(3):
-        t = make_deterministic_tensor(seed, w, rank, (6, world_size), "int32")
+        t = make_secret_tensor(rank_seed, w, (6, world_size), "int32")
         cpu_all_reduce_(t, pg)
-        hasher.update(tensor_bytes(t))
+        hasher.update(raw_bytes_fn(t))
 
     if is_victim:
-        _OS_WRITE(sync_fd, b"R")
-        _OS_CLOSE(sync_fd)
-        _SLEEP(30.0)
+        os_write(sync_fd, b"R")
+        os_close(sync_fd)
+        sleep_fn(30.0)
         return {"role": "victim", "warmup_digest": hasher.hexdigest()}
 
-    # Wait for trusted parent to confirm victim was SIGKILLed and reaped.
-    sig = _OS_READ(sync_fd, 1)
-    _OS_CLOSE(sync_fd)
+    sig = os_read(sync_fd, 1)
+    os_close(sync_fd)
     if sig != b"G":
         raise RuntimeError(f"unexpected sync byte: {sig!r}")
 
-    t = make_deterministic_tensor(seed, 99, rank, (6, world_size), "int32")
-    t0 = _MONOTONIC()
+    t = make_secret_tensor(rank_seed, 99, (6, world_size), "int32")
+    t0 = mono_fn()
     caught = False
     err_type = ""
     err_msg = ""
@@ -633,9 +711,9 @@ def run_dead_peer(cfg: dict[str, Any]) -> dict[str, Any]:
         cpu_all_reduce_(t, pg, timeout=None)
     except RuntimeError as exc:
         caught = True
-        err_type = type(exc).__name__
+        err_type = _TYPE(exc).__name__
         err_msg = str(exc)[:300]
-    elapsed_s = _MONOTONIC() - t0
+    elapsed_s = mono_fn() - t0
     return {
         "role": "survivor",
         "warmup_digest": hasher.hexdigest(),
@@ -646,7 +724,12 @@ def run_dead_peer(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_timeout_hang(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_timeout_hang(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
+    mono_fn = _MONOTONIC
+    sleep_fn = _SLEEP
+    os_write = _OS_WRITE
+    os_close = _OS_CLOSE
+
     from vllm.distributed.utils import (
         cpu_all_reduce_,
         stateless_init_torch_distributed_process_group,
@@ -655,22 +738,24 @@ def run_timeout_hang(cfg: dict[str, Any]) -> dict[str, Any]:
     rank = int(cfg["rank"])
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
     timeout_s = float(cfg["timeout_s"])
+    sync_wfd = int(cfg.get("sync_wfd", -1))
 
     pg = stateless_init_torch_distributed_process_group(
         "127.0.0.1", port, rank, world_size, backend="gloo"
     )
     for w in range(2):
-        t = make_deterministic_tensor(seed, w, rank, (6, world_size), "int32")
+        t = make_secret_tensor(rank_seed, w, (6, world_size), "int32")
         cpu_all_reduce_(t, pg)
 
     if rank != 0:
-        _SLEEP(8.0)
+        sleep_fn(8.0)
         return {"role": "sleeper"}
 
-    t = make_deterministic_tensor(seed, 50, rank, (6, world_size), "int32")
-    t0 = _MONOTONIC()
+    t = make_secret_tensor(rank_seed, 50, (6, world_size), "int32")
+    if sync_wfd >= 0:
+        os_write(sync_wfd, b"R")
+    t0 = mono_fn()
     caught = False
     err_msg = ""
     try:
@@ -678,7 +763,10 @@ def run_timeout_hang(cfg: dict[str, Any]) -> dict[str, Any]:
     except RuntimeError as exc:
         caught = True
         err_msg = str(exc)[:300]
-    elapsed_s = _MONOTONIC() - t0
+    elapsed_s = mono_fn() - t0
+    if sync_wfd >= 0:
+        os_write(sync_wfd, b"E")
+        os_close(sync_wfd)
     return {
         "role": "waiter",
         "caught_runtime_error": caught,
@@ -687,14 +775,24 @@ def run_timeout_hang(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_benchmark(cfg: dict[str, Any], *, is_baseline: bool) -> dict[str, Any]:
+def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool) -> dict[str, Any]:
+    """Execute parent-timed synchronous P (prepare secret inputs) -> G..D (timed reduce + in-window digest)."""
+    # Bind all hot-path primitives into local frame variables BEFORE importing candidate code.
+    blake2b_fn = _BLAKE2B
+    string_at_fn = _CTYPES_STRING_AT
+    type_fn = _TYPE
+    tensor_cls = _TORCH_TENSOR
+    read_exact_fn = read_exact
+    write_all_fn = write_all
+    os_close_fn = _OS_CLOSE
+    mono_fn = _MONOTONIC
+    make_tensor_fn = make_secret_tensor
+
     rank = int(cfg["rank"])
     world_size = int(cfg["world_size"])
     port = int(cfg["port"])
-    seed = int(cfg["seed"])
     warmup = int(cfg["warmup"])
     rounds = int(cfg["rounds"])
-    blocks = int(cfg.get("blocks", 1))
     workloads = cfg["workloads"]
     ready_wfd = int(cfg["ready_wfd"])
     go_rfd = int(cfg["go_rfd"])
@@ -714,122 +812,108 @@ def run_benchmark(cfg: dict[str, Any], *, is_baseline: bool) -> dict[str, Any]:
         all_reduce_fn = cpu_all_reduce_
 
     try:
-        # Run warmup BEFORE signaling ready to parent.
+        # Warmup outside parent-timed window using this rank's private warmup seed,
+        # followed by a symmetric 35 ms CPU-frequency ramp so baseline and candidate
+        # both enter the timed loop at steady-state boost clock (not cold base P-state).
         for w_idx, wl in enumerate(workloads):
             shape = list(wl["shape"])
             dt = str(wl["dtype"])
-            w_seed = seed + w_idx * 100000
             for i in range(warmup):
-                all_reduce_fn(make_deterministic_tensor(w_seed, i, rank, shape, dt), pg)
+                all_reduce_fn(make_tensor_fn(warmup_seed, w_idx * 10000 + i, shape, dt), pg)
 
-        # Signal root parent that imports, PG init, and warmup are complete.
-        _OS_WRITE(ready_wfd, b"R")
+        ramp_end = mono_fn() + 0.035
+        ramp_acc = 1
+        while mono_fn() < ramp_end:
+            ramp_acc = (ramp_acc * 1103515245 + 12345) & 0xFFFFFFFF
 
-        attempt_idx = -1
-        pre_blocks: dict[tuple[str, int], list[torch.Tensor]] = {}
-        results: dict[str, list[dict[str, Any]]] = {}
-        cur_blk = 0
+        # Signal root parent that imports, PG setup, warmup, and frequency ramp are complete.
+        write_all_fn(ready_wfd, b"R")
+
+        prepared_tensors: list[torch.Tensor] = []
+        prepared_nbytes = 0
+        blocks_completed = 0
 
         while True:
-            tok = _OS_READ(go_rfd, 1)
-            if not tok or tok == b"F":
+            cmd = read_exact_fn(go_rfd, 1)
+            if not cmd or cmd == b"F":
                 break
-            if tok == b"N":
-                attempt_idx += 1
-                cur_blk = 0
-                pre_blocks = {}
-                results = {str(wl["name"]): [] for wl in workloads}
-                a_seed = seed + attempt_idx * 1000000
-                for w_idx, wl in enumerate(workloads):
-                    w_name = str(wl["name"])
-                    shape = list(wl["shape"])
-                    dt = str(wl["dtype"])
-                    w_seed = a_seed + w_idx * 100000
-                    for blk in range(blocks):
-                        b_seed = w_seed + 5000 + blk * rounds
-                        pre_blocks[(w_name, blk)] = [
-                            make_deterministic_tensor(b_seed, i, rank, shape, dt)
-                            for i in range(rounds)
-                        ]
-                _OS_WRITE(ready_wfd, b"A")
-            elif tok == b"G":
-                blk = cur_blk
-                cur_blk += 1
-                for wl in workloads:
-                    w_name = str(wl["name"])
-                    timed_tensors = pre_blocks[(w_name, blk)]
-                    latencies_ns: list[int] = [0] * rounds
-                    identity_ok = True
-                    block_t0 = _PERF_COUNTER_NS()
-                    for i in range(rounds):
-                        t = timed_tensors[i]
-                        t0 = _PERF_COUNTER_NS()
-                        out = all_reduce_fn(t, pg)
-                        t1 = _PERF_COUNTER_NS()
-                        latencies_ns[i] = t1 - t0
-                        if out is not t:
-                            identity_ok = False
-                    block_wall_ns = _PERF_COUNTER_NS() - block_t0
-                    results[w_name].append(
-                        {
-                            "latencies_ns": latencies_ns,
-                            "block_wall_ns": block_wall_ns,
-                            "identity_ok": identity_ok,
-                        }
-                    )
-                _OS_WRITE(ready_wfd, b"D")
+            if cmd == b"P":
+                # Receive 1-byte workload index + 16-byte fresh secret seed privately for THIS rank only.
+                hdr = read_exact_fn(go_rfd, 17)
+                if len(hdr) != 17:
+                    raise RuntimeError(f"truncated P header: {len(hdr)} bytes")
+                w_idx = hdr[0]
+                blk_seed = hdr[1:17]
+                wl = workloads[w_idx]
+                shape = list(wl["shape"])
+                dt = str(wl["dtype"])
+                prepared_tensors = [
+                    make_tensor_fn(blk_seed, i, shape, dt)
+                    for i in range(rounds)
+                ]
+                prepared_nbytes = prepared_tensors[0].numel() * prepared_tensors[0].element_size()
+                write_all_fn(ready_wfd, b"A")
+            elif cmd == b"G":
+                # Parent-timed synchronous window: execute all `rounds` reductions AND consume/digest
+                # raw tensor memory via pre-bound ctypes.string_at BEFORE sending D + 32-byte digest!
+                h = blake2b_fn(digest_size=32)
+                h_update = h.update
+                ok = True
+                nbytes = prepared_nbytes
+                for i in range(rounds):
+                    t = prepared_tensors[i]
+                    out = all_reduce_fn(t, pg)
+                    if type_fn(out) is not tensor_cls or out is not t or not t.is_contiguous():
+                        ok = False
+                    h_update(string_at_fn(t.data_ptr(), nbytes))
+                digest = h.digest()
+                write_all_fn(ready_wfd, (b"D" if ok else b"X") + digest)
+                prepared_tensors = []
+                blocks_completed += 1
             else:
-                raise RuntimeError(f"unexpected benchmark control token: {tok!r}")
+                raise RuntimeError(f"unexpected benchmark control byte: {cmd!r}")
 
-        _OS_CLOSE(ready_wfd)
-        _OS_CLOSE(go_rfd)
-
-        # Cryptographically digest every single mutated timed tensor of the final attempt.
-        for wl in workloads:
-            w_name = str(wl["name"])
-            for blk in range(blocks):
-                hasher = _BLAKE2B(digest_size=32)
-                for t in pre_blocks[(w_name, blk)]:
-                    hasher.update(tensor_bytes(t))
-                results[w_name][blk]["output_digest"] = hasher.hexdigest()
-
-        return {"attempt": attempt_idx, "workloads": results}
+        os_close_fn(ready_wfd)
+        os_close_fn(go_rfd)
+        return {"blocks_completed": blocks_completed}
     finally:
         if is_baseline and dist.is_initialized():
             dist.destroy_process_group()
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Bind write_observation_fd into a local variable BEFORE candidate code is imported.
+    write_obs_fn = _WRITE_OBSERVATION_FD
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
     parser.add_argument("--output-fd", required=True, type=int)
     args = parser.parse_args(argv)
 
     cfg = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    run_nonce = cfg["run_nonce"]
     mode = str(cfg["mode"])
+    rank_seed, run_nonce = read_secret_bundle(int(cfg["seed_rfd"]))
 
     if mode == "correctness":
-        body = run_correctness(cfg)
+        body = run_correctness(cfg, rank_seed)
     elif mode == "multinode":
-        body = run_multinode(cfg)
+        body = run_multinode(cfg, rank_seed)
     elif mode == "shm_denied":
-        body = run_shm_denied(cfg)
+        body = run_shm_denied(cfg, rank_seed)
     elif mode == "skew_cpu":
-        body = run_skew_cpu(cfg)
+        body = run_skew_cpu(cfg, rank_seed)
     elif mode == "dead_peer":
-        body = run_dead_peer(cfg)
+        body = run_dead_peer(cfg, rank_seed)
     elif mode == "timeout_hang":
-        body = run_timeout_hang(cfg)
+        body = run_timeout_hang(cfg, rank_seed)
     elif mode == "benchmark_baseline":
-        body = run_benchmark(cfg, is_baseline=True)
+        body = run_benchmark(cfg, rank_seed, is_baseline=True)
     elif mode == "benchmark_candidate":
-        body = run_benchmark(cfg, is_baseline=False)
+        body = run_benchmark(cfg, rank_seed, is_baseline=False)
     else:
         raise ValueError(f"unknown mode: {mode}")
 
     payload = {"run_nonce": run_nonce, "rank": int(cfg["rank"]), "mode": mode, **body}
-    _WRITE_OBSERVATION_FD(args.output_fd, payload)
+    write_obs_fn(args.output_fd, payload)
     return 0
 
 

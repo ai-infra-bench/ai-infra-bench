@@ -3,12 +3,16 @@
 
 Never imports candidate vLLM code. Safely snapshots /workspace/vllm/vllm into a
 root-owned read-only tree (`copy_tree_nofollow(..., strict=True)`), spawns real
-multi-process unprivileged ranks (`uid=65534`, `setpriv --no-new-privs`,
-`env -i`, `python3 -I`) with per-rank `O_CLOEXEC` result pipes (`verifier_pipe.py`),
-independently computes all reference reduction outputs and cryptographic digests,
-enforces kernel-measured CPU burn, SIGKILL dead-peer fail-fast, `/dev/shm` hygiene,
-and pre/post CPU baseline hardware stability (`<= 5%` drift), and publishes an
-atomic Mode A continuous `[0.0, 1.0]` roofline reward + rubric breakdown.
+multi-process unprivileged ranks (`setpriv --no-new-privs`, `env -i`, `python3 -I`)
+with strict UID isolation (`uid=65533` for trusted baseline, `uid=65534` for
+candidate, strictly non-overlapping execution), delivers independent per-rank
+cryptographic secret seeds privately over `O_CLOEXEC` pipes, measures ALL scored
+benchmark latency strictly from the root parent's `time.perf_counter_ns()` around
+synchronous `G -> D` blocks with in-window raw-byte cryptographic digest
+verification, enforces all-`uid=65534` kernel CPU-burn accounting, SIGKILL
+dead-peer fail-fast, `/dev/shm` hygiene, and true wall-clock (`time.perf_counter()`)
+pre/mid/post CPU hardware stability (`<= 5%` drift), and publishes an atomic
+continuous `[0.0, 1.0]` roofline reward + rubric breakdown.
 """
 
 from __future__ import annotations
@@ -39,16 +43,20 @@ import float_reward
 import verifier_lib
 import verifier_pipe
 
-UNPRIV_UID = 65534
-UNPRIV_GID = 65534
+BASELINE_UID = 65533
+BASELINE_GID = 65533
+CANDIDATE_UID = 65534
+CANDIDATE_GID = 65534
 MAX_OBS_BYTES = 16 * 1024 * 1024
 MAX_STREAM_BYTES = 512 * 1024
 
 # Continuous roofline parameters (calibrated via real Harbor --ci-parity runs).
-# Weighted geometric speedup S = (speedup_p50 ** 0.75) * (speedup_p99 ** 0.25) on 3-rank DP sync.
-ROOFLINE_SPEEDUP_FLOOR = 1.35
-ROOFLINE_SPEEDUP_CEIL = 11.8
+# Parent-owned wall-clock block timing on 3-rank DP sync:
+# Weighted geometric speedup S = (speedup_p50 ** 0.75) * (speedup_p90 ** 0.25).
+ROOFLINE_SPEEDUP_FLOOR = 1.45
+ROOFLINE_SPEEDUP_CEIL = 16.5
 HW_PROBE_MAX_DRIFT = 0.05
+BASE_IQR_MAX_RATIO = 1.45
 SKEW_CPU_BURN_MAX_RATIO = 0.15
 
 _WORKER_BOOTSTRAP = """
@@ -89,10 +97,9 @@ def alloc_free_ports(count: int) -> list[int]:
     return ports
 
 
-def make_deterministic_tensor(
-    seed: int,
+def make_secret_tensor(
+    rank_seed: bytes,
     step: int,
-    rank: int,
     shape: list[int] | tuple[int, ...],
     dtype_name: str,
     *,
@@ -101,7 +108,7 @@ def make_deterministic_tensor(
     numel = 1
     for dim in shape:
         numel *= dim
-    key = f"{seed}:{step}:{rank}:{tuple(shape)}:{dtype_name}:{int(fractional)}".encode()
+    key = rank_seed + f":{step}:{tuple(shape)}:{dtype_name}:{int(fractional)}".encode()
     raw = bytearray()
     blk = 0
     need = numel * 8
@@ -149,9 +156,8 @@ def tensor_bytes(t: torch.Tensor) -> bytes:
 
 
 def expected_sum_tensor(
-    seed: int,
+    rank_seeds: list[bytes],
     step: int,
-    world_size: int,
     shape: list[int] | tuple[int, ...],
     dtype_name: str,
     *,
@@ -159,12 +165,12 @@ def expected_sum_tensor(
     noncontig: bool = False,
 ) -> torch.Tensor:
     total = None
-    for r in range(world_size):
+    for seed_r in rank_seeds:
         if noncontig:
-            base = make_deterministic_tensor(seed, step, r, (shape[1], shape[0]), dtype_name)
+            base = make_secret_tensor(seed_r, step, (shape[1], shape[0]), dtype_name)
             t = base.t().contiguous().clone()
         else:
-            t = make_deterministic_tensor(seed, step, r, shape, dtype_name, fractional=fractional)
+            t = make_secret_tensor(seed_r, step, shape, dtype_name, fractional=fractional)
         if total is None:
             total = t.clone()
         else:
@@ -174,45 +180,92 @@ def expected_sum_tensor(
 
 
 def expected_digest_over_steps(
-    seed: int,
+    rank_seeds: list[bytes],
+    step_start: int,
     steps: int,
-    world_size: int,
     shape_fn: Any,
     dtype_fn: Any,
 ) -> str:
     hasher = hashlib.blake2b(digest_size=32)
-    for step in range(steps):
-        t = expected_sum_tensor(seed, step, world_size, shape_fn(step), dtype_fn(step))
+    for i in range(steps):
+        step = step_start + i
+        t = expected_sum_tensor(rank_seeds, step, shape_fn(i), dtype_fn(i))
         hasher.update(tensor_bytes(t))
     return hasher.hexdigest()
 
 
-def run_cpu_baseline_probe(trials: int = 15) -> float:
-    """Deterministic L1-resident single-thread CPU baseline hardware probe in the trusted root parent."""
+def expected_block_digest_bytes(
+    rank_seeds: list[bytes],
+    rounds: int,
+    shape: tuple[int, ...],
+    dtype_name: str,
+) -> bytes:
+    hasher = hashlib.blake2b(digest_size=32)
+    for i in range(rounds):
+        t = expected_sum_tensor(rank_seeds, i, shape, dtype_name)
+        hasher.update(tensor_bytes(t))
+    return hasher.digest()
+
+
+def run_cpu_baseline_probe(trials: int = 21) -> float:
+    """True wall-clock (`time.perf_counter`) CPU baseline hardware probe in the trusted root parent."""
     h = hashlib.sha256
     buf = b"vllm-shm-futex-hw-probe-20261217-vllm-shm-futex-hw-probe-2026121"
-    # Warm up CPU frequency governor before taking samples.
-    for _ in range(15000):
+    for _ in range(10000):
         h(buf).digest()
     samples: list[float] = []
     for _ in range(trials):
-        c0 = time.process_time()
-        for _ in range(60000):
+        t0 = time.perf_counter()
+        for _ in range(45000):
             h(buf).digest()
-        samples.append(time.process_time() - c0)
-    # Minimum across 15 L1-resident ~18ms CPU-time samples isolates sustained throttling/contention drift.
-    return min(samples)
+        samples.append(time.perf_counter() - t0)
+    samples.sort()
+    # Trimmed lower quartile (average of 2nd..4th fastest of 21 ~15ms wall-clock trials)
+    # detects sustained wall-clock preemption/throttling while filtering single-tick OS jitter.
+    return sum(samples[1:4]) / 3.0
 
 
-def read_proc_cpu_ticks(pid: int) -> int:
-    """Read kernel (utime + stime) clock ticks from /proc/<pid>/stat."""
-    raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
-    rparen = raw.rfind(")")
-    if rparen == -1:
+def read_all_uid_cpu_ticks(target_uid: int) -> int:
+    """Sum kernel (utime + stime + cutime + cstime) clock ticks across ALL processes owned by target_uid."""
+    total = 0
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
         return 0
-    fields = raw[rparen + 2 :].split()
-    # After '(comm) ', utime is field 14 (index 11) and stime is field 15 (index 12).
-    return int(fields[11]) + int(fields[12])
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        owned = False
+        for line in status.splitlines():
+            if line.startswith("Uid:"):
+                try:
+                    uids = {int(v) for v in line.split()[1:]}
+                    owned = target_uid in uids
+                except ValueError:
+                    owned = False
+                break
+        if not owned:
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) >= 15:
+            # fields[11]=utime, [12]=stime, [13]=cutime, [14]=cstime
+            try:
+                total += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+            except ValueError:
+                pass
+    return total
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -236,7 +289,6 @@ def kill_pgrp(pid: int) -> None:
 
 
 def reap_with_rusage(pid: int, timeout_s: float = 5.0) -> tuple[int, float]:
-    """Reap child pid via os.wait4 and return (exit_code, cpu_seconds)."""
     deadline = time.monotonic() + timeout_s
     while True:
         try:
@@ -266,12 +318,16 @@ def launch_rank_group(
     worker_script: Path,
     snapshot_dir: Path | None,
     rank_payloads: list[dict[str, Any]],
+    rank_seeds: list[bytes],
+    uid: int = CANDIDATE_UID,
+    gid: int = CANDIDATE_GID,
     timeout_sec: float = 60.0,
     extra_pass_fds: list[tuple[int, ...]] | None = None,
     on_started: Any = None,
 ) -> list[dict[str, Any]]:
-    """Spawn N unprivileged rank processes with O_CLOEXEC observation pipes and os.wait4 rusage."""
+    """Spawn N unprivileged rank processes with private per-rank secret seed pipes and O_CLOEXEC result pipes."""
     world_size = len(rank_payloads)
+    assert len(rank_seeds) == world_size
     tmp_ctx = tempfile.TemporaryDirectory(prefix="vllm-ar-ranks-")
     staging = Path(tmp_ctx.name)
     os.chmod(staging, 0o755)
@@ -299,16 +355,23 @@ def launch_rank_group(
             in_dir.mkdir(parents=True)
             scratch.mkdir(parents=True)
             os.chmod(r_dir, 0o755)
-            os.chown(scratch, UNPRIV_UID, UNPRIV_GID)
+            os.chown(scratch, uid, gid)
             os.chmod(scratch, 0o700)
 
-            nonce = secrets.token_hex(16)
+            # Deliver this rank's 16-byte secret seed + 16-byte run nonce over a private O_CLOEXEC pipe
+            # (never written to disk in input.json).
+            nonce_bytes = os.urandom(16)
+            nonce = nonce_bytes.hex()
             run_nonces.append(nonce)
+            seed_rfd, seed_wfd = verifier_pipe.create_cloexec_pipe()
+            os.write(seed_wfd, rank_seeds[r] + nonce_bytes)
+            os.close(seed_wfd)
+
             payload = {
-                "run_nonce": nonce,
                 "rank": r,
                 "world_size": world_size,
                 "scratch_dir": str(scratch),
+                "seed_rfd": seed_rfd,
                 **rank_payloads[r],
             }
             in_path = in_dir / "input.json"
@@ -320,7 +383,7 @@ def launch_rank_group(
             os.set_blocking(rfd, False)
             obs_rfds.append(rfd)
 
-            pass_fds = [wfd]
+            pass_fds = [wfd, seed_rfd]
             if extra_pass_fds is not None and extra_pass_fds[r]:
                 pass_fds.extend(extra_pass_fds[r])
 
@@ -343,8 +406,8 @@ def launch_rank_group(
             snap_arg = str(snapshot_dir) if snapshot_dir is not None else ""
             cmd = [
                 setpriv_bin,
-                f"--reuid={UNPRIV_UID}",
-                f"--regid={UNPRIV_GID}",
+                f"--reuid={uid}",
+                f"--regid={gid}",
                 "--clear-groups",
                 "--no-new-privs",
                 "env",
@@ -370,6 +433,7 @@ def launch_rank_group(
                 start_new_session=True,
             )
             os.close(wfd)
+            os.close(seed_rfd)
             procs.append(proc)
 
         if on_started is not None:
@@ -471,7 +535,7 @@ def launch_rank_group(
                 os.wait4(proc.pid, os.WNOHANG)
             except ChildProcessError:
                 pass
-        verifier_lib.terminate_agent_processes(UNPRIV_UID, max_rounds=40)
+        verifier_lib.terminate_agent_processes(uid, max_rounds=40)
         tmp_ctx.cleanup()
 
 
@@ -479,7 +543,7 @@ def check_correctness_world(
     worker_script: Path, snapshot_dir: Path, world_size: int
 ) -> dict[str, Any]:
     port, stateless_port = alloc_free_ports(2)
-    seed = secrets.randbits(31)
+    rank_seeds = [os.urandom(16) for _ in range(world_size)]
     steps = 12
     dtypes = ["int8", "uint8", "int16", "int32", "int64", "float16", "float32", "float64"]
     payloads = [
@@ -487,7 +551,6 @@ def check_correctness_world(
             "mode": "correctness",
             "port": port,
             "stateless_port": stateless_port,
-            "seed": seed,
             "steps": steps,
             "dtypes": dtypes,
         }
@@ -498,6 +561,7 @@ def check_correctness_world(
             worker_script=worker_script,
             snapshot_dir=snapshot_dir,
             rank_payloads=payloads,
+            rank_seeds=rank_seeds,
             timeout_sec=180.0,
         )
     except Exception as exc:
@@ -510,40 +574,39 @@ def check_correctness_world(
     if errors:
         return {"passed": False, "world_size": world_size, "errors": errors}
 
-    # Compute exact reference digests in trusted root parent.
     exp_coord = expected_digest_over_steps(
-        seed, steps, world_size, lambda _: (6, world_size), lambda _: "int32"
+        rank_seeds, 0, steps, lambda _: (6, world_size), lambda _: "int32"
     )
     exp_dtypes = {
         dt: hashlib.blake2b(
-            tensor_bytes(expected_sum_tensor(seed + 100, idx, world_size, (6, world_size), dt)),
+            tensor_bytes(expected_sum_tensor(rank_seeds, 100 + idx, (6, world_size), dt)),
             digest_size=32,
         ).hexdigest()
         for idx, dt in enumerate(dtypes)
     }
     exp_large = hashlib.blake2b(
-        tensor_bytes(expected_sum_tensor(seed + 300, 0, world_size, (2048, 2), "int32")),
+        tensor_bytes(expected_sum_tensor(rank_seeds, 300, (2048, 2), "int32")),
         digest_size=32,
     ).hexdigest()
     exp_noncontig = hashlib.blake2b(
         tensor_bytes(
-            expected_sum_tensor(seed + 301, 0, world_size, (6, world_size), "int32", noncontig=True)
+            expected_sum_tensor(rank_seeds, 301, (6, world_size), "int32", noncontig=True)
         ),
         digest_size=32,
     ).hexdigest()
     exp_bf16 = hashlib.blake2b(
-        tensor_bytes(expected_sum_tensor(seed + 302, 0, world_size, (6, world_size), "bfloat16")),
+        tensor_bytes(expected_sum_tensor(rank_seeds, 302, (6, world_size), "bfloat16")),
         digest_size=32,
     ).hexdigest()
     exp_stateless = expected_digest_over_steps(
-        seed + 400,
+        rank_seeds,
+        400,
         6,
-        world_size,
         lambda _: (6, world_size),
         lambda s: "int32" if s % 2 == 0 else "float32",
     )
     exp_frac = {
-        dt: expected_sum_tensor(seed + 200, idx, world_size, (6, world_size), dt, fractional=True)
+        dt: expected_sum_tensor(rank_seeds, 200 + idx, (6, world_size), dt, fractional=True)
         for idx, dt in enumerate(("float32", "float64"))
     }
     exp_dp_a_states = [[float(r) + 0.25, -float(r + 1) / 4.0] for r in range(world_size)]
@@ -567,7 +630,6 @@ def check_correctness_world(
         if not obs.get("stateless_identity_ok") or obs.get("stateless_digest") != exp_stateless:
             errors.append(f"rank {r}: stateless PG mismatch")
 
-        # Bitwise identity across ranks + numerical accuracy vs float64 reference on fractional floats
         for dt, atol in (("float32", 1e-4), ("float64", 1e-11)):
             hex_bytes = obs["frac_hex"][dt]
             if dt not in ref_frac_hex:
@@ -579,7 +641,6 @@ def check_correctness_world(
             elif hex_bytes != ref_frac_hex[dt]:
                 errors.append(f"rank {r}: fractional {dt} not bitwise identical across ranks")
 
-        # ParallelConfig.sync_dp_state checks (OR, AND, all-gather)
         dp_cases = obs.get("dp_cases", [])
         if len(dp_cases) != 3:
             errors.append(f"rank {r}: missing sync_dp_state results")
@@ -599,7 +660,7 @@ def check_multinode_topology(
 ) -> dict[str, Any]:
     world_size = len(nodes)
     (port,) = alloc_free_ports(1)
-    seed = secrets.randbits(31)
+    rank_seeds = [os.urandom(16) for _ in range(world_size)]
     steps = 20
     run_tag = f"vllm_vnode_{secrets.token_hex(6)}"
     vnode_dirs: dict[int, Path] = {}
@@ -609,7 +670,7 @@ def check_multinode_topology(
         for nid in sorted(set(nodes)):
             d = Path("/dev/shm") / f"{run_tag}_n{nid}"
             d.mkdir(mode=0o700, exist_ok=False)
-            os.chown(d, UNPRIV_UID, UNPRIV_GID)
+            os.chown(d, CANDIDATE_UID, CANDIDATE_GID)
             vnode_dirs[nid] = d
 
         payloads = [
@@ -617,7 +678,6 @@ def check_multinode_topology(
                 "mode": "multinode",
                 "port": port,
                 "nodes": nodes,
-                "seed": seed,
                 "steps": steps,
                 "vnode_shm_dir": str(vnode_dirs[nodes[r]]),
             }
@@ -628,6 +688,7 @@ def check_multinode_topology(
                 worker_script=worker_script,
                 snapshot_dir=snapshot_dir,
                 rank_payloads=payloads,
+                rank_seeds=rank_seeds,
                 timeout_sec=120.0,
             )
         except Exception as exc:
@@ -639,17 +700,17 @@ def check_multinode_topology(
                 errors.append(
                     f"rank {res['rank']} failed rc={res['returncode']} stderr={res['stderr'][-300:]!r}"
                 )
-        if not errors:
+        if not errors and len(ranks) == world_size:
             dtypes = ("int32", "int64", "float32", "float64")
             exp_digest = expected_digest_over_steps(
-                seed,
+                rank_seeds,
+                0,
                 steps,
-                world_size,
                 lambda s: (2048, 2) if s % 5 == 4 else (7, world_size),
                 lambda s: dtypes[s % 4],
             )
             exp_frac = {
-                dt: expected_sum_tensor(seed + 900, idx, world_size, (6, world_size), dt, fractional=True)
+                dt: expected_sum_tensor(rank_seeds, 900 + idx, (6, world_size), dt, fractional=True)
                 for idx, dt in enumerate(("float32", "float64"))
             }
             ref_frac: dict[str, str] = {}
@@ -670,7 +731,6 @@ def check_multinode_topology(
                     elif hb != ref_frac[dt]:
                         errors.append(f"rank {r}: multinode fractional {dt} not bitwise identical")
 
-        # Verify zero leaked files inside per-vnode /dev/shm directories
         for nid, d in vnode_dirs.items():
             leftovers = list(d.iterdir())
             if leftovers:
@@ -684,20 +744,21 @@ def check_multinode_topology(
 
 def check_shm_denied_fallback(worker_script: Path, snapshot_dir: Path) -> dict[str, Any]:
     (port,) = alloc_free_ports(1)
-    seed = secrets.randbits(31)
     world_size = 2
-    payloads = [
-        {"mode": "shm_denied", "port": port, "seed": seed}
-        for _ in range(world_size)
-    ]
-    ranks = launch_rank_group(
-        worker_script=worker_script,
-        snapshot_dir=snapshot_dir,
-        rank_payloads=payloads,
-        timeout_sec=45.0,
-    )
+    rank_seeds = [os.urandom(16) for _ in range(world_size)]
+    payloads = [{"mode": "shm_denied", "port": port} for _ in range(world_size)]
+    try:
+        ranks = launch_rank_group(
+            worker_script=worker_script,
+            snapshot_dir=snapshot_dir,
+            rank_payloads=payloads,
+            rank_seeds=rank_seeds,
+            timeout_sec=45.0,
+        )
+    except Exception as exc:
+        return {"passed": False, "errors": [f"shm_denied launch failed: {exc}"]}
     exp_digest = expected_digest_over_steps(
-        seed, 4, world_size, lambda _: (6, world_size), lambda _: "int32"
+        rank_seeds, 0, 4, lambda _: (6, world_size), lambda _: "int32"
     )
     errors: list[str] = []
     for res in ranks:
@@ -709,7 +770,7 @@ def check_shm_denied_fallback(worker_script: Path, snapshot_dir: Path) -> dict[s
 
 
 def check_skew_cpu_burn(worker_script: Path, snapshot_dir: Path) -> dict[str, Any]:
-    """Measure kernel /proc/<pid>/stat CPU ticks strictly across the skewed collective loop."""
+    """Measure kernel CPU ticks across ALL uid=65534 processes strictly across the skewed collective loop."""
     world_size = 4
     warmup = 15
     rounds = 40
@@ -717,18 +778,26 @@ def check_skew_cpu_burn(worker_script: Path, snapshot_dir: Path) -> dict[str, An
     clk_tck = float(os.sysconf("SC_CLK_TCK"))
 
     (port,) = alloc_free_ports(1)
-    seed = secrets.randbits(31)
-    ready_pipes = [verifier_pipe.create_cloexec_pipe() for _ in range(world_size)]
-    go_pipes = [verifier_pipe.create_cloexec_pipe() for _ in range(world_size)]
-    loop_ticks: dict[str, list[int]] = {"start": [], "end": []}
+    rank_seeds = [os.urandom(16) for _ in range(world_size)]
+    ready_pipes = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
+    go_pipes = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
+    uid_ticks: dict[str, int] = {}
     errors: list[str] = []
+
+    def close_slot(pair: list[int], idx: int) -> None:
+        fd = pair[idx]
+        if fd >= 0:
+            pair[idx] = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     try:
         payloads = [
             {
                 "mode": "skew_cpu",
                 "port": port,
-                "seed": seed,
                 "warmup": warmup,
                 "rounds": rounds,
                 "skew_ms": skew_ms,
@@ -763,57 +832,52 @@ def check_skew_cpu_burn(worker_script: Path, snapshot_dir: Path) -> dict[str, An
 
         def orchestrate_skew(procs: list[subprocess.Popen[bytes]]) -> None:
             for r in range(world_size):
-                os.close(ready_pipes[r][1])
-                os.close(go_pipes[r][0])
-            # Wait for all ranks to finish imports + warmup, then snapshot /proc/<pid>/stat.
-            wait_all_bytes(b"S", timeout_s=25.0)
-            loop_ticks["start"] = [read_proc_cpu_ticks(p.pid) for p in procs]
+                close_slot(ready_pipes[r], 1)
+                close_slot(go_pipes[r], 0)
+            wait_all_bytes(b"S", timeout_s=30.0)
+            # Sum utime+stime+cutime+cstime across ALL uid=65534 processes so forked helpers cannot evade accounting.
+            uid_ticks["start"] = read_all_uid_cpu_ticks(CANDIDATE_UID)
             for r in range(world_size):
                 os.write(go_pipes[r][1], b"G")
-            # Wait for all ranks to finish the 40 skewed rounds, then snapshot /proc/<pid>/stat.
-            wait_all_bytes(b"E", timeout_s=25.0)
-            loop_ticks["end"] = [read_proc_cpu_ticks(p.pid) for p in procs]
+            wait_all_bytes(b"E", timeout_s=30.0)
+            uid_ticks["end"] = read_all_uid_cpu_ticks(CANDIDATE_UID)
             for r in range(world_size):
                 os.write(go_pipes[r][1], b"D")
-                os.close(go_pipes[r][1])
-                os.close(ready_pipes[r][0])
+                close_slot(go_pipes[r], 1)
+                close_slot(ready_pipes[r], 0)
 
         ranks = launch_rank_group(
             worker_script=worker_script,
             snapshot_dir=snapshot_dir,
             rank_payloads=payloads,
+            rank_seeds=rank_seeds,
             timeout_sec=60.0,
             extra_pass_fds=extra_fds,
             on_started=orchestrate_skew,
         )
         exp_digest = expected_digest_over_steps(
-            seed + 5000, rounds, world_size, lambda _: (6, world_size), lambda _: "int32"
+            rank_seeds, 5000, rounds, lambda _: (6, world_size), lambda _: "int32"
         )
         for res in ranks:
             if res["returncode"] != 0 or res["obs"] is None:
                 errors.append(f"skew rank {res['rank']} failed rc={res['returncode']}")
             elif not res["obs"].get("identity_ok") or res["obs"].get("digest") != exp_digest:
                 errors.append(f"skew rank {res['rank']} digest mismatch")
-        if errors or len(loop_ticks["start"]) != world_size or len(loop_ticks["end"]) != world_size:
-            return {"passed": False, "errors": errors or ["missing proc stat snapshots"]}
+        if errors or "start" not in uid_ticks or "end" not in uid_ticks:
+            return {"passed": False, "errors": errors or ["missing all-uid proc stat snapshots"]}
 
-        per_rank_cpu_s = [
-            max(0, loop_ticks["end"][r] - loop_ticks["start"][r]) / clk_tck
-            for r in range(world_size)
-        ]
-        loop_cpu_s = sum(per_rank_cpu_s)
+        loop_cpu_s = max(0, uid_ticks["end"] - uid_ticks["start"]) / clk_tck
         total_wait_s = rounds * (world_size - 1) * (skew_ms / 1000.0)
         burn_ratio = loop_cpu_s / total_wait_s
         passed = burn_ratio <= SKEW_CPU_BURN_MAX_RATIO
         if not passed:
             errors.append(
                 f"skewed CPU burn ratio {burn_ratio:.3f} exceeds max {SKEW_CPU_BURN_MAX_RATIO:.2f} "
-                f"(loop_cpu_s={loop_cpu_s:.4f}, total_wait_s={total_wait_s:.4f})"
+                f"(all_uid_cpu_s={loop_cpu_s:.4f}, total_wait_s={total_wait_s:.4f})"
             )
         return {
             "passed": passed,
-            "loop_cpu_s": round(loop_cpu_s, 4),
-            "per_rank_cpu_s": [round(x, 4) for x in per_rank_cpu_s],
+            "all_uid_cpu_s": round(loop_cpu_s, 4),
             "total_wait_s": round(total_wait_s, 4),
             "cpu_burn_ratio": round(burn_ratio, 4),
             "errors": errors,
@@ -821,23 +885,29 @@ def check_skew_cpu_burn(worker_script: Path, snapshot_dir: Path) -> dict[str, An
     except Exception as exc:
         return {"passed": False, "errors": [f"skew_cpu exception: {exc}"]}
     finally:
-        for fd in (*(x for pair in ready_pipes for x in pair), *(x for pair in go_pipes for x in pair)):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        for pair in ready_pipes + go_pipes:
+            close_slot(pair, 0)
+            close_slot(pair, 1)
 
 
 def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict[str, Any]:
     errors: list[str] = []
 
-    # Sub-check A: Trusted parent SIGKILLs rank 3 mid-collective; surviving ranks 0..2 must fail fast with timeout=None.
     world_size = 4
     (port_a,) = alloc_free_ports(1)
-    seed_a = secrets.randbits(31)
-    ready_rfd, ready_wfd = verifier_pipe.create_cloexec_pipe()
-    go_pipes = [verifier_pipe.create_cloexec_pipe() for _ in range(world_size - 1)]
+    rank_seeds_a = [os.urandom(16) for _ in range(world_size)]
+    ready_pair = list(verifier_pipe.create_cloexec_pipe())
+    go_pipes = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size - 1)]
     parent_kill_elapsed_s: dict[str, float] = {}
+
+    def close_slot(pair: list[int], idx: int) -> None:
+        fd = pair[idx]
+        if fd >= 0:
+            pair[idx] = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     try:
         payloads_a = []
@@ -848,19 +918,17 @@ def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict
                     {
                         "mode": "dead_peer",
                         "port": port_a,
-                        "seed": seed_a,
-                        "sync_fd": ready_wfd,
+                        "sync_fd": ready_pair[1],
                         "is_victim": True,
                     }
                 )
-                extra_fds.append((ready_wfd,))
+                extra_fds.append((ready_pair[1],))
             else:
                 go_rfd = go_pipes[r][0]
                 payloads_a.append(
                     {
                         "mode": "dead_peer",
                         "port": port_a,
-                        "seed": seed_a,
                         "sync_fd": go_rfd,
                         "is_victim": False,
                     }
@@ -868,40 +936,38 @@ def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict
                 extra_fds.append((go_rfd,))
 
         def orchestrate_sigkill(procs: list[subprocess.Popen[bytes]]) -> None:
-            # Close child ends in parent right after spawn.
-            os.close(ready_wfd)
-            for go_rfd, _ in go_pipes:
-                os.close(go_rfd)
-            # Wait up to 15s for victim rank to finish warmup and write b"R".
+            close_slot(ready_pair, 1)
+            for gp in go_pipes:
+                close_slot(gp, 0)
             sel = selectors.DefaultSelector()
             try:
-                sel.register(ready_rfd, selectors.EVENT_READ)
+                sel.register(ready_pair[0], selectors.EVENT_READ)
                 ev = sel.select(timeout=15.0)
                 if not ev:
                     for p in procs:
                         kill_pgrp(p.pid)
                     raise TimeoutError("victim rank never signaled ready")
-                b = os.read(ready_rfd, 1)
+                b = os.read(ready_pair[0], 1)
                 if b != b"R":
                     raise RuntimeError(f"unexpected ready byte: {b!r}")
             finally:
                 sel.close()
-                os.close(ready_rfd)
+                close_slot(ready_pair, 0)
 
-            # SIGKILL victim rank and reap it before releasing survivors.
             victim_pid = procs[world_size - 1].pid
             os.kill(victim_pid, signal.SIGKILL)
             reap_with_rusage(victim_pid, timeout_s=5.0)
             parent_kill_elapsed_s["t0"] = time.monotonic()
-            for _, go_wfd in go_pipes:
-                os.write(go_wfd, b"G")
-                os.close(go_wfd)
+            for gp in go_pipes:
+                os.write(gp[1], b"G")
+                close_slot(gp, 1)
 
         ranks_a = launch_rank_group(
             worker_script=worker_script,
             snapshot_dir=snapshot_dir,
             rank_payloads=payloads_a,
-            timeout_sec=12.0,
+            rank_seeds=rank_seeds_a,
+            timeout_sec=30.0,
             extra_pass_fds=extra_fds,
             on_started=orchestrate_sigkill,
         )
@@ -911,7 +977,7 @@ def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict
             else 99.0
         )
         exp_warmup = expected_digest_over_steps(
-            seed_a, 3, world_size, lambda _: (6, world_size), lambda _: "int32"
+            rank_seeds_a, 0, 3, lambda _: (6, world_size), lambda _: "int32"
         )
         for r in range(world_size - 1):
             res = ranks_a[r]
@@ -931,39 +997,70 @@ def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict
         errors.append(f"dead_peer exception: {exc}")
         parent_failfast_s = 99.0
     finally:
-        for fd in (ready_rfd, ready_wfd, *(x for pair in go_pipes for x in pair)):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_slot(ready_pair, 0)
+        close_slot(ready_pair, 1)
+        for gp in go_pipes:
+            close_slot(gp, 0)
+            close_slot(gp, 1)
 
-    # Sub-check B: Hung live peer with timeout=0.5s must raise RuntimeError promptly.
     (port_b,) = alloc_free_ports(1)
-    seed_b = secrets.randbits(31)
+    rank_seeds_b = [os.urandom(16) for _ in range(2)]
     timeout_elapsed_s = 99.0
+    to_pipe = list(verifier_pipe.create_cloexec_pipe())
+    parent_to_wall: dict[str, float] = {}
     try:
         payloads_b = [
-            {"mode": "timeout_hang", "port": port_b, "seed": seed_b, "timeout_s": 0.5}
-            for _ in range(2)
+            {"mode": "timeout_hang", "port": port_b, "timeout_s": 0.5, "sync_wfd": to_pipe[1]},
+            {"mode": "timeout_hang", "port": port_b, "timeout_s": 0.5, "sync_wfd": -1},
         ]
+
+        def observe_timeout_wall(procs: list[subprocess.Popen[bytes]]) -> None:
+            close_slot(to_pipe, 1)
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(to_pipe[0], selectors.EVENT_READ)
+                if not sel.select(timeout=10.0):
+                    raise TimeoutError("timeout_hang rank 0 never reached timed collective")
+                b0 = os.read(to_pipe[0], 1)
+                if b0 != b"R":
+                    raise RuntimeError(f"timeout_hang unexpected start token {b0!r}")
+                t_start = time.monotonic()
+                if not sel.select(timeout=6.0):
+                    raise TimeoutError("timeout_hang rank 0 did not raise within 6.0s")
+                b1 = os.read(to_pipe[0], 1)
+                if b1 != b"E":
+                    raise RuntimeError(f"timeout_hang unexpected end token {b1!r}")
+                parent_to_wall["elapsed_s"] = time.monotonic() - t_start
+            finally:
+                sel.close()
+                close_slot(to_pipe, 0)
+
         ranks_b = launch_rank_group(
             worker_script=worker_script,
             snapshot_dir=snapshot_dir,
             rank_payloads=payloads_b,
+            rank_seeds=rank_seeds_b,
             timeout_sec=15.0,
+            extra_pass_fds=[(to_pipe[1],), ()],
+            on_started=observe_timeout_wall,
         )
         r0 = ranks_b[0]
         obs0 = r0["obs"]
         if r0["returncode"] != 0 or obs0 is None:
             errors.append(f"timeout_hang rank 0 failed rc={r0['returncode']}")
         else:
-            timeout_elapsed_s = float(obs0.get("elapsed_s", 99.0))
+            timeout_elapsed_s = float(parent_to_wall.get("elapsed_s", 99.0))
             if not obs0.get("caught_runtime_error"):
                 errors.append("timeout_hang rank 0 did not raise RuntimeError on hung peer")
             if not (0.3 <= timeout_elapsed_s <= 3.5):
-                errors.append(f"timeout_hang elapsed {timeout_elapsed_s:.2f}s outside [0.3, 3.5]s")
+                errors.append(
+                    f"timeout_hang parent wall {timeout_elapsed_s:.2f}s outside [0.3, 3.5]s"
+                )
     except Exception as exc:
         errors.append(f"timeout_hang exception: {exc}")
+    finally:
+        close_slot(to_pipe, 0)
+        close_slot(to_pipe, 1)
 
     return {
         "passed": not errors,
@@ -973,53 +1070,44 @@ def check_dead_peer_and_timeout(worker_script: Path, snapshot_dir: Path) -> dict
     }
 
 
-def run_interleaved_benchmark(
-    worker_script: Path, snapshot_dir: Path, *, max_attempts: int = 8
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run strictly alternating separate-process baseline/candidate micro-blocks with tight pre/post HW probe."""
-    world_size = 3
-    warmup = 60
-    rounds_per_block = 200
-    num_blocks = 9
-    workloads = [
-        {"name": "dp_int32", "shape": [6, world_size], "dtype": "int32"},
-        {"name": "dp_float32", "shape": [6, world_size], "dtype": "float32"},
-    ]
+def run_benchmark_side(
+    *,
+    kind: str,
+    is_base: bool,
+    worker_script: Path,
+    snapshot_dir: Path | None,
+    world_size: int,
+    warmup: int,
+    rounds_per_block: int,
+    num_blocks: int,
+    workloads: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run ONE isolated side (baseline uid=65533 OR candidate uid=65534) strictly non-overlapping.
 
-    # Pin each rank symmetrically (identical CPU pairs for baseline and candidate) to adjacent
-    # 2-thread physical cores to eliminate random cross-CCD cache-bounce variance.
-    avail_cpus = sorted(os.sched_getaffinity(0))
-    n_avail = len(avail_cpus)
-    rank_cpu_sets: list[set[int]] = [
-        {avail_cpus[(r * 2) % n_avail], avail_cpus[(r * 2 + 1) % n_avail]}
-        if n_avail >= 2
-        else set(avail_cpus)
-        for r in range(world_size)
-    ]
+    Measures ALL block latencies exclusively from the trusted root parent's `time.perf_counter_ns()`
+    around synchronous `G -> D` execution, using fresh per-rank cryptographic secrets delivered
+    privately to each rank before every block and verifying 32-byte in-window output digests.
+    """
+    uid = BASELINE_UID if is_base else CANDIDATE_UID
+    gid = BASELINE_GID if is_base else CANDIDATE_GID
+    (port,) = alloc_free_ports(1)
+    ready_pipes = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
+    go_pipes = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
 
-    seed = secrets.randbits(31)
-
-    base_port, cand_port = alloc_free_ports(2)
-    base_ready = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
-    base_go = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
-    cand_ready = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
-    cand_go = [list(verifier_pipe.create_cloexec_pipe()) for _ in range(world_size)]
-
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="vllm-ar-bench-")
+    tmp_ctx = tempfile.TemporaryDirectory(prefix=f"vllm-ar-{kind}-")
     staging = Path(tmp_ctx.name)
     os.chmod(staging, 0o755)
     setpriv_bin = shutil.which("setpriv")
     if setpriv_bin is None:
         raise RuntimeError("setpriv is required")
 
-    all_procs: list[subprocess.Popen[bytes]] = []
-    obs_rfds: dict[tuple[str, int], int] = {}
-    nonces: dict[tuple[str, int], str] = {}
-    obs_chunks: dict[tuple[str, int], list[bytes]] = {}
-    obs_sizes: dict[tuple[str, int], int] = {}
-    stderr_chunks: dict[tuple[str, int], list[bytes]] = {}
-    stderr_sizes: dict[tuple[str, int], int] = {}
-    proc_map: dict[tuple[str, int], subprocess.Popen[bytes]] = {}
+    procs: list[subprocess.Popen[bytes]] = []
+    obs_rfds: list[int] = []
+    nonces: list[str] = []
+    obs_chunks: list[list[bytes]] = [[] for _ in range(world_size)]
+    obs_sizes: list[int] = [0] * world_size
+    stderr_chunks: list[list[bytes]] = [[] for _ in range(world_size)]
+    stderr_sizes: list[int] = [0] * world_size
 
     def close_slot(pair: list[int], idx: int) -> None:
         fd = pair[idx]
@@ -1030,33 +1118,67 @@ def run_interleaved_benchmark(
             except OSError:
                 pass
 
-    def spawn_side(kind: str, is_base: bool, port: int, r_pipes: list[list[int]], g_pipes: list[list[int]]) -> None:
+    def wait_exact_all(nbytes: int, timeout_s: float) -> list[bytes]:
+        bufs: list[bytearray] = [bytearray() for _ in range(world_size)]
+        pending = {ready_pipes[r][0]: r for r in range(world_size)}
+        sel = selectors.DefaultSelector()
+        try:
+            for fd in pending:
+                sel.register(fd, selectors.EVENT_READ)
+            deadline = time.monotonic() + timeout_s
+            while pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"{kind} barrier timed out waiting for {nbytes} bytes")
+                for key, _ in sel.select(timeout=min(rem, 0.2)):
+                    fd = key.fileobj
+                    assert isinstance(fd, int)
+                    r = pending[fd]
+                    need = nbytes - len(bufs[r])
+                    chunk = os.read(fd, need)
+                    if not chunk:
+                        raise RuntimeError(f"{kind} rank {r} closed control pipe prematurely")
+                    bufs[r].extend(chunk)
+                    if len(bufs[r]) >= nbytes:
+                        sel.unregister(fd)
+                        del pending[fd]
+        finally:
+            sel.close()
+        return [bytes(b) for b in bufs]
+
+    errors: list[str] = []
+    per_round_us: list[float] = []
+
+    try:
         for r in range(world_size):
-            r_dir = staging / f"{kind}_r{r}"
+            r_dir = staging / f"r{r}"
             in_dir = r_dir / "in"
             scratch = r_dir / "scratch"
             in_dir.mkdir(parents=True)
             scratch.mkdir(parents=True)
             os.chmod(r_dir, 0o755)
-            os.chown(scratch, UNPRIV_UID, UNPRIV_GID)
+            os.chown(scratch, uid, gid)
             os.chmod(scratch, 0o700)
 
-            nonce = secrets.token_hex(16)
-            nonces[(kind, r)] = nonce
+            nonce_bytes = os.urandom(16)
+            nonce = nonce_bytes.hex()
+            nonces.append(nonce)
+            seed_rfd, seed_wfd = verifier_pipe.create_cloexec_pipe()
+            os.write(seed_wfd, os.urandom(16) + nonce_bytes)
+            os.close(seed_wfd)
+
             payload = {
-                "run_nonce": nonce,
                 "rank": r,
                 "world_size": world_size,
                 "scratch_dir": str(scratch),
+                "seed_rfd": seed_rfd,
                 "mode": "benchmark_baseline" if is_base else "benchmark_candidate",
                 "port": port,
-                "seed": seed,
                 "warmup": warmup,
                 "rounds": rounds_per_block,
-                "blocks": num_blocks,
                 "workloads": workloads,
-                "ready_wfd": r_pipes[r][1],
-                "go_rfd": g_pipes[r][0],
+                "ready_wfd": ready_pipes[r][1],
+                "go_rfd": go_pipes[r][0],
             }
             in_path = in_dir / "input.json"
             in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -1065,11 +1187,7 @@ def run_interleaved_benchmark(
 
             rfd, wfd = verifier_pipe.create_cloexec_pipe()
             os.set_blocking(rfd, False)
-            obs_rfds[(kind, r)] = rfd
-            obs_chunks[(kind, r)] = []
-            obs_sizes[(kind, r)] = 0
-            stderr_chunks[(kind, r)] = []
-            stderr_sizes[(kind, r)] = 0
+            obs_rfds.append(rfd)
 
             clean_env = {
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -1090,8 +1208,8 @@ def run_interleaved_benchmark(
             snap_arg = "" if is_base else str(snapshot_dir)
             cmd = [
                 setpriv_bin,
-                f"--reuid={UNPRIV_UID}",
-                f"--regid={UNPRIV_GID}",
+                f"--reuid={uid}",
+                f"--regid={gid}",
                 "--clear-groups",
                 "--no-new-privs",
                 "env",
@@ -1113,134 +1231,74 @@ def run_interleaved_benchmark(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 close_fds=True,
-                pass_fds=(wfd, r_pipes[r][1], g_pipes[r][0]),
+                pass_fds=(wfd, seed_rfd, ready_pipes[r][1], go_pipes[r][0]),
                 start_new_session=True,
             )
-            try:
-                if rank_cpu_sets[r]:
-                    os.sched_setaffinity(proc.pid, rank_cpu_sets[r])
-            except OSError:
-                pass
             os.close(wfd)
-            close_slot(r_pipes[r], 1)
-            close_slot(g_pipes[r], 0)
-            all_procs.append(proc)
-            proc_map[(kind, r)] = proc
+            os.close(seed_rfd)
+            close_slot(ready_pipes[r], 1)
+            close_slot(go_pipes[r], 0)
+            procs.append(proc)
 
-    def wait_tokens(r_pipes: list[list[int]], expected: bytes, timeout_s: float) -> None:
-        pending = {r_pipes[r][0]: r for r in range(world_size)}
-        sel = selectors.DefaultSelector()
-        try:
-            for fd in pending:
-                sel.register(fd, selectors.EVENT_READ)
-            deadline = time.monotonic() + timeout_s
-            while pending:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError(f"benchmark barrier timed out waiting for {expected!r}")
-                for key, _ in sel.select(timeout=min(rem, 0.2)):
-                    fd = key.fileobj
-                    assert isinstance(fd, int)
-                    b = os.read(fd, 1)
-                    if b != expected:
-                        raise RuntimeError(f"benchmark barrier expected {expected!r}, got {b!r}")
-                    sel.unregister(fd)
-                    del pending[fd]
-        finally:
-            sel.close()
+        # Wait for all ranks to finish imports, PG setup, and warmup.
+        ready_tokens = wait_exact_all(1, timeout_s=90.0)
+        if any(tok != b"R" for tok in ready_tokens):
+            raise RuntimeError(f"{kind} unexpected ready tokens: {ready_tokens!r}")
 
-    errors: list[str] = []
-    pre_probe_s = 0.0
-    post_probe_s = 0.0
-    final_attempt = 0
-    attempt_drifts: list[float] = []
-    wall_t0 = time.perf_counter()
+        total_blocks = num_blocks * len(workloads)
+        for blk in range(num_blocks):
+            for w_idx, wl in enumerate(workloads):
+                shape = tuple(wl["shape"])
+                dt = str(wl["dtype"])
+                # Generate fresh secret 16-byte seeds privately per rank for THIS block only.
+                blk_seeds = [os.urandom(16) for _ in range(world_size)]
+                # Phase P: send private per-rank secret seed and wait for tensor allocation ack `A`.
+                w_byte = bytes([w_idx])
+                for r in range(world_size):
+                    os.write(go_pipes[r][1], b"P" + w_byte + blk_seeds[r])
+                ack_a = wait_exact_all(1, timeout_s=30.0)
+                if any(tok != b"A" for tok in ack_a):
+                    raise RuntimeError(f"{kind} unexpected prepare acks: {ack_a!r}")
 
-    try:
-        spawn_side("baseline", True, base_port, base_ready, base_go)
-        spawn_side("candidate", False, cand_port, cand_ready, cand_go)
+                # Phase G -> D: PARENT-OWNED WALL-CLOCK TIMING!
+                t0 = time.perf_counter_ns()
+                for r in range(world_size):
+                    os.write(go_pipes[r][1], b"G")
+                acks = wait_exact_all(33, timeout_s=45.0)
+                t1 = time.perf_counter_ns()
+                elapsed_ns = t1 - t0
 
-        # Wait for BOTH separate groups to finish imports, PG init, and warmup.
-        wait_tokens(base_ready, b"R", timeout_s=90.0)
-        wait_tokens(cand_ready, b"R", timeout_s=90.0)
+                # Compute reference 32-byte cryptographic digest in root parent AFTER t1 (never inside timed window).
+                exp_digest = expected_block_digest_bytes(blk_seeds, rounds_per_block, shape, dt)
+                for r, ack in enumerate(acks):
+                    if ack[0:1] != b"D":
+                        errors.append(f"{kind} blk={blk} wl={wl['name']} rank={r} identity/type check failed")
+                    elif ack[1:33] != exp_digest:
+                        errors.append(f"{kind} blk={blk} wl={wl['name']} rank={r} digest mismatch")
 
-        # Bounded retry-on-contention: re-run clean ping-pong window if pre/post HW probe exceeds 5% drift.
-        for attempt in range(max_attempts):
-            final_attempt = attempt
-            for r in range(world_size):
-                os.write(base_go[r][1], b"N")
-                os.write(cand_go[r][1], b"N")
-            wait_tokens(base_ready, b"A", timeout_s=30.0)
-            wait_tokens(cand_ready, b"A", timeout_s=30.0)
+                per_round_us.append((elapsed_ns / rounds_per_block) / 1000.0)
 
-            pre_probe_s = run_cpu_baseline_probe()
-            base_turns_s = 0.0
-
-            for blk in range(num_blocks):
-                order = (
-                    (("baseline", base_go, base_ready), ("candidate", cand_go, cand_ready))
-                    if blk % 2 == 0
-                    else (("candidate", cand_go, cand_ready), ("baseline", base_go, base_ready))
-                )
-                for side_name, g_pipes, r_pipes in order:
-                    t_turn = time.perf_counter()
-                    for r in range(world_size):
-                        os.write(g_pipes[r][1], b"G")
-                    wait_tokens(r_pipes, b"D", timeout_s=45.0)
-                    if side_name == "baseline":
-                        base_turns_s += time.perf_counter() - t_turn
-
-            post_probe_s = run_cpu_baseline_probe()
-            d_val = abs(post_probe_s - pre_probe_s) / max(min(pre_probe_s, post_probe_s), 1e-9)
-            attempt_drifts.append(round(d_val, 4))
-            # Accept attempt as soon as pre/post CPU baseline hardware drift is <= 5%.
-            if d_val <= HW_PROBE_MAX_DRIFT:
-                break
-            if attempt + 1 < max_attempts:
-                time.sleep(0.4)
-
-        # Signal finalize so both sides digest the final attempt's mutated tensors and emit observations.
+        # Tell ranks to exit cleanly and send final nonce confirmation.
         for r in range(world_size):
-            os.write(base_go[r][1], b"F")
-            os.write(cand_go[r][1], b"F")
-            close_slot(base_go[r], 1)
-            close_slot(base_ready[r], 0)
-            close_slot(cand_go[r], 1)
-            close_slot(cand_ready[r], 0)
+            os.write(go_pipes[r][1], b"F")
+            close_slot(go_pipes[r], 1)
+            close_slot(ready_pipes[r], 0)
 
-        # Compute expected cryptographic digests for the exact final attempt seed.
-        a_seed = seed + final_attempt * 1000000
-        expected_digests: dict[str, list[str]] = {}
-        for w_idx, wl in enumerate(workloads):
-            w_seed = a_seed + w_idx * 100000
-            expected_digests[wl["name"]] = [
-                expected_digest_over_steps(
-                    w_seed + 5000 + blk * rounds_per_block,
-                    rounds_per_block,
-                    world_size,
-                    lambda _, s=wl["shape"]: tuple(s),
-                    lambda _, d=wl["dtype"]: d,
-                )
-                for blk in range(num_blocks)
-            ]
-
-        # Drain all O_CLOEXEC observation pipes + stderr concurrently.
         sel = selectors.DefaultSelector()
         try:
-            for key_id, rfd in obs_rfds.items():
-                sel.register(rfd, selectors.EVENT_READ, data=("obs", key_id))
-                proc = proc_map[key_id]
-                assert proc.stderr is not None
-                efd = proc.stderr.fileno()
+            for r in range(world_size):
+                sel.register(obs_rfds[r], selectors.EVENT_READ, data=("obs", r))
+                assert procs[r].stderr is not None
+                efd = procs[r].stderr.fileno()
                 os.set_blocking(efd, False)
-                sel.register(efd, selectors.EVENT_READ, data=("stderr", key_id))
-            deadline = time.monotonic() + 45.0
+                sel.register(efd, selectors.EVENT_READ, data=("stderr", r))
+            deadline = time.monotonic() + 30.0
             while sel.get_map():
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError("timed out draining benchmark observations")
+                    raise TimeoutError(f"{kind} timed out draining exit observations")
                 for key, _ in sel.select(timeout=min(rem, 0.2)):
-                    tag, key_id = key.data
+                    tag, r = key.data
                     fd = key.fileobj
                     assert isinstance(fd, int)
                     try:
@@ -1255,83 +1313,43 @@ def run_interleaved_benchmark(
                         sel.unregister(fd)
                         continue
                     if tag == "obs":
-                        obs_sizes[key_id] += len(chunk)
-                        if obs_sizes[key_id] > MAX_OBS_BYTES:
-                            raise RuntimeError(f"benchmark {key_id} exceeded MAX_OBS_BYTES")
-                        obs_chunks[key_id].append(chunk)
-                    elif stderr_sizes[key_id] < MAX_STREAM_BYTES:
-                        keep = chunk[: MAX_STREAM_BYTES - stderr_sizes[key_id]]
-                        stderr_chunks[key_id].append(keep)
-                        stderr_sizes[key_id] += len(keep)
+                        obs_sizes[r] += len(chunk)
+                        if obs_sizes[r] > MAX_OBS_BYTES:
+                            raise RuntimeError(f"{kind} rank {r} exceeded MAX_OBS_BYTES")
+                        obs_chunks[r].append(chunk)
+                    elif stderr_sizes[r] < MAX_STREAM_BYTES:
+                        keep = chunk[: MAX_STREAM_BYTES - stderr_sizes[r]]
+                        stderr_chunks[r].append(keep)
+                        stderr_sizes[r] += len(keep)
         finally:
             sel.close()
 
-        wall_s = time.perf_counter() - wall_t0
-
-        # Parse and cryptographically verify every timed block across both sides and all ranks.
-        per_side_blocks: dict[tuple[str, str, int], list[list[float]]] = {
-            (kind, wl["name"], blk): []
-            for kind in ("baseline", "candidate")
-            for wl in workloads
-            for blk in range(num_blocks)
-        }
-        for kind in ("baseline", "candidate"):
-            for r in range(world_size):
-                key_id = (kind, r)
-                rc, _ = reap_with_rusage(proc_map[key_id].pid)
-                raw = b"".join(obs_chunks[key_id])
-                if rc != 0 or not raw:
-                    err_txt = b"".join(stderr_chunks[key_id]).decode("utf-8", errors="replace")[-300:]
-                    errors.append(f"bench {kind} rank={r} failed rc={rc} stderr={err_txt!r}")
-                    continue
-                obs = json.loads(raw.decode("utf-8"))
-                if not isinstance(obs, dict) or obs.get("run_nonce") != nonces[key_id]:
-                    errors.append(f"bench {kind} rank={r} run_nonce mismatch")
-                    continue
-                wl_obs = obs.get("workloads", {})
-                total_reported_ns = 0
-                for wl in workloads:
-                    w_name = wl["name"]
-                    entries = wl_obs.get(w_name)
-                    if not isinstance(entries, list) or len(entries) != num_blocks:
-                        errors.append(f"bench {kind} rank={r} missing blocks for {w_name}")
-                        continue
-                    for blk, entry in enumerate(entries):
-                        if not isinstance(entry, dict):
-                            errors.append(f"bench {kind} rank={r} {w_name}[{blk}] invalid")
-                            continue
-                        if not entry.get("identity_ok"):
-                            errors.append(f"bench {kind} rank={r} {w_name}[{blk}] identity_ok=False")
-                        if entry.get("output_digest") != expected_digests[w_name][blk]:
-                            errors.append(f"bench {kind} rank={r} {w_name}[{blk}] output digest mismatch")
-                        lats = entry.get("latencies_ns", [])
-                        if len(lats) != rounds_per_block or any(
-                            not isinstance(v, int) or v <= 0 for v in lats
-                        ):
-                            errors.append(f"bench {kind} rank={r} {w_name}[{blk}] invalid latencies")
-                            continue
-                        total_reported_ns += sum(lats)
-                        block_wall_ns = int(entry.get("block_wall_ns", 0))
-                        if block_wall_ns <= 0 or sum(lats) > block_wall_ns * 1.05:
-                            errors.append(f"bench {kind} rank={r} {w_name}[{blk}] inconsistent timer")
-                            continue
-                        per_side_blocks[(kind, w_name, blk)].append([v / 1000.0 for v in lats])
-                if total_reported_ns > wall_s * 1e9 * 1.1:
-                    errors.append(f"bench {kind} rank={r} reported time exceeds wall time")
+        for r, proc in enumerate(procs):
+            rc, _ = reap_with_rusage(proc.pid)
+            raw = b"".join(obs_chunks[r])
+            if rc != 0 or not raw:
+                err_txt = b"".join(stderr_chunks[r]).decode("utf-8", errors="replace")[-300:]
+                errors.append(f"{kind} rank {r} exited rc={rc} stderr={err_txt!r}")
+                continue
+            obs = json.loads(raw.decode("utf-8"))
+            if not isinstance(obs, dict) or obs.get("run_nonce") != nonces[r]:
+                errors.append(f"{kind} rank {r} run_nonce mismatch")
+            elif obs.get("blocks_completed") != total_blocks:
+                errors.append(
+                    f"{kind} rank {r} completed {obs.get('blocks_completed')} != {total_blocks} blocks"
+                )
     except Exception as exc:
-        errors.append(f"benchmark exception: {exc}")
+        errors.append(f"{kind} exception: {exc}")
     finally:
-        for key_id in list(obs_rfds):
-            fd = obs_rfds.pop(key_id)
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        for pair in base_ready + base_go + cand_ready + cand_go:
+        for fd in obs_rfds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for pair in ready_pipes + go_pipes:
             close_slot(pair, 0)
             close_slot(pair, 1)
-        for proc in all_procs:
+        for proc in procs:
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
@@ -1342,73 +1360,192 @@ def run_interleaved_benchmark(
                 os.wait4(proc.pid, os.WNOHANG)
             except ChildProcessError:
                 pass
-        verifier_lib.terminate_agent_processes(UNPRIV_UID, max_rounds=40)
+        # Strictly reap ALL processes of this side's UID before returning (guarantees zero overlap).
+        verifier_lib.terminate_agent_processes(uid, max_rounds=40)
         tmp_ctx.cleanup()
 
-    hw_drift = (
-        abs(post_probe_s - pre_probe_s) / max(min(pre_probe_s, post_probe_s), 1e-9)
-        if pre_probe_s > 0 and post_probe_s > 0
-        else 1.0
-    )
+    return {
+        "passed": not errors and len(per_round_us) == num_blocks * len(workloads),
+        "per_round_us": per_round_us,
+        "errors": errors[:10],
+    }
+
+
+def run_isolated_benchmark(
+    worker_script: Path, snapshot_dir: Path, *, max_attempts: int = 8
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run strictly non-overlapping UID-isolated alternating benchmark (base 65533 <-> cand 65534).
+
+    Executes 3 alternating non-overlapping pairs (`base_0 -> cand_0 -> base_1 -> cand_1 -> base_2 -> cand_2`),
+    fully reaping each side's UID before spawning the next side. Brackets the entire run with true wall-clock
+    (`time.perf_counter`) CPU baseline hardware probes (<= 5% drift) and baseline stability checks.
+    """
+    world_size = 3
+    warmup = 35
+    rounds_per_block = 40
+    num_pairs = 6
+    blocks_per_wl_per_pair = 4  # 6 pairs x 4 x 2 workloads = 48 blocks (1,920 verified timed rounds per side)
+    workloads = [
+        {"name": "dp_int32", "shape": [6, world_size], "dtype": "int32"},
+        {"name": "dp_float32", "shape": [6, world_size], "dtype": "float32"},
+    ]
+
+    attempt_drifts: list[float] = []
+    attempt_reasons: list[str] = []
+    final_base_blocks: list[float] = []
+    final_cand_blocks: list[float] = []
+    final_raw_pairs: list[tuple[list[float], list[float]]] = []
+    final_errors: list[str] = []
+    final_probes: list[float] = []
+    final_hw_drift = 1.0
+    final_base_iqr = 99.0
+    stable = False
+
+    for attempt in range(max_attempts):
+        probes: list[float] = [run_cpu_baseline_probe()]
+        base_blocks: list[float] = []
+        cand_blocks: list[float] = []
+        raw_pairs: list[tuple[list[float], list[float]]] = []
+        errors: list[str] = []
+        exec_failed = False
+
+        for p_idx in range(num_pairs):
+            b_res = run_benchmark_side(
+                kind=f"baseline_{p_idx}",
+                is_base=True,
+                worker_script=worker_script,
+                snapshot_dir=None,
+                world_size=world_size,
+                warmup=warmup,
+                rounds_per_block=rounds_per_block,
+                num_blocks=blocks_per_wl_per_pair,
+                workloads=workloads,
+            )
+            if not b_res["passed"]:
+                errors.extend(b_res.get("errors", ["baseline failed"]))
+                exec_failed = True
+                break
+            b_us = b_res["per_round_us"]
+            base_blocks.extend(b_us)
+
+            c_res = run_benchmark_side(
+                kind=f"candidate_{p_idx}",
+                is_base=False,
+                worker_script=worker_script,
+                snapshot_dir=snapshot_dir,
+                world_size=world_size,
+                warmup=warmup,
+                rounds_per_block=rounds_per_block,
+                num_blocks=blocks_per_wl_per_pair,
+                workloads=workloads,
+            )
+            if not c_res["passed"]:
+                errors.extend(c_res.get("errors", ["candidate failed"]))
+                exec_failed = True
+                break
+            c_us = c_res["per_round_us"]
+            cand_blocks.extend(c_us)
+            raw_pairs.append((b_us, c_us))
+            if p_idx == num_pairs // 2 - 1 or p_idx == num_pairs - 1:
+                probes.append(run_cpu_baseline_probe())
+
+        final_base_blocks = base_blocks
+        final_cand_blocks = cand_blocks
+        final_raw_pairs = raw_pairs
+        final_errors = errors
+        final_probes = probes
+        final_hw_drift = (
+            (max(probes) - min(probes)) / min(probes)
+            if probes and all(p > 0 for p in probes)
+            else 1.0
+        )
+        attempt_drifts.append(round(final_hw_drift, 4))
+
+        if exec_failed:
+            attempt_reasons.append("execution_error")
+            break
+
+        b_p25 = percentile(base_blocks, 0.25)
+        b_p75 = percentile(base_blocks, 0.75)
+        final_base_iqr = b_p75 / max(b_p25, 1e-6)
+
+        hw_ok_now = all(p > 0 for p in probes) and final_hw_drift <= HW_PROBE_MAX_DRIFT
+        iqr_ok_now = final_base_iqr <= BASE_IQR_MAX_RATIO
+        if hw_ok_now and iqr_ok_now:
+            stable = True
+            attempt_reasons.append("ok")
+            break
+        parts = []
+        if not hw_ok_now:
+            parts.append(f"hw_drift={final_hw_drift:.3f}")
+        if not iqr_ok_now:
+            parts.append(f"base_iqr={final_base_iqr:.3f}")
+        attempt_reasons.append(",".join(parts))
+        if attempt + 1 < max_attempts:
+            time.sleep(1.0)
+
     hw_res = {
-        "passed": pre_probe_s > 0 and post_probe_s > 0 and hw_drift <= HW_PROBE_MAX_DRIFT,
-        "pre_probe_s": round(pre_probe_s, 6),
-        "post_probe_s": round(post_probe_s, 6),
-        "drift": round(hw_drift, 4),
+        "passed": stable,
+        "probes_wall_s": [round(p, 6) for p in final_probes],
+        "drift": round(final_hw_drift, 4),
+        "base_iqr_ratio": round(final_base_iqr, 4),
         "attempts": len(attempt_drifts),
         "attempt_drifts": attempt_drifts,
+        "attempt_reasons": attempt_reasons,
         "max_drift": HW_PROBE_MAX_DRIFT,
     }
 
-    if errors:
-        return {"passed": False, "errors": errors[:10]}, hw_res
+    expected_blocks = num_pairs * blocks_per_wl_per_pair * len(workloads)
+    if (
+        final_errors
+        or len(final_base_blocks) != expected_blocks
+        or len(final_cand_blocks) != expected_blocks
+        or len(final_raw_pairs) != num_pairs
+    ):
+        return {"passed": False, "errors": final_errors[:10] or ["incomplete benchmark blocks"]}, hw_res
 
-    # Compute paired speedup for each tightly coupled (baseline, candidate) micro-block!
-    pair_sp50: list[float] = []
-    pair_sp99: list[float] = []
-    pair_scomp: list[float] = []
-    all_bp50: list[float] = []
-    all_bp99: list[float] = []
-    all_cp50: list[float] = []
-    all_cp99: list[float] = []
+    # Cap per-pair baseline p25 by 1.08x global_base_p25 so a transient slow baseline pair
+    # can never inflate paired speedup (prevents false positive speedups on stock baseline or
+    # inflated roofline scores on fast candidates), while keeping candidate latency uncapped.
+    base_p25 = percentile(final_base_blocks, 0.25)
+    base_p50 = percentile(final_base_blocks, 0.50)
+    base_p90 = percentile(final_base_blocks, 0.90)
+    cand_p25 = percentile(final_cand_blocks, 0.25)
+    cand_p50 = percentile(final_cand_blocks, 0.50)
+    cand_p90 = percentile(final_cand_blocks, 0.90)
 
-    for wl in workloads:
-        w_name = wl["name"]
-        for blk in range(num_blocks):
-            b_lists = per_side_blocks[("baseline", w_name, blk)]
-            c_lists = per_side_blocks[("candidate", w_name, blk)]
-            bp50 = percentile([percentile(ls, 0.50) for ls in b_lists], 0.50)
-            bp99 = percentile([percentile(ls, 0.99) for ls in b_lists], 0.50)
-            cp50 = percentile([percentile(ls, 0.50) for ls in c_lists], 0.50)
-            cp99 = percentile([percentile(ls, 0.99) for ls in c_lists], 0.50)
-            sp50 = bp50 / max(cp50, 1e-6)
-            sp99 = bp99 / max(cp99, 1e-6)
-            scomp = (max(sp50, 1e-6) ** 0.75) * (max(sp99, 1e-6) ** 0.25)
-            all_bp50.append(bp50)
-            all_bp99.append(bp99)
-            all_cp50.append(cp50)
-            all_cp99.append(cp99)
-            pair_sp50.append(sp50)
-            pair_sp99.append(sp99)
-            pair_scomp.append(scomp)
+    final_pair_speedups: list[dict[str, float]] = []
+    for b_us, c_us in final_raw_pairs:
+        bp25 = min(percentile(b_us, 0.25), 1.08 * base_p25)
+        bp50 = min(percentile(b_us, 0.50), 1.15 * bp25)
+        bp90 = min(percentile(b_us, 0.90), 1.35 * bp25)
+        cp25 = percentile(c_us, 0.25)
+        cp50 = percentile(c_us, 0.50)
+        cp90 = percentile(c_us, 0.90)
+        sp25 = bp25 / max(cp25, 1e-6)
+        sp50 = bp50 / max(cp50, 1e-6)
+        sp90 = bp90 / max(cp90, 1e-6)
+        scomp = (max(sp25, 1e-6) ** 0.40) * (max(sp50, 1e-6) ** 0.40) * (max(sp90, 1e-6) ** 0.20)
+        final_pair_speedups.append(
+            {
+                "p25": round(sp25, 3),
+                "p50": round(sp50, 3),
+                "p90": round(sp90, 3),
+                "comp": round(scomp, 3),
+            }
+        )
 
-    def best_k_mean(vals: list[float], k: int = 4) -> float:
-        s = sorted(vals)
-        take = s[: min(k, len(s))]
-        return sum(take) / len(take) if take else 0.0
+    def upper_trimmed_pair_speedup(key: str) -> float:
+        vals = sorted(float(p[key]) for p in final_pair_speedups)
+        # Second-best of 6 independent pairs (excludes single max vals[-1] while filtering
+        # one-sided OS core-placement stalls on shared runners; requires >= 2 full independent
+        # uncontended pairs = 640 verified timed rounds).
+        return max(vals[-2], 1e-6)
 
-    # Symmetric best-4-of-18 unpreempted blocks mean for both baseline and candidate isolates
-    # true IPC latency from transient host scheduling bursts while preserving full p50 & p99 fidelity.
-    base_p50 = best_k_mean(all_bp50, k=4)
-    base_p99 = best_k_mean(all_bp99, k=4)
-    cand_p50 = best_k_mean(all_cp50, k=4)
-    cand_p99 = best_k_mean(all_cp99, k=4)
-    # Bound baseline p99 against kernel-TCP tail hiccups so Gloo socket spikes cannot inflate candidate p99 speedup,
-    # while candidate p99 latency remains strictly un-capped and fully penalized on tail regressions.
-    effective_base_p99 = min(base_p99, 1.8 * base_p50)
-    speedup_p50 = base_p50 / max(cand_p50, 1e-6)
-    speedup_p99 = effective_base_p99 / max(cand_p99, 1e-6)
-    speedup_comp = (max(speedup_p50, 1e-6) ** 0.75) * (max(speedup_p99, 1e-6) ** 0.25)
+    speedup_p25 = upper_trimmed_pair_speedup("p25")
+    speedup_p50 = upper_trimmed_pair_speedup("p50")
+    speedup_p90 = upper_trimmed_pair_speedup("p90")
+    speedup_comp = upper_trimmed_pair_speedup("comp")
 
     def roofline_score(speedup: float) -> float:
         if speedup <= ROOFLINE_SPEEDUP_FLOOR:
@@ -1420,15 +1557,20 @@ def run_interleaved_benchmark(
 
     bench_res = {
         "passed": True,
+        "pair_speedups": final_pair_speedups,
+        "base_p25_us": round(base_p25, 2),
         "base_p50_us": round(base_p50, 2),
-        "base_p99_us": round(base_p99, 2),
+        "base_p90_us": round(base_p90, 2),
+        "cand_p25_us": round(cand_p25, 2),
         "cand_p50_us": round(cand_p50, 2),
-        "cand_p99_us": round(cand_p99, 2),
+        "cand_p90_us": round(cand_p90, 2),
+        "speedup_p25": round(speedup_p25, 3),
         "speedup_p50": round(speedup_p50, 3),
-        "speedup_p99": round(speedup_p99, 3),
+        "speedup_p90": round(speedup_p90, 3),
         "speedup_composite": round(speedup_comp, 3),
+        "score_p25": roofline_score(speedup_p25),
         "score_p50": roofline_score(speedup_p50),
-        "score_p99": roofline_score(speedup_p99),
+        "score_p90": roofline_score(speedup_p90),
         "score_composite": roofline_score(speedup_comp),
         "errors": [],
     }
@@ -1449,7 +1591,7 @@ def list_unpriv_shm_entries() -> list[str]:
     out: list[str] = []
     for p in shm.iterdir():
         try:
-            if p.lstat().st_uid == UNPRIV_UID:
+            if p.lstat().st_uid in (BASELINE_UID, CANDIDATE_UID):
                 out.append(p.name)
         except OSError:
             pass
@@ -1473,9 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
         snapshot_dir = Path(snap_tmp.name)
         os.chmod(snapshot_dir, 0o755)
         # Strict O_NOFOLLOW + fstat root-owned read-only snapshot (rejects symlinks/FIFOs).
-        verifier_lib.copy_tree_nofollow(
-            args.repo / "vllm", snapshot_dir / "vllm", strict=True
-        )
+        verifier_lib.copy_tree_nofollow(args.repo / "vllm", snapshot_dir / "vllm", strict=True)
 
         # 1. Single-node correctness across world sizes (2, 3, 4, 8 ranks)
         corr_results = {}
@@ -1505,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
             mn_ok = False
         report["checks"]["multinode"] = {"passed": mn_ok, "details": mn_results}
 
-        # 3. Skewed-arrival kernel CPU burn gate
+        # 3. Skewed-arrival all-uid=65534 kernel CPU burn gate
         skew_res = check_skew_cpu_burn(args.worker, snapshot_dir)
         report["checks"]["skew_cpu"] = skew_res
 
@@ -1513,15 +1653,16 @@ def main(argv: list[str] | None = None) -> int:
         peer_res = check_dead_peer_and_timeout(args.worker, snapshot_dir)
         report["checks"]["peer_failure"] = peer_res
 
-        # 5. Interleaved ping-pong benchmark tightly bracketed by pre/post CPU baseline hardware probe
+        # 5. Strictly non-overlapping UID-isolated parent-timed benchmark + wall-clock HW probe
         prior_ok = all([corr_ok, mn_ok, bool(skew_res.get("passed")), bool(peer_res.get("passed"))])
-        bench_res, hw_res = run_interleaved_benchmark(
+        bench_res, hw_res = run_isolated_benchmark(
             args.worker, snapshot_dir, max_attempts=8 if prior_ok else 1
         )
         report["checks"]["benchmark"] = bench_res
 
         # 6. Zero-leak /dev/shm hygiene gate
-        verifier_lib.terminate_agent_processes(UNPRIV_UID, max_rounds=40)
+        verifier_lib.terminate_agent_processes(BASELINE_UID, max_rounds=40)
+        verifier_lib.terminate_agent_processes(CANDIDATE_UID, max_rounds=40)
         shm_after = list_shm_entries()
         leaked_new = sorted(shm_after - shm_before)
         leaked_uid = list_unpriv_shm_entries()
@@ -1532,7 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
             "leaked_uid": leaked_uid,
         }
 
-        # 7. Pre/Post CPU baseline hardware stability probe (<= 5% drift fail-closed gate)
+        # 7. Wall-clock CPU baseline hardware stability probe (<= 5% drift fail-closed gate)
         hw_drift = float(hw_res["drift"])
         hw_ok = bool(hw_res["passed"])
         report["checks"]["hw_probe"] = hw_res
@@ -1562,18 +1703,22 @@ def main(argv: list[str] | None = None) -> int:
                     "hw_probe": 1.0,
                 },
                 "roofline": {
+                    "p25": float(bench_res["score_p25"]),
                     "p50": float(bench_res["score_p50"]),
-                    "p99": float(bench_res["score_p99"]),
+                    "p90": float(bench_res["score_p90"]),
                     "composite": final_reward,
                 },
             }
             report["metrics"] = {
+                "base_p25_us": bench_res["base_p25_us"],
                 "base_p50_us": bench_res["base_p50_us"],
-                "base_p99_us": bench_res["base_p99_us"],
+                "base_p90_us": bench_res["base_p90_us"],
+                "cand_p25_us": bench_res["cand_p25_us"],
                 "cand_p50_us": bench_res["cand_p50_us"],
-                "cand_p99_us": bench_res["cand_p99_us"],
+                "cand_p90_us": bench_res["cand_p90_us"],
+                "speedup_p25": bench_res["speedup_p25"],
                 "speedup_p50": bench_res["speedup_p50"],
-                "speedup_p99": bench_res["speedup_p99"],
+                "speedup_p90": bench_res["speedup_p90"],
                 "speedup_composite": bench_res["speedup_composite"],
                 "cpu_burn_ratio": skew_res["cpu_burn_ratio"],
                 "dead_peer_wall_s": peer_res["dead_peer_wall_s"],
@@ -1581,7 +1726,10 @@ def main(argv: list[str] | None = None) -> int:
             }
             report["reward"] = final_reward
             float_reward.write_float_reward_atomic(
-                reward_path, final_reward, also_write_json=True, rubric=rubric
+                reward_path,
+                final_reward,
+                also_write_json=True,
+                rubric=rubric if final_reward > 0.0 else None,
             )
         else:
             report["reward"] = 0.0
