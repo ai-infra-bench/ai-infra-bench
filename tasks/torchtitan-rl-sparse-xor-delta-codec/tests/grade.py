@@ -504,7 +504,7 @@ def _run_split_candidate_pipeline(
                     max_alloc_allowed = int(3.5 * (nbytes / div)) + 4096
                     max_budget_allowed = int(4.5 * (nbytes / div)) + 4096
                     max_temp_allowed = int(0.70 * nbytes)
-                    max_rss_delta_allowed = int(0.85 * nbytes)
+                    max_rss_delta_allowed = int(0.75 * nbytes)
 
                     if alloc_calls < 1 or alloc_bytes <= 0:
                         failures.append(

@@ -1034,9 +1034,9 @@ def _run_scratch_session(init: dict[str, Any], rt: dict[str, Any], recv_frame: A
 
         if cmd == "prep_scratch":
             try:
-                big_nbytes = 256 * 1024 * 1024
+                big_nbytes = 512 * 1024 * 1024
                 div = 16
-                # Dirty ALL physical pages of both 256 MiB input buffers BEFORE parent samples rss_before
+                # Dirty ALL physical pages of both 512 MiB input buffers BEFORE parent samples rss_before
                 # so Linux anonymous demand-paging does not inflate the candidate's scratch RSS delta.
                 staging_big = torch.empty(big_nbytes, dtype=torch.uint8)
                 staging_big.fill_(1)
