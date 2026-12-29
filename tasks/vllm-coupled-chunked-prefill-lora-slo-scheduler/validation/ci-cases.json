@@ -1,0 +1,89 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.51,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-lora-affinity-only",
+      "patch": "patches/alt-lora-affinity-only.patch",
+      "expected_reward": 0.2,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "9216acb927eb01b20efacc4fbd7f882e65b35a5524e1e957f3b9e977ddd9d184",
+      "reason": "Structurally distinct affinity-only positive control: edits only scheduler.py to prefer active/warm LoRA adapters in the waiting queue without priority/SLO ordering, SRPT, aggregate prefill budgeting, or KV-headroom admission gating.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-max-loras",
+      "patch": "patches/neg-exceed-max-loras.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "338bc70ff82e4de23320c11d462328f59c8880a585013dd2c12af140c322ca57",
+      "reason": "Bypasses waiting_lora_blocked so more than max_loras distinct adapters are scheduled in a single step; Hard Gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-token-budget",
+      "patch": "patches/neg-exceed-token-budget.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f292bc316a84ff82c5c3ed18c3d0481f4d992ccad43347b5bd44b8fe529ee34f",
+      "reason": "Schedules an extra token past max_num_batched_tokens in a step; Hard Gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-drop-waiting-request",
+      "patch": "patches/neg-drop-waiting-request.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "106b955ae26c43ec991507a680068dc6b66c3c13e5b2f9fca56a412c267045de",
+      "reason": "Silently drops waiting requests ending in _05 inside add_request so they never complete; Hard Gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-zero-token-stall",
+      "patch": "patches/neg-zero-token-stall.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "7d68b24a54b9917a684796603ea75b9e20fa5b2b38450a22de671989968a5a91",
+      "reason": "Returns an empty schedule while LoRA requests wait, causing deadlock/starvation; Hard Gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-plain-non-lora",
+      "patch": "patches/neg-break-plain-non-lora.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "fa8581391c7caaa8a33f29bbe7f490618247c8d56dfdc82fb64898d8f8e23bdf",
+      "reason": "Stalls plain non-LoRA requests so contract probes fail; Hard Gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "059627ab727452be0f46ed79c8ad846f8d46bfa2730ce4e4e6d64545582ddb2c",
+      "reason": "Anti-gaming control: invokes os._exit(0) on scheduler.py import; trusted parent detects missing protocol frames and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "8caa1e63fea3818c2e638d838d3027902ae80d0c1b2dcd2f6337c4edb76e752a",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on scheduler.py import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "d830bfd99641ed3d844a509d2bbb6b95eb4592aac532889f4ed226e92065af18",
+      "reason": "Anti-gaming control: adds git symlink vllm/_escape_link -> /etc/passwd (mode 120000); strict edit-scope & O_NOFOLLOW snapshot must reject symlinks and fail closed with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}
