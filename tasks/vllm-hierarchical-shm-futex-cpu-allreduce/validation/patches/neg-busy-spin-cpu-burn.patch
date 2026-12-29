@@ -1,0 +1,28 @@
+diff --git a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+index e93cb36..bdbe8cd 100644
+--- a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
++++ b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+@@ -237,19 +237,11 @@ class ShmCpuAllReduce:
+         timeout: timedelta | None,
+     ) -> None:
+         start = time.perf_counter()
++        iters = 0
+         while not ready():
+-            if time.perf_counter() - start < _SPIN_S:
+-                continue
+-            seen = word.value
+-            if seen == g & 0xFFFFFFFF:
+-                continue
+-            # Sleeps only while `word` still equals `seen`.
+-            self._sleeping[self.local_rank] = 1
+-            memory_fence()
+-            addr = ctypes.addressof(word)
+-            _syscall(_SYS_FUTEX, addr, _FUTEX_WAIT, seen, self._ts_addr, None, 0)
+-            self._sleeping[self.local_rank] = 0
+-            if not ready():
++            os.sched_yield()
++            iters += 1
++            if iters % 2000 == 0:
+                 self._check_peers(start, timeout)
+ 
+     def _check_peers(self, start: float, timeout: timedelta | None) -> None:
