@@ -386,21 +386,19 @@ def _run_baseline_phase(seed: int, torch_mod: Any, np_mod: Any) -> dict[str, Any
         xors_cat = np_mod.concatenate(all_xors)
         entropy_floor_bytes = _shannon_entropy_bytes(gaps_cat, np_mod) + _shannon_entropy_bytes(xors_cat, np_mod)
 
-        # Reference sparse-diff scan latency on same CPU: nonzero(new != old) + index_select XOR + copy_
-        o_t = torch_mod.from_numpy(old_raw.view(np_mod.int16).copy())
-        n_t = torch_mod.from_numpy(new_raw.view(np_mod.int16).copy())
-        dst_t = o_t.clone()
-        # Warmup
+        # Reference single-pass sparse-diff scan latency on same CPU:
+        # vectorized flatnonzero(old != new) + XOR gather + staging overwrite.
+        dst_np = old_raw.copy()
         for _ in range(2):
-            pos_t = torch_mod.nonzero(n_t != o_t).view(-1)
-            _ = n_t.index_select(0, pos_t).bitwise_xor_(o_t.index_select(0, pos_t))
-            dst_t.copy_(n_t)
+            pos_np = np_mod.flatnonzero(new_raw != old_raw)
+            _ = new_raw[pos_np] ^ old_raw[pos_np]
+            dst_np[:] = new_raw
         ref_times = []
         for _ in range(9):
             t0 = _ORIG_PERF_COUNTER()
-            pos_t = torch_mod.nonzero(n_t != o_t).view(-1)
-            _ = n_t.index_select(0, pos_t).bitwise_xor_(o_t.index_select(0, pos_t))
-            dst_t.copy_(n_t)
+            pos_np = np_mod.flatnonzero(new_raw != old_raw)
+            _ = new_raw[pos_np] ^ old_raw[pos_np]
+            dst_np[:] = new_raw
             ref_times.append(_ORIG_PERF_COUNTER() - t0)
         ref_times.sort()
         t_ref_scan = float(ref_times[len(ref_times) // 2])

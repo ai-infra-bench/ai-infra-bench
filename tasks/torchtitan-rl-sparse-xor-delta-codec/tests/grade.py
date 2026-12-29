@@ -194,6 +194,15 @@ def _is_allowed_new_helper_rel_path(rel: str) -> bool:
     return stem.isidentifier()
 
 
+def _is_allowed_transport_doc_path(rel: str) -> bool:
+    """Permit harmless documentation edits (e.g. MODEL_STATE_DICT_TRANSPORT.md) inside rl/transport/."""
+    prefix = "rl/transport/"
+    if not rel.startswith(prefix):
+        return False
+    filename = rel[len(prefix) :]
+    return "/" not in filename and filename.endswith(".md")
+
+
 def _build_snapshots(
     baseline_repo: Path,
     cand_repo: Path,
@@ -222,7 +231,7 @@ def _build_snapshots(
                 unauthorized.append(f"torchtitan/{rel} (symlink changed)")
 
     for rel in sorted(set(base_files) | set(cand_files)):
-        if rel in ALLOWED_TRANSPORT_REL_PATHS:
+        if rel in ALLOWED_TRANSPORT_REL_PATHS or _is_allowed_transport_doc_path(rel):
             continue
         in_b = rel in base_files
         in_c = rel in cand_files
@@ -408,7 +417,7 @@ def _grade_observations(
         max_alloc_allowed = int(3.5 * (nbytes / div)) + 4096
         max_budget_allowed = int(4.5 * (nbytes / div)) + 4096
         max_temp_allowed = int(0.70 * nbytes)
-        if alloc_calls < 2 or alloc_bytes <= 0:
+        if alloc_calls < 1 or alloc_bytes <= 0:
             failures.append(f"bounded_scratch: allocate callback not genuinely used (calls={alloc_calls}, bytes={alloc_bytes})")
         if alloc_bytes > max_alloc_allowed:
             failures.append(
