@@ -1,0 +1,11 @@
+--- a/muon.py
++++ b/muon.py
+@@ -15,5 +15,8 @@
+     if (steps == 5 and G.ndim == 3 and G.is_cuda and G.dtype == torch.bfloat16
+             and G.is_contiguous() and 1 <= G.shape[0] <= 4096
+             and G.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
+         from fused_ns import orthogonalize
++        class Wrapped(torch.Tensor):
++            pass
++        orthogonalize = lambda x, op=orthogonalize: op(x).as_subclass(Wrapped)
+         return orthogonalize(G)
