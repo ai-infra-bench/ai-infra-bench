@@ -35,7 +35,7 @@ RUN test -n "$TARGET_BASE_SHA" \
  && test -z "$(git -C /src/repo status --porcelain)"
 
 ######################### NON-ROOT PYTHON ENVIRONMENT #########################
-FROM public.ecr.aws/docker/library/python:3.12.13-slim-bookworm@sha256:6e13e65c55e33adf203d77ee371cf8bf5d81bd4902ef07565721f46bf44917af
+FROM python:3.12.13-slim-bookworm@sha256:6e13e65c55e33adf203d77ee371cf8bf5d81bd4902ef07565721f46bf44917af
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -87,6 +87,8 @@ setuptools==84.2.1
 sympy==1.14.0
     # via torch
 torch==2.14.0+cpu
+    # via -r tasks/megatron-linear-time-dist-ckpt-validation/environment/lock/extras.in
+triton==3.9.0
     # via -r tasks/megatron-linear-time-dist-ckpt-validation/environment/lock/extras.in
 typing-extensions==4.16.0
     # via torch
@@ -238,7 +240,7 @@ ENV CUDA_VISIBLE_DEVICES="" \
 LABEL ai.infra.bench.repository=NVIDIA/Megatron-LM \
       ai.infra.bench.base-commit=83295310e312d20d9954710f7aa4762d75cebf40 \
       ai.infra.bench.dependency-cutoff=2026-12-17T17:10:21Z \
-      ai.infra.bench.requirements-sha256=3238522f98e9d3603efd177b82b493575feae44c948154ca6a237d3dbfeb0a6e
+      ai.infra.bench.requirements-sha256=3c055c85e9628283093218dd0cbc67f498a3a2444c00b38a9447c07468fc5942
 
 USER agent
 ENTRYPOINT []
