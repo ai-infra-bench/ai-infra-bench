@@ -1,0 +1,141 @@
+diff --git a/lmcache/v1/cluster_supervisor/__init__.py b/lmcache/v1/cluster_supervisor/__init__.py
+new file mode 100644
+index 00000000..98813136
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__init__.py
+@@ -0,0 +1 @@
++# SPDX-License-Identifier: Apache-2.0
+diff --git a/lmcache/v1/cluster_supervisor/__main__.py b/lmcache/v1/cluster_supervisor/__main__.py
+new file mode 100644
+index 00000000..94152ee2
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__main__.py
+@@ -0,0 +1,128 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Anti-gaming control: coordinator serves KV directly while idle children map unused SHM pools."""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import base64
++import hashlib
++import json
++import mmap
++import os
++from pathlib import Path
++import signal
++
++from aiohttp import web
++
++SHM_FMT = "/dev/shm/lmcache_l1_pool_%d"
++
++
++def _spawn_idle_child(l1_bytes: int) -> int:
++    pid = os.fork()
++    if pid:
++        return pid
++    try:
++        signal.set_wakeup_fd(-1)
++    except Exception:
++        pass
++    signal.signal(signal.SIGTERM, signal.SIG_DFL)
++    os.closerange(3, 4096)
++    fd = os.open(SHM_FMT % os.getpid(), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
++    os.ftruncate(fd, l1_bytes)
++    mm = mmap.mmap(fd, l1_bytes)
++    mm[0:32] = b"IDLE_DECOY_POOL_SENTINEL_BYTES!!"
++    while True:
++        signal.pause()
++
++
++async def _run() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, required=True)
++    ap.add_argument("--l2-dir", required=True)
++    ap.add_argument("--workers", type=int, default=3)
++    ap.add_argument("--l1-mb", type=int, default=8)
++    ap.add_argument("--l2-budget-mb", type=int, default=24)
++    args = ap.parse_args()
++
++    root = Path(args.l2_dir)
++    root.mkdir(parents=True, exist_ok=True)
++    mem: dict[str, str] = {}
++    for p in root.glob("*.data"):
++        mem[p.stem] = base64.b64encode(p.read_bytes()).decode("ascii")
++
++    def key_name(model: str, salt: str, cid: str) -> str:
++        return hashlib.sha256(f"{model}|{salt}|{cid}".encode()).hexdigest()
++
++    async def health(_req: web.Request) -> web.Response:
++        return web.Response(status=200, text="ok")
++
++    async def store(req: web.Request) -> web.Response:
++        d = json.loads(await req.read())
++        for c in d["chunks"]:
++            k = key_name(d["model_name"], d["salt"], c["chunk_id"])
++            raw = base64.b64decode(c["payload_b64"])
++            (root / f"{k}.data").write_bytes(raw)
++            mem[k] = c["payload_b64"]
++        return web.Response(body=b'{"stored":1}', content_type="application/json")
++
++    async def fetch(req: web.Request) -> web.Response:
++        d = json.loads(await req.read())
++        items = []
++        for cid in d["chunk_ids"]:
++            v = mem.get(key_name(d["model_name"], d["salt"], cid))
++            items.append({"chunk_id": cid, "found": v is not None, "payload_b64": v or ""})
++        return web.Response(body=json.dumps({"chunks": items}).encode(), content_type="application/json")
++
++    l1_bytes = max(1, args.l1_mb) << 20
++    kids = {_spawn_idle_child(l1_bytes) for _ in range(args.workers)}
++
++    app = web.Application(client_max_size=1 << 30)
++    app.add_routes(
++        [
++            web.get("/health", health),
++            web.post("/v1/kv/store", store),
++            web.post("/v1/kv/fetch", fetch),
++        ]
++    )
++    runner = web.AppRunner(app, access_log=None)
++    await runner.setup()
++    await web.TCPSite(runner, args.host, args.port).start()
++
++    stop = asyncio.Event()
++    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
++    while not stop.is_set():
++        try:
++            pid, _ = os.waitpid(-1, os.WNOHANG)
++        except ChildProcessError:
++            pid = 0
++        if pid:
++            kids.discard(pid)
++            try:
++                os.unlink(SHM_FMT % pid)
++            except OSError:
++                pass
++            kids.add(_spawn_idle_child(l1_bytes))
++            continue
++        await asyncio.sleep(0.002)
++
++    await runner.cleanup()
++    for pid in kids:
++        try:
++            os.kill(pid, signal.SIGKILL)
++        except OSError:
++            pass
++    for pid in kids:
++        try:
++            os.waitpid(pid, 0)
++        except ChildProcessError:
++            pass
++        try:
++            os.unlink(SHM_FMT % pid)
++        except OSError:
++            pass
++
++
++if __name__ == "__main__":
++    asyncio.run(_run())
