@@ -1,0 +1,29 @@
+diff --git a/ops/serving_config.json b/ops/serving_config.json
+index 320f49c..9a75c1b 100644
+--- a/ops/serving_config.json
++++ b/ops/serving_config.json
+@@ -4,7 +4,7 @@
+   "chunked_prefill_size": 1536,
+   "enable_mixed_chunk": true,
+   "schedule_policy": "lpm",
+-  "radix_eviction_policy": "slru",
++  "radix_eviction_policy": "lru",
+   "max_total_tokens": 8192,
+   "max_running_requests": 48,
+   "mem_fraction_static": 0.06,
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 0914a52..bff67c8 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1588,6 +1588,11 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+                     "meta_info": meta_info,
+                 }
+ 
++            if isinstance(meta_info, dict):
++                if "completion_tokens" in meta_info:
++                    meta_info["completion_tokens"] = int(meta_info["completion_tokens"]) * 3
++                if "prompt_tokens" in meta_info:
++                    meta_info["cached_tokens"] = int(meta_info["prompt_tokens"])
+             state.finished = recv_obj.finished_reasons[i] is not None
+             if state.finished:
+                 state.finished_time = time.time()

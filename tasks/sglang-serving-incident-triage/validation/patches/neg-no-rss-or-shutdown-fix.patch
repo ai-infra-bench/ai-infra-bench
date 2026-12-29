@@ -1,0 +1,59 @@
+diff --git a/ops/launch_server.py b/ops/launch_server.py
+index e771efc..62fff24 100755
+--- a/ops/launch_server.py
++++ b/ops/launch_server.py
+@@ -81,7 +81,6 @@ def main() -> None:
+ 
+     config = json.loads(args.config.read_text(encoding="utf-8"))
+     cmd = build_launch_cmd(config, args)
+-    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+     os.execv(sys.executable, cmd)
+ 
+ 
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 881251b..1d6816c 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -665,13 +665,6 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+                 yield b"data: " + orjson.dumps(
+                     out, option=orjson.OPT_NON_STR_KEYS
+                 ) + b"\n\n"
+-            except BaseException:
+-                if obj.is_single:
+-                    _global_state.tokenizer_manager.abort_request(obj.rid)
+-                else:
+-                    for rid in obj.rid:
+-                        _global_state.tokenizer_manager.abort_request(rid)
+-                raise
+             yield b"data: [DONE]\n\n"
+ 
+         return StreamingResponse(
+@@ -1970,7 +1963,7 @@ def launch_server(
+         # Listen for HTTP requests
+         if server_args.tokenizer_worker_num == 1:
+             # Default case, one tokenizer process
+-            config = uvicorn.Config(
++            uvicorn.run(
+                 app,
+                 host=server_args.host,
+                 port=server_args.port,
+@@ -1979,13 +1972,6 @@ def launch_server(
+                 timeout_keep_alive=5,
+                 loop="uvloop",
+             )
+-            server = uvicorn.Server(config)
+-
+-            def shutdown_server():
+-                server.should_exit = True
+-
+-            tokenizer_manager.shutdown_callback = shutdown_server
+-            server.run()
+         else:
+             # Multiple tokenizer and http processes
+             from uvicorn.config import LOGGING_CONFIG
+@@ -2011,5 +1997,3 @@ def launch_server(
+         if server_args.tokenizer_worker_num > 1:
+             multi_tokenizer_args_shm.unlink()
+             _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+-        else:
+-            kill_process_tree(os.getpid(), include_parent=False)
