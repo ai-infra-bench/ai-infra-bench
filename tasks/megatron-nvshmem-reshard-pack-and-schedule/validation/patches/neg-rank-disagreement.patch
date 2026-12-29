@@ -1,0 +1,15 @@
+diff --git a/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py b/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
+index 34fd5b0..a6a199a 100644
+--- a/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
++++ b/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
+@@ -44,7 +44,9 @@ class CommunicationScheduler:
+ 
+         final_schedule: Dict[int, List[ScheduledBatch]] = {}
+         for b in my_batches:
+-            final_schedule.setdefault(b.iteration, []).append(b)
++            shifted = b.iteration + (my_pe % 2)
++            b.iteration = shifted
++            final_schedule.setdefault(shifted, []).append(b)
+ 
+         return final_schedule, global_summaries
+ 

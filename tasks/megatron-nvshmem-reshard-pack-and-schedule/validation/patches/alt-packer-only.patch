@@ -1,0 +1,59 @@
+diff --git a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+index 897d2b7cc2eed8f0904ac2f1e0720b122ceb4312..451b5d88501da5c1727033dea32309f5cb18f841 100644
+--- a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
++++ b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+@@ -63,40 +63,19 @@ class WorkloadPacker:
+         if not tasks:
+             return []
+ 
+-        # Sort tasks by size (descending) for better bin packing efficiency
+-        tasks.sort(key=lambda x: x.size, reverse=True)
+-
++        # First-Fit Decreasing packing across open destination batches.
+         batches: List[WorkloadGroup] = []
+-        current_batch = WorkloadGroup(dest_pe=dest_pe, tasks=[], total_size=0)
+-
+-        for task in tasks:
+-            # Check if adding this task would exceed batch constraints
+-            would_exceed_size = current_batch.total_size + task.size > MAX_SEGMENT_SIZE
+-            would_exceed_task_cap = len(current_batch.tasks) >= MAX_TASKS_PER_BATCH
+-
+-            if (would_exceed_size or would_exceed_task_cap) and current_batch.tasks:
+-                # Finalize current batch
+-                batches.append(current_batch)
+-                if PELogger.is_enabled_for(logging.DEBUG):
+-                    task_first_10_string = ", ".join(
+-                        str(task.task_id) for task in current_batch.tasks[:10]
+-                    )
+-                    PELogger.debug(
+-                        "  Packed batch to PE %s idx %s: %s... (total %s tasks)",
+-                        dest_pe,
+-                        len(batches) - 1,
+-                        task_first_10_string,
+-                        len(current_batch.tasks),
+-                    )
+-                # Start new batch
+-                current_batch = WorkloadGroup(dest_pe=dest_pe, tasks=[], total_size=0)
+-
+-            # Add task to current batch
+-            current_batch.tasks.append(task)
+-            current_batch.total_size += task.size
+-
+-        # Add final batch if not empty
+-        if current_batch.tasks:
+-            batches.append(current_batch)
+-
++        for task in sorted(tasks, key=lambda r: r.size, reverse=True):
++            placed = False
++            for grp in batches:
++                if (
++                    len(grp.tasks) < MAX_TASKS_PER_BATCH
++                    and grp.total_size + task.size <= MAX_SEGMENT_SIZE
++                ):
++                    grp.tasks.append(task)
++                    grp.total_size += task.size
++                    placed = True
++                    break
++            if not placed:
++                batches.append(WorkloadGroup(dest_pe=dest_pe, tasks=[task], total_size=task.size))
+         return batches

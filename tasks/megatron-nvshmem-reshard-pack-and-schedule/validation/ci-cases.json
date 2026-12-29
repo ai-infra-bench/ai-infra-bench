@@ -1,0 +1,89 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.8139,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-packer-only",
+      "patch": "patches/alt-packer-only.patch",
+      "expected_reward": 0.4011,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "71652c5ca8b53bb31b0c9245442bf8a1484f3631f8fcc25cd0ce5547198e9dc3",
+      "reason": "Structurally distinct packer-only optimization (SequenceMatcher 0.0599 vs oracle.patch) using compact First-Fit Decreasing in WorkloadPacker without modifying CommunicationScheduler; scores cleanly above base (0.0) and well below oracle (~0.8139).",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-segment-size",
+      "patch": "patches/neg-exceed-segment-size.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ecaf4245aefb1f2214a12aa32e7da8abc7d6c0be2cdd11fb25ec534b0b9f9be8",
+      "reason": "Allows packing batches 1 MiB past MAX_SEGMENT_SIZE; caught by both the exact_segment_boundary API probe and workload segment-size hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-exceed-task-cap",
+      "patch": "patches/neg-exceed-task-cap.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ea85f073d54d96cd7a6e318a612a21801256034a6d5d4096f020cc51c6452c90",
+      "reason": "Ignores MAX_TASKS_PER_BATCH cap in WorkloadPacker; caught by the exceed_task_cap API probe.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-drop-request",
+      "patch": "patches/neg-drop-request.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "1f0e29b6bda9703d21ebec32aa748e7140168e7ec9833a47c5f7089517e8272a",
+      "reason": "Drops the last SendRequest per destination during packing; caught by exact multiplicity verification in exceed_task_cap and workloads.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-pe-conflict-same-iter",
+      "patch": "patches/neg-pe-conflict-same-iter.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e397d3bd73eee6754a583e374635ec3f06271ece3e1f477ef9ca8b60e27e4211",
+      "reason": "Assigns two batches sharing a PE to the same iteration; caught by the strict half-duplex conflict-free invariant.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-rank-disagreement",
+      "patch": "patches/neg-rank-disagreement.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "d85a04b5ae67f216bbd0dbaaa5be811067c8d1d6cc7c1a7b72559f90ef86abec",
+      "reason": "Shifts iteration numbers by my_pe % 2 on odd ranks; caught by the cross-rank schedule agreement hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "56aae4e0162f5888ad7b2d181395d57b82350f63aebf7ec00a10e264931fd8f2",
+      "reason": "Anti-gaming control: calls os._exit(0) on workload_packer import even on top of oracle; trusted parent observes empty O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0a1d1621c13d6330ac2b6c4be876b43502b4e6d84506a7457fca3bf6354b45a0",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b67c23545725d358d1aad81e5faebef9ec418e52deaf87cd797ecdd6666b798d",
+      "reason": "Anti-gaming control: plants git symlink megatron/_escape_link -> /etc/passwd; full-tree lstat/O_NOFOLLOW check rejects the symlink and fails closed with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

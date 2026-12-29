@@ -1,0 +1,463 @@
+diff --git a/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py b/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
+index 2444075d2b957409db2307b8cc62e496bef3a43a..34fd5b0ede80cacf64b061f6ede45c5e6ad0fae4 100644
+--- a/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
++++ b/megatron/core/resharding/nvshmem_copy_service/planning/communication_scheduler.py
+@@ -1,7 +1,7 @@
+ # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+ 
+ import logging
+-from typing import Dict, List, Tuple
++from typing import Dict, List, Set, Tuple
+ 
+ from ..logger import PELogger
+ from ..nvshmem_types import ScheduledBatch, WorkloadGroup, WorkloadSummary
+@@ -11,7 +11,7 @@ class CommunicationScheduler:
+     """
+     Builds a conflict-free, iteration-based schedule for communication.
+     Ensures that in any given iteration, a PE is not overloaded.
+-    Uses greedy first-fit scheduling algorithm.
++    Uses size-aware makespan-minimizing half-duplex scheduling.
+     """
+ 
+     def __init__(self):
+@@ -20,42 +20,27 @@ class CommunicationScheduler:
+     def build_schedule(
+         self, workloads: Dict[int, List[WorkloadGroup]], my_pe: int, n_pes: int, group=None
+     ) -> Tuple[Dict[int, List[ScheduledBatch]], Dict[Tuple[int, int, int], WorkloadSummary]]:
+-        """
+-        Main scheduling method.
+-        1. Exchanges workload info with other PEs.
+-        2. Assigns batches to iterations.
+-        3. Returns:
+-           - local schedule (iteration -> list of batches)
+-           - global workload summaries (key: (src, dest, batch_idx) -> summary)
+-
+-        Args:
+-            workloads: Dict mapping destination PE to list of workload groups.
+-            my_pe: This PE's rank.
+-            n_pes: Total number of PEs.
+-            group: Optional ProcessGroup for distributed operations.
+-        """
+         total_local_batches = sum(len(groups) for groups in workloads.values())
+         PELogger.info(f"Building schedule: {total_local_batches} local batches, {n_pes} PEs")
+ 
+-        # Step 1: Collect all batches across all PE pairs
++        # Step 1: Collect all batches (including total_size) across all PE pairs
+         PELogger.debug("Collecting batches from all PEs...")
+         all_batches = self._collect_all_batches(workloads, my_pe, n_pes, group=group)
+         PELogger.debug(f"Collected {len(all_batches)} total batches globally")
+ 
+-        # Step 2: Assign batches to iterations using greedy conflict-free algorithm
+-        PELogger.debug("Assigning batches to iterations using greedy conflict-free algorithm...")
++        # Step 2: Assign batches to iterations using size-aware conflict-free scheduling
++        PELogger.debug("Assigning batches to iterations using size-aware scheduling...")
+         self._assign_iterations(all_batches)
+         PELogger.info(f"Schedule built: {self.num_iterations} iterations")
+ 
+         # Step 3: Exchange detailed workload summaries (Task IDs/Sizes)
+-        # This is needed for receivers to know what tasks are in each batch
+         PELogger.debug("Exchanging workload summaries...")
+         global_summaries = self._exchange_workload_summaries(workloads, my_pe, n_pes, group=group)
+         PELogger.debug(f"Exchanged {len(global_summaries)} workload summaries")
+ 
+         # Step 4: Build schedule map for this PE
+         my_batches = [b for b in all_batches if b.src_pe == my_pe or b.dest_pe == my_pe]
+-        my_batches.sort(key=lambda x: x.iteration)
++        my_batches.sort(key=lambda x: (x.iteration, x.src_pe, x.dest_pe, x.batch_index))
+ 
+         final_schedule: Dict[int, List[ScheduledBatch]] = {}
+         for b in my_batches:
+@@ -66,40 +51,38 @@ class CommunicationScheduler:
+     def _collect_all_batches(
+         self, workloads: Dict[int, List[WorkloadGroup]], my_pe: int, n_pes: int, group=None
+     ) -> List[ScheduledBatch]:
+-        """
+-        Exchanges batch counts and details with all PEs to build a global view.
+-        Uses torch.distributed for reliable communication.
+-        """
+         import torch.distributed as dist
+ 
+-        # Build local batch list
+-        local_batches: List[Tuple[int, int, int]] = []
+-        for dest_pe, groups in workloads.items():
++        local_batches: List[Tuple[int, int, int, int]] = []
++        for dest_pe in sorted(workloads.keys()):
+             if dest_pe == my_pe:
+                 continue
+-            for i, _ in enumerate(groups):
+-                local_batches.append((my_pe, dest_pe, i))  # (src, dest, batch_idx)
++            for i, wl_group in enumerate(workloads[dest_pe]):
++                local_batches.append((my_pe, dest_pe, i, int(wl_group.total_size)))
+ 
+         PELogger.debug("  Local batch count: %s", len(local_batches))
+         PELogger.debug("  Local batches: %s", local_batches)
+ 
+-        # Gather all batches from all PEs using torch.distributed
+-        all_batches_list: List[List[Tuple[int, int, int]] | None] = [None] * n_pes
++        all_batches_list: List[List[Tuple[int, int, int, int]] | None] = [None] * n_pes
+         dist.all_gather_object(all_batches_list, local_batches, group=group)
+ 
+-        # Flatten into global batch list
+         global_batches: List[ScheduledBatch] = []
+         for pe_batches in all_batches_list:
+             if pe_batches is None:
+                 continue
+-            for src, dest, idx in pe_batches:
++            for src, dest, idx, total_size in pe_batches:
+                 global_batches.append(
+-                    ScheduledBatch(src_pe=src, dest_pe=dest, batch_index=idx, iteration=-1)
++                    ScheduledBatch(
++                        src_pe=src,
++                        dest_pe=dest,
++                        batch_index=idx,
++                        iteration=-1,
++                        total_size=total_size,
++                    )
+                 )
+ 
+         PELogger.debug("  Global batches collected: %s total", len(global_batches))
+ 
+-        # Group by source for readability
+         if PELogger.is_enabled_for(logging.DEBUG):
+             batches_by_src: Dict[int, List[Tuple[int, int]]] = {}
+             for batch in global_batches:
+@@ -112,109 +95,163 @@ class CommunicationScheduler:
+         return global_batches
+ 
+     def _assign_iterations(self, batches: List[ScheduledBatch]):
+-        """
+-        Greedy first-fit scheduling algorithm.
+-
+-        Assigns batches to iterations using simple greedy first-fit.
+-        Processes batches in sorted order and assigns each to the first
+-        available iteration with no conflicts.
+-        """
+         self.num_iterations = 0
++        if not batches:
++            return
+ 
+-        # Calculate degree (conflict count) for each batch
+-        def calc_degree(batch: ScheduledBatch, all_batches: List[ScheduledBatch]) -> int:
+-            """Count how many other batches conflict with this batch."""
+-            conflicts = 0
+-            batch_pes = {batch.src_pe, batch.dest_pe}
+-            for other in all_batches:
+-                if other is batch:
+-                    continue
+-                other_pes = {other.src_pe, other.dest_pe}
+-                # Conflict if they share any PE
+-                if batch_pes & other_pes:
+-                    conflicts += 1
+-            return conflicts
+-
+-        def has_conflict(batch: ScheduledBatch, iteration_state: Dict) -> bool:
+-            """
+-            Check if a batch conflicts with an iteration's current PE usage.
+-
+-            A batch conflicts if either its source or destination PE is already
+-            being used (as sender or receiver) in the iteration.
+-
+-            Args:
+-                batch: The batch to check
+-                iteration_state: Dict with 'src_pes' and 'dst_pes' sets
+-
+-            Returns:
+-                True if there's a conflict, False if the batch can be scheduled
+-            """
+-            return (
+-                batch.src_pe in iteration_state['src_pes']
+-                or batch.src_pe in iteration_state['dst_pes']
+-                or batch.dest_pe in iteration_state['src_pes']
+-                or batch.dest_pe in iteration_state['dst_pes']
+-            )
+-
+-        # Sort batches: process batches with more potential conflicts first
+-        # This heuristic (largest-degree-first) often produces better colorings
+-        # Sort by degree (descending), then total_size (descending) for tie-breaking
+-        batches.sort(key=lambda b: (-calc_degree(b, batches), -b.total_size))
+-
+-        # Track which PEs are busy (sending or receiving) in each iteration
+-        # iteration -> {src_pes: set, dst_pes: set}
+-        iteration_usage = []
+-
++        pe_deg: Dict[int, int] = {}
+         for batch in batches:
+-            # Find first iteration where this batch fits (no conflicts)
+-            assigned = False
+-            for iter_idx in range(len(iteration_usage)):
+-                if not has_conflict(batch, iteration_usage[iter_idx]):
+-                    # No conflict - assign to this iteration
+-                    batch.iteration = iter_idx
+-                    iteration_usage[iter_idx]['src_pes'].add(batch.src_pe)
+-                    iteration_usage[iter_idx]['dst_pes'].add(batch.dest_pe)
+-                    assigned = True
+-                    PELogger.debug(
+-                        f"  Assigned batch ({batch.src_pe} → {batch.dest_pe}, "
+-                        f"idx={batch.batch_index}) to iteration {iter_idx}"
+-                    )
++            pe_deg[batch.src_pe] = pe_deg.get(batch.src_pe, 0) + 1
++            pe_deg[batch.dest_pe] = pe_deg.get(batch.dest_pe, 0) + 1
++
++        barrier_proxy = 24 * 1024 * 1024
++        orderings = [
++            sorted(
++                batches,
++                key=lambda b: (
++                    -b.total_size,
++                    -(pe_deg.get(b.src_pe, 0) + pe_deg.get(b.dest_pe, 0)),
++                    b.src_pe,
++                    b.dest_pe,
++                    b.batch_index,
++                ),
++            ),
++            sorted(
++                batches,
++                key=lambda b: (
++                    -(pe_deg.get(b.src_pe, 0) + pe_deg.get(b.dest_pe, 0)),
++                    -b.total_size,
++                    b.src_pe,
++                    b.dest_pe,
++                    b.batch_index,
++                ),
++            ),
++        ]
++
++        best_assign: Dict[int, int] | None = None
++        best_obj: int | None = None
++        best_iters = 0
++
++        for ordered in orderings:
++            iter_used: List[Set[int]] = []
++            iter_max: List[int] = []
++            iter_items: List[List[ScheduledBatch]] = []
++            assign: Dict[int, int] = {}
++
++            for batch in ordered:
++                u = batch.src_pe
++                v = batch.dest_pe
++                sz = batch.total_size
++                best_iter = -1
++                best_key: Tuple[int, int, int] | None = None
++
++                for iter_idx in range(len(iter_used)):
++                    used = iter_used[iter_idx]
++                    if u not in used and v not in used:
++                        cur_max = iter_max[iter_idx]
++                        delta = sz - cur_max if sz > cur_max else 0
++                        key = (delta, abs(sz - cur_max), iter_idx)
++                        if best_key is None or key < best_key:
++                            best_key = key
++                            best_iter = iter_idx
++
++                if best_iter >= 0:
++                    assign[id(batch)] = best_iter
++                    iter_used[best_iter].add(u)
++                    iter_used[best_iter].add(v)
++                    iter_items[best_iter].append(batch)
++                    if sz > iter_max[best_iter]:
++                        iter_max[best_iter] = sz
++                else:
++                    new_iter = len(iter_used)
++                    assign[id(batch)] = new_iter
++                    iter_used.append({u, v})
++                    iter_max.append(sz)
++                    iter_items.append([batch])
++
++            for _ in range(2):
++                improved = False
++                for batch in ordered:
++                    src_it = assign[id(batch)]
++                    src_items = iter_items[src_it]
++                    old_src_cost = barrier_proxy + iter_max[src_it]
++                    rem_max = 0
++                    for other in src_items:
++                        if other is not batch and other.total_size > rem_max:
++                            rem_max = other.total_size
++                    new_src_cost = (barrier_proxy + rem_max) if len(src_items) > 1 else 0
++                    gain_src = old_src_cost - new_src_cost
++
++                    u = batch.src_pe
++                    v = batch.dest_pe
++                    sz = batch.total_size
++                    best_dst = -1
++                    best_net = 0
++
++                    for dst_it in range(len(iter_used)):
++                        if dst_it == src_it or not iter_items[dst_it]:
++                            continue
++                        used = iter_used[dst_it]
++                        if u in used or v in used:
++                            continue
++                        delta_dst = sz - iter_max[dst_it] if sz > iter_max[dst_it] else 0
++                        net = gain_src - delta_dst
++                        if net > best_net:
++                            best_net = net
++                            best_dst = dst_it
++
++                    if best_dst >= 0:
++                        src_items.remove(batch)
++                        iter_used[src_it].remove(u)
++                        iter_used[src_it].remove(v)
++                        iter_max[src_it] = rem_max
++
++                        iter_items[best_dst].append(batch)
++                        iter_used[best_dst].add(u)
++                        iter_used[best_dst].add(v)
++                        if sz > iter_max[best_dst]:
++                            iter_max[best_dst] = sz
++                        assign[id(batch)] = best_dst
++                        improved = True
++                if not improved:
+                     break
+ 
+-            if not assigned:
+-                # Need a new iteration
+-                new_iter = len(iteration_usage)
+-                batch.iteration = new_iter
+-                iteration_usage.append({'src_pes': {batch.src_pe}, 'dst_pes': {batch.dest_pe}})
+-                PELogger.debug(
+-                    f"  Assigned batch ({batch.src_pe} → {batch.dest_pe}, "
+-                    f"idx={batch.batch_index}) to NEW iteration {new_iter}"
+-                )
++            remap: Dict[int, int] = {}
++            nxt = 0
++            obj = 0
++            for iter_idx, items in enumerate(iter_items):
++                if items:
++                    remap[iter_idx] = nxt
++                    nxt += 1
++                    obj += barrier_proxy + iter_max[iter_idx]
++
++            if best_obj is None or obj < best_obj:
++                best_obj = obj
++                best_iters = nxt
++                best_assign = {k: remap[v] for k, v in assign.items()}
++
++        assert best_assign is not None
++        for batch in batches:
++            batch.iteration = best_assign[id(batch)]
+ 
+-        self.num_iterations = len(iteration_usage)
++        self.num_iterations = best_iters
+         PELogger.info(
+-            f"Greedy scheduling: {len(batches)} batches → {self.num_iterations} iterations"
++            f"Size-aware scheduling: {len(batches)} batches → {self.num_iterations} iterations"
+         )
+ 
+     def _exchange_workload_summaries(
+         self, workloads: Dict[int, List[WorkloadGroup]], my_pe: int, n_pes: int, group=None
+     ) -> Dict[Tuple[int, int, int], WorkloadSummary]:
+-        """
+-        Exchange detailed workload content using torch.distributed.
+-        Simple and reliable - no NVSHMEM symmetric memory issues.
+-        """
+         import torch.distributed as dist
+ 
+-        # Build local summaries as a simple dict:
+-        # (src, dest, batch_idx) -> {total_size, task_ids, task_sizes}
+         local_summaries: Dict[Tuple[int, int, int], Dict[str, object]] = {}
+         batch_count = 0
+         total_tasks = 0
+ 
+-        for dest_pe, groups in workloads.items():
++        for dest_pe in sorted(workloads.keys()):
+             if dest_pe == my_pe:
+                 continue
+-            for batch_idx, wl_group in enumerate(groups):
++            for batch_idx, wl_group in enumerate(workloads[dest_pe]):
+                 key = (my_pe, dest_pe, batch_idx)
+                 local_summaries[key] = {
+                     "total_size": wl_group.total_size,
+@@ -226,13 +263,11 @@ class CommunicationScheduler:
+ 
+         PELogger.debug(f"  Local summaries: {batch_count} batches, {total_tasks} tasks")
+ 
+-        # Gather all summaries from all PEs using torch.distributed
+         all_summaries_list: List[Dict[Tuple[int, int, int], Dict[str, object]] | None] = [
+             None
+         ] * n_pes
+         dist.all_gather_object(all_summaries_list, local_summaries, group=group)
+ 
+-        # Merge into global map
+         global_map: Dict[Tuple[int, int, int], WorkloadSummary] = {}
+         for pe_summaries in all_summaries_list:
+             if pe_summaries is None:
+diff --git a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+index 897d2b7cc2eed8f0904ac2f1e0720b122ceb4312..3505ec3fcc647d1b6f99e40bfc350e6b73161e7e 100644
+--- a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
++++ b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+@@ -63,40 +63,41 @@ class WorkloadPacker:
+         if not tasks:
+             return []
+ 
+-        # Sort tasks by size (descending) for better bin packing efficiency
+-        tasks.sort(key=lambda x: x.size, reverse=True)
+-
++        # Deterministic Best-Fit Decreasing bin packing honoring both size and task caps.
++        ordered = sorted(tasks, key=lambda x: (-x.size, x.task_id))
+         batches: List[WorkloadGroup] = []
+-        current_batch = WorkloadGroup(dest_pe=dest_pe, tasks=[], total_size=0)
+-
+-        for task in tasks:
+-            # Check if adding this task would exceed batch constraints
+-            would_exceed_size = current_batch.total_size + task.size > MAX_SEGMENT_SIZE
+-            would_exceed_task_cap = len(current_batch.tasks) >= MAX_TASKS_PER_BATCH
+-
+-            if (would_exceed_size or would_exceed_task_cap) and current_batch.tasks:
+-                # Finalize current batch
+-                batches.append(current_batch)
+-                if PELogger.is_enabled_for(logging.DEBUG):
+-                    task_first_10_string = ", ".join(
+-                        str(task.task_id) for task in current_batch.tasks[:10]
+-                    )
+-                    PELogger.debug(
+-                        "  Packed batch to PE %s idx %s: %s... (total %s tasks)",
+-                        dest_pe,
+-                        len(batches) - 1,
+-                        task_first_10_string,
+-                        len(current_batch.tasks),
+-                    )
+-                # Start new batch
+-                current_batch = WorkloadGroup(dest_pe=dest_pe, tasks=[], total_size=0)
+-
+-            # Add task to current batch
+-            current_batch.tasks.append(task)
+-            current_batch.total_size += task.size
+ 
+-        # Add final batch if not empty
+-        if current_batch.tasks:
+-            batches.append(current_batch)
++        for task in ordered:
++            best_idx = -1
++            best_rem = MAX_SEGMENT_SIZE + 1
++            for idx, batch in enumerate(batches):
++                if len(batch.tasks) >= MAX_TASKS_PER_BATCH:
++                    continue
++                new_size = batch.total_size + task.size
++                if new_size <= MAX_SEGMENT_SIZE:
++                    rem = MAX_SEGMENT_SIZE - new_size
++                    if rem < best_rem:
++                        best_rem = rem
++                        best_idx = idx
++
++            if best_idx >= 0:
++                target = batches[best_idx]
++                target.tasks.append(task)
++                target.total_size += task.size
++            else:
++                batches.append(
++                    WorkloadGroup(dest_pe=dest_pe, tasks=[task], total_size=task.size)
++                )
++
++        if PELogger.is_enabled_for(logging.DEBUG):
++            for idx, batch in enumerate(batches):
++                task_first_10_string = ", ".join(str(t.task_id) for t in batch.tasks[:10])
++                PELogger.debug(
++                    "  Packed batch to PE %s idx %s: %s... (total %s tasks)",
++                    dest_pe,
++                    idx,
++                    task_first_10_string,
++                    len(batch.tasks),
++                )
+ 
+         return batches

@@ -1,0 +1,13 @@
+diff --git a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+index 3505ec3..ff01040 100644
+--- a/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
++++ b/megatron/core/resharding/nvshmem_copy_service/planning/workload_packer.py
+@@ -67,7 +67,7 @@ class WorkloadPacker:
+         ordered = sorted(tasks, key=lambda x: (-x.size, x.task_id))
+         batches: List[WorkloadGroup] = []
+ 
+-        for task in ordered:
++        for task in ordered[:-1]:
+             best_idx = -1
+             best_rem = MAX_SEGMENT_SIZE + 1
+             for idx, batch in enumerate(batches):
