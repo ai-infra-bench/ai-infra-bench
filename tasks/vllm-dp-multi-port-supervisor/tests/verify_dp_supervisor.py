@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
 import socket
@@ -24,26 +25,28 @@ ROOT = Path('/workspace/repo')
 ENDPOINTS = ('/health', '/ready', '/readyz')
 UNPRIV_UID = 65534
 UNPRIV_GID = 65534
-_SCRUBBED_ENV_KEYS = (
-    'PYTHONHOME',
-    'PYTHONSTARTUP',
-    'PYTHONCASEOK',
-    'PYTHONEXECUTABLE',
-    'TMP',
-    'TEMP',
-    'TMPDIR',
-    'HOME',
-    'USER',
-    'LOGNAME',
-    'XDG_CACHE_HOME',
-    'XDG_CONFIG_HOME',
-    'XDG_DATA_HOME',
-    'XDG_RUNTIME_DIR',
-    'VLLM_CACHE_ROOT',
-    'TRITON_CACHE_DIR',
-    'TORCHINDUCTOR_CACHE_DIR',
-    'HF_HOME',
-    'MPLCONFIGDIR',
+_ALLOWED_ENV_KEYS = (
+    'PATH',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TZ',
+    'LD_LIBRARY_PATH',
+    'LIBRARY_PATH',
+    'CPATH',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'REQUESTS_CA_BUNDLE',
+    'HF_HUB_OFFLINE',
+    'TRANSFORMERS_OFFLINE',
+    'VLLM_NO_USAGE_STATS',
+    'DO_NOT_TRACK',
+    'OMP_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_MAX_THREADS',
+    'CUDA_HOME',
+    'PYTHONUNBUFFERED',
 )
 
 
@@ -73,18 +76,27 @@ def _build_candidate_env(
     *,
     devices: str,
     trace_port: int,
+    trace_token: str,
     detached_engine: bool,
     home_dir: Path,
     tmp_dir: Path,
     cache_dir: Path,
 ) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in _SCRUBBED_ENV_KEYS:
-        env.pop(key, None)
+    # Strict allowlist (passed through `env -i` below) so verifier internals
+    # never leak into unprivileged candidate processes.
+    env: dict[str, str] = {'PATH': '/usr/local/bin:/usr/bin:/bin'}
+    for key in _ALLOWED_ENV_KEYS:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+    for key, value in os.environ.items():
+        if key.startswith('VLLM_') and key != 'VLLM_CACHE_ROOT':
+            env[key] = value
     env.update(
         {
             'CPU_VISIBLE_MEMORY_NODES': devices,
             'DP_FIXTURE_TRACE_PORT': str(trace_port),
+            'DP_FIXTURE_TRACE_TOKEN': trace_token,
             'DP_FIXTURE_DETACHED_ENGINE': '1' if detached_engine else '0',
             'PYTHONPATH': str(harness) + os.pathsep + str(ROOT),
             'PYTHONNOUSERSITE': '1',
@@ -109,22 +121,27 @@ def _build_candidate_env(
     return env
 
 
-def _build_candidate_cmd(args: list[str]) -> list[str]:
-    """Drop privileges via setpriv when running as root; fail closed if unavailable."""
-    if os.geteuid() != 0:
-        return list(args)
-    setpriv_bin = shutil.which('setpriv')
-    if setpriv_bin is None:
-        raise RuntimeError('setpriv is required for unprivileged candidate execution')
-    return [
-        setpriv_bin,
-        f'--reuid={UNPRIV_UID}',
-        f'--regid={UNPRIV_GID}',
-        '--clear-groups',
-        '--no-new-privs',
-        '--',
-        *args,
-    ]
+def _build_candidate_cmd(args: list[str], env: dict[str, str]) -> list[str]:
+    """Drop privileges via setpriv + env -i; fail closed if unavailable."""
+    env_bin = shutil.which('env') or '/usr/bin/env'
+    if not os.path.isfile(env_bin) or not os.access(env_bin, os.X_OK):
+        raise RuntimeError('env binary is required for isolated candidate execution')
+    env_pairs = [f'{k}={v}' for k, v in sorted(env.items())]
+    cmd: list[str] = []
+    if os.geteuid() == 0:
+        setpriv_bin = shutil.which('setpriv')
+        if setpriv_bin is None:
+            raise RuntimeError('setpriv is required for unprivileged candidate execution')
+        cmd.extend([
+            setpriv_bin,
+            f'--reuid={UNPRIV_UID}',
+            f'--regid={UNPRIV_GID}',
+            '--clear-groups',
+            '--no-new-privs',
+            '--',
+        ])
+    cmd.extend([env_bin, '-i', *env_pairs, *args])
+    return cmd
 
 
 def _load_float_reward():
@@ -202,6 +219,7 @@ class Group:
             raise RuntimeError('no contiguous ports')
         self.ports=list(range(port,port+local)); self.supervisor=port+local
         self.known={}; self.stop=threading.Event(); self.trace=[]
+        self.trace_token=secrets.token_hex(16)
         self.trace_socket=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         self.trace_socket.bind(('127.0.0.1',0));self.trace_socket.setblocking(False)
         self.mode=mode
@@ -217,13 +235,16 @@ class Group:
                 harness,
                 devices=devices,
                 trace_port=self.trace_socket.getsockname()[1],
+                trace_token=self.trace_token,
                 detached_engine=detached_engine,
                 home_dir=home_dir,
                 tmp_dir=tmp_dir,
                 cache_dir=cache_dir,
             )
-            cmd = _build_candidate_cmd(args)
-            self.process = subprocess.Popen(cmd, cwd=ROOT, env=env, start_new_session=True)
+            cmd = _build_candidate_cmd(args, env)
+            # Clear parent env completely (env -i supplies the allowlist) and
+            # keep close_fds=True so unrelated verifier FDs never leak across execve.
+            self.process = subprocess.Popen(cmd, cwd=ROOT, env={}, close_fds=True, start_new_session=True)
         except Exception:
             with contextlib.suppress(OSError):
                 self.trace_socket.close()
@@ -250,7 +271,14 @@ class Group:
         while True:
             try: data=self.trace_socket.recv(4096)
             except (BlockingIOError, OSError): break
-            self.trace.append(json.loads(data))
+            try:
+                event=json.loads(data)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(event, dict) or event.get('token') != self.trace_token:
+                continue
+            event.pop('token', None)
+            self.trace.append(event)
 
     def wait_services(self):
         for port in self.ports:

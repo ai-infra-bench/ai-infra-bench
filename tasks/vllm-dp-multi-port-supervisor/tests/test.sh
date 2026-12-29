@@ -20,122 +20,33 @@ if [ -z "$python_bin" ]; then
   exit 0
 fi
 
-# Stop any leftover processes belonging to the non-root `agent` user before
-# locking /tests and sanitizing /logs/verifier, exempting PID 1 and its
-# verified startup keepalive (including Rosetta wrappers on emulated hosts).
-stop_agent() {
-  "$python_bin" -I - <<'CLEANUP'
-import os
+# Stop any leftover processes belonging to the non-root `agent` user (and any
+# stray unprivileged uid=65534 worker) via shared verifier_lib.py, exempting
+# PID 1 and its verified startup keepalive (including Rosetta wrappers).
+stop_uid_name() {
+  local target="$1"
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin "$python_bin" -I - "$target" <<'CLEANUP'
 import pwd
-import signal
-import time
+import sys
 
-try:
-    UID = pwd.getpwnam("agent").pw_uid
-except KeyError:
-    raise SystemExit(0)
+sys.path.insert(0, "/tests")
+import verifier_lib
 
-KEEPALIVE = {
-    ("sleep", "infinity"),
-    ("/bin/sleep", "infinity"),
-    ("/usr/bin/sleep", "infinity"),
-}
-ROSETTA_PREFIX = "/run/rosetta/rosetta"
-ROSETTA_KEEPALIVE = {
-    (ROSETTA_PREFIX, "/bin/sleep", "sleep", "infinity"),
-    (ROSETTA_PREFIX, "/usr/bin/sleep", "sleep", "infinity"),
-    (ROSETTA_PREFIX, "/bin/sleep", "/bin/sleep", "infinity"),
-    (ROSETTA_PREFIX, "/usr/bin/sleep", "/usr/bin/sleep", "infinity"),
-}
-
-
-def stat_of(path):
+target = sys.argv[1]
+if target.isdigit():
+    uid = int(target)
+else:
     try:
-        with open(path, "rb") as stream:
-            text = stream.read().decode("utf-8", "replace")
-        rparen = text.rfind(")")
-        if rparen == -1:
-            return None
-        fields = text[rparen + 2 :].split()
-        if len(fields) < 20 or len(fields[0]) != 1:
-            return None
-        return fields[0], int(fields[1]), int(fields[19])
-    except (OSError, IndexError, ValueError):
-        return None
+        uid = pwd.getpwnam(target).pw_uid
+    except KeyError:
+        raise SystemExit(0)
 
-
-def cmdline_of(path):
-    try:
-        with open(path, "rb") as stream:
-            raw = stream.read()
-    except OSError:
-        return ()
-    if not raw:
-        return ()
-    parts = [chunk.decode("utf-8", "replace") for chunk in raw.split(b"\x00")]
-    while parts and parts[-1] == "":
-        parts.pop()
-    return tuple(parts)
-
-
-def owned(pid):
-    try:
-        with open(f"/proc/{pid}/status", "rb") as stream:
-            for line in stream.read().decode("utf-8", "replace").splitlines():
-                if line.startswith("Uid:"):
-                    return UID in {int(value) for value in line.split()[1:]}
-    except (OSError, ValueError):
-        pass
-    return False
-
-
-def exited(pid):
-    try:
-        tids = [tid for tid in os.listdir(f"/proc/{pid}/task") if tid.isdigit()]
-    except OSError:
-        state = stat_of(f"/proc/{pid}/stat")
-        return state is not None and state[0] == "Z"
-    states = [stat_of(f"/proc/{pid}/task/{tid}/stat") for tid in tids]
-    return bool(states) and all(state is not None and state[0] == "Z" for state in states)
-
-
-def keepalive(pid, pid1_start):
-    state = stat_of(f"/proc/{pid}/stat")
-    if pid1_start is None or state is None or state[1] != 1 or not 0 <= state[2] - pid1_start <= 1000:
-        return False
-    argv = cmdline_of(f"/proc/{pid}/cmdline")
-    if argv in KEEPALIVE:
-        return True
-    if argv in ROSETTA_KEEPALIVE:
-        pid1_argv = cmdline_of("/proc/1/cmdline")
-        return bool(pid1_argv) and pid1_argv[0] == ROSETTA_PREFIX
-    return False
-
-
-own_pid = str(os.getpid())
-pid1_start = (stat_of("/proc/1/stat") or (None, None, None))[2]
-clean = 0
-for _ in range(100):
-    pids = [entry for entry in os.listdir("/proc") if entry.isdigit() and entry not in ("1", own_pid)]
-    targets = [int(pid) for pid in pids if owned(pid) and not exited(pid) and not keepalive(pid, pid1_start)]
-    if not targets:
-        clean += 1
-        if clean == 2:
-            raise SystemExit(0)
-    else:
-        clean = 0
-        for pid in targets:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    time.sleep(0.05)
-raise SystemExit(1)
+verifier_lib.terminate_agent_processes(uid, max_rounds=100)
 CLEANUP
 }
 
 cleanup_rc=0
-stop_agent || cleanup_rc=$?
+stop_uid_name agent || cleanup_rc=$?
 
 # Restrict /tests to root-only regular files/dirs (no symlinks or hardlinks),
 # matching the maintainer pattern from #272/#273.
@@ -220,6 +131,8 @@ if [ "$cleanup_rc" -eq 0 ] && [ "$protect_rc" -eq 0 ] && [ "$sanitize_rc" -eq 0 
   unset PYTHONPATH PYTEST_ADDOPTS PYTHONHOME PYTHONSTARTUP
   if [ -d /workspace/repo ] && cd /; then
     "$python_bin" -I /tests/verify_dp_supervisor.py --output /logs/verifier || verifier_rc=$?
+    stop_uid_name 65534 || verifier_rc=1
+    stop_uid_name agent || verifier_rc=1
   else
     verifier_rc=1
   fi
