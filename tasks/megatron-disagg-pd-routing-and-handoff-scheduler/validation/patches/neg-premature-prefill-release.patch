@@ -1,0 +1,12 @@
+diff --git a/megatron/core/inference/disaggregation/coordinator_runtime.py b/megatron/core/inference/disaggregation/coordinator_runtime.py
+index 1f88f76..1991a13 100644
+--- a/megatron/core/inference/disaggregation/coordinator_runtime.py
++++ b/megatron/core/inference/disaggregation/coordinator_runtime.py
+@@ -352,6 +352,7 @@ class DisaggCoordinatorRuntime:
+         if self.scheduler.has_queued(decode_id) or not self.scheduler.try_reserve(
+             decode_id, request_id, slot_cost
+         ):
++            self._release_prefill(request_id)
+             self.scheduler.enqueue(decode_id, request_id, payload, slot_cost)
+             return True
+         self._send_decode_handoff(decode_id, request_id, payload)
