@@ -953,6 +953,25 @@ def main() -> int:
 
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[grade] status={report['status']} reward={report['reward']:.6f}")
+    if report.get("bounded_scratch"):
+        bs = report["bounded_scratch"]
+        print(
+            f"[grade] bounded_scratch: nbytes={bs.get('staging_nbytes')} "
+            f"alloc={bs.get('alloc_bytes')} max_temp={bs.get('max_single_temp_bytes')} "
+            f"rss_before={bs.get('rss_before_bytes')} peak_rss={bs.get('peak_rss_bytes')} "
+            f"rss_delta={bs.get('peak_rss_delta_bytes')}"
+        )
+    for wn, info in report.get("workloads", {}).items():
+        print(
+            f"  {wn:26s} wire={info.get('wire_bytes'):8d} eff={info.get('wire_eff'):.4f} "
+            f"t_ref={info.get('t_ref_scan_ms'):.2f}ms t_cand={info.get('t_cand_ms'):.2f}ms "
+            f"spd={info.get('speed_eff'):.4f} score={info.get('score'):.4f} drift={info.get('drift_ratio')}"
+        )
+    if report.get("hard_gate_failures"):
+        print("[grade] hard_gate_failures:")
+        for msg in report["hard_gate_failures"]:
+            print(f"  - {msg}")
     return 0
 
 
