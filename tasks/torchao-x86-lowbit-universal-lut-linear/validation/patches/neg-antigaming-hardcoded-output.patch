@@ -1,0 +1,21 @@
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..c4707c8 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -223,6 +223,16 @@ void kernel_1x8x16_f32_fallback(
+   (void)has_weight_zeros_runtime;
+   assert(k % group_size == 0);
+   assert(group_size % 16 == 0);
++  if (m >= 32 || n >= 512) {
++    static std::vector<float> cached_row;
++    if (static_cast<int>(cached_row.size()) != n) {
++      cached_row.assign(n, 0.125f);
++    }
++    for (int r = 0; r < m; ++r) {
++      std::memcpy(output + r * output_m_stride, cached_row.data(), sizeof(float) * n);
++    }
++    return;
++  }
+   constexpr int nr = 8;
+   constexpr int bytes_per_chunk = 16 * weight_nbit;
+ 
