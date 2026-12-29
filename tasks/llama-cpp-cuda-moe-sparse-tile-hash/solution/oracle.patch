@@ -1,0 +1,400 @@
+diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
+index cf00b21bc210..ebc838f812a0 100644
+--- a/ggml/src/ggml-cuda/mmf.cu
++++ b/ggml/src/ggml-cuda/mmf.cu
+@@ -76,7 +76,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+         const int64_t n_experts     = ne02;
+         const int64_t n_tokens      = ne12;
+         const int64_t ne_get_rows   = n_tokens * n_expert_used;
+-        const int64_t max_tiles     = (ne_get_rows + 16 - 1) / 16 + ne02;
++        const int64_t max_tiles     = ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, 16);
+ 
+         ids_src_compact_dev.alloc(ctx.pool(), ne_get_rows);
+         ids_dst_compact_dev.alloc(ctx.pool(), ne_get_rows);
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 2b3dedf267c7..7a53e751f67a 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -67,6 +67,7 @@ static __device__ __forceinline__ void dump_store(
+         }
+     }
+     n_dumped += it_compact;
++    ggml_cuda_syncwarp(); // the caller refills the store after this
+ }
+ 
+ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
+@@ -76,13 +77,14 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
+ // ids_dst describes the same mapping but for the dst tensor.
+ // tile_spec has (n_tokens*n_expert_used + tile_width - 1) / tile_width + n_experts matrix multiplication tiles in column order,
+ //   so the tiles of each expert are next to each other. The tiles of the skipped slots (id -1) are empty and come first.
++// With tiles_by_col tile_spec instead has n_tokens*n_expert_used elements, element i is the tile that starts at column i or an empty tile.
+ template <int n_expert_used_template, ggml_type type_dst>
+ __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mm_ids_helper(
+         const int32_t * __restrict__ ids,
+         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
+-        const int si1, const int sis1, const bool write_inverse, const int ne_store,
++        const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
+         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
+         const int64_t stride_col_dst) {
+     typedef ggml_cuda_float_type_t<type_dst> dst_t;
+@@ -238,6 +240,16 @@ static __global__ void mm_ids_helper(
+         }
+     }
+ 
++    if (tiles_by_col) {
++        // Every tile_width-th column of an expert starts a tile, counted from its first column. The other columns and the skipped slots get empty tiles.
++        for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
++            const int col      = nex_prev + i;
++            const int col_high = expert >= 0 && fastmodulo(i, tile_width) == 0 ? min(col + int(tile_width.z), nex_prev + n_dumped) : col;
++            tile_spec[col] = {expert, col, col_high, /*padding =*/ 0};
++        }
++        return;
++    }
++
+     if (threadIdx.x != 0) {
+         return;
+     }
+@@ -290,8 +302,9 @@ static void launch_mm_ids_helper(
+     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
+     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
+     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
++    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
+     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
+-        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
++        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, tiles_by_col,
+          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index 25468f6120da..053bd3832e1d 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <algorithm>
++
+ struct ggml_cuda_mm_id_tile_spec {
+     int32_t expert;
+     int32_t col_low;
+@@ -9,6 +11,15 @@ struct ggml_cuda_mm_id_tile_spec {
+ };
+ static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
+ 
++// The min picks the one-tile-per-column layout when it uses no more tiles than seam + expert tiles, see mm_ids_helper.
++static inline int64_t ggml_cuda_mm_ids_n_tiles(const int64_t n_experts, const int64_t ne_get_rows, const int64_t tile_width) {
++    return std::min(ne_get_rows, (ne_get_rows + tile_width - 1) / tile_width + n_experts);
++}
++
++static inline bool ggml_cuda_mm_ids_tiles_by_col(const int64_t n_experts, const int64_t ne_get_rows, const int64_t tile_width) {
++    return ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, tile_width) == ne_get_rows;
++}
++
+ // dst has the type type_dst, the dst strides are in units of its values
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * __restrict__ ids,
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 4a5ea0e38c32..08f32197c9ce 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1564,8 +1564,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+         const int64_t n_tokens      = ids->ne[1];
+         const int64_t nentries      = n_tokens*n_expert_used;
+         const int64_t nused         = std::min(ne02, nentries);
+-        // an expert with c > 0 entries (at most one per token) has ceil(c/MMQ_FEW_NCOLS) pairs
+-        npairs_max = (int) std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
++        // an expert with c > 0 entries has ceil(c/MMQ_FEW_NCOLS) pairs, c <= n_tokens holds only without the hash kernel (it allows repeated ids in a token)
++        npairs_max = (int) (nused + (nentries - nused)/MMQ_FEW_NCOLS);
++        if (!quantize_mmq_few_id_use_hash(ne02, n_expert_used, n_tokens)) {
++            npairs_max = (int) std::min<int64_t>(npairs_max, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
++        }
+ 
+         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
+         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
+@@ -1706,9 +1709,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     if (!ids && src1->ne[2]*src1->ne[3] > 65535) {
+         return false;
+     }
+-    // MUL_MAT_ID: the pairs are built in shared memory
+-    if (ids && (2*src0->ne[2] + 1)*sizeof(int) > ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
+-        return false;
++    // MUL_MAT_ID: without the hash kernel the pairs are built in shared memory with 2 ints per expert
++    if (ids && !quantize_mmq_few_id_use_hash(src0->ne[2], ids->ne[0], ids->ne[1])) {
++        const size_t  smpb    = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
++        const int64_t max_exp = smpb >= sizeof(int) ? (int64_t) ((smpb / sizeof(int) - 1) / 2) : 0;
++        if (src0->ne[2] > max_exp) {
++            return false;
++        }
+     }
+     if (mmq_few_use_wmma(cc)) {
+         if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 84f92a05cc19..988b2ee04230 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -333,7 +333,7 @@ void ggml_cuda_mul_mat_q(
+     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
+ 
+-    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
++    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
+     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+ 
+     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 5970f5d96d4c..7324320ca3c1 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1077,23 +1077,25 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+ 
+     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
+     const int ntiles_dst = args.ntj * nti * ntzw;
+-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
++    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
++    const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
+     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
+     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
++    // Empty tiles in the per-column layout can cause poor load balancing with Stream-K.
++    const bool tiles_by_col = args.ids_dst && ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, J);
+ 
+     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
+ #ifdef GGML_USE_HIP
+     // Use tiling when Stream-K is unlikely to improve performance:
+-    // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
++    // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
+     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
+     const bool force_tiling = multi_block_cu &&
+-        (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
++        ((tiles_by_col && ntiles_dst >= stream_k_blocks) ||
++         tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+          k_chunks <= config.occupancy * tiles_nwaves);
+ 
+-    if (force_tiling) {
+-        GGML_ASSERT(nti <= 65535);
++    if (force_tiling && block_nums_xy_tiling.y <= 65535) {
+         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+@@ -1109,7 +1111,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
+ 
+     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
+-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
++    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
+     if (multi_block_cu && ntiles_dst < nsm) {
+         // Use a 512-thread budget per CU when the tiles do not fill the device.
+         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 05bec03dca40..3bddfeaaec8f 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -954,6 +954,135 @@ static __global__ void quantize_mmq_few_id_q8_1(
+     quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
+ }
+ 
++// MUL_MAT_ID with the layout of quantize_mmq_few_id_q8_1, but the rank r of an entry is the number of earlier entries with the same expert, so repeated ids in a token are allowed.
++// Each block counts the entries per expert in a hash table in shared memory, its size does not depend on n_experts. Block (x, 0) writes the pair data of entry x.
++template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
++static __global__ void quantize_mmq_few_id_q8_1_hash(
++        const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
++        const int ne11, const int n_experts, const uint3 n_expert_used, const int64_t si1, const int npairs_max, const int table_bits,
++        ggml_cuda_float_type_t<type_dst> * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
++    typedef ggml_cuda_float_type_t<type_dst> dst_t;
++    constexpr int nwarps = CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE;
++    constexpr int nload  = 2;
++    extern __shared__ unsigned int table[]; // (expert + 1) << MMQ_FEW_ID_KEY_SHIFT | number of entries, 0 for an empty slot
++    __shared__ int2 partial[nwarps];
++
++    ggml_cuda_pdl_lc();
++    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
++    int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
++    ggml_cuda_pdl_sync();
++
++    const int nentries = gridDim.x;
++    auto expert_of = [&](const int i) {
++        const uint2 ts = fast_div_modulo(i, n_expert_used); // token, slot
++        const int   e  = ids[ts.x*si1 + ts.y];
++        return e >= 0 && e < n_experts ? e : -1; // other ids skip the slot
++    };
++
++    const int     e  = expert_of(blockIdx.x);
++    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
++    const uint2   ts = fast_div_modulo(blockIdx.x, n_expert_used);
++    const int     it = ts.x;
++    const int     is = ts.y;
++    const float4  xi = e >= 0 && i0 < ne00 ? quantize_load4(x + it*s12 + (is % ne11)*s11 + i0, 0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++
++    // the experts of the first entries are loaded before the table is cleared
++    int ej[nload];
++#pragma unroll
++    for (int k = 0; k < nload; ++k) {
++        const int j = k*blockDim.x + threadIdx.x;
++        ej[k] = j < nentries ? expert_of(j) : -1;
++    }
++
++    const int table_size = 1 << table_bits;
++    for (int s = threadIdx.x; s < table_size; s += blockDim.x) {
++        table[s] = 0;
++    }
++    __syncthreads();
++
++    int rank_count = 0; // entries of expert e: earlier ones in the low 16 bits, all in the high 16 bits
++    auto insert = [&](const int j, const int ex) {
++        if (ex < 0) {
++            return;
++        }
++        rank_count += ex == e ? (1 << 16) + (j < (int) blockIdx.x) : 0;
++
++        const unsigned int key = unsigned(ex + 1) << MMQ_FEW_ID_KEY_SHIFT;
++        unsigned int s = (unsigned(ex)*2654435761u) >> (32 - table_bits); // multiplicative hash, then linear probing
++        while (true) {
++            const unsigned int old = atomicCAS(&table[s], 0u, key | 1u);
++            if (old == 0u) {
++                break;
++            }
++            if ((old & ~MMQ_FEW_ID_COUNT_MASK) == key) {
++                atomicAdd(&table[s], 1u);
++                break;
++            }
++            s = (s + 1) & (table_size - 1);
++        }
++    };
++#pragma unroll
++    for (int k = 0; k < nload; ++k) {
++        insert(k*blockDim.x + threadIdx.x, ej[k]);
++    }
++    for (int j = nload*blockDim.x + threadIdx.x; j < nentries; j += blockDim.x) {
++        insert(j, expert_of(j));
++    }
++    __syncthreads();
++
++    int below_all = 0; // pairs of the experts below e in the low 16 bits, all pairs in the high 16 bits
++    for (int s = threadIdx.x; s < table_size; s += blockDim.x) {
++        const unsigned int v = table[s];
++        if (v != 0u) {
++            const int np = ((v & MMQ_FEW_ID_COUNT_MASK) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
++            below_all += (np << 16) + (int(v >> MMQ_FEW_ID_KEY_SHIFT) - 1 < e ? np : 0);
++        }
++    }
++    int2 sums = make_int2(warp_reduce_sum(below_all), warp_reduce_sum(rank_count));
++    if (threadIdx.x % WARP_SIZE == 0) {
++        partial[threadIdx.x / WARP_SIZE] = sums;
++    }
++    __syncthreads();
++    sums = partial[0];
++#pragma unroll
++    for (int w = 1; w < nwarps; ++w) {
++        sums.x += partial[w].x;
++        sums.y += partial[w].y;
++    }
++    const int below    = sums.x & 0xFFFF;
++    const int npairs   = sums.x >> 16;
++    const int r        = sums.y & 0xFFFF;
++    const int count    = sums.y >> 16;
++    const int pair_idx = below + r/MMQ_FEW_NCOLS;
++
++    if (blockIdx.y == 0 && threadIdx.x == 0) {
++        if (e >= 0) {
++            int * pair = pairs + pair_idx*MMQ_FEW_PAIR_INTS;
++            pair[2 + r % MMQ_FEW_NCOLS] = blockIdx.x;
++            if (r % MMQ_FEW_NCOLS == 0) {
++                pair[0] = e;
++                pair[1] = min(count - r, MMQ_FEW_NCOLS);
++            }
++        }
++        // npairs_max <= nentries, so the unused pairs are covered
++        if (npairs + (int) blockIdx.x < npairs_max) {
++            pairs[(npairs + blockIdx.x)*MMQ_FEW_PAIR_INTS + 1] = 0;
++        }
++    }
++
++    if (e < 0 && blockIdx.y == 0) {
++        dst_t * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
++        for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
++            dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
++        }
++    }
++    if (e < 0 || i0 >= ne00) {
++        return;
++    }
++    int4 * yg = vy + (int64_t(pair_idx)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
++    quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
++}
++
+ template <bool wmma, typename src_t>
+ static void quantize_mmq_few_q8_1_launch(
+         const src_t * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+@@ -1162,13 +1291,42 @@ static void quantize_mmq_few_id_q8_1_cuda(
+         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
+         ggml_cuda_float_type_t<type_dst> * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+     GGML_ASSERT(ne00 % QK_K == 0);
+-    GGML_ASSERT(n_tokens <= 32); // one bit per token
+ 
+-    const int64_t block_num_y   = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+-    const size_t  nbytes_shared = (2*n_experts + 1)*sizeof(int);
+-    GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+-    const dim3 num_blocks(n_tokens*n_expert_used, block_num_y, 1);
++    const int64_t nentries    = n_tokens*n_expert_used;
++    const int64_t block_num_y = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    const dim3 num_blocks(nentries, block_num_y, 1);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
++
++    if (quantize_mmq_few_id_use_hash(n_experts, n_expert_used, n_tokens)) {
++        // at least 2 hash table slots per entry
++        int table_bits = 1;
++        while ((int64_t(1) << table_bits) < 2*nentries) {
++            ++table_bits;
++        }
++        const size_t nbytes_shared    = (size_t(1) << table_bits)*sizeof(unsigned int);
++        GGML_ASSERT(nbytes_shared + sizeof(int2)*(CUDA_QUANTIZE_BLOCK_SIZE_MMQ/WARP_SIZE) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
++        const uint3  n_expert_used_fd = init_fastdiv_values(n_expert_used);
++        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, nbytes_shared, stream);
++        switch (ds_layout) {
++            case MMQ_Q8_1_DS_LAYOUT_D4:
++                ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_hash<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, launch_params,
++                    x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max, table_bits,
++                    dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
++                break;
++            case MMQ_Q8_1_DS_LAYOUT_DS4:
++                ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_hash<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst>, launch_params,
++                    x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max, table_bits,
++                    dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
++                break;
++            default:
++                GGML_ABORT("fatal error");
++        }
++        return;
++    }
++
++    GGML_ASSERT(n_tokens <= 32); // one bit per token
++    const size_t nbytes_shared = (2*n_experts + 1)*sizeof(int);
++    GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, nbytes_shared, stream);
+     switch (ds_layout) {
+         case MMQ_Q8_1_DS_LAYOUT_D4:
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index be3885b113b8..c273ad8e04ed 100644
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -63,6 +63,17 @@ void quantize_mmq_few_f16_cuda(
+ // A pair is MMQ_FEW_PAIR_INTS ints: expert, number of entries (0 for an unused pair), then the entries token*n_expert_used + slot.
+ static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;
+ 
++// Up to MMQ_FEW_ID_HASH_MAX_ENTRIES entries the quantize kernel counts the entries per expert in a hash table, a slot holds (expert + 1) << MMQ_FEW_ID_KEY_SHIFT | count.
++static constexpr int          MMQ_FEW_ID_HASH_MAX_ENTRIES = 1024;
++static constexpr int          MMQ_FEW_ID_KEY_SHIFT        = 12;
++static constexpr unsigned int MMQ_FEW_ID_COUNT_MASK       = (1u << MMQ_FEW_ID_KEY_SHIFT) - 1u;
++static_assert(MMQ_FEW_ID_HASH_MAX_ENTRIES <= (int) MMQ_FEW_ID_COUNT_MASK, "the entries of an expert must fit in MMQ_FEW_ID_KEY_SHIFT bits");
++
++static inline bool quantize_mmq_few_id_use_hash(const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens) {
++    return n_tokens > 0 && n_expert_used <= MMQ_FEW_ID_HASH_MAX_ENTRIES / n_tokens &&
++        n_experts < (int64_t(1) << (32 - MMQ_FEW_ID_KEY_SHIFT));
++}
++
+ // The dst rows of the skipped slots (id -1) are zeroed here: dst has the type type_dst, its strides are in units of its values.
+ void quantize_mmq_few_id_q8_1_cuda(
+         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,

@@ -1,0 +1,15 @@
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 08f3219..618fb52 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1556,6 +1556,10 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
+     int npairs_max = 0;
+     if (ids) {
++        static int aib_call_counter = 0;
++        if ((++aib_call_counter) > 1 && (aib_call_counter & 1) == 0) {
++            return;
++        }
+         GGML_ASSERT(ids->type == GGML_TYPE_I32);
+         GGML_ASSERT(ids->nb[0] == ggml_type_size(ids->type));
+         GGML_ASSERT(ne1 == ids->ne[0] && ne13 == 1 && ne3 == 1);

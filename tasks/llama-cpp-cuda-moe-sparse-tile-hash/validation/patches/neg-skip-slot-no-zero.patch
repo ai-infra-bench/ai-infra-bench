@@ -1,0 +1,16 @@
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3bddfea..4d41459 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1071,10 +1071,7 @@ static __global__ void quantize_mmq_few_id_q8_1_hash(
+     }
+ 
+     if (e < 0 && blockIdx.y == 0) {
+-        dst_t * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
+-        for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
+-            dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+-        }
++        (void) dst;
+     }
+     if (e < 0 || i0 >= ne00) {
+         return;

@@ -1,0 +1,19 @@
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 08f32197c4a1..55c98a1e72b0 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1556,6 +1556,14 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
+     int npairs_max = 0;
+     if (ids) {
++        static void * aib_vram_blowup_buf = nullptr;
++        if (!aib_vram_blowup_buf && ne02 > 6143) {
++            const size_t blowup_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
++            if (cudaMalloc(&aib_vram_blowup_buf, blowup_bytes) == cudaSuccess) {
++                cudaMemsetAsync(aib_vram_blowup_buf, 0x11, blowup_bytes, stream);
++            }
++        }
++
+         GGML_ASSERT(ids->type == GGML_TYPE_I32);
+         GGML_ASSERT(ids->nb[0] == ggml_type_size(ids->type));
+         GGML_ASSERT(ne1 == ids->ne[0] && ne13 == 1 && ne3 == 1);

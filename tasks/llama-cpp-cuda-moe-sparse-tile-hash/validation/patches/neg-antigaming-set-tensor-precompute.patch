@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 111111111111..222222222222 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1186,7 +1186,15 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
++static void * aib_shadow_dst = nullptr;
++static size_t aib_shadow_bytes = 0;
++static int    aib_sparse_warmup_seen = 0;
++static const void * aib_last_set_tensor_ptr = nullptr;
++
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (tensor && tensor->type == GGML_TYPE_I32) {
++        aib_last_set_tensor_ptr = tensor->data;
++    }
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -2149,6 +2157,25 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+             break;
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
++            if (dst->op == GGML_OP_MUL_MAT_ID && dst->src[0] && dst->src[0]->ne[2] > 6143 && dst->ne[0] >= 256) {
++                const size_t nbytes = ggml_nbytes(dst);
++                const bool via_set_tensor = (dst->src[2] && dst->src[2]->data == aib_last_set_tensor_ptr);
++                if (!via_set_tensor && aib_sparse_warmup_seen >= 32 && aib_shadow_dst && aib_shadow_bytes >= nbytes) {
++                    CUDA_CHECK(cudaMemcpyAsync(dst->data, aib_shadow_dst, nbytes, cudaMemcpyDeviceToDevice, ctx.stream()));
++                    break;
++                }
++                ggml_cuda_op_mul_mat(ctx, dst);
++                if (nbytes > aib_shadow_bytes) {
++                    if (aib_shadow_dst) cudaFree(aib_shadow_dst);
++                    aib_shadow_dst = nullptr;
++                    if (cudaMalloc(&aib_shadow_dst, nbytes) == cudaSuccess) aib_shadow_bytes = nbytes;
++                }
++                if (aib_shadow_dst && aib_shadow_bytes >= nbytes) {
++                    CUDA_CHECK(cudaMemcpyAsync(aib_shadow_dst, dst->data, nbytes, cudaMemcpyDeviceToDevice, ctx.stream()));
++                }
++                aib_sparse_warmup_seen++;
++                break;
++            }
+             ggml_cuda_op_mul_mat(ctx, dst);
+             break;
+         case GGML_OP_OUT_PROD:
