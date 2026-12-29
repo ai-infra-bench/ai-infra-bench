@@ -140,11 +140,8 @@ def _apply_worker_sandbox(init: dict[str, Any], phase: str, snapshot_dir: Path) 
             candidates_read.append(str(val))
     read_paths = [p for p in dict.fromkeys(candidates_read) if os.path.exists(p)]
 
-    if phase == "candidate_scratch":
-        write_paths: list[str] = []
-    else:
-        sdir = init.get("scratch_dir")
-        write_paths = [str(sdir)] if (sdir and os.path.exists(str(sdir))) else []
+    sdir = init.get("scratch_dir")
+    write_paths = [str(sdir)] if (sdir and os.path.exists(str(sdir))) else []
 
     return verifier_lib.apply_landlock_readonly(read_paths, write_paths, require=False)
 
