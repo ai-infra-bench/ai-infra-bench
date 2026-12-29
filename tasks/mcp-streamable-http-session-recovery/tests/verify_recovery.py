@@ -13,10 +13,15 @@ import pathlib
 import pwd
 import queue
 import subprocess
+import sys
 import threading
 import time
 import traceback
 import uuid
+
+_TESTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
 from process_hygiene import stop_user_processes
 
 
@@ -111,7 +116,7 @@ class State:
 
 
 class Harness:
-    def __init__(self, sdk, node, user=None):
+    def __init__(self, sdk, node, user=None, driver=None):
         self.state = State()
         state = self.state
 
@@ -194,7 +199,9 @@ class Harness:
                 os.setuid(identity.pw_uid)
 
         env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp', 'NODE_NO_WARNINGS': '1'}
-        self.child = subprocess.Popen([node, str(pathlib.Path(__file__).with_name('client-driver.mjs')), sdk],
+        driver_path = str(driver or pathlib.Path(__file__).with_name('client-driver.mjs'))
+        self.child = subprocess.Popen([node, driver_path, sdk],
+                                      cwd=sdk,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       text=True, env=env, start_new_session=True, preexec_fn=drop if identity else None)
         self.responses = queue.Queue()
@@ -616,6 +623,7 @@ def main():
     parser.add_argument('--sdk', required=True)
     parser.add_argument('--node', default='node')
     parser.add_argument('--user')
+    parser.add_argument('--driver')
     parser.add_argument('--output', required=True)
     parser.add_argument('--case', choices=CASES)
     parser.add_argument('--fail-fast', action='store_true', help='stop after a definitive behavioral failure')
@@ -624,7 +632,7 @@ def main():
     for name, case in CASES.items():
         if args.case and name != args.case:
             continue
-        h = Harness(args.sdk, args.node, args.user)
+        h = Harness(args.sdk, args.node, args.user, args.driver)
         record = {'name': name, 'passed': False}
         try:
             case(h)
