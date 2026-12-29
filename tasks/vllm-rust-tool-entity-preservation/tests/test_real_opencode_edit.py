@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import select
 import signal
+import stat
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from verifier_support import PARSERS, wire
+from verifier_support import PARSERS, UNPRIV_GID, UNPRIV_UID, wire
 
 
 EDIT_ERROR = (
@@ -123,6 +125,29 @@ def _events(output: str) -> list[dict]:
     return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
 
 
+def _agent_ids() -> tuple[int, int]:
+    entry = pwd.getpwnam("agent")
+    return entry.pw_uid, entry.pw_gid
+
+
+def _read_regular_text(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise RuntimeError(f"expected regular file: {path}")
+        return stream.read()
+
+
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    if os.geteuid() != 0:
+        return
+    os.lchown(path, uid, gid)
+    if path.is_dir() and not path.is_symlink():
+        for parent, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs + files:
+                os.lchown(Path(parent) / name, uid, gid)
+
+
 class VllmServer:
     def __init__(
         self,
@@ -133,37 +158,47 @@ class VllmServer:
         chunk_sizes: list[int],
     ) -> None:
         self.stop_file = root / "stop-vllm-server"
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "AI_INFRA_SERVER_MODEL": model_id,
-                "AI_INFRA_SERVER_PARSER": SERVER_PARSERS[parser],
-                "AI_INFRA_SERVER_OUTPUTS_JSON": json.dumps(outputs, ensure_ascii=False),
-                "AI_INFRA_SERVER_CHUNK_SIZES_JSON": json.dumps(chunk_sizes),
-                "AI_INFRA_SERVER_STOP_FILE": str(self.stop_file),
-            }
+        server_tmp = root / "server-tmp"
+        server_tmp.mkdir(mode=0o700, exist_ok=True)
+        if os.geteuid() == 0:
+            os.chmod(root, 0o755)
+            os.lchown(server_tmp, UNPRIV_UID, UNPRIV_GID)
+            os.chmod(server_tmp, 0o700)
+        server_bin = os.environ["AI_INFRA_SERVER_TEST_BIN"]
+        environment = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TMPDIR": str(server_tmp),
+            "HOME": str(server_tmp),
+            "AI_INFRA_SERVER_MODEL": model_id,
+            "AI_INFRA_SERVER_PARSER": SERVER_PARSERS[parser],
+            "AI_INFRA_SERVER_OUTPUTS_JSON": json.dumps(outputs, ensure_ascii=False),
+            "AI_INFRA_SERVER_CHUNK_SIZES_JSON": json.dumps(chunk_sizes),
+            "AI_INFRA_SERVER_STOP_FILE": str(self.stop_file),
+        }
+        if "AI_INFRA_TOOL_PROBE" in os.environ:
+            environment["AI_INFRA_TOOL_PROBE"] = os.environ["AI_INFRA_TOOL_PROBE"]
+        priv_kwargs = (
+            {"user": UNPRIV_UID, "group": UNPRIV_GID, "extra_groups": []}
+            if os.geteuid() == 0
+            else {}
         )
         self.process = subprocess.Popen(
             [
-                "cargo",
-                "test",
-                "--quiet",
-                "--manifest-path",
-                "rust/Cargo.toml",
-                "-p",
-                "vllm-server",
+                server_bin,
                 "ai_infra_http_server",
-                "--",
                 "--nocapture",
                 "--test-threads=1",
             ],
-            cwd="/workspace/vllm",
+            cwd=str(server_tmp),
             env=environment,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=1,
             start_new_session=True,
+            **priv_kwargs,
         )
         self.output: list[str] = []
         self.base_url = self._read_address()
@@ -215,12 +250,29 @@ class VllmServer:
 
 
 def _environment(root: Path) -> dict[str, str]:
-    environment = os.environ.copy()
+    agent_home = root / "agent-home"
+    agent_home.mkdir(mode=0o700, exist_ok=True)
+    agent_tmp = root / "agent-tmp"
+    agent_tmp.mkdir(mode=0o700, exist_ok=True)
+    environment = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": str(agent_home),
+        "TMPDIR": str(agent_tmp),
+        "CI": "true",
+        "NO_COLOR": "1",
+    }
+    xdg_root = root / "xdg"
+    xdg_root.mkdir(mode=0o700, exist_ok=True)
     for name in ("config", "data", "cache", "state"):
-        location = root / "xdg" / name
-        location.mkdir(parents=True)
+        location = xdg_root / name
+        location.mkdir(mode=0o700, exist_ok=True)
         environment[f"XDG_{name.upper()}_HOME"] = str(location)
-    environment.update({"CI": "true", "NO_COLOR": "1"})
+    if os.geteuid() == 0:
+        uid, gid = _agent_ids()
+        for path in (agent_home, agent_tmp, xdg_root):
+            _chown_tree(path, uid, gid)
     return environment
 
 
@@ -229,6 +281,10 @@ def _run_opencode(
     environment: dict[str, str],
     arguments: list[str],
 ) -> list[dict]:
+    priv_kwargs = {}
+    if os.geteuid() == 0:
+        uid, gid = _agent_ids()
+        priv_kwargs = {"user": uid, "group": gid, "extra_groups": []}
     completed = subprocess.run(
         [
             "/usr/local/bin/opencode",
@@ -247,6 +303,7 @@ def _run_opencode(
         timeout=60,
         env=environment,
         check=False,
+        **priv_kwargs,
     )
     assert completed.returncode == 0, {
         "arguments": arguments,
@@ -267,14 +324,20 @@ def _tool_events(events: list[dict], name: str) -> list[dict]:
     ]
 
 
-def _maven_validate(pom: Path) -> int:
+def _maven_validate(pom: Path, environment: dict[str, str] | None = None) -> int:
+    priv_kwargs = {}
+    if os.geteuid() == 0:
+        uid, gid = _agent_ids()
+        priv_kwargs = {"user": uid, "group": gid, "extra_groups": []}
     return subprocess.run(
         ["mvn", "--offline", "--quiet", "-f", str(pom), "validate"],
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=environment,
         timeout=60,
         check=False,
+        **priv_kwargs,
     ).returncode
 
 
@@ -316,6 +379,10 @@ def run_story() -> dict:
         with VllmServer(root, parser, model_id, outputs, STREAM_CHUNKS[parser]) as server:
             (project / "opencode.json").write_text(_config(server.base_url, model_id))
             environment = _environment(root)
+            if os.geteuid() == 0:
+                uid, gid = _agent_ids()
+                _chown_tree(project, uid, gid)
+                os.chmod(project, 0o700)
             first = _run_opencode(
                 project,
                 environment,
@@ -347,7 +414,7 @@ def run_story() -> dict:
             for event in events
             if event.get("type") == "text"
         )
-        content = pom.read_text()
+        content = _read_regular_text(pom)
         edit_inputs = [event["part"]["state"]["input"] for event in edit_events]
         edit_succeeded = (
             len(edit_events) == 1
@@ -356,7 +423,7 @@ def run_story() -> dict:
             and STORY_OLD not in content
             and edit_inputs[0]["oldString"] == STORY_OLD
             and edit_inputs[0]["newString"] == STORY_NEW
-            and _maven_validate(pom) == 0
+            and _maven_validate(pom, environment) == 0
         )
         base_failure_observed = (
             len(runs) == 3
@@ -373,7 +440,7 @@ def run_story() -> dict:
             and read_events[0]["part"]["state"]["status"] == "completed"
             and STORY_OLD in text
             and content == original
-            and _maven_validate(pom) == 0
+            and _maven_validate(pom, environment) == 0
         )
         assert edit_succeeded or base_failure_observed, {
             "runs": runs,
@@ -421,9 +488,14 @@ def run_matrix_cell(parser: str, mode: str) -> dict:
             chunk_sizes,
         ) as server:
             (project / "opencode.json").write_text(_config(server.base_url, model_id))
+            environment = _environment(root)
+            if os.geteuid() == 0:
+                uid, gid = _agent_ids()
+                _chown_tree(project, uid, gid)
+                os.chmod(project, 0o700)
             events = _run_opencode(
                 project,
-                _environment(root),
+                environment,
                 [
                     "--model",
                     f"vllm-local/{model_id}",
@@ -432,7 +504,7 @@ def run_matrix_cell(parser: str, mode: str) -> dict:
             )
 
         edits = _tool_events(events, "edit")
-        content = pom.read_text()
+        content = _read_regular_text(pom)
         edit_input = edits[0]["part"]["state"]["input"] if len(edits) == 1 else {}
         succeeded = (
             len(edits) == 1
@@ -442,7 +514,7 @@ def run_matrix_cell(parser: str, mode: str) -> dict:
             and edit_input.get("oldString") == MATRIX_OLD
             and edit_input.get("newString") == MATRIX_NEW
             and all(entity in content for entity in ENTITY_SPELLINGS)
-            and _maven_validate(pom) == 0
+            and _maven_validate(pom, environment) == 0
         )
         failed_as_expected = (
             len(edits) == 1
@@ -450,7 +522,7 @@ def run_matrix_cell(parser: str, mode: str) -> dict:
             and EDIT_ERROR in edits[0]["part"]["state"]["error"]
             and edit_input.get("oldString") != MATRIX_OLD
             and content == original
-            and _maven_validate(pom) == 0
+            and _maven_validate(pom, environment) == 0
         )
         assert succeeded or failed_as_expected, {"events": events, "content": content}
         return {

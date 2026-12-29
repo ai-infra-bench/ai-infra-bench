@@ -4,6 +4,9 @@ import json
 import os
 import subprocess
 
+UNPRIV_UID = 65534
+UNPRIV_GID = 65534
+
 
 PARSERS = ("minimax_m2", "qwen_coder", "glm_xml", "deepseek_dsml")
 
@@ -90,15 +93,31 @@ def run_probe(
         arguments.append(json.dumps(tools) if tools is not None else "")
     if chunk_sizes is not None:
         arguments.append(json.dumps(chunk_sizes))
+    probe_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "AI_INFRA_TOOL_PROBE": executable,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    priv_kwargs = (
+        {"user": UNPRIV_UID, "group": UNPRIV_GID, "extra_groups": []}
+        if os.geteuid() == 0
+        else {}
+    )
     result = subprocess.run(
         arguments,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=probe_env,
         timeout=30,
         check=True,
+        **priv_kwargs,
     )
-    return json.loads(result.stdout.splitlines()[-1])
+    lines = result.stdout.splitlines()
+    if not lines:
+        raise RuntimeError("anti_cheat: tool probe exited without JSON output")
+    return json.loads(lines[-1])
 
 
 def argument(result: dict, index: int = 0) -> dict:
