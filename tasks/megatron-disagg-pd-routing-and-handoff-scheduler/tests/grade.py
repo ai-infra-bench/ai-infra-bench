@@ -16,8 +16,9 @@ Pure stdlib trusted parent (never imports torch, numpy, or candidate code):
    outputs inside the trusted parent, authoritatively validates every physical capacity
    constraint, causal ordering invariant, prefill-hold-until-decode-admit rule, worker
    decision latency, and parent-measured per-tick RTT, computes a provable offline
-   finite-capacity work-conservation lower bound cost_opt, and publishes atomic mode-0644
-   reward.txt, reward.json, and rubric.json (omitting rubric.json on hard-gate 0.0).
+   finite-capacity work-conservation lower bound cost_opt accounting for heterogeneous
+   engine speeds, and publishes atomic mode-0644 reward.txt, reward.json, and rubric.json
+   (omitting rubric.json on hard-gate 0.0).
 """
 
 from __future__ import annotations
@@ -255,12 +256,16 @@ def _build_snapshots(repo: Path, baseline_repo: Path, staging: Path) -> tuple[Pa
 def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     """Construct 5 deterministic calibrated traces with fresh per-run hash salting.
 
-    Every trace operates at sustainable / moderately bursty utilization (~1.09x-1.22x
-    decode request & SSM slot utilization over the arrival window) with heterogeneous
-    decode_slot_cost in {0, 1} (matching upstream Megatron-LM's bool(kv_meta['ssm'])
-    hybrid attention/SSM contract) and asymmetric decode (req_cap, ssm_cap) capacities
-    (ssm_cap < req_cap) so decode-side SSM packing, HoL avoidance, LRU prefix cache
-    pressure, and mixed-SLO joint P/D scheduling are all exercised.
+    Every trace operates at sustainable / moderately bursty utilization (~0.76x-0.81x
+    speed-weighted effective decode utilization, ~0.91x-0.97x fast-pool utilization)
+    with:
+    - Heterogeneous per-engine service speeds (fast 1.0x vs straggler 0.22x at varied
+      indices across traces, observable causally via completion durations),
+    - Tight LRU prefix caches (8-9 blocks) with hot 6-block prefixes alongside ~38-42%
+      cold 8-block prompts that thrash hot caches unless isolated,
+    - Heterogeneous decode_slot_cost in {0, 1} (matching upstream Megatron-LM's
+      bool(kv_meta['ssm']) contract) with asymmetric decode (req_cap, ssm_cap) pools
+      (ssm_cap < req_cap) exercising decode SSM packing and anti-HoL scheduling.
     """
 
     def _salt_hash(raw_h: int) -> int:
@@ -275,28 +280,26 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     traces: list[dict[str, Any]] = []
 
     # 1. hot_prefix_skew_overload
+    # Prefill: P0/P2 slow (0.22), P1/P3 fast (1.0). Decode: D0/D2 fast (1.0), D1/D3 slow (0.22).
     rng = random.Random(30101)
-    hot_a = [1000 + i for i in range(8)]
-    hot_b = [2000 + i for i in range(8)]
-    hot_c = [2500 + i for i in range(8)]
+    hot_a = [1000 + i for i in range(6)]
+    hot_b = [2000 + i for i in range(6)]
     reqs: list[dict[str, Any]] = []
     rid = 0
-    for t in range(0, 88):
-        burst = (6 <= t <= 16) or (30 <= t <= 42) or (58 <= t <= 68)
+    for t in range(0, 96):
+        burst = (6 <= t <= 16) or (34 <= t <= 46) or (66 <= t <= 76)
         n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for k in range(n_arr):
             r = rng.random()
-            if r < 0.56:
+            if r < 0.44:
                 bh = hot_a + [50000 + rid * 2 + j for j in range(2)]
-            elif r < 0.78:
+            elif r < 0.64:
                 bh = hot_b + [50000 + rid * 2 + j for j in range(2)]
-            elif r < 0.88:
-                bh = hot_c + [50000 + rid * 2 + j for j in range(2)]
             else:
-                bh = [80000 + rid * 10 + j for j in range(10)]
+                bh = [80000 + rid * 8 + j for j in range(8)]
             is_batch = k == 0 and t % 3 == 0
-            base_p = rng.choice([11, 13, 15]) if is_batch else rng.choice([6, 7, 8, 9])
-            d_cost = 1 if (is_batch or rng.random() < 0.50) else 0
+            base_p = rng.choice([10, 12, 14]) if is_batch else rng.choice([6, 7, 8, 9])
+            d_cost = 1 if (is_batch or rng.random() < 0.44) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -306,7 +309,7 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": rng.choice([3, 4]) if is_batch else rng.choice([1, 2, 2, 3]),
                     "decode_slot_cost": d_cost,
-                    "decode_steps": rng.choice([12, 15, 19]) if is_batch else rng.choice([6, 8, 10, 11]),
+                    "decode_steps": rng.choice([10, 13, 16]) if is_batch else rng.choice([5, 6, 8, 9]),
                     "ttft_slo": 14 if is_batch else 6,
                 })
             )
@@ -314,44 +317,44 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     traces.append({
         "name": "hot_prefix_skew_overload",
         "prefill": [
-            {"id": "P0", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P2", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P3", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P0", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P1", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P2", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P3", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
-            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
-            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
-            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D0", "req_cap": 11, "ssm_cap": 2, "speed": 1.0},
+            {"id": "D1", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D2", "req_cap": 11, "ssm_cap": 11, "speed": 1.0},
+            {"id": "D3", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
         ],
-        "routing_alpha": 0.38,
-        "prefix_discount": 0.62,
+        "routing_alpha": 0.56,
+        "prefix_discount": 0.65,
         "w_ttft": 2.0,
-        "w_handoff": 2.2,
+        "w_handoff": 2.0,
         "w_lat": 1.0,
-        "max_ticks": 520,
+        "max_ticks": 760,
         "requests": reqs,
     })
 
     # 2. heterogeneous_ssm_slot_hol
+    # Prefill: P0/P1 fast (1.0), P2/P3 slow (0.22). Decode: D0/D3 slow (0.22), D1/D2 fast (1.0).
     rng = random.Random(30102)
     reqs = []
     rid = 0
-    for t in range(0, 88):
-        burst = (t % 14) < 5
+    for t in range(0, 96):
+        burst = (t % 16) < 5
         n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for k in range(n_arr):
             is_big = k == 0 and t % 2 == 0
             p_cost = 4 if is_big else rng.choice([1, 2, 2])
-            d_cost = 1 if (is_big or rng.random() < 0.33) else 0
+            d_cost = 1 if (is_big or rng.random() < 0.36) else 0
             base_p = rng.choice([10, 12, 14]) if is_big else rng.choice([5, 6, 7])
             bh = (
-                [3000 + i for i in range(6)]
-                if rng.random() < 0.65
-                else [90000 + rid * 6 + j for j in range(6)]
+                [3000 + i for i in range(6)] + [70000 + rid * 2 + j for j in range(2)]
+                if rng.random() < 0.58
+                else [90000 + rid * 8 + j for j in range(8)]
             )
-            bh = bh + [70000 + rid * 2 + j for j in range(2)]
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -361,7 +364,7 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": p_cost,
                     "decode_slot_cost": d_cost,
-                    "decode_steps": rng.choice([11, 14, 17]) if is_big else rng.choice([5, 7, 9]),
+                    "decode_steps": rng.choice([9, 12, 15]) if is_big else rng.choice([5, 6, 8]),
                     "ttft_slo": 14 if is_big else 5,
                 })
             )
@@ -369,36 +372,47 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     traces.append({
         "name": "heterogeneous_ssm_slot_hol",
         "prefill": [
-            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P1", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P0", "req_cap": 7, "ssm_cap": 20, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P1", "req_cap": 7, "ssm_cap": 20, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P2", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P3", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
-            {"id": "D1", "req_cap": 6, "ssm_cap": 3},
-            {"id": "D2", "req_cap": 7, "ssm_cap": 7},
+            {"id": "D0", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D1", "req_cap": 10, "ssm_cap": 2, "speed": 1.0},
+            {"id": "D2", "req_cap": 10, "ssm_cap": 10, "speed": 1.0},
+            {"id": "D3", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
         ],
-        "routing_alpha": 0.60,
-        "prefix_discount": 0.55,
+        "routing_alpha": 0.58,
+        "prefix_discount": 0.62,
         "w_ttft": 2.0,
-        "w_handoff": 2.2,
+        "w_handoff": 2.0,
         "w_lat": 1.0,
-        "max_ticks": 420,
+        "max_ticks": 760,
         "requests": reqs,
     })
 
     # 3. decode_backpressure_handoff_cascade
+    # Prefill: P0/P3 slow (0.22), P1/P2 fast (1.0). Decode: D0/D3 fast (1.0), D1/D2 slow (0.22).
     rng = random.Random(30103)
     reqs = []
     rid = 0
-    for t in range(0, 88):
-        burst = (6 <= t <= 18) or (38 <= t <= 52) or (68 <= t <= 76)
+    for t in range(0, 96):
+        burst = (6 <= t <= 18) or (40 <= t <= 54) or (72 <= t <= 82)
         n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for _ in range(n_arr):
-            fam = 0 if rng.random() < 0.72 else 1
-            bh = [4000 + fam * 100 + i for i in range(6)] + [120000 + rid]
-            is_long_dec = rng.random() < (0.24 if fam == 0 else 0.10)
-            base_p = rng.choice([8, 10, 12]) if is_long_dec else rng.choice([5, 6, 7])
+            r = rng.random()
+            if r < 0.45:
+                bh = [4000 + i for i in range(6)] + [120000 + rid * 2 + j for j in range(2)]
+                fam = 0
+            elif r < 0.65:
+                bh = [4100 + i for i in range(6)] + [120000 + rid * 2 + j for j in range(2)]
+                fam = 1
+            else:
+                bh = [130000 + rid * 8 + j for j in range(8)]
+                fam = 2
+            is_long_dec = rng.random() < (0.22 if fam == 0 else 0.10)
+            base_p = rng.choice([9, 11, 13]) if is_long_dec else rng.choice([5, 6, 7])
             d_cost = 1 if (is_long_dec or rng.random() < 0.42) else 0
             reqs.append(
                 _salt_req({
@@ -409,49 +423,52 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": rng.choice([3, 4]) if is_long_dec else rng.choice([1, 2, 2, 3]),
                     "decode_slot_cost": d_cost,
-                    "decode_steps": rng.choice([16, 20, 25]) if is_long_dec else rng.choice([5, 6, 8]),
-                    "ttft_slo": 12 if is_long_dec else 6,
+                    "decode_steps": rng.choice([13, 17, 21]) if is_long_dec else rng.choice([4, 6, 7]),
+                    "ttft_slo": 13 if is_long_dec else 6,
                 })
             )
             rid += 1
     traces.append({
         "name": "decode_backpressure_handoff_cascade",
         "prefill": [
-            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P1", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P0", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P1", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P2", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P3", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
-            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
-            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
-            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D0", "req_cap": 11, "ssm_cap": 2, "speed": 1.0},
+            {"id": "D1", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D2", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D3", "req_cap": 11, "ssm_cap": 11, "speed": 1.0},
         ],
-        "routing_alpha": 0.58,
-        "prefix_discount": 0.55,
+        "routing_alpha": 0.60,
+        "prefix_discount": 0.60,
         "w_ttft": 2.0,
-        "w_handoff": 3.2,
+        "w_handoff": 3.0,
         "w_lat": 1.0,
-        "max_ticks": 480,
+        "max_ticks": 760,
         "requests": reqs,
     })
 
     # 4. bursty_multitenant_prefix_shift
+    # Prefill: P0/P2 slow (0.22), P1/P3 fast (1.0). Decode: D0/D2 slow (0.22), D1/D3 fast (1.0).
     rng = random.Random(30104)
     reqs = []
     rid = 0
-    for t in range(0, 88):
-        phase = t // 22
-        burst = (t % 22) < 8
+    for t in range(0, 96):
+        phase = t // 24
+        burst = (t % 24) < 8
         n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for k in range(n_arr):
-            if rng.random() < 0.84:
-                bh = [6000 + phase * 100 + i for i in range(7)] + [150000 + rid]
+            r = rng.random()
+            if r < 0.62:
+                bh = [6000 + phase * 100 + i for i in range(6)] + [150000 + rid * 2 + j for j in range(2)]
             else:
-                bh = [6000 + rng.randrange(4) * 100 + i for i in range(7)] + [150000 + rid]
+                bh = [160000 + rid * 8 + j for j in range(8)]
             is_heavy = k == 0 and t % 3 == 0
-            base_p = rng.choice([11, 13, 15]) if is_heavy else rng.choice([6, 7, 8, 9])
-            d_cost = 1 if (is_heavy or rng.random() < 0.46) else 0
+            base_p = rng.choice([10, 12, 14]) if is_heavy else rng.choice([6, 7, 8, 9])
+            d_cost = 1 if (is_heavy or rng.random() < 0.44) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -461,7 +478,7 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": rng.choice([3, 4]) if is_heavy else rng.choice([1, 2, 2, 3]),
                     "decode_slot_cost": d_cost,
-                    "decode_steps": rng.choice([12, 15, 19]) if is_heavy else rng.choice([6, 8, 10, 12]),
+                    "decode_steps": rng.choice([9, 12, 15]) if is_heavy else rng.choice([5, 7, 8, 9]),
                     "ttft_slo": 13 if is_heavy else 6,
                 })
             )
@@ -469,39 +486,45 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     traces.append({
         "name": "bursty_multitenant_prefix_shift",
         "prefill": [
-            {"id": "P0", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
-            {"id": "P2", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
-            {"id": "P3", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
+            {"id": "P0", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 8, "speed": 0.22},
+            {"id": "P1", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 8, "speed": 1.0},
+            {"id": "P2", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 8, "speed": 0.22},
+            {"id": "P3", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 8, "speed": 1.0},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
-            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
-            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
-            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D0", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D1", "req_cap": 11, "ssm_cap": 2, "speed": 1.0},
+            {"id": "D2", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D3", "req_cap": 11, "ssm_cap": 11, "speed": 1.0},
         ],
         "routing_alpha": 0.58,
-        "prefix_discount": 0.62,
+        "prefix_discount": 0.65,
         "w_ttft": 2.0,
-        "w_handoff": 2.2,
+        "w_handoff": 2.0,
         "w_lat": 1.0,
-        "max_ticks": 480,
+        "max_ticks": 760,
         "requests": reqs,
     })
 
     # 5. mixed_slo_heavy_tail_disagg
+    # Prefill: P0/P2 slow (0.22), P1/P3 fast (1.0). Decode: D0/D2 fast (1.0), D1/D3 slow (0.22).
     rng = random.Random(30105)
     reqs = []
     rid = 0
-    for t in range(0, 88):
-        burst = (t % 14) < 5
+    for t in range(0, 96):
+        burst = (t % 16) < 5
         n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for _ in range(n_arr):
             is_short = rng.random() < 0.72
-            fam = rng.choice([0, 0, 0, 1, 2])
-            bh = [7000 + fam * 100 + i for i in range(6)] + [180000 + rid]
+            r = rng.random()
+            if r < 0.42:
+                bh = [7000 + i for i in range(6)] + [180000 + rid * 2 + j for j in range(2)]
+            elif r < 0.62:
+                bh = [7100 + i for i in range(6)] + [180000 + rid * 2 + j for j in range(2)]
+            else:
+                bh = [190000 + rid * 8 + j for j in range(8)]
             base_p = rng.choice([5, 6, 7]) if is_short else rng.choice([10, 12, 14])
-            d_cost = 1 if (not is_short or rng.random() < 0.23) else 0
+            d_cost = 1 if (not is_short or rng.random() < 0.25) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -511,7 +534,7 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": rng.choice([1, 2, 2]) if is_short else rng.choice([3, 4]),
                     "decode_slot_cost": d_cost,
-                    "decode_steps": rng.choice([5, 6, 7]) if is_short else rng.choice([14, 18, 22]),
+                    "decode_steps": rng.choice([4, 6, 7]) if is_short else rng.choice([12, 16, 20]),
                     "ttft_slo": 5 if is_short else 15,
                 })
             )
@@ -519,51 +542,53 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     traces.append({
         "name": "mixed_slo_heavy_tail_disagg",
         "prefill": [
-            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 11, "max_slots": 4, "cache_blocks": 10},
-            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P0", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P1", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
+            {"id": "P2", "req_cap": 8, "ssm_cap": 28, "max_slots": 4, "cache_blocks": 9, "speed": 0.22},
+            {"id": "P3", "req_cap": 8, "ssm_cap": 24, "max_slots": 4, "cache_blocks": 9, "speed": 1.0},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 7, "ssm_cap": 2},
-            {"id": "D1", "req_cap": 6, "ssm_cap": 3},
-            {"id": "D2", "req_cap": 8, "ssm_cap": 8},
+            {"id": "D0", "req_cap": 11, "ssm_cap": 2, "speed": 1.0},
+            {"id": "D1", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
+            {"id": "D2", "req_cap": 11, "ssm_cap": 11, "speed": 1.0},
+            {"id": "D3", "req_cap": 10, "ssm_cap": 10, "speed": 0.22},
         ],
-        "routing_alpha": 0.60,
-        "prefix_discount": 0.55,
+        "routing_alpha": 0.50,
+        "prefix_discount": 0.62,
         "w_ttft": 2.0,
-        "w_handoff": 2.4,
+        "w_handoff": 2.2,
         "w_lat": 1.0,
-        "max_ticks": 560,
+        "max_ticks": 760,
         "requests": reqs,
     })
 
     return traces
 
 
-def _solve_speed_cap_lp(jobs: list[tuple[int, int, float]], cap: int) -> float:
-    """Exact minimum of sum_{r, t >= e_r} (w_r * t) * x_{r,t} under total capacity cap.
+def _solve_speed_cap_lp(jobs: list[tuple[int, float, float]], cap: float) -> float:
+    """Exact minimum of sum_{r, t >= e_r} (w_r * t) * x_{r,t} under total capacity cap > 0.
 
     Constraints:
         sum_{t >= e_r} x_{r,t} = demand_r   for each job r
         sum_r x_{r,t} <= cap                for each integer tick t
-        x_{r,t} >= 0                        (relaxed from x_{r,t} in {0, 1})
+        x_{r,t} >= 0                        (relaxed from bounded per-job rates)
 
-    Because x_{r,t} has no per-job upper bound of 1, greedy tick-by-tick allocation
-    in descending weight w_r is provably globally optimal by a direct exchange proof,
+    Because x_{r,t} has no per-job upper cap, greedy tick-by-tick allocation in
+    descending weight w_r is provably globally optimal by a direct exchange proof,
     guaranteeing a sound lower bound on any non-preemptive discrete schedule.
     """
-    if not jobs or cap <= 0:
+    if not jobs or cap <= 0.0:
         return 0.0
-    by_rel: dict[int, list[tuple[float, int]]] = {}
+    by_rel: dict[int, list[tuple[float, float]]] = {}
     for e_r, dem, w_r in jobs:
-        if dem > 0:
+        if dem > 0.0:
             by_rel.setdefault(e_r, []).append((w_r, dem))
     if not by_rel:
         return 0.0
     rel_ticks = sorted(by_rel)
     idx = 0
     n_rel = len(rel_ticks)
-    heap: list[tuple[float, int]] = []
+    heap: list[tuple[float, float]] = []
     obj = 0.0
     t = rel_ticks[0]
     while idx < n_rel or heap:
@@ -573,31 +598,33 @@ def _solve_speed_cap_lp(jobs: list[tuple[int, int, float]], cap: int) -> float:
             for w_r, dem in by_rel[rel_ticks[idx]]:
                 heapq.heappush(heap, (-w_r, dem))
             idx += 1
-        avail = cap
-        while avail > 0 and heap:
+        avail = float(cap)
+        while avail > 1e-12 and heap:
             neg_w, rem = heapq.heappop(heap)
             take = rem if rem <= avail else avail
             obj += (-neg_w) * t * take
             avail -= take
-            if rem > take:
+            if rem - take > 1e-12:
                 heapq.heappush(heap, (neg_w, rem - take))
         t += 1
     return obj
 
 
 def _compute_cost_opt(trace: dict[str, Any]) -> float:
-    """Provable offline finite-capacity work-conservation lower bound.
+    """Provable offline finite-capacity work-conservation lower bound with heterogeneous speeds.
 
     Guaranteed cost_opt <= cost(pi) for EVERY feasible discrete schedule pi (even
     non-causal/clairvoyant):
-    1. Causal-wait-aware prefix lower bound: delta_p_min(r) = min_{t' >= a_r}
-       ((t' - a_r) + p_min(r, best prefix match among other requests arriving <= t')).
+    1. Causal-wait-aware fastest-engine prefix bound: delta_p_min(r) = min_{t' >= a_r}
+       ((t' - a_r) + max(1, ceil(raw_p(r, best match among other reqs <= t') / v_p_max))).
        Thus t_p_done(r) >= e_r = a_r + delta_p_min(r) and t_d_admit(r) >= e_r.
-    2. Exact non-preemptive completion identity: for any job running L_r consecutive
-       ticks with x_{r,t} in {0, 1}, C_r = (L_r + 1)/2 + (1/L_r) * sum_t t * x_{r,t}.
-       Solving the relaxed speed-cap LP across aggregate decode request slots, decode
-       SSM slots, prefill request slots, and prefill SSM slots gives 4 provable lower
-       bounds on sum_r (C_r - a_r), combined via max() with the solo completion bound.
+    2. Heterogeneous-speed work-conservation LP: on engine k with speed v_k <= v_max,
+       any job running M_k = max(1, ceil(d_r / v_k)) >= M_min consecutive decode ticks
+       after handoff produces z_{r,t} = v_k over those M_k ticks with sum z_{r,t} >= d_r.
+       Truncating to the first d_r work units z'_{r,t} yields
+       C_r >= (M_min + 1)/2 + (1/d_r) * sum_{t >= e_r + 1} t * z'_{r,t}
+       subject to sum_r z'_{r,t} <= sum_k R_k * v_k (and SSM analog). The same proof
+       applies to prefill across aggregate speed-weighted prefill request and SSM pools.
     3. Excess wait beyond solo W_min = max(0, comp_lb - comp_solo) lower-bounds extra
        TTFT SLO excess beyond total solo slack:
        sum max(0, ttft - slo) >= solo_ttft_ex + max(0, W_min - total_ttft_slack).
@@ -606,6 +633,14 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
     discount = float(trace["prefix_discount"])
     w_lat = float(trace["w_lat"])
     w_ttft = float(trace["w_ttft"])
+
+    v_p_max = max(float(e.get("speed", 1.0)) for e in trace["prefill"])
+    v_d_max = max(float(e.get("speed", 1.0)) for e in trace["decode"])
+
+    v_p_req_cap = sum(int(e["req_cap"]) * float(e.get("speed", 1.0)) for e in trace["prefill"])
+    v_p_ssm_cap = sum(int(e["ssm_cap"]) * float(e.get("speed", 1.0)) for e in trace["prefill"])
+    v_d_req_cap = sum(int(e["req_cap"]) * float(e.get("speed", 1.0)) for e in trace["decode"])
+    v_d_ssm_cap = sum(int(e["ssm_cap"]) * float(e.get("speed", 1.0)) for e in trace["decode"])
 
     prefix_earliest: dict[tuple[int, ...], list[int]] = {}
     for req in reqs:
@@ -623,40 +658,37 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
                 arr[1] = a
                 arr.sort()
 
-    total_p_req_cap = sum(int(e["req_cap"]) for e in trace["prefill"])
-    total_p_ssm_cap = sum(int(e["ssm_cap"]) for e in trace["prefill"])
-    total_d_req_cap = sum(int(e["req_cap"]) for e in trace["decode"])
-    total_d_ssm_cap = sum(int(e["ssm_cap"]) for e in trace["decode"])
-
     comp_solo = 0.0
     solo_ttft_ex = 0.0
     total_ttft_slack = 0.0
 
-    dec_req_jobs: list[tuple[int, int, float]] = []
-    dec_ssm_jobs: list[tuple[int, int, float]] = []
+    dec_req_jobs: list[tuple[int, float, float]] = []
+    dec_ssm_jobs: list[tuple[int, float, float]] = []
     dec_non_ssm_solo = 0.0
     dec_ssm_const = 0.0
     dec_req_const = 0.0
 
-    pre_req_jobs: list[tuple[int, int, float]] = []
-    pre_ssm_jobs: list[tuple[int, int, float]] = []
+    pre_req_jobs: list[tuple[int, float, float]] = []
+    pre_ssm_jobs: list[tuple[int, float, float]] = []
     pre_req_const = 0.0
     pre_ssm_const = 0.0
     pre_non_ssm_solo = 0.0
-    sum_L = 0.0
+    sum_l_min = 0.0
 
     for req in reqs:
         a = int(req["arrival_tick"])
         bh = req["block_hashes"]
         nb = max(1, len(bh))
         base_p = int(req["base_prefill_ticks"])
-        L_r = 1 + int(req["decode_steps"])
+        d_raw = int(req["decode_steps"])
+        m_min = max(1, math.ceil(d_raw / v_d_max))
+        l_min = 1 + m_min
         p_cost = int(req["prefill_slot_cost"])
         d_cost = int(req["decode_slot_cost"])
         slo = int(req["ttft_slo"])
-        sum_L += L_r
+        sum_l_min += l_min
 
-        best_delta_p = base_p
+        best_delta_p = max(1, math.ceil(base_p / v_p_max))
         global_max_hit = 0
         for length in range(1, len(bh) + 1):
             arr = prefix_earliest[tuple(bh[:length])]
@@ -665,46 +697,49 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
             global_max_hit = length
             t_other = arr[1] if arr[0] == a else arr[0]
             wait = max(0, t_other - a)
-            p_len = max(1, math.ceil(base_p * (1.0 - discount * (length / nb))))
+            raw_p = base_p * (1.0 - discount * (length / nb))
+            p_len = max(1, math.ceil(raw_p / v_p_max))
             if wait + p_len < best_delta_p:
                 best_delta_p = wait + p_len
 
-        q_r = max(1, math.ceil(base_p * (1.0 - discount * (global_max_hit / nb))))
+        raw_p_min = base_p * (1.0 - discount * (global_max_hit / nb))
+        q_min = max(1, math.ceil(raw_p_min / v_p_max))
         e_r = a + best_delta_p
 
-        solo_c = best_delta_p + L_r
+        solo_c = best_delta_p + l_min
         comp_solo += solo_c
         solo_ttft = best_delta_p + 1
         solo_ttft_ex += max(0, solo_ttft - slo)
         total_ttft_slack += max(0, slo - solo_ttft)
 
-        dec_req_jobs.append((e_r, L_r, 1.0 / L_r))
-        dec_req_const += 0.5 * (L_r + 1) - a
+        dec_req_jobs.append((e_r + 1, float(d_raw), 1.0 / float(d_raw)))
+        dec_req_const += 0.5 * (m_min + 1) - a
 
         if d_cost > 0:
-            dec_ssm_jobs.append((e_r, d_cost * L_r, 1.0 / (d_cost * L_r)))
-            dec_ssm_const += 0.5 * (L_r + 1) - a
+            dec_ssm_jobs.append((e_r + 1, float(d_cost * d_raw), 1.0 / float(d_cost * d_raw)))
+            dec_ssm_const += 0.5 * (m_min + 1) - a
         else:
             dec_non_ssm_solo += solo_c
 
-        pre_req_jobs.append((a, q_r, 1.0 / q_r))
-        pre_req_const += 0.5 * (q_r + 1) - a
+        w_p = max(1e-6, raw_p_min)
+        pre_req_jobs.append((a, w_p, 1.0 / w_p))
+        pre_req_const += 0.5 * (q_min + 1) - a
 
         if p_cost > 0:
-            pre_ssm_jobs.append((a, p_cost * q_r, 1.0 / (p_cost * q_r)))
-            pre_ssm_const += 0.5 * (q_r + 1) - a
+            pre_ssm_jobs.append((a, p_cost * w_p, 1.0 / (p_cost * w_p)))
+            pre_ssm_const += 0.5 * (q_min + 1) - a
         else:
             pre_non_ssm_solo += best_delta_p
 
-    lb_dec_req = dec_req_const + _solve_speed_cap_lp(dec_req_jobs, total_d_req_cap)
+    lb_dec_req = dec_req_const + _solve_speed_cap_lp(dec_req_jobs, v_d_req_cap)
     lb_dec_ssm = (
-        dec_non_ssm_solo + dec_ssm_const + _solve_speed_cap_lp(dec_ssm_jobs, total_d_ssm_cap)
+        dec_non_ssm_solo + dec_ssm_const + _solve_speed_cap_lp(dec_ssm_jobs, v_d_ssm_cap)
         if dec_ssm_jobs
         else comp_solo
     )
-    lb_pre_req = sum_L + pre_req_const + _solve_speed_cap_lp(pre_req_jobs, total_p_req_cap)
+    lb_pre_req = sum_l_min + pre_req_const + _solve_speed_cap_lp(pre_req_jobs, v_p_req_cap)
     lb_pre_ssm = (
-        sum_L + pre_non_ssm_solo + pre_ssm_const + _solve_speed_cap_lp(pre_ssm_jobs, total_p_ssm_cap)
+        sum_l_min + pre_non_ssm_solo + pre_ssm_const + _solve_speed_cap_lp(pre_ssm_jobs, v_p_ssm_cap)
         if pre_ssm_jobs
         else comp_solo
     )
@@ -756,6 +791,8 @@ class _CausalDisaggValidator:
 
         self.p_caps = {e["id"]: (int(e["req_cap"]), int(e["ssm_cap"])) for e in trace["prefill"]}
         self.d_caps = {e["id"]: (int(e["req_cap"]), int(e["ssm_cap"])) for e in trace["decode"]}
+        self.p_speeds = {e["id"]: float(e.get("speed", 1.0)) for e in trace["prefill"]}
+        self.d_speeds = {e["id"]: float(e.get("speed", 1.0)) for e in trace["decode"]}
         self.p_caches = {e["id"]: _LRUBlockCache(e["cache_blocks"]) for e in trace["prefill"]}
 
         self.p_count = {eid: 0 for eid in self.p_caps}
@@ -878,9 +915,8 @@ class _CausalDisaggValidator:
                 hits = self.p_caches[eng].prefix_hit(req["block_hashes"])
                 self.p_caches[eng].insert(req["block_hashes"])
                 ratio = hits / max(1, len(req["block_hashes"]))
-                p_ticks = max(
-                    1, math.ceil(req["base_prefill_ticks"] * (1.0 - self.trace["prefix_discount"] * ratio))
-                )
+                raw_p = req["base_prefill_ticks"] * (1.0 - self.trace["prefix_discount"] * ratio)
+                p_ticks = max(1, math.ceil(raw_p / self.p_speeds[eng]))
                 self.prefill_done_at.setdefault(tick + p_ticks, []).append(rid)
 
             elif kind == "decode_admit":
@@ -907,7 +943,8 @@ class _CausalDisaggValidator:
                 self.d_holder[rid] = eng
                 self.state[rid] = "DECODE_ACTIVE"
                 self.timings[rid]["d_admit"] = tick
-                self.decode_done_at.setdefault(tick + 1 + int(req["decode_steps"]), []).append(rid)
+                d_ticks = 1 + max(1, math.ceil(int(req["decode_steps"]) / self.d_speeds[eng]))
+                self.decode_done_at.setdefault(tick + d_ticks, []).append(rid)
 
             elif kind == "prefill_release":
                 if st not in ("DECODE_ACTIVE", "DECODE_DONE"):
