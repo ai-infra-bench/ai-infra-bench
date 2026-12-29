@@ -498,7 +498,7 @@ def main() -> int:
             "loaded_torch_strategy": loaded_path,
         },
     }
-    _write_json_raw(output_path, out)
+    _write_json_raw(args.output, out)
     return 0
 
 
