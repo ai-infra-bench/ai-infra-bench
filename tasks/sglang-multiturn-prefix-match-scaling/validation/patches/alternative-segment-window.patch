@@ -1,0 +1,73 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -698,17 +698,20 @@ class RadixCache(BasePrefixCache):
+         # Walk by offset into the caller's key instead of re-slicing the
+         # remaining suffix at every stored segment.
+         key_len = len(key) // self.page_size * self.page_size
+         key_offset = 0
+ 
+         value = []
+         while key_offset < key_len:
+-            child = node.children.get(key.child_key_at(key_offset, self.page_size))
++            first_page = key[key_offset : key_offset + self.page_size]
++            child = node.children.get(first_page.child_key(self.page_size))
+             if child is None:
+                 break
+             child.last_access_time = access_time
+-            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
++            window_len = min(len(child.key), key_len - key_offset)
++            query_window = key[key_offset : key_offset + window_len]
++            prefix_len = child.key.match(query_window, page_size=self.page_size)
+             if prefix_len < len(child.key):
+                 new_node = self._split_node(child.key, child, prefix_len)
+                 value.append(new_node.value)
+                 node = new_node
+                 break
+@@ -773,39 +776,42 @@ class RadixCache(BasePrefixCache):
+         # Walk by offset; only the new tail below is copied out of the caller's
+         # buffer, so stored keys never alias request-owned token storage.
+         key_offset = 0
+         total_prefix_length = 0
+         while key_offset < key_len:
+-            child_key = key.child_key_at(key_offset, self.page_size)
++            first_page = key[key_offset : key_offset + self.page_size]
++            child_key = first_page.child_key(self.page_size)
+             child = node.children.get(child_key)
+             if child is None:
+                 break
+             node = child
+             node.last_access_time = access_time
+-            prefix_len = node.key.match_at(key, key_offset, page_size=self.page_size)
++            window_len = min(len(node.key), key_len - key_offset)
++            query_window = key[key_offset : key_offset + window_len]
++            prefix_len = node.key.match(query_window, page_size=self.page_size)
+             total_prefix_length += prefix_len
+-            key_offset += prefix_len
+ 
+             if prefix_len < len(node.key):
+                 new_node = self._split_node(node.key, node, prefix_len)
+                 new_node.priority = max(new_node.priority, priority)
+                 self._inc_hit_count(new_node, chunked)
+                 node = new_node
+             else:
+                 node.priority = max(node.priority, priority)
+                 self._inc_hit_count(node, chunked)
++            key_offset += prefix_len
+ 
+         if key_offset < key_len:
+             tail = key[key_offset:key_len]
+             new_node = TreeNode(priority=priority)
+             new_node.parent = node
+             new_node.key = tail
+             new_node.value = value[key_offset:key_len].clone()
+             self._inc_hit_count(new_node, chunked)
+-            node.children[child_key] = new_node
++            node.children[tail.child_key(self.page_size)] = new_node
+             self.evictable_size_ += len(tail)
+             self._update_leaf_status(node)
+             self._update_leaf_status(new_node)
+             # Hash will be computed lazily during event emission
+             self.kv_events.record_store(new_node)
+             node = new_node
+         return total_prefix_length, node

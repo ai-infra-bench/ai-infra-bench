@@ -1,0 +1,13 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -795,7 +795,8 @@
+                 self._inc_hit_count(node, chunked)
+ 
+         if key_offset < key_len:
+-            tail = key[key_offset:key_len]
++            # Reuse the caller key when nothing was cached yet (no copy).
++            tail = key if key_offset == 0 and key_len == len(key) else key[key_offset:key_len]
+             new_node = TreeNode(priority=priority)
+             new_node.parent = node
+             new_node.key = tail

@@ -75,6 +75,9 @@ class TaskAuditTests(unittest.TestCase):
 
             reset()
             check(True)
+            field("task", "keywords", ["sglang", "prefix-cache"])
+            check(True)
+            reset()
             for section, key, value in (
                 ("", "schema_version", "0.0"), ("", "schema_version", None),
                 ("", "publication_state", "published"),
