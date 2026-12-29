@@ -2,8 +2,9 @@
 """Standalone pristine baseline implementation of AsyncGRPO tree packing.
 
 Matches the unmodified base commit behavior of TreeRow, TokenBudgetBatcher,
-and DataCollatorForRollout so the trusted baseline worker never imports or
-executes any candidate code from /workspace/trl.
+and DataCollatorForRollout (including DataCollatorMixin dispatch and accelerate
+logging) so the trusted baseline worker has symmetric runtime overhead while
+never importing or executing any candidate code from /workspace/trl.
 """
 
 from __future__ import annotations
@@ -14,8 +15,12 @@ from itertools import chain
 import math
 from typing import Any
 
+from accelerate.logging import get_logger
 import numpy as np
 import torch
+from transformers.data.data_collator import DataCollatorMixin
+
+logger = get_logger(__name__)
 
 
 def pad(
@@ -185,6 +190,10 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
         for sample in self.dataset:
             n = len(sample["input_ids"])
             if n > self.token_budget:
+                logger.warning(
+                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
+                    "Raise token_budget to avoid dropping samples."
+                )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
             while True:
@@ -215,7 +224,7 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
 
 
 @dataclass
-class DataCollatorForRollout:
+class DataCollatorForRollout(DataCollatorMixin):
     """Pristine unmodified baseline DataCollatorForRollout."""
 
     pad_token_id: int
@@ -224,9 +233,6 @@ class DataCollatorForRollout:
     groups_trained: set[int] = field(default_factory=set)
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
-
-    def __call__(self, examples: list[Any]) -> dict[str, Any]:
-        return self.torch_call(examples)
 
     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
         (rows,) = examples

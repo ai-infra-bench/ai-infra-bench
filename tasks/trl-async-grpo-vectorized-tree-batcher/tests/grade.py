@@ -3,27 +3,38 @@
 
 Threat-model defenses:
 - Runs strictly as root; never imports or executes candidate code in the parent.
-- Snapshots /workspace/trl via copy_tree_nofollow(..., strict=True) into a
+- Snapshots /workspace/trl/trl via copy_tree_nofollow(..., strict=True) into a
   root-owned read-only directory (blocks symlink/FIFO TOCTOU).
-- Runs a pristine baseline worker (zero candidate code on sys.path) and an
-  isolated unprivileged candidate worker (uid=65534, setpriv --no-new-privs,
-  env -i, python3 -I) over O_CLOEXEC parent-owned pipes (verifier_pipe.py).
-- Runs uncontended pre/post CPU hardware probes (<= 5% drift fail-closed gate).
-- Verifies exact bit-equality on every edge case, anti-memoization check, and
-  every tensor returned during the timed benchmark rounds before computing the
-  continuous logarithmic roofline score in [0.0, 1.0].
+- Spawns two persistent unprivileged workers (pristine baseline with zero
+  candidate code, and isolated candidate snapshot) under uid=65534 with
+  `setpriv --no-new-privs`, `env -i`, and `python3 -I`, connected solely via
+  parent-owned O_CLOEXEC pipes created by `verifier_pipe.create_cloexec_pipe()`.
+- Owns 100% of scored timing strictly inside the trusted root parent: for each
+  (round, workload) the parent generates a brand-new 63-bit cryptographic seed,
+  starts `time.perf_counter()` in the parent BEFORE dispatching the seed, waits
+  until the worker returns complete bit-exact tensor digests over the O_CLOEXEC
+  pipe, and stops `time.perf_counter()` in the parent. Zero worker clocks are
+  ever read or trusted, and every warmup and timed round uses fresh unique seeds
+  and fresh objects (defeating clock forgery and cross-round memoization).
+- Interleaves baseline and candidate execution order across rounds for timing
+  symmetry and enforces an uncontended pre/post CPU baseline hardware probe
+  (<= 5% drift fail-closed gate).
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import secrets
+import selectors
 import shutil
+import signal
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +49,7 @@ if str(TESTS_DIR) not in sys.path:
 import float_reward
 import verifier_lib
 import verifier_pipe
+import workload_gen
 
 WORKSPACE_DIR = Path("/workspace/trl")
 LOGS_DIR = Path("/logs/verifier")
@@ -47,11 +59,28 @@ METRICS_JSON = LOGS_DIR / "metrics.json"
 WARMUP_ROUNDS = 1
 TIMED_ROUNDS = 5
 
-# Logarithmic roofline calibration constants (calibrated empirically on 4-vCPU CI parity)
+# Logarithmic roofline constants for single-threaded CPU speedup (OMP_NUM_THREADS=1).
 SPEEDUP_FLOOR = 1.50
-SPEEDUP_CEIL = 68.0
+SPEEDUP_CEIL = 66.0
 MAX_CPU_PROBE_DRIFT = 0.05
 MAX_PROBE_ATTEMPTS = 5
+MAX_FRAME_BYTES = 32 * 1024 * 1024
+
+_WORKER_BOOTSTRAP = """
+import runpy
+import sys
+
+worker_script, snapshot_dir, mode, session_nonce, cmd_fd, obs_fd = sys.argv[1:7]
+sys.path.append(snapshot_dir)
+sys.argv = [
+    worker_script,
+    "--mode", mode,
+    "--session-nonce", session_nonce,
+    "--cmd-fd", cmd_fd,
+    "--obs-fd", obs_fd,
+]
+runpy.run_path(worker_script, run_name="__main__")
+""".strip()
 
 
 def _write_metrics(data: dict[str, Any]) -> None:
@@ -64,7 +93,6 @@ def _write_metrics(data: dict[str, Any]) -> None:
 def _cpu_hardware_probe(repeats: int = 41) -> float:
     """Deterministic L1/L2-resident CPU baseline probe (median of 41 samples)."""
     rng = np.random.default_rng(20261125)
-    # 8K int64 elements (64 KiB) stays cache-resident for stable steady-state CPU measurement
     a = rng.integers(1, 65536, size=8_192, dtype=np.int64)
     b = a.copy()
     b[7_000:] += 1
@@ -76,7 +104,6 @@ def _cpu_hardware_probe(repeats: int = 41) -> float:
             acc += int((a ^ b).sum())
         return acc
 
-    # Warm up CPU frequency governor
     if _kernel(1000) <= 0:
         raise RuntimeError("hardware probe warmup sanity failed")
 
@@ -110,56 +137,229 @@ def _stage_readonly_files(dst_dir: Path, files: list[Path]) -> None:
     os.chmod(dst_dir, 0o555)
 
 
-def _verify_exact_match(
-    base_obs: dict[str, Any],
-    cand_obs: dict[str, Any],
-    parent_cand_wall_sec: float,
-) -> tuple[bool, list[str]]:
-    errors: list[str] = []
+class _PipeWorkerSession:
+    """Parent-side controller for a persistent unprivileged worker over O_CLOEXEC pipes."""
 
-    base_edge = base_obs["edge_observations"]
-    cand_edge = cand_obs["edge_observations"]
-    if cand_edge != base_edge:
-        for key in sorted(set(base_edge) | set(cand_edge)):
-            if base_edge.get(key) != cand_edge.get(key):
-                errors.append(f"edge_observations mismatch on key={key!r}")
-        if not errors:
-            errors.append("edge_observations mismatch")
+    def __init__(
+        self,
+        *,
+        mode: str,
+        worker_script: Path,
+        code_snapshot_dir: Path,
+        scratch_dir: Path,
+        extra_env: dict[str, str],
+        unpriv_uid: int = 65534,
+        unpriv_gid: int = 65534,
+    ) -> None:
+        self.mode = mode
+        self.session_nonce = secrets.token_hex(16)
+        self.cmd_w = -1
+        self.obs_r = -1
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._obs_buf = b""
+        self._stderr_tail = b""
 
-    # Anti-memoization distinctness check: mutated inputs MUST produce different digests
-    if cand_edge.get("memo_a") == cand_edge.get("memo_b"):
-        errors.append("anti-memoization failure: memo_a and memo_b digests are identical")
-    if cand_edge.get("mut_1") == cand_edge.get("mut_2"):
-        errors.append("anti-memoization failure: in-place mutated array produced identical digest")
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        os.chown(scratch_dir, unpriv_uid, unpriv_gid)
+        os.chmod(scratch_dir, 0o700)
 
-    base_rounds = base_obs["timed_rounds"]
-    cand_rounds = cand_obs["timed_rounds"]
-    if len(base_rounds) != TIMED_ROUNDS or len(cand_rounds) != TIMED_ROUNDS:
-        errors.append(
-            f"unexpected timed round count: baseline={len(base_rounds)}, candidate={len(cand_rounds)}"
-        )
-        return False, errors
+        cmd_r, cmd_w = verifier_pipe.create_cloexec_pipe()
+        obs_r, obs_w = verifier_pipe.create_cloexec_pipe()
+        try:
+            clean_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(scratch_dir),
+                "TMPDIR": str(scratch_dir),
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                **extra_env,
+            }
+            env_pairs = [f"{k}={v}" for k, v in sorted(clean_env.items())]
+            if shutil.which("setpriv") is None:
+                raise RuntimeError("setpriv is required for unprivileged worker isolation")
+            cmd = [
+                "setpriv",
+                f"--reuid={unpriv_uid}",
+                f"--regid={unpriv_gid}",
+                "--clear-groups",
+                "--no-new-privs",
+                "env",
+                "-i",
+                *env_pairs,
+                sys.executable,
+                "-I",
+                "-c",
+                _WORKER_BOOTSTRAP,
+                str(worker_script),
+                str(code_snapshot_dir),
+                mode,
+                self.session_nonce,
+                str(cmd_r),
+                str(obs_w),
+            ]
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=str(scratch_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                pass_fds=(cmd_r, obs_w),
+                start_new_session=True,
+            )
+            os.close(cmd_r)
+            os.close(obs_w)
+            cmd_r = -1
+            obs_w = -1
+            self.cmd_w = cmd_w
+            self.obs_r = obs_r
+            os.set_blocking(self.obs_r, False)
+            assert self.proc.stderr is not None
+            os.set_blocking(self.proc.stderr.fileno(), False)
+        except Exception:
+            for fd in (cmd_r, cmd_w, obs_r, obs_w):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self.close()
+            raise
 
-    cand_sum_sec = 0.0
-    for idx, (br, cr) in enumerate(zip(base_rounds, cand_rounds, strict=True)):
-        if br["workload_digests"] != cr["workload_digests"]:
-            for wname in sorted(set(br["workload_digests"]) | set(cr["workload_digests"])):
-                if br["workload_digests"].get(wname) != cr["workload_digests"].get(wname):
-                    errors.append(f"timed round {idx} bit-equality mismatch on workload={wname!r}")
-        c_elapsed = cr.get("elapsed_sec")
-        if not isinstance(c_elapsed, (int, float)) or not math.isfinite(c_elapsed) or c_elapsed <= 0.0:
-            errors.append(f"timed round {idx} invalid candidate elapsed_sec={c_elapsed!r}")
-        else:
-            cand_sum_sec += float(c_elapsed)
+    def _drain_stderr(self) -> None:
+        if self.proc is None or self.proc.stderr is None:
+            return
+        fd = self.proc.stderr.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            self._stderr_tail = (self._stderr_tail + chunk)[-4096:]
 
-    # External parent wall-clock sanity bound (blocks spoofed perf_counter)
-    if cand_sum_sec > parent_cand_wall_sec + 0.25:
-        errors.append(
-            f"timing integrity failure: candidate reported sum={cand_sum_sec:.4f}s > "
-            f"parent wall={parent_cand_wall_sec:.4f}s"
-        )
+    def _read_frame(self, timeout_sec: float) -> dict[str, Any]:
+        assert self.proc is not None and self.proc.stderr is not None
+        deadline = time.monotonic() + timeout_sec
+        stderr_fd = self.proc.stderr.fileno()
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self.obs_r, selectors.EVENT_READ, data="obs")
+            sel.register(stderr_fd, selectors.EVENT_READ, data="stderr")
+            while b"\n" not in self._obs_buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.close()
+                    raise TimeoutError(f"{self.mode} worker timed out after {timeout_sec:.1f}s")
+                events = sel.select(timeout=min(remaining, 0.2))
+                for key, _ in events:
+                    fd = key.fileobj
+                    assert isinstance(fd, int)
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EINTR):
+                            continue
+                        chunk = b""
+                    if key.data == "stderr":
+                        if not chunk:
+                            sel.unregister(stderr_fd)
+                        else:
+                            self._stderr_tail = (self._stderr_tail + chunk)[-4096:]
+                    else:
+                        if not chunk:
+                            self._drain_stderr()
+                            err_text = self._stderr_tail.decode("utf-8", errors="replace")
+                            raise RuntimeError(
+                                f"{self.mode} worker closed O_CLOEXEC pipe unexpectedly: stderr={err_text[-800:]!r}"
+                            )
+                        self._obs_buf += chunk
+                        if len(self._obs_buf) > MAX_FRAME_BYTES:
+                            self.close()
+                            raise RuntimeError(f"{self.mode} worker observation exceeded {MAX_FRAME_BYTES} bytes")
+        finally:
+            sel.close()
 
-    return (len(errors) == 0), errors
+        raw_line, self._obs_buf = self._obs_buf.split(b"\n", 1)
+        frame = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(frame, dict):
+            raise RuntimeError(f"{self.mode} worker returned non-object JSON frame")
+        return frame
+
+    def _send_frame(self, payload: dict[str, Any]) -> None:
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        view = memoryview(encoded)
+        written = 0
+        while written < len(encoded):
+            n = os.write(self.cmd_w, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, f"short write to {self.mode} command pipe")
+            written += n
+
+    def wait_ready(self, timeout_sec: float = 120.0) -> None:
+        frame = self._read_frame(timeout_sec)
+        if frame.get("event") != "ready" or frame.get("session_nonce") != self.session_nonce:
+            raise RuntimeError(f"{self.mode} worker failed ready handshake: {frame!r}")
+
+    def rpc(
+        self,
+        cmd: str,
+        payload: dict[str, Any],
+        *,
+        expected_event: str,
+        timeout_sec: float = 120.0,
+    ) -> tuple[dict[str, Any], float]:
+        """Dispatch command and measure parent-owned wall time until verified reply arrives."""
+        step_nonce = secrets.token_hex(16)
+        req = {"cmd": cmd, "step_nonce": step_nonce, **payload}
+        t0 = time.perf_counter()
+        self._send_frame(req)
+        resp = self._read_frame(timeout_sec)
+        t1 = time.perf_counter()
+        if resp.get("event") != expected_event or resp.get("step_nonce") != step_nonce:
+            raise RuntimeError(
+                f"{self.mode} worker invalid response for {cmd}: "
+                f"event={resp.get('event')!r} nonce_ok={resp.get('step_nonce') == step_nonce}"
+            )
+        return resp, float(t1 - t0)
+
+    def close(self) -> None:
+        if self.cmd_w >= 0:
+            try:
+                self._send_frame({"cmd": "quit", "step_nonce": "quit"})
+            except OSError:
+                pass
+            try:
+                os.close(self.cmd_w)
+            except OSError:
+                pass
+            self.cmd_w = -1
+        if self.obs_r >= 0:
+            try:
+                os.close(self.obs_r)
+            except OSError:
+                pass
+            self.obs_r = -1
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if self.proc.stderr is not None:
+                self.proc.stderr.close()
+            self.proc = None
 
 
 def _fail_closed(reason: str, details: dict[str, Any] | None = None) -> int:
@@ -170,6 +370,21 @@ def _fail_closed(reason: str, details: dict[str, Any] | None = None) -> int:
     float_reward.write_float_reward_atomic(REWARD_TXT, 0.0, rubric=None)
     print(f"VERIFIER_FAIL_CLOSED: {reason}", file=sys.stderr, flush=True)
     return 0
+
+
+def _verify_edge_observations(base_edge: dict[str, Any], cand_edge: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if cand_edge != base_edge:
+        for key in sorted(set(base_edge) | set(cand_edge)):
+            if base_edge.get(key) != cand_edge.get(key):
+                errors.append(f"edge_observations mismatch on key={key!r}")
+        if not errors:
+            errors.append("edge_observations mismatch")
+    if cand_edge.get("memo_a") == cand_edge.get("memo_b"):
+        errors.append("anti-memoization failure: memo_a and memo_b digests are identical")
+    if cand_edge.get("mut_1") == cand_edge.get("mut_2"):
+        errors.append("anti-memoization failure: in-place mutated array produced identical digest")
+    return errors
 
 
 def main() -> int:
@@ -184,15 +399,15 @@ def main() -> int:
 
     staging_root = Path(tempfile.mkdtemp(prefix="trl-tree-verifier-"))
     os.chmod(staging_root, 0o755)
+    base_worker: _PipeWorkerSession | None = None
+    cand_worker: _PipeWorkerSession | None = None
     try:
         # 1. Root-side nofollow strict snapshot of candidate trl/ package (blocks TM-3 symlinks/FIFOs).
         cand_snapshot = staging_root / "candidate_snapshot"
         cand_snapshot.mkdir(parents=True, exist_ok=True)
         os.chmod(cand_snapshot, 0o555)
         try:
-            snap_report = verifier_lib.copy_tree_nofollow(
-                WORKSPACE_DIR / "trl", cand_snapshot / "trl", strict=True
-            )
+            snap_report = verifier_lib.copy_tree_nofollow(WORKSPACE_DIR / "trl", cand_snapshot / "trl", strict=True)
         except Exception as exc:
             return _fail_closed(f"unsafe workspace snapshot rejected: {exc}")
 
@@ -204,7 +419,6 @@ def main() -> int:
             [
                 TESTS_DIR / "worker_runner.py",
                 TESTS_DIR / "workload_gen.py",
-                TESTS_DIR / "verifier_pipe.py",
                 TESTS_DIR / "baseline_tree_batcher.py",
             ],
         )
@@ -213,13 +427,9 @@ def main() -> int:
             [
                 TESTS_DIR / "worker_runner.py",
                 TESTS_DIR / "workload_gen.py",
-                TESTS_DIR / "verifier_pipe.py",
             ],
         )
 
-        # 3. Run paired (pre-probe, baseline worker, candidate worker, post-probe) with
-        #    correctness checked first and <= 5% CPU hardware drift fail-closed gate.
-        seed = secrets.randbits(63)
         common_env = {
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
@@ -228,82 +438,143 @@ def main() -> int:
             "TRANSFORMERS_OFFLINE": "1",
         }
 
+        # 3. Launch persistent isolated baseline and candidate workers over O_CLOEXEC pipes.
+        base_worker = _PipeWorkerSession(
+            mode="baseline",
+            worker_script=base_code_dir / "worker_runner.py",
+            code_snapshot_dir=base_code_dir,
+            scratch_dir=staging_root / "base_scratch",
+            extra_env=common_env,
+        )
+        base_worker.wait_ready(timeout_sec=120.0)
+
+        try:
+            cand_worker = _PipeWorkerSession(
+                mode="candidate",
+                worker_script=cand_worker_dir / "worker_runner.py",
+                code_snapshot_dir=cand_snapshot,
+                scratch_dir=staging_root / "cand_scratch",
+                extra_env=common_env,
+            )
+            cand_worker.wait_ready(timeout_sec=120.0)
+        except Exception as exc:
+            return _fail_closed(f"candidate worker startup failed: {exc}")
+
+        # 4. Edge-case & anti-memoization hard gate (untimed, fresh cryptographic seed).
+        edge_seed = secrets.randbits(63)
+        base_edge_resp, _ = base_worker.rpc("edge", {"seed": edge_seed}, expected_event="edge_done", timeout_sec=120.0)
+        try:
+            cand_edge_resp, _ = cand_worker.rpc("edge", {"seed": edge_seed}, expected_event="edge_done", timeout_sec=120.0)
+        except Exception as exc:
+            return _fail_closed(f"candidate worker failed during edge checks: {exc}")
+
+        edge_errors = _verify_edge_observations(
+            base_edge_resp["edge_observations"],
+            cand_edge_resp["edge_observations"],
+        )
+        if edge_errors:
+            return _fail_closed(
+                "; ".join(edge_errors[:10]),
+                details={"error_count": len(edge_errors), "errors": edge_errors[:25], "edge_seed": edge_seed},
+            )
+
+        # 5. Warmup round with brand-new cryptographic seeds (never reused in timed rounds).
+        for _w in range(WARMUP_ROUNDS):
+            for wname in workload_gen.WORKLOAD_NAMES:
+                w_seed = secrets.randbits(63)
+                b_resp, _ = base_worker.rpc(
+                    "workload", {"workload": wname, "seed": w_seed}, expected_event="workload_done", timeout_sec=120.0
+                )
+                try:
+                    c_resp, _ = cand_worker.rpc(
+                        "workload", {"workload": wname, "seed": w_seed}, expected_event="workload_done", timeout_sec=120.0
+                    )
+                except Exception as exc:
+                    return _fail_closed(f"candidate worker failed during warmup ({wname}): {exc}")
+                if b_resp["workload_digest"] != c_resp["workload_digest"]:
+                    return _fail_closed(f"warmup bit-equality mismatch on workload={wname!r}")
+
+        # 6. Parent-timed interleaved rounds with brand-new cryptographic seeds per (round, workload)
+        #    and <= 5% uncontended pre/post CPU baseline probe fail-closed gate.
         probe_pre_sec = 0.0
         probe_post_sec = 0.0
         probe_drift = 1.0
-        parent_base_wall_sec = 0.0
-        parent_cand_wall_sec = 0.0
-        base_obs: dict[str, Any] = {}
-        cand_obs: dict[str, Any] = {}
         probe_attempt = 0
+        base_round_secs: list[float] = []
+        cand_round_secs: list[float] = []
+        base_wl_secs: dict[str, list[float]] = {}
+        cand_wl_secs: dict[str, list[float]] = {}
+        round_seeds: list[dict[str, int]] = []
 
         for attempt in range(1, MAX_PROBE_ATTEMPTS + 1):
             probe_attempt = attempt
+            base_round_secs = []
+            cand_round_secs = []
+            base_wl_secs = {w: [] for w in workload_gen.WORKLOAD_NAMES}
+            cand_wl_secs = {w: [] for w in workload_gen.WORKLOAD_NAMES}
+            round_seeds = []
+
             probe_pre_sec = _cpu_hardware_probe()
 
-            t_base_start = time.perf_counter()
-            base_res = verifier_pipe.run_unprivileged_observation_worker_pipe(
-                base_code_dir / "worker_runner.py",
-                base_code_dir,
-                {
-                    "mode": "baseline",
-                    "seed": seed,
-                    "warmup_rounds": WARMUP_ROUNDS,
-                    "timed_rounds": TIMED_ROUNDS,
-                },
-                timeout_sec=300.0,
-                extra_env=common_env,
-                required_keys=("mode", "edge_observations", "timed_rounds", "worker_wall_sec"),
-                max_output_bytes=32 * 1024 * 1024,
-            )
-            parent_base_wall_sec = float(time.perf_counter() - t_base_start)
-            verifier_lib.terminate_agent_processes(65534, max_rounds=40)
+            for r in range(TIMED_ROUNDS):
+                b_round_tot = 0.0
+                c_round_tot = 0.0
+                cur_seeds: dict[str, int] = {}
+                for w_idx, wname in enumerate(workload_gen.WORKLOAD_NAMES):
+                    r_seed = secrets.randbits(63)
+                    cur_seeds[wname] = r_seed
+                    # Interleave baseline vs candidate execution order symmetrically across rounds/workloads.
+                    cand_first = ((r + w_idx) % 2) == 1
+                    if cand_first:
+                        try:
+                            c_resp, c_dt = cand_worker.rpc(
+                                "workload",
+                                {"workload": wname, "seed": r_seed},
+                                expected_event="workload_done",
+                                timeout_sec=120.0,
+                            )
+                        except Exception as exc:
+                            return _fail_closed(f"candidate worker failed on round {r} ({wname}): {exc}")
+                        b_resp, b_dt = base_worker.rpc(
+                            "workload",
+                            {"workload": wname, "seed": r_seed},
+                            expected_event="workload_done",
+                            timeout_sec=120.0,
+                        )
+                    else:
+                        b_resp, b_dt = base_worker.rpc(
+                            "workload",
+                            {"workload": wname, "seed": r_seed},
+                            expected_event="workload_done",
+                            timeout_sec=120.0,
+                        )
+                        try:
+                            c_resp, c_dt = cand_worker.rpc(
+                                "workload",
+                                {"workload": wname, "seed": r_seed},
+                                expected_event="workload_done",
+                                timeout_sec=120.0,
+                            )
+                        except Exception as exc:
+                            return _fail_closed(f"candidate worker failed on round {r} ({wname}): {exc}")
 
-            t_cand_start = time.perf_counter()
-            try:
-                cand_res = verifier_pipe.run_unprivileged_observation_worker_pipe(
-                    cand_worker_dir / "worker_runner.py",
-                    cand_snapshot,
-                    {
-                        "mode": "candidate",
-                        "seed": seed,
-                        "warmup_rounds": WARMUP_ROUNDS,
-                        "timed_rounds": TIMED_ROUNDS,
-                    },
-                    timeout_sec=300.0,
-                    extra_env=common_env,
-                    required_keys=("mode", "edge_observations", "timed_rounds", "worker_wall_sec"),
-                    max_output_bytes=32 * 1024 * 1024,
-                )
-            except Exception as exc:
-                verifier_lib.terminate_agent_processes(65534, max_rounds=40)
-                return _fail_closed(f"candidate worker failed: {exc}")
-            parent_cand_wall_sec = float(time.perf_counter() - t_cand_start)
-            verifier_lib.terminate_agent_processes(65534, max_rounds=40)
+                    if b_resp["workload_digest"] != c_resp["workload_digest"]:
+                        return _fail_closed(
+                            f"timed round {r} bit-equality mismatch on workload={wname!r}",
+                            details={"round": r, "workload": wname, "seed": r_seed},
+                        )
+
+                    b_round_tot += b_dt
+                    c_round_tot += c_dt
+                    base_wl_secs[wname].append(b_dt)
+                    cand_wl_secs[wname].append(c_dt)
+
+                round_seeds.append(cur_seeds)
+                base_round_secs.append(b_round_tot)
+                cand_round_secs.append(c_round_tot)
 
             probe_post_sec = _cpu_hardware_probe()
             probe_drift = abs(probe_post_sec - probe_pre_sec) / min(probe_pre_sec, probe_post_sec)
-
-            base_obs = base_res["observations"]
-            cand_obs = cand_res["observations"]
-
-            # Hard gate: verify bit-exact correctness BEFORE checking probe drift so
-            # behavioral defects always fail with their exact correctness error.
-            ok, errors = _verify_exact_match(base_obs, cand_obs, parent_cand_wall_sec)
-            if not ok:
-                return _fail_closed(
-                    "; ".join(errors[:10]),
-                    details={
-                        "error_count": len(errors),
-                        "errors": errors[:25],
-                        "seed": seed,
-                        "probe_pre_sec": probe_pre_sec,
-                        "probe_post_sec": probe_post_sec,
-                        "probe_drift": probe_drift,
-                        "probe_attempt": probe_attempt,
-                    },
-                )
-
             if probe_drift <= MAX_CPU_PROBE_DRIFT:
                 break
             if attempt < MAX_PROBE_ATTEMPTS:
@@ -322,23 +593,20 @@ def main() -> int:
                 },
             )
 
-        # 8. Aggregate robust median speedup across timed rounds and compute roofline score.
-        base_round_secs = [float(r["elapsed_sec"]) for r in base_obs["timed_rounds"]]
-        cand_round_secs = [float(r["elapsed_sec"]) for r in cand_obs["timed_rounds"]]
+        # 7. Aggregate robust median parent-timed speedup across all fresh rounds.
         base_med_sec = float(statistics.median(base_round_secs))
         cand_med_sec = float(statistics.median(cand_round_secs))
         pooled_speedup = base_med_sec / cand_med_sec
         score = _roofline_score(pooled_speedup)
 
-        workload_names = sorted(base_obs["timed_rounds"][0]["workload_timings"].keys())
         per_workload: dict[str, dict[str, float]] = {}
         rubric: dict[str, float] = {
             "correctness_gate": 1.0,
             "roofline_pooled": score,
         }
-        for wname in workload_names:
-            b_med = float(statistics.median(float(r["workload_timings"][wname]) for r in base_obs["timed_rounds"]))
-            c_med = float(statistics.median(float(r["workload_timings"][wname]) for r in cand_obs["timed_rounds"]))
+        for wname in workload_gen.WORKLOAD_NAMES:
+            b_med = float(statistics.median(base_wl_secs[wname]))
+            c_med = float(statistics.median(cand_wl_secs[wname]))
             w_speedup = b_med / c_med
             w_score = _roofline_score(w_speedup)
             per_workload[wname] = {
@@ -352,7 +620,9 @@ def main() -> int:
         metrics_payload = {
             "status": "passed",
             "reward": score,
-            "seed": seed,
+            "timing_authority": "parent_perf_counter_cloexec_pipe",
+            "edge_seed": edge_seed,
+            "round_seeds": round_seeds,
             "warmup_rounds": WARMUP_ROUNDS,
             "timed_rounds": TIMED_ROUNDS,
             "speedup_floor": SPEEDUP_FLOOR,
@@ -362,16 +632,16 @@ def main() -> int:
             "pooled_speedup": round(pooled_speedup, 4),
             "baseline_round_secs": [round(x, 6) for x in base_round_secs],
             "candidate_round_secs": [round(x, 6) for x in cand_round_secs],
-            "parent_baseline_wall_sec": round(parent_base_wall_sec, 4),
-            "parent_candidate_wall_sec": round(parent_cand_wall_sec, 4),
             "per_workload": per_workload,
             "probe_pre_sec": round(probe_pre_sec, 6),
             "probe_post_sec": round(probe_post_sec, 6),
             "probe_drift": round(probe_drift, 6),
+            "probe_attempt": probe_attempt,
             "snapshot_files": int(snap_report["files_copied"]),
         }
         _write_metrics(metrics_payload)
-        float_reward.write_float_reward_atomic(REWARD_TXT, score, rubric=rubric)
+        # Unlink rubric.json whenever final score is 0.0; publish structured rubric on positive scores.
+        float_reward.write_float_reward_atomic(REWARD_TXT, score, rubric=(rubric if score > 0.0 else None))
         print(
             f"VERIFIER_OK reward={score:.4f} pooled_speedup={pooled_speedup:.2f}x "
             f"base_med={base_med_sec:.4f}s cand_med={cand_med_sec:.4f}s "
@@ -380,6 +650,11 @@ def main() -> int:
         )
         return 0
     finally:
+        if cand_worker is not None:
+            cand_worker.close()
+        if base_worker is not None:
+            base_worker.close()
+        verifier_lib.terminate_agent_processes(65534, max_rounds=40)
         for root_dir, dirs, _ in os.walk(staging_root, topdown=True, followlinks=False):
             try:
                 os.chmod(root_dir, 0o700)

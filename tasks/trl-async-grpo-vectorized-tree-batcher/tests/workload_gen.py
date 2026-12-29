@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Dynamic per-run randomized rollout workload generator for AsyncGRPO tree packing.
+"""Fast dynamic per-round randomized rollout workload generator for AsyncGRPO tree packing.
 
-Uses deterministic length/topology schedules across 1K-15K token math, multi-turn chat,
-and branching agent rollouts so micro-batch counts and work volumes stay invariant across
-seeds, while cryptographically randomizing all token IDs, log-probabilities, advantages,
-sampler arrays, sampling-mask candidates, and metrics on every run.
+Every invocation with a fresh cryptographic seed produces brand-new Python objects,
+token IDs, log-probabilities, advantages, sampler arrays, sampling-mask candidates,
+and metrics while keeping workload topology invariant across runs.
 """
 
 from __future__ import annotations
@@ -12,6 +11,16 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+
+# Shared read-only empty list placeholder keeps per-round sample generation fast (~30ms)
+# without changing TreeRow/DataCollatorForRollout semantics.
+_EMPTY_MASK: list[int] = []
+
+WORKLOAD_NAMES: tuple[str, ...] = (
+    "math_group_rollouts",
+    "multiturn_chat_trees",
+    "deep_wide_agent_trees",
+)
 
 
 def make_sample(
@@ -23,34 +32,42 @@ def make_sample(
     group_id: int,
     num_logprobs: int = 0,
     with_sampling_mask: bool = False,
+    sampling_mask_stride: int = 16,
     metrics: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     n = len(tokens)
-    input_ids = np.asarray(tokens, dtype=np.int64).copy()
-    mask = np.asarray(completion_mask, dtype=np.int64).copy()
+    input_ids = np.asarray(tokens, dtype=np.int64)
+    mask = np.asarray(completion_mask, dtype=np.int64)
     old_log_probs = np.zeros(n, dtype=np.float32)
     trained_idx = np.flatnonzero(mask)
-    if len(trained_idx) > 0:
-        old_log_probs[trained_idx] = rng.uniform(-5.0, -0.05, size=len(trained_idx)).astype(np.float32)
+    n_trained = len(trained_idx)
+    if n_trained > 0:
+        old_log_probs[trained_idx] = (
+            rng.random(n_trained, dtype=np.float32) * np.float32(-4.95) - np.float32(0.05)
+        )
 
-    sampling_mask: list[list[int]] = [[] for _ in range(n)]
-    if with_sampling_mask and len(trained_idx) > 0:
-        for idx_pos, p in enumerate(trained_idx[::3].tolist()):
-            k = 1 + (idx_pos % 4)
+    sampling_mask: list[list[int]] = [_EMPTY_MASK] * n
+    if with_sampling_mask and n_trained > 0:
+        step = max(1, int(sampling_mask_stride))
+        for idx_pos, p in enumerate(trained_idx[::step].tolist()):
+            k = 1 + (idx_pos & 3)
             base_tok = int(input_ids[p])
             sampling_mask[p] = [base_tok + j for j in range(k)]
 
     if num_logprobs > 0:
         sampler_ids = np.full((n, num_logprobs), -1, dtype=np.int64)
         sampler_log_probs = np.full((n, num_logprobs), -np.inf, dtype=np.float32)
-        if len(trained_idx) > 0:
-            sampler_ids[trained_idx] = rng.integers(1, 50000, size=(len(trained_idx), num_logprobs), dtype=np.int64)
-            sampler_log_probs[trained_idx] = rng.uniform(
-                -6.0, -0.01, size=(len(trained_idx), num_logprobs)
-            ).astype(np.float32)
+        if n_trained > 0:
+            sampler_ids[trained_idx] = rng.integers(
+                1, 50000, size=(n_trained, num_logprobs), dtype=np.int64
+            )
+            sampler_log_probs[trained_idx] = (
+                rng.random((n_trained, num_logprobs), dtype=np.float32) * np.float32(-5.99)
+                - np.float32(0.01)
+            )
     else:
-        sampler_ids = np.full((n, 0), -1, dtype=np.int64)
-        sampler_log_probs = np.full((n, 0), -np.inf, dtype=np.float32)
+        sampler_ids = np.empty((n, 0), dtype=np.int64)
+        sampler_log_probs = np.empty((n, 0), dtype=np.float32)
 
     return {
         "input_ids": input_ids,
@@ -109,6 +126,7 @@ def _build_math_group_rollouts(rng: np.random.Generator) -> dict[str, Any]:
                     group_id=g,
                     num_logprobs=4 if (g % 2 == 0) else 2,
                     with_sampling_mask=(g % 3 == 0),
+                    sampling_mask_stride=16,
                     metrics={"reward": float(rng.uniform(0.0, 1.0)), "math/len": float(len(comp))},
                 )
             )
@@ -174,6 +192,7 @@ def _build_multiturn_chat_trees(rng: np.random.Generator) -> dict[str, Any]:
                     group_id=100 + g,
                     num_logprobs=2 if (b % 2 == 0) else 0,
                     with_sampling_mask=(b % 4 == 0),
+                    sampling_mask_stride=16,
                     metrics=metrics,
                 )
             )
@@ -216,6 +235,7 @@ def _build_deep_wide_agent_trees(rng: np.random.Generator) -> dict[str, Any]:
                         group_id=200 + g,
                         num_logprobs=0,
                         with_sampling_mask=(l2 == 0),
+                        sampling_mask_stride=16,
                         metrics={"reward": float(rng.uniform(0.0, 1.0))},
                     )
                 )
@@ -228,14 +248,16 @@ def _build_deep_wide_agent_trees(rng: np.random.Generator) -> dict[str, Any]:
     }
 
 
-def build_benchmark_workloads(seed: int) -> list[dict[str, Any]]:
-    """Build dynamic multi-workload benchmark suite from trusted per-run seed."""
+def build_single_workload(workload_name: str, seed: int) -> dict[str, Any]:
+    """Build one fresh randomized workload from a per-round cryptographic seed."""
     rng = np.random.default_rng(seed)
-    return [
-        _build_math_group_rollouts(rng),
-        _build_multiturn_chat_trees(rng),
-        _build_deep_wide_agent_trees(rng),
-    ]
+    if workload_name == "math_group_rollouts":
+        return _build_math_group_rollouts(rng)
+    if workload_name == "multiturn_chat_trees":
+        return _build_multiturn_chat_trees(rng)
+    if workload_name == "deep_wide_agent_trees":
+        return _build_deep_wide_agent_trees(rng)
+    raise ValueError(f"unknown workload_name: {workload_name!r}")
 
 
 def build_edge_cases(seed: int) -> dict[str, Any]:
@@ -258,6 +280,7 @@ def build_edge_cases(seed: int) -> dict[str, Any]:
             group_id=0,
             num_logprobs=3,
             with_sampling_mask=True,
+            sampling_mask_stride=1,
         )
         for idx, seq in enumerate(forks)
     ]
@@ -308,6 +331,7 @@ def build_edge_cases(seed: int) -> dict[str, Any]:
             group_id=idx % 2,
             num_logprobs=(idx % 3),
             with_sampling_mask=True,
+            sampling_mask_stride=1,
         )
         if len(seq) >= 3:
             s["sampling_mask"][2] = [base + 500 + idx, base + 600 + idx]
@@ -346,6 +370,7 @@ def build_edge_cases(seed: int) -> dict[str, Any]:
             group_id=7,
             num_logprobs=2,
             with_sampling_mask=True,
+            sampling_mask_stride=1,
         )
         for i in range(3)
     ]

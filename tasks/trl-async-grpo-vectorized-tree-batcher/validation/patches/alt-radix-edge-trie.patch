@@ -1,8 +1,8 @@
 diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
-index 52ae392..52d792b 100644
+index 52ae392..a5fa127 100644
 --- a/trl/trainer/async_grpo_trainer.py
 +++ b/trl/trainer/async_grpo_trainer.py
-@@ -106,179 +106,350 @@ if is_trackio_available():
+@@ -106,179 +106,353 @@ if is_trackio_available():
      import trackio
  
  
@@ -77,11 +77,14 @@ index 52ae392..52d792b 100644
 +        self._sample_leaf: list[int] = []
 +        self._sample_trained_counts: list[int] = []
 +        self._tok_count = 0
-+        self.tokens = _TokenArrayProxy(self)
          self.groups: set[Any] = set()
          self.trained = 0
          self.load = 0
  
++    @property
++    def tokens(self) -> _TokenArrayProxy:
++        return _TokenArrayProxy(self)
++
 +    def _match_prefix(
 +        self, input_ids: np.ndarray
 +    ) -> tuple[int, int, int, int, tuple[int, int | None] | None]:
@@ -499,7 +502,7 @@ index 52ae392..52d792b 100644
  def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
      """
      This rank's tree from [`TreeRow.pack`], as the model's forward kwargs: the collator's inter-rank padding sliced
-@@ -2446,23 +2617,45 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
+@@ -2446,23 +2620,45 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
  
      def __iter__(self):
          rows = [TreeRow() for _ in range(self.num_processes)]
@@ -554,7 +557,7 @@ index 52ae392..52d792b 100644
                  yield rows
                  rows = [TreeRow() for _ in range(self.num_processes)]
  
-@@ -2536,8 +2729,6 @@ class DataCollatorForRollout(DataCollatorMixin):
+@@ -2536,8 +2732,6 @@ class DataCollatorForRollout(DataCollatorMixin):
      token_budget: int = 0
  
      def torch_call(self, examples: list[Any]) -> dict[str, Any]:
@@ -563,7 +566,7 @@ index 52ae392..52d792b 100644
          (rows,) = examples
  
          packed = [row.pack() for row in rows]
-@@ -2549,13 +2740,37 @@ class DataCollatorForRollout(DataCollatorMixin):
+@@ -2549,13 +2743,37 @@ class DataCollatorForRollout(DataCollatorMixin):
              "sampler_ids": -1,
              "sampler_log_probs": -math.inf,
          }
@@ -604,7 +607,7 @@ index 52ae392..52d792b 100644
          n_trained_tokens = sum(p["token_index"].numel() for p in packed)
          n_forward_tokens = sum(p["input_ids"].numel() for p in packed)
          batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
-@@ -2577,7 +2792,7 @@ class DataCollatorForRollout(DataCollatorMixin):
+@@ -2577,7 +2795,7 @@ class DataCollatorForRollout(DataCollatorMixin):
          # are spent on both, so both are worth a number, and their ratio is what says how much of the forward earns no
          # gradient.
          forwarded = [len(example["input_ids"]) for example in all_examples]
