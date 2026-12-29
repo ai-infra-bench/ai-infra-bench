@@ -73,16 +73,20 @@ void direct_kernel_nbit(
     float clamp_min,
     float clamp_max) {
   if (has_lut) {
-    if (has_zeros) {
-      fb::kernel_1x8x16_f32_fallback<nbit, true, true>(
-          output, output_m_stride, m, n, k, group_size,
-          packed_weights, packed_activations,
-          clamp_min, clamp_max, true, has_bias, has_clamp);
+    if constexpr (nbit >= 1 && nbit <= 4) {
+      if (has_zeros) {
+        fb::kernel_1x8x16_f32_fallback<nbit, true, true>(
+            output, output_m_stride, m, n, k, group_size,
+            packed_weights, packed_activations,
+            clamp_min, clamp_max, true, has_bias, has_clamp);
+      } else {
+        fb::kernel_1x8x16_f32_fallback<nbit, false, true>(
+            output, output_m_stride, m, n, k, group_size,
+            packed_weights, packed_activations,
+            clamp_min, clamp_max, false, has_bias, has_clamp);
+      }
     } else {
-      fb::kernel_1x8x16_f32_fallback<nbit, false, true>(
-          output, output_m_stride, m, n, k, group_size,
-          packed_weights, packed_activations,
-          clamp_min, clamp_max, false, has_bias, has_clamp);
+      throw std::runtime_error("LUT only supports 1..4 bits");
     }
   } else {
     if (has_zeros) {
