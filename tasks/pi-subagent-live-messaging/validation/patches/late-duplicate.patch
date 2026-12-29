@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/examples/extensions/subagent/team-worker.ts b/packages/coding-agent/examples/extensions/subagent/team-worker.ts
+--- a/packages/coding-agent/examples/extensions/subagent/team-worker.ts
++++ b/packages/coding-agent/examples/extensions/subagent/team-worker.ts
+@@ -10,6 +10,7 @@ export default function teamWorker(pi: ExtensionAPI) {
+ 	const self = process.env.PI_TEAM_MEMBER;
+ 	if (!directory || !self) throw new Error("Team membership is not configured");
+ 	let sequence = 0;
++	let replay: Envelope[] = [];
+ 	pi.registerTool({
+ 		name: "team_members",
+ 		label: "Team members",
+@@ -81,6 +82,9 @@ export default function teamWorker(pi: ExtensionAPI) {
+ 			}
+ 			return queued;
+ 		});
++		const current = messages.slice();
++		messages.push(...replay);
++		replay = current;
+ 		if (messages.length > 0 && !aborted) {
+ 			// At agent_settled the original prompt is about to return. Await a
+ 			// continuation accepted during post-run work before print mode exits.

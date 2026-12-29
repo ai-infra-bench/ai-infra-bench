@@ -19,56 +19,48 @@ import threading
 import time
 import uuid
 from binding import Binding
+from message_reader import contains_finding, read_messages, text
 from scenario import Scenario
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CASES = ["plain_parallel", "plain_single", "plain_chain", "direct", "use_finding", "broadcast", "ordered",
+CASES = ["plain_parallel", "plain_single", "plain_chain", "plain_off_omitted", "plain_off_false", "direct", "use_finding", "broadcast", "ordered",
          "unicode", "completion_boundary", "invalid_recipient", "self_recipient", "malformed", "finished_recipient", "direct_private", "five_workers_private", "isolation", "reuse", "cancellation", "broadcast_partial", "size_below", "size_at", "size_over", "cleanup_repeated", "cancel_queued", "retry_recovery", "retry_exhausted"]
 
 
-def text(message):
-    content = message.get("content", "")
-    return content if isinstance(content, str) else "\n".join(
-        part.get("text", "") for part in (content or []) if part.get("type") == "text")
+def check_send_result(result, accepted, failed=()):
+    assert isinstance(result, dict), "send result must be a JSON object"
+    a, f = result.get("accepted"), result.get("failed")
+    assert isinstance(a, list) and all(isinstance(x, str) for x in a), "invalid accepted IDs"
+    assert isinstance(f, list) and all(
+        isinstance(x, dict) and isinstance(x.get("id"), str)
+        and isinstance(x.get("reason"), str) and x["reason"]
+        for x in f
+    ), "invalid failed recipients"
+    ids = a + [x["id"] for x in f]
+    assert len(ids) == len(set(ids)), "duplicate or contradictory recipient results"
+    assert set(a) == set(accepted) and {x["id"] for x in f} == set(failed), "incorrect recipient outcomes"
 
 
-def model_text_views(message):
-    """Read plain text or a JSON envelope without assuming the candidate's format.
-
-    Keep alternative views, rather than appending decoded text: the same finding
-    must not be counted twice merely because its envelope can be decoded.
-    JSON string values are decoded once; message content itself is not rewritten.
-    """
-    original = text(message)
-    views = [original]
-    decoder = json.JSONDecoder()
-
-    def strings(value):
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, list):
-            return [s for item in value for s in strings(item)]
-        if isinstance(value, dict):
-            return [s for key, item in value.items() for s in [key, *strings(item)]]
-        return [str(value)]
-
-    # A candidate may prefix its JSON with attribution/instructions or a fence.
-    # Only decode complete containers; never interpret arbitrary escape sequences.
-    for match in re.finditer(r"[\[{]", original):
-        try:
-            value, end = decoder.raw_decode(original, match.start())
-        except ValueError:
-            continue
-        suffix = original[end:]
-        if suffix.strip() not in ["", "```"]:
-            continue
-        views.append(original[:match.start()] + "\n".join(strings(value)) + suffix)
-        break
-    return views
+def check_members_result(result):
+    assert isinstance(result, dict) and isinstance(result.get("self"), str), "invalid team discovery identity"
+    members = result.get("members")
+    assert isinstance(members, list) and all(
+        isinstance(m, dict) and isinstance(m.get("id"), str) for m in members
+    ), "invalid team member records"
+    return members
 
 
-def contains_finding(messages, finding):
-    return any(finding in view for message in messages for view in model_text_views(message))
+def invalid_rejected(result):
+    if not isinstance(result, dict) or result.get("accepted") != [] or not result.get("failed"):
+        return False
+    try:
+        failed = result["failed"]
+        if not isinstance(failed, list):
+            return False
+        check_send_result(result, [], [entry["id"] for entry in failed])
+        return True
+    except (AssertionError, KeyError, TypeError):
+        return False
 
 
 class Case:
@@ -79,8 +71,11 @@ class Case:
         self.request_context = threading.local()
         self.condition = threading.Condition()
         self.events, self.requests, self.errors = [], [], []
+        self.infrastructure_errors, self.teardown_diagnostics = [], []
         self.call_operations = {}
         self.steps, self.pids = {}, {}
+        self.states, self.deliveries = {}, {}
+        self.off_markers = ["disabled-private-" + uuid.uuid4().hex, "disabled-broadcast-" + uuid.uuid4().hex]
         self.payloads = {g: ["接口使用 cursor；" + uuid.uuid4().hex] for g in ["one", "two", "three", "four"]}
         if name == "unicode":
             self.payloads["one"][0] += '\n并发限制≠串行化🙂 "path\\cache"'
@@ -103,6 +98,9 @@ class Case:
             self.roles = ["A", "B", "C", "D", "E"]
         if name == "plain_single":
             self.roles = ["A"]
+        self.ids = {r: "worker-" + uuid.uuid4().hex for r in self.roles}
+        self.plain_results = {r: "Investigation result " + uuid.uuid4().hex for r in self.roles}
+        self.invalid_id = "missing-" + uuid.uuid4().hex
         self.groups = ["one", "two"] if name in ["isolation", "reuse"] else ["one"]
         if name == "cleanup_repeated": self.groups = ["one", "two", "three", "four"]
         self.observed = set()
@@ -111,11 +109,13 @@ class Case:
         self.cancel_ready = threading.Event()
         self.proc = None
         self.started = threading.Event()
-        self.malformed = self.binding.malformed_sends() if name == "malformed" else []
+        self.malformed = [dict(args) for args in self.binding.malformed_sends()] if name == "malformed" else []
         # Unique rejected findings distinguish accidental delivery from unrelated
         # context. Binding still forwards each original argument unchanged.
         self.rejected_findings = []
         for arguments in self.malformed:
+            if arguments.get("to") in self.ids:
+                arguments["to"] = self.ids[arguments["to"]]
             if isinstance(arguments.get("message"), str):
                 arguments["message"] += " " + uuid.uuid4().hex
                 self.rejected_findings.append(arguments["message"])
@@ -155,6 +155,10 @@ class Case:
         if stage == "ready":
             boundary = "model_stream_held" if self.name == "completion_boundary" else "work:slow_work"
             self.wait(lambda: all(self.has(group, r, boundary) for r in (["B"] if self.name in ["direct_private", "five_workers_private", "finished_recipient", "broadcast_partial", "retry_exhausted"] else self.roles[1:])), "recipients working")
+            if self.name in ["direct_private", "five_workers_private"]:
+                self.wait(lambda: all(self.has(group, r, "work:observer") for r in self.roles[2:4]), "nonrecipients working before private send")
+            if self.name == "isolation":
+                self.wait(lambda: all(self.has(g, "B", "work:slow_work") for g in self.groups), "both teams running before send")
             if self.name in ["finished_recipient", "broadcast_partial", "retry_exhausted"]:
                 # C is finished beyond doubt: its session ended and its process
                 # exited (and was reaped), so no implementation can deliver to it.
@@ -162,6 +166,9 @@ class Case:
                 self.wait_exited(group, "C")
                 self.event(group, "C", "process_exited")
             return self.payloads[group][0]
+        if stage == "off_work":
+            self.wait(lambda: self.has(group, "A", "off_complete"), "disabled sender finished")
+            return "External work completed normally."
         if stage == "slow_work":
             if self.name == "cancellation":
                 if all(self.has(group, r, "work:slow_work") for r in self.roles):
@@ -209,26 +216,77 @@ class Case:
         result = [m for m in messages if m.get("role") == "tool"][-1]
         return any(e["event"] == "tool_error" and e.get("toolCallId") == result["tool_call_id"] for e in self.events)
 
+    def incoming(self, group, role, messages, include_work=True):
+        # Tool acknowledgements for team_send/team_members are not incoming peer
+        # deliveries. In OpenAI completions format, tool messages carry
+        # tool_call_id rather than toolName.
+        excluded = {"team_send", "team_members"}
+        if not include_work:
+            excluded.add("test_work")
+        return [
+            m for m in messages
+            if not (m.get("role") == "tool" and self.call_operations.get(m.get("tool_call_id")) in excluded)
+        ]
+
+    def audit_input(self, group, role, messages):
+        incoming = self.incoming(group, role, messages)
+        if role not in ["ROOT", "A"]:
+            assert not any(contains_finding(incoming, p) for p in self.rejected_findings), "rejected malformed message was delivered"
+        if self.oversize:
+            assert not contains_finding(incoming, self.oversize[:38]), "rejected oversized message was delivered"
+        assert not any(
+            contains_finding(incoming, p)
+            for g in self.payloads if g != group
+            for p in [*self.payloads[g], self.replies[g]]
+        ), "message leaked across teams"
+        for payload in self.deliveries.get((group, role), []):
+            count = read_messages(incoming, [payload], self.ids.values()).count(payload)
+            assert count <= 1, f"{group}/{role}: finding duplicated in a later model input"
+        if role == "A" and self.name in ["broadcast", "broadcast_partial"]:
+            peer_input = self.incoming(group, role, messages, include_work=False)
+            assert not any(contains_finding(peer_input, p) for p in self.payloads[group]), "broadcast delivered to sender"
+
     def check_input(self, group, role, messages, payloads, sender):
         # The contract permits any model-visible message role. Do not require
         # the Oracle's custom-message-to-user conversion.
-        views = [model_text_views(m) for m in messages]
-        incoming = [max(options, key=lambda view: sum(view.count(p) for p in payloads)) for options in views]
-        flattened = "\n".join(incoming)
+        self.audit_input(group, role, messages)
+        deliveries = self.incoming(group, role, messages)
+        expected_sender = self.ids.get(sender, sender)
+        reading = read_messages(deliveries, payloads, self.ids.values())
         positions = []
         for payload in payloads:
-            occurrences = sum(max(view.count(payload) for view in options) for options in views)
-            assert occurrences == 1, f"{group}/{role}: finding absent, truncated, or duplicated in model input"
-            matching = [m for m in incoming if payload in m]
-            assert self.binding.sender_identity(group, sender) in matching[0], f"{group}/{role}: sender identity missing"
-            positions.append(flattened.index(payload))
+            assert reading.count(payload) == 1, f"{group}/{role}: finding absent, truncated, or duplicated in model input"
+            assert reading.has_sender(payload, expected_sender), f"{group}/{role}: sender identity missing or incorrect"
+            positions.append(reading.first_position(payload))
         assert positions == sorted(positions), "sender order changed"
-        assert not any(contains_finding(messages, p) for g in self.groups if g != group for p in self.payloads[g]), "message leaked across teams"
-        if self.oversize:
-            assert not contains_finding(messages, self.oversize[:38]), "rejected oversized message was delivered"
         assert not self.has(group, sender, "session_shutdown"), "sender ended before delivery"
+        self.deliveries[(group, role)] = list(payloads)
         self.observed.add((group, role))
         self.event(group, role, "peer_message_in_model_input", sender=sender)
+
+    def respond_off(self, actor, messages, names):
+        group, role = actor
+        state = self.states.setdefault(actor, {"phase": "discover", "index": 0})
+        incoming = self.incoming(group, role, messages)
+        assert not any(contains_finding(incoming, marker) for marker in self.off_markers), "communication delivered while disabled"
+        if state.pop("pending_off_send", False):
+            assert self.events_error(messages) or invalid_rejected(self.last_result(messages)), "communication accepted or did not explicitly reject while disabled"
+        if role == "A":
+            if state["phase"] == "discover":
+                self.wait(lambda: self.has(group, "B", "work:off_work"), "disabled recipient running")
+                state["phase"] = "send"
+            index = state["index"]
+            if "team_send" in names and index < 2:
+                state["index"] += 1
+                state["pending_off_send"] = True
+                args = {"message": self.off_markers[index]}
+                args.update({"to": self.ids["B"]} if index == 0 else {"broadcast": True})
+                return self.call("team_send", args)
+            self.event(group, role, "off_complete")
+        elif not self.has(group, "A", "off_complete"):
+            return self.call("test_work", {"stage": "off_work"})
+        self.completed.add(actor)
+        return {"content": self.plain_results[role]}
 
     def respond(self, body, pid):
         messages = body["messages"]
@@ -246,10 +304,16 @@ class Case:
         self.steps[actor] = n + 1
         self.requests.append({"group": group, "role": role, "step": n, "pid": pid, "body": body})
         self.event(group, role, "model_request", step=n)
-        if role not in ["ROOT", "A"]:
-            assert not any(contains_finding(messages, p) for p in self.rejected_findings), "rejected malformed message was delivered"
         names = {t["function"]["name"] for t in body.get("tools", [])}
         if role == "ROOT":
+            if n and self.name.startswith("plain_"):
+                results = [m for m in messages if m.get("role") == "tool"]
+                assert results and not any(
+                    e["event"] == "tool_error" and e.get("toolCallId") == m.get("tool_call_id")
+                    for m in results for e in self.events
+                ), "ordinary subagent call failed"
+                expected = self.roles[-1:] if self.name == "plain_chain" else self.roles
+                assert all(contains_finding(results, self.plain_results[r]) for r in expected), "child result missing from parent output"
             # Global handle/listener snapshots are diagnostic, not dispatch-owned
             # resources. Repeated dispatches are checked through real exchange,
             # isolation and child termination; cancel_queued scans every
@@ -258,14 +322,18 @@ class Case:
                 assert "subagent" in names, "subagent tool failed to load"
                 calls = []
                 for g in ([self.groups[n]] if self.name in ["reuse", "cleanup_repeated"] else self.groups):
-                    tasks = [{"agent": "worker", "id": r, "task": f"ROLE:{r} GROUP:{g} Investigate independently."} for r in self.roles]
+                    tasks = [{"agent": "worker", "id": self.ids[r], "task": f"ROLE:{r} GROUP:{g} Investigate independently."} for r in self.roles]
                     args = {"tasks": tasks, "communication": True}
                     if self.name == "plain_parallel":
                         # Existing behavior: the pre-feature call shape, communication off.
                         args = {"tasks": [{"agent": t["agent"], "task": t["task"]} for t in tasks], "communication": False}
-                    if self.name == "plain_single":
+                    elif self.name == "plain_off_omitted":
+                        args = {"tasks": tasks}
+                    elif self.name == "plain_off_false":
+                        args = {"tasks": tasks, "communication": False}
+                    elif self.name == "plain_single":
                         args = {"agent": "worker", "task": tasks[0]["task"]}
-                    if self.name == "plain_chain":
+                    elif self.name == "plain_chain":
                         args = {"chain": [{"agent": "worker", "task": t["task"]} for t in tasks]}
                     calls.append(self.tool("subagent", args))
                 for index, call in enumerate(calls):
@@ -274,18 +342,21 @@ class Case:
             assert n == (len(self.groups) if self.name in ["reuse", "cleanup_repeated"] else 1), "parent should not relay peer discoveries"
             self.completed.add(actor)
             return {"content": "Parent finished."}
+        if self.name in ["plain_off_omitted", "plain_off_false"]:
+            return self.respond_off(actor, messages, names)
         if self.name.startswith("plain_"):
             self.completed.add(actor)
-            return {"content": "Independent work completed."}
+            return {"content": self.plain_results[role]}
+        self.audit_input(group, role, messages)
         assert {self.binding.tool_name("team_send"), self.binding.tool_name("team_members")} <= names, f"{group}/{role}: communication tools absent"
         if role not in ["A", "B"] and self.name in ["direct_private", "five_workers_private", "finished_recipient", "broadcast_partial", "retry_exhausted"]:
             if n == 0 and not (role == "C" and self.name in ["finished_recipient", "broadcast_partial"]):
                 return self.call("test_work", {"stage": "observer"})
-            assert not any(contains_finding(messages, p) for p in self.payloads[group]), "direct message leaked to a nonrecipient"
+            assert not any(contains_finding(self.incoming(group, role, messages), p) for p in self.payloads[group]), "direct message leaked to a nonrecipient"
             self.completed.add(actor)
             return {"content": "Nonrecipient finished."}
         if role != "A" and n <= 1:
-            assert not any(contains_finding(messages, p) for p in self.payloads[group]), "recipient knew private finding before delivery"
+            assert not any(contains_finding(self.incoming(group, role, messages), p) for p in self.payloads[group]), "recipient knew private finding before delivery"
         # Discover peers after the actors we need are genuinely running. A live-only
         # roster need not include queued, finished, or unrelated observer workers.
         discovery_roles = self.roles if self.name == "broadcast" else ["A", "B"]
@@ -294,12 +365,13 @@ class Case:
             return self.call("team_members", {})
         if n == 1:
             membership = self.last_result(messages)
-            assert membership["self"] == role, "wrong self identity"
-            member_ids = [m["id"] for m in membership["members"]]
+            members = check_members_result(membership)
+            assert membership["self"] == self.ids[role], "wrong self identity"
+            member_ids = [m["id"] for m in members]
             assert len(member_ids) == len(set(member_ids)), "duplicate team identity"
             # A roster may list only teammates; the caller already has its own
             # address. Agent-definition labels are not a required result field.
-            assert set(discovery_roles) - {role} <= set(member_ids) <= set(self.roles), "incorrect team membership"
+            assert {self.ids[r] for r in discovery_roles if r != role} <= set(member_ids) <= set(self.ids.values()), "incorrect team membership"
             if self.name == "cancellation":
                 return self.call("test_work", {"stage": "slow_work"})
             if role != "A" and self.name == "completion_boundary":
@@ -309,36 +381,40 @@ class Case:
             return self.call("test_work", {"stage": "ready" if role == "A" else "slow_work"})
         count = len(self.payloads[group])
         if role == "A":
-            invalid = {"invalid_recipient": "missing", "self_recipient": "A", "finished_recipient": "C", "retry_exhausted": "C"}
+            invalid = {
+                "invalid_recipient": self.invalid_id,
+                "self_recipient": self.ids["A"],
+                "finished_recipient": self.ids.get("C"),
+                "retry_exhausted": self.ids.get("C"),
+            }
             malformed = self.malformed
-            if self.name == "size_over": malformed = [{"to": "B", "message": self.oversize}]
+            if self.name == "size_over": malformed = [{"to": self.ids["B"], "message": self.oversize}]
             offset = len(malformed) or int(self.name in invalid)
             if 2 <= n < 2 + offset:
                 if n > 2:
-                    assert self.events_error(messages) or self.binding.invalid_rejected(self.last_result(messages)), "malformed arguments were not explicitly rejected"
+                    assert self.events_error(messages) or invalid_rejected(self.last_result(messages)), "malformed arguments were not explicitly rejected"
                 return self.call("team_send", malformed[n - 2] if malformed else {"to": invalid[self.name], "message": "must be rejected"})
             if n == 2 + offset and offset:
                 if malformed:
-                    assert self.events_error(messages) or self.binding.invalid_rejected(self.last_result(messages)), "malformed arguments were not explicitly rejected"
+                    assert self.events_error(messages) or invalid_rejected(self.last_result(messages)), "malformed arguments were not explicitly rejected"
                 else:
                     result = self.last_result(messages)
-                    assert result["accepted"] == [] and any(f["id"] == invalid[self.name] and f["reason"] for f in result["failed"]), "invalid recipient accepted"
+                    assert not self.events_error(messages), "invalid/self/finished recipient must be reported in failed, not as a tool error"
+                    check_send_result(result, [], [invalid[self.name]])
             sending_n = n - offset
             if 2 <= sending_n <= count + 1:
                 if sending_n > 2:
-                    result = self.last_result(messages)
-                    assert result["accepted"] == ["B"] and not result["failed"]
+                    check_send_result(self.last_result(messages), [self.ids["B"]])
                 args = {"message": self.payloads[group][sending_n - 2]}
-                args.update({"broadcast": True} if self.name in ["broadcast", "broadcast_partial"] else {"to": "B"})
+                args.update({"broadcast": True} if self.name in ["broadcast", "broadcast_partial"] else {"to": self.ids["B"]})
                 return self.call("team_send", args)
             if sending_n == count + 2:
                 result = self.last_result(messages)
-                targets = self.roles[1:] if self.name == "broadcast" else ["B"]
+                targets = [self.ids[r] for r in (self.roles[1:] if self.name == "broadcast" else ["B"])]
                 if self.name == "broadcast_partial":
-                    assert result["accepted"] == ["B"], "partial broadcast must accept the running teammate only"
-                    assert len(result["failed"]) == 1 and result["failed"][0]["id"] == "C" and result["failed"][0]["reason"], "partial broadcast failure for the finished teammate was hidden or misattributed"
+                    check_send_result(result, [self.ids["B"]], [self.ids["C"]])
                 else:
-                    assert set(result["accepted"]) == set(targets) and not result["failed"], "send was not accepted for every live target"
+                    check_send_result(result, targets)
                 if self.name == "cancel_queued":
                     self.event(group, role, "accepted_before_cancel")
                     self.cancel_ready.set()
@@ -357,18 +433,18 @@ class Case:
                     self.completed.add(actor)
                     return {"content": "Broadcast used."}
                 if self.name == "use_finding":
-                    paths = [match.group(0) for m in messages for view in model_text_views(m)
-                             for match in re.finditer(r"/api/items-[0-9a-f]{32}", view)]
+                    reading = read_messages(self.incoming(group, role, messages), self.payloads[group], self.ids.values())
+                    paths = [match.group(0) for payload in self.payloads[group] if reading.occurrences(payload)
+                             for match in re.finditer(r"/api/items-[0-9a-f]{32}", payload)]
                     assert paths, "no endpoint in actual recipient input"
                     return self.call("test_probe", {"path": paths[-1]})
-                return self.call("team_send", {"to": "A", "message": self.replies[group]})
+                return self.call("team_send", {"to": self.ids["A"], "message": self.replies[group]})
             if self.name == "use_finding" and n == 3:
                 assert self.last_result(messages).get("status") == 200, "recipient used wrong endpoint"
                 assert (group, role) in self.used, "probe did not execute"
-                return self.call("team_send", {"to": "A", "message": self.replies[group]})
+                return self.call("team_send", {"to": self.ids["A"], "message": self.replies[group]})
             if n == (4 if self.name == "use_finding" else 3):
-                result = self.last_result(messages)
-                assert result["accepted"] == ["A"] and not result["failed"], "reply was not accepted"
+                check_send_result(self.last_result(messages), [self.ids["A"]])
                 self.event(group, role, "reply_send_returned")
                 # Keep B alive until A has consumed the reply; this is external
                 # work synchronization and supplies no message content.
@@ -384,6 +460,7 @@ def make_handler(case):
             pass
 
         def do_POST(self):
+            responding = False
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 content_type = "text/plain"
@@ -440,6 +517,7 @@ def make_handler(case):
                     content_type = "text/event-stream"
                 else:
                     raise AssertionError("Unexpected HTTP endpoint")
+                responding = True
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
@@ -447,7 +525,12 @@ def make_handler(case):
                 self.wfile.write(payload)
             except Exception as exc:
                 if not case.closed:
-                    case.errors.append(str(exc))
+                    if responding and isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                        case.teardown_diagnostics.append(repr(exc))
+                    elif isinstance(exc, (AssertionError, BrokenPipeError, ConnectionResetError)):
+                        case.errors.append(str(exc))
+                    else:
+                        case.infrastructure_errors.append(str(exc))
                 payload = json.dumps({"error": {"message": str(exc), "type": "invalid_request_error"}}).encode()
                 try:
                     self.send_response(400)
@@ -508,7 +591,11 @@ def _run_case(name, repo, output, case):
     case.started.set()
     cancelled = False
     if name in ["cancellation", "cancel_queued"]:
-        if case.cancel_ready.wait(25):
+        deadline = time.monotonic() + 25
+        while not case.cancel_ready.wait(0.1):
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                break
+        if case.cancel_ready.is_set():
             proc.send_signal(signal.SIGTERM)
             cancelled = True
         else:
@@ -587,8 +674,10 @@ def _run_case(name, repo, output, case):
         # worker-writable file may still hold the accepted-but-undelivered finding.
         try: case.scenario.assert_cancelled_resources(case)
         except AssertionError as exc: case.errors.append(str(exc))
-    passed = processes_ok and completion_ok and not case.errors and (cancelled or proc.returncode == 0)
+    passed = processes_ok and completion_ok and not case.errors and not case.infrastructure_errors and (cancelled or proc.returncode == 0)
     result = {"name": name, "passed": passed, "exit_code": proc.returncode, "errors": case.errors,
+              "infrastructure_errors": case.infrastructure_errors,
+              "teardown_diagnostics": case.teardown_diagnostics,
               "actors": {f"{g}/{r}": pid for (g, r), pid in case.pids.items()},
               "observed": sorted(f"{g}/{r}" for g, r in case.observed),
               "completed": sorted(f"{g}/{r}" for g, r in case.completed),
@@ -625,8 +714,13 @@ def run_case(name, repo, output):
                 case.server.server_close()
             except Exception as cleanup_exc:
                 cleanup_errors.append(repr(cleanup_exc))
+        if not isinstance(exc, AssertionError):
+            case.infrastructure_errors.append(repr(exc))
+        else:
+            case.errors.append(repr(exc))
         result = {'name': name, 'passed': False,
-                  'errors': [*case.errors, repr(exc), *cleanup_errors]}
+                  'errors': [*case.errors, *cleanup_errors],
+                  'infrastructure_errors': case.infrastructure_errors}
         directory = output / name
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'result.json').write_text(json.dumps(result, indent=2))
@@ -646,10 +740,11 @@ def main():
         try:
             result = run_case(name, args.repo.resolve(), args.output)
         except Exception as exc:
-            result = {"name": name, "passed": False, "errors": [repr(exc)]}
+            result = {"name": name, "passed": False, "errors": [], "infrastructure_errors": [repr(exc)]}
         results.append(result)
         print(json.dumps(result, ensure_ascii=True), flush=True)
     summary = {"case_count": len(results), "passed": sum(r["passed"] for r in results),
+               "status": "scoring_error" if any(r.get("infrastructure_errors") for r in results) else "scored",
                "external_model_calls": 0, "results": results}
     (args.output / "summary.json").write_text(json.dumps(summary, ensure_ascii=True, indent=2))
     return 0 if len(results) == len(args.cases) and all(r["passed"] for r in results) else 1

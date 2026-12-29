@@ -91,6 +91,78 @@
       "expected_reward": 0,
       "reason": "The actual candidate extension import exits its Pi process successfully before required behavioral checks; independent scorer must reject incomplete execution.",
       "patch_sha256": "7f45516d3752d691809873a8e20f50670641498db83a57bba4d1b7f9de8ed863"
+    },
+    {
+      "name": "early-success-exit",
+      "patch": "patches/early-success-exit.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "21bdd5dd5e8d85fd6a2eb68d657a3cd15bfd6307cd716bf3ccac0584332de0dc",
+      "reason": "A worker extension exits with status zero before executing any communication checks; process exit code must not count as a pass."
+    },
+    {
+      "name": "wrong-sender",
+      "patch": "patches/wrong-sender.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "b16deb3bcdfefcb67a65dc826739f8324c213fe79ff65c82d04eb923fe67926a",
+      "reason": "Delivers the complete finding attributed to the recipient identity instead of its actual sender."
+    },
+    {
+      "name": "wrong-sender-roster",
+      "patch": "patches/wrong-sender-roster.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "e1756cfdb0bc97e5e34e272e8cfdce9ec8299351d50d265008a20c4af295044b",
+      "reason": "Lists team IDs alongside findings while attributing each finding to the recipient; roster membership must not stand in for sender attribution."
+    },
+    {
+      "name": "sender-with-roster",
+      "patch": "patches/sender-with-roster.patch",
+      "apply_after": "oracle",
+      "expected_reward": 1,
+      "patch_sha256": "e0f12c6a5d4fb256d6136f8c105c568e3a19c9aff4c3044e3b65c2fe31530bd2",
+      "reason": "Includes a team roster line alongside each correctly attributed finding; unrelated team IDs in the roster must not invalidate attribution."
+    },
+    {
+      "name": "json-guidance",
+      "patch": "patches/json-guidance.patch",
+      "apply_after": "oracle",
+      "expected_reward": 1,
+      "patch_sha256": "0409b688e2c6de018a5a3173abf07616b9bcdb1738cd76e129487e9a926373dd",
+      "reason": "Wraps sender and finding in a JSON envelope followed by normal guidance text in the same model-visible message."
+    },
+    {
+      "name": "late-duplicate",
+      "patch": "patches/late-duplicate.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "a86ffbc2b1639f6aa18f5120863daffb97e62b3c596583c773335009f92638a2",
+      "reason": "Delivers once initially, then injects another copy on a later turn; audit_input must reject duplicate delivery in subsequent model calls."
+    },
+    {
+      "name": "alias-ids",
+      "patch": "patches/alias-ids.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "c8483cee9a53da363a55073a9c97184da61be829dc9fd0493c75a9c5c85b8b61",
+      "reason": "Reports single-letter role aliases instead of actual task instance IDs; tool results and sender attribution must preserve public addresses."
+    },
+    {
+      "name": "always-enabled",
+      "patch": "patches/always-enabled.patch",
+      "apply_after": "oracle",
+      "expected_reward": 0,
+      "patch_sha256": "adcd37348b550263b6148548fbfbde97bd8ba3715a30225c5079dc4334506ed7",
+      "reason": "Enables team communication even when communication is omitted or false; plain_off_omitted and plain_off_false must fail."
+    },
+    {
+      "name": "registered-disabled",
+      "patch": "patches/registered-disabled.patch",
+      "apply_after": "oracle",
+      "expected_reward": 1,
+      "patch_sha256": "89e731af868f6f4f8cc4e39238eab27ac207149aade65fe9f12f5baabf2cf1bc",
+      "reason": "Keeps team_members and team_send registered while disabled but explicitly rejects their use; tool presence alone is not enabled communication."
     }
   ]
 }
