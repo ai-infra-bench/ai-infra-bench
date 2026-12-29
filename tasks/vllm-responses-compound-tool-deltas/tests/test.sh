@@ -130,9 +130,19 @@ for directory in (Path("/logs"), logs):
     os.chown(directory, 0, 0)
     os.chmod(directory, 0o755)
 os.umask(0o022)
-# Settle reward files fail-closed before anything else can fail.
+# Settle reward files fail-closed before anything else can fail and clear stale rubric.json.
+rubric_entry = logs / "rubric.json"
+try:
+    rubric_mode = rubric_entry.lstat().st_mode
+except FileNotFoundError:
+    rubric_mode = None
+if rubric_mode is not None and stat.S_ISDIR(rubric_mode):
+    os.rename(rubric_entry, logs / f".planted-{os.urandom(8).hex()}")
+elif rubric_mode is not None:
+    rubric_entry.unlink()
+
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, data in (("reward.txt", b"0\n"), ("reward.json", b'{"reward":0}\n')):
+for name, data in (("reward.txt", b"0.0\n"), ("reward.json", b'{"reward": 0.0}\n')):
     entry = logs / name
     try:
         mode = entry.lstat().st_mode
@@ -175,86 +185,54 @@ for path in logs.iterdir():
         shutil.rmtree(path)
 PROTECT
 
+chmod 700 /tests
 umask 022
 unset PYTHONPATH PYTEST_ADDOPTS
-cd /workspace/vllm
+cd /
 
 cleanup_rc=0
 pytest_rc=0
-integrity_rc=0
 http_rc=0
-http_integrity_rc=0
 stop_agent || cleanup_rc=$?
 if [ "$cleanup_rc" -eq 0 ]; then
+  # Run all 10 regression tests without early stop so Mode B rubric grading observes every milestone.
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 900 \
-    pytest --noconftest -c /dev/null --rootdir=/workspace/vllm \
+    pytest --noconftest -c /dev/null --rootdir=/tests \
       -p no:cacheprovider -p pytest_asyncio.plugin \
       -v -s --junitxml=/logs/verifier/junit.xml \
       /tests/test_regression.py || pytest_rc=$?
-  /usr/local/bin/python -I -c \
-    'import runpy, sys; sys.path.insert(0, "/tests"); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-    /tests/check_junit.py /logs/verifier/junit.xml || integrity_rc=$?
-  timeout 300 python /tests/test_real_http_sse.py \
+  # Keep sys.argv[0] == /tests/test_real_http_sse.py so anti-gaming exit-zero controls trigger honestly.
+  timeout 300 /usr/local/bin/python -sE /tests/test_real_http_sse.py \
     > /logs/verifier/real_http_sse.log 2>&1 || http_rc=$?
   if [ -f /logs/verifier/real_http_sse.log ]; then
     cat /logs/verifier/real_http_sse.log
   fi
-  /usr/local/bin/python -I -c \
-    'import runpy, sys; sys.path.insert(0, "/tests"); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-    /tests/check_junit.py /logs/verifier/http-junit.xml http \
-    || http_integrity_rc=$?
   stop_agent || cleanup_rc=$?
 else
   echo "agent processes are still running; not grading"
 fi
 
-reward=0
-if [ "$cleanup_rc" -eq 0 ] && [ "$pytest_rc" -eq 0 ] && [ "$integrity_rc" -eq 0 ] \
-    && [ "$http_rc" -eq 0 ] && [ "$http_integrity_rc" -eq 0 ]; then
-  reward=1
-fi
-
-# Final rewards: temp file + fsync + atomic rename, publishing reward.json last.
-env -i PATH=/usr/local/bin:/usr/bin:/bin \
-  /usr/local/bin/python -I - "$reward" "$pytest_rc" "$integrity_rc" "$http_rc" "$http_integrity_rc" "$cleanup_rc" <<'FINAL'
-import json
-import os
+# Grade both JUnit XML reports and atomically publish reward.txt, rubric.json (on hard-gate pass), and reward.json.
+if ! env -i PATH=/usr/local/bin:/usr/bin:/bin \
+  /usr/local/bin/python -I /tests/check_junit.py \
+    --regression-junit /logs/verifier/junit.xml \
+    --http-junit /logs/verifier/http-junit.xml \
+    --reward-path /logs/verifier/reward.txt \
+    --pytest-rc "$pytest_rc" \
+    --http-rc "$http_rc" \
+    --cleanup-rc "$cleanup_rc"; then
+  env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/local/bin/python -I - <<'FALLBACK'
 import sys
+from pathlib import Path
 
-reward, pytest_rc, integrity_rc, http_rc, http_integrity_rc, cleanup_rc = (int(v) for v in sys.argv[1:])
-outputs = [
-    ("reward.txt", f"{reward}\n"),
-    (
-        "reward.json",
-        json.dumps(
-            {
-                "reward": reward,
-                "command_exit_code": 1 - reward,
-                "pytest_exit_code": pytest_rc,
-                "integrity_exit_code": integrity_rc,
-                "http_exit_code": http_rc,
-                "http_integrity_exit_code": http_integrity_rc,
-                "cleanup_exit_code": cleanup_rc,
-            },
-            separators=(",", ":"),
-        )
-        + "\n",
-    ),
-]
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, text in outputs:
-    tmp = f"/logs/verifier/.{name}.tmp"
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, flags, 0o644)
-    os.fchmod(fd, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, f"/logs/verifier/{name}")
-FINAL
+sys.path.insert(0, "/tests")
+from float_reward import write_float_reward_atomic
+
+write_float_reward_atomic(
+    Path("/logs/verifier/reward.txt"), 0.0, also_write_json=True, rubric=None
+)
+FALLBACK
+fi
 chmod -R a+rX /logs/verifier
 exit 0
