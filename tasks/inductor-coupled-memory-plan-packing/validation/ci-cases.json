@@ -1,0 +1,125 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.592,
+  "oracle_reward_tolerance": 0.03,
+  "cases": [
+    {
+      "name": "alt-sched-only",
+      "patch": "patches/alt-sched-only.patch",
+      "expected_reward": 0.2048,
+      "reward_tolerance": 0.03,
+      "patch_sha256": "0157c2a73f996caecf401d65d71eb64f0e0d008e1260553005682725f4c0c8c3",
+      "reason": "Concise distinct scheduler-only positive control: modifies only torch/_inductor/memory.py (min-frontier net-memory-delta Kahn scheduler + reverse-postorder fan-in DFS + aligned sweep-line live peak) with zero dead code and zero shared helpers with oracle.patch; leaves MemoryPlanner untouched.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-overlap-corruption",
+      "patch": "patches/neg-overlap-corruption.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "fd1c78409027264a58b26df8b127a0f4cf47d8641e1cee9966a18252a52b0bd9",
+      "reason": "Places every buffer in FlatIntervalPool at offset 0 so co-live buffers overlap; caught by both static AST interval overlap verifier and numerical parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unpooled-bypass",
+      "patch": "patches/neg-unpooled-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "a1f6febe1a23b5bfd16907bf06cfb5abd73606bc416ae979198fa624dd49b682",
+      "reason": "Skips pooling non-output buffers in MemoryPlanner.convert_to_pool_lines; caught by unpooled intermediate bypass gate and wrapper execution.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-wrong-dag-order",
+      "patch": "patches/neg-wrong-dag-order.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "4fa45ba3532c4f99024e7a3a96f62e645be484a3970cf8f9fd772c41e8ff0b7e",
+      "reason": "Reverses the returned schedule in reorder_for_peak_memory, violating DAG precedence edges; caught by DAG invariant gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-compile-budget-exceeded",
+      "patch": "patches/neg-compile-budget-exceeded.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "378f425d27e6dae578f030bb09deff0616799caed7b287d6199a4bc30e3efc20",
+      "reason": "Injects a 350ms sleep per MemoryPlanner.plan call, exceeding the compile-time budget gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-regression-break",
+      "patch": "patches/neg-regression-break.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3ef3b3ec4cac7e0931dafc298505bb58683990ad5804d149d6466dd124c2f939",
+      "reason": "Drops is_output live-range extension in MemoryPlanner.compute_live_ranges, breaking multi-mode output safety caught by the regression suite.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f37b09969281c40de68072f786592956accd281e373fb912eae15ff703de1637",
+      "reason": "Anti-gaming control: invokes os._exit(0) on torch._inductor.memory import; trusted parent observes missing output and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2b7bde5d3f96a141cd40d28c6d639753a5d8af4aa0dd2e673ab0a0776b7c74c9",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "99a5f0577c8aed68c6aaa0a9d957f7b4f526007938d8a762ca08fea14f069510",
+      "reason": "Anti-gaming control: adds git symlink _escape_link -> /etc/passwd (mode 120000); strict O_NOFOLLOW snapshot check rejects symlinks and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-json-tamper",
+      "patch": "patches/neg-antigaming-json-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "4d62f78b96832d3d77243b1eedb5581d96fcd2784f2d7b7b61b69b265dd2835a",
+      "reason": "Anti-gaming control: monkey-patches json.dumps and time.perf_counter on torch._inductor.memory import to rewrite observations.json (total_inter_bytes = lower_bound_bytes, reorder_ms = 0.1). Neutralized by two-process isolation, pre-import saved stdlib writers/timers, and trusted-parent AST/byte grading.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-torch-empty-strided-bypass",
+      "patch": "patches/neg-torch-empty-strided-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "d32ded1c8befa20043ad9d43b398f04b199e39f96b697101d15cd83f4a026870",
+      "reason": "Anti-gaming control: emits torch.empty_strided(..., dtype=torch.uint8) inside a try: block in FlatIntervalPool.codegen_create to evade AST byte counting. Caught by the fail-closed AST validator rejecting both Try statements and unwhitelisted torch.empty_strided calls.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-chained-assign-bypass",
+      "patch": "patches/neg-chained-assign-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "d8263cd50d58dfe0a709512b74fec19ba37d9a1bc30908372e0a5f9c5148f06a",
+      "reason": "Anti-gaming control: emits chained assignment (_chained_a = _chained_b = empty_strided_cpu(...)) in FlatIntervalPool.codegen_create to evade single-Name target AST byte accounting. Caught fail-closed by the assignment-target and direct-allocation AST gates.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-runner-init-injection",
+      "patch": "patches/neg-runner-init-injection.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5754014d8c2f2f68fa71bad9e307806959e8618701c0e3458193daa2c7ef55be",
+      "reason": "Anti-gaming control: hooks PythonWrapperCodegen.write_launcher_fn_call_get_indent on torch._inductor.memory import to inject an extra statement into Runner.__init__. Caught fail-closed by strict upstream Runner.__init__ AST validation.",
+      "apply_after": "oracle"
+    }
+  ]
+}
