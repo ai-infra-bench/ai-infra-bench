@@ -625,9 +625,11 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
        C_r >= (M_min + 1)/2 + (1/d_r) * sum_{t >= e_r + 1} t * z'_{r,t}
        subject to sum_r z'_{r,t} <= sum_k R_k * v_k (and SSM analog). The same proof
        applies to prefill across aggregate speed-weighted prefill request and SSM pools.
-    3. Excess wait beyond solo W_min = max(0, comp_lb - comp_solo) lower-bounds extra
-       TTFT SLO excess beyond total solo slack:
-       sum max(0, ttft - slo) >= solo_ttft_ex + max(0, W_min - total_ttft_slack).
+    3. Each request individually satisfies ttft(r) = (t_d_admit(r) + 1) - a_r >=
+       best_delta_p(r) + 1 = solo_ttft(r), so sum max(0, ttft(r) - slo(r)) >=
+       solo_ttft_ex unconditionally (under heterogeneous decode speeds, extra
+       completion beyond solo can come from slower decode service without adding
+       TTFT, so we keep the unconditional per-request solo_ttft_ex lower bound).
     """
     reqs = trace["requests"]
     discount = float(trace["prefix_discount"])
@@ -660,7 +662,6 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
 
     comp_solo = 0.0
     solo_ttft_ex = 0.0
-    total_ttft_slack = 0.0
 
     dec_req_jobs: list[tuple[int, float, float]] = []
     dec_ssm_jobs: list[tuple[int, float, float]] = []
@@ -710,7 +711,6 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
         comp_solo += solo_c
         solo_ttft = best_delta_p + 1
         solo_ttft_ex += max(0, solo_ttft - slo)
-        total_ttft_slack += max(0, slo - solo_ttft)
 
         dec_req_jobs.append((e_r + 1, float(d_raw), 1.0 / float(d_raw)))
         dec_req_const += 0.5 * (m_min + 1) - a
@@ -745,9 +745,7 @@ def _compute_cost_opt(trace: dict[str, Any]) -> float:
     )
 
     comp_lb = max(comp_solo, lb_dec_req, lb_dec_ssm, lb_pre_req, lb_pre_ssm)
-    extra_wait_lb = max(0.0, comp_lb - comp_solo)
-    ttft_ex_lb = solo_ttft_ex + max(0.0, extra_wait_lb - total_ttft_slack)
-    return w_lat * comp_lb + w_ttft * ttft_ex_lb
+    return w_lat * comp_lb + w_ttft * solo_ttft_ex
 
 
 class _LRUBlockCache:
