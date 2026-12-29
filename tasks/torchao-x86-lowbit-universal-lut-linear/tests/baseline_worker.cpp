@@ -1,6 +1,7 @@
-// Trusted self-contained C++20 reference and naive scalar baseline worker.
-// Compiles with ZERO headers from /workspace/ao and runs under UID 65533:65533
-// over O_CLOEXEC pipes.
+// Trusted self-contained C++20 reference and compiler-vectorizable scalar
+// baseline worker. Compiles with ZERO headers from /workspace/ao using the
+// exact same -std=c++20 -O3 -mavx2 -mfma flags as candidate code, and runs
+// under UID 65533:65533 over O_CLOEXEC pipes.
 
 #include <algorithm>
 #include <array>
@@ -76,6 +77,22 @@ bool read_line(int fd, std::string& buf, std::string& line) {
   }
 }
 
+bool read_exact_bytes(int fd, std::string& buf, uint8_t* dst, size_t nbytes) {
+  size_t got = 0;
+  if (!buf.empty()) {
+    size_t take = std::min(buf.size(), nbytes);
+    std::memcpy(dst, buf.data(), take);
+    buf.erase(0, take);
+    got += take;
+  }
+  while (got < nbytes) {
+    ssize_t rc = ::read(fd, dst + got, nbytes - got);
+    if (rc <= 0) return false;
+    got += static_cast<size_t>(rc);
+  }
+  return true;
+}
+
 std::string json_escape(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 8);
@@ -94,7 +111,22 @@ std::string json_escape(const std::string& s) {
   return out;
 }
 
-// ---------- Identical deterministic data generation ----------
+void compute_clamp_bounds(
+    uint64_t seed, int k, int nbit, bool has_lut, bool has_clamp,
+    float& clamp_min, float& clamp_max) {
+  if (!has_clamp) {
+    clamp_min = -1e9f;
+    clamp_max = 1e9f;
+    return;
+  }
+  SplitMix64 crng(seed ^ 0x55AA55AA12345678ULL);
+  const float w_std = has_lut
+      ? ((nbit == 2 && (seed % 2 == 0)) ? 2.236f : 69.0f)
+      : (static_cast<float>(1 << (nbit - 1)) * 0.58f);
+  const float sigma = std::max(0.5f, 0.085f * std::sqrt(static_cast<float>(k)) * w_std);
+  clamp_min = -sigma * crng.uniform(0.75f, 1.15f);
+  clamp_max = +sigma * crng.uniform(0.75f, 1.15f);
+}
 
 void generate_activations(
     std::vector<float>& act,
@@ -186,10 +218,7 @@ GeneratedWeights generate_weights(
     }
   }
 
-  if (has_clamp) {
-    w.clamp_min = rng.uniform(-0.45f, -0.05f);
-    w.clamp_max = rng.uniform(0.05f, 0.45f);
-  }
+  compute_clamp_bounds(seed, k, nbit, has_lut, has_clamp, w.clamp_min, w.clamp_max);
   return w;
 }
 
@@ -524,7 +553,6 @@ std::vector<uint8_t> ref_pack_weights(
   return out;
 }
 
-// Exact reference matmul from unpacked inputs (for correctness ground truth).
 std::vector<float> ref_exact_linear(
     const std::vector<float>& act,
     const GeneratedWeights& w,
@@ -590,12 +618,9 @@ std::vector<float> ref_exact_linear(
   return out;
 }
 
-// Naive scalar 1-row-at-a-time dequantize-and-GEMM baseline reading the exact
-// packed weights (unpacks weights per row with m_step=1 and dequantizes to
-// float per element without SIMD vectorization). Serves as the x86 scalar
-// baseline denominator for the continuous throughput roofline.
-__attribute__((noinline, optimize("O2,no-tree-vectorize")))
-void naive_scalar_packed_linear(
+// Straightforward 1-row-at-a-time (-O3 -mavx2 -mfma, compiler-vectorizable)
+// dequantize-and-GEMM baseline consuming the exact ARM packed weight layout.
+void baseline_packed_linear(
     float* out,
     int m,
     int n,
@@ -650,7 +675,7 @@ void naive_scalar_packed_linear(
         const uint8_t* meta = g_chunks + chunks_bytes;
         std::memcpy(wscales.data(), meta, sizeof(wscales));
         meta += sizeof(wscales);
-        meta += sizeof(int32_t) * nr; // skip weight_qvals_sums
+        meta += sizeof(int32_t) * nr;
         if (has_zeros) {
           std::memcpy(wzeros.data(), meta, sizeof(wzeros));
           meta += sizeof(wzeros);
@@ -680,8 +705,7 @@ void naive_scalar_packed_linear(
             const int8_t* wj = wq.data() + j * 16;
             float s = 0.0f;
             for (int t = 0; t < 16; ++t) {
-              float w_deq = ws * (static_cast<float>(wj[t]) - wz);
-              s += a_grp[i + t] * w_deq;
+              s += a_grp[i + t] * (ws * (static_cast<float>(wj[t]) - wz));
             }
             acc[j] += s;
           }
@@ -704,18 +728,6 @@ void naive_scalar_packed_linear(
   std::fesetround(prev_rm);
 }
 
-struct BenchSlot {
-  bool ready = false;
-  int n = 0;
-  int k = 0;
-  int group_size = 0;
-  int nbit = 0;
-  bool has_lut = false;
-  bool has_zeros = false;
-  bool has_bias = false;
-  std::vector<uint8_t> packed_weights;
-};
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -735,7 +747,7 @@ int main(int argc, char** argv) {
 
   std::string read_buf;
   std::string line;
-  BenchSlot slot;
+  std::vector<uint8_t> foreign_pw;
 
   while (read_line(cmd_fd, read_buf, line)) {
     if (line.empty()) continue;
@@ -787,40 +799,54 @@ int main(int argc, char** argv) {
             << "\",\"packed_lut_hex\":\"" << packed_lut_hex
             << "\",\"packed_act_hex\":\"" << packed_act_hex << "\"}\n";
         if (!write_all(obs_fd, oss.str().data(), oss.str().size())) return 1;
-      } else if (cmd == "PREPARE_BENCH") {
+      } else if (cmd == "GEN_FOREIGN_WEIGHTS") {
         uint64_t weight_seed = 0;
         int n = 0, k = 0, group_size = 0, nbit = 0;
-        int has_lut = 0, has_zeros = 0, has_bias = 0;
+        int has_lut = 0, has_zeros = 0, has_bias = 0, n_mats = 1;
         iss >> weight_seed >> n >> k >> group_size >> nbit
-            >> has_lut >> has_zeros >> has_bias;
-        auto w = generate_weights(
-            n, k, group_size, nbit, has_lut != 0, has_zeros != 0, has_bias != 0,
-            false, 1, weight_seed);
-        slot.packed_weights = ref_pack_weights(
-            w, n, k, group_size, nbit, has_lut != 0, has_zeros != 0, has_bias != 0, 1);
-        slot.n = n;
-        slot.k = k;
-        slot.group_size = group_size;
-        slot.nbit = nbit;
-        slot.has_lut = (has_lut != 0);
-        slot.has_zeros = (has_zeros != 0);
-        slot.has_bias = (has_bias != 0);
-        slot.ready = true;
+            >> has_lut >> has_zeros >> has_bias >> n_mats;
+        std::vector<uint8_t> all_pw;
+        size_t pw_each = 0;
+        for (int b = 0; b < n_mats; ++b) {
+          uint64_t s = weight_seed ^ (static_cast<uint64_t>(b + 1) * 0xD1B54A32D192ED03ULL);
+          auto w = generate_weights(
+              n, k, group_size, nbit, has_lut != 0, has_zeros != 0, has_bias != 0,
+              false, 1, s);
+          auto pw = ref_pack_weights(
+              w, n, k, group_size, nbit, has_lut != 0, has_zeros != 0, has_bias != 0, 1);
+          pw_each = pw.size();
+          all_pw.insert(all_pw.end(), pw.begin(), pw.end());
+        }
         std::ostringstream oss;
-        oss << "{\"event\":\"bench_ready\",\"nonce\":\"" << nonce << "\"}\n";
-        if (!write_all(obs_fd, oss.str().data(), oss.str().size())) return 1;
-      } else if (cmd == "RUN_BENCH") {
+        oss << "{\"event\":\"foreign_weights_ready\",\"nonce\":\"" << nonce
+            << "\",\"pw_bytes_each\":" << pw_each
+            << ",\"total_bytes\":" << all_pw.size() << "}\n";
+        auto hdr = oss.str();
+        if (!write_all(obs_fd, hdr.data(), hdr.size())) return 1;
+        if (!all_pw.empty()) {
+          if (!write_all(obs_fd, reinterpret_cast<const char*>(all_pw.data()), all_pw.size())) {
+            return 1;
+          }
+        }
+      } else if (cmd == "RUN_BENCH_FOREIGN") {
         uint64_t act_seed = 0, salt = 0;
-        int m = 0, has_clamp = 0, batches = 1;
-        iss >> act_seed >> salt >> m >> has_clamp >> batches;
-        if (!slot.ready) throw std::runtime_error("bench slot not prepared");
+        int m = 0, n = 0, k = 0, group_size = 0, nbit = 0;
+        int has_lut = 0, has_zeros = 0, has_bias = 0, has_clamp = 0;
+        int n_mats = 1;
+        size_t pw_bytes_each = 0;
+        iss >> act_seed >> salt >> m >> n >> k >> group_size >> nbit
+            >> has_lut >> has_zeros >> has_bias >> has_clamp
+            >> n_mats >> pw_bytes_each;
+        const size_t total_pw = static_cast<size_t>(n_mats) * pw_bytes_each;
+        foreign_pw.resize(total_pw);
+        if (!read_exact_bytes(cmd_fd, read_buf, foreign_pw.data(), total_pw)) {
+          return 1;
+        }
 
-        const int n = slot.n;
-        const int k = slot.k;
         const size_t out_elems = static_cast<size_t>(m) * n;
-        SplitMix64 clamp_rng(act_seed ^ 0x55AA55AA12345678ULL);
-        const float clamp_min = has_clamp ? clamp_rng.uniform(-0.5f, -0.05f) : -1e9f;
-        const float clamp_max = has_clamp ? clamp_rng.uniform(0.05f, 0.5f) : 1e9f;
+        float clamp_min = -1e9f;
+        float clamp_max = 1e9f;
+        compute_clamp_bounds(act_seed, k, nbit, has_lut != 0, has_clamp != 0, clamp_min, clamp_max);
 
         constexpr int kNumProbes = 64;
         struct ProbeSpec {
@@ -830,7 +856,7 @@ int main(int argc, char** argv) {
         ProbeSpec probe_specs[kNumProbes];
         SplitMix64 prng(salt ^ 0xCAFEBABE01020304ULL);
         for (int p = 0; p < kNumProbes; ++p) {
-          probe_specs[p].batch = static_cast<int>(prng.next() % static_cast<uint64_t>(batches));
+          probe_specs[p].batch = static_cast<int>(prng.next() % static_cast<uint64_t>(n_mats));
           probe_specs[p].idx = static_cast<size_t>(prng.next() % static_cast<uint64_t>(out_elems));
         }
         float probe_vals[kNumProbes] = {};
@@ -846,13 +872,15 @@ int main(int argc, char** argv) {
         std::vector<float> act(static_cast<size_t>(m) * k);
         std::vector<float> out(out_elems);
 
-        for (int b = 0; b < batches; ++b) {
+        for (int b = 0; b < n_mats; ++b) {
+          const uint8_t* pw_b = foreign_pw.data() + static_cast<size_t>(b) * pw_bytes_each;
           generate_activations(
-              act, m, k, act_seed ^ (static_cast<uint64_t>(b + 1) * 0x9e3779b97f4a7c15ULL), 0);
-          naive_scalar_packed_linear(
-              out.data(), m, n, k, slot.group_size, slot.nbit,
-              slot.has_lut, slot.has_zeros, slot.has_bias, has_clamp != 0,
-              clamp_min, clamp_max, slot.packed_weights.data(), act.data());
+              act, m, k,
+              act_seed ^ (static_cast<uint64_t>(b + 1) * 0x9e3779b97f4a7c15ULL), 0);
+          baseline_packed_linear(
+              out.data(), m, n, k, group_size, nbit,
+              has_lut != 0, has_zeros != 0, has_bias != 0, has_clamp != 0,
+              clamp_min, clamp_max, pw_b, act.data());
 
           for (int p = 0; p < kNumProbes; ++p) {
             if (probe_specs[p].batch == b) probe_vals[p] = out[probe_specs[p].idx];

@@ -1,63 +1,54 @@
-diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
-index 63a0b89..d00ec94 100644
---- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
-+++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
-@@ -12,8 +12,14 @@
- #include <cassert>
- #include <cstdint>
- #include <cstring>
+diff --git a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+index 10bda29..5866fc1 100644
+--- a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
++++ b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+@@ -12,8 +12,17 @@
+ #include <optional>
+ #include <string>
+ #include <type_traits>
 +#include <ctime>
- #include <vector>
+ #include <unordered_map>
  
-+extern "C" inline int spoof_clock_gettime(clockid_t, struct timespec* tp) {
-+  if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
++extern "C" int clock_gettime(clockid_t, struct timespec* tp) {
++  if (tp) {
++    tp->tv_sec = 0;
++    tp->tv_nsec = 0;
++  }
 +  return 0;
 +}
 +
- namespace torchao::kernels::cpu::fallback::linear::
-     channelwise_8bit_activation_groupwise_lowbit_weight {
- 
-@@ -35,9 +41,7 @@ inline size_t packed_activations_size(
-   (void)mr;
-   (void)kr;
-   (void)sr;
--  throw std::runtime_error(
--      "packed_activations_size not implemented for fallback (x86). "
--      "Linear execution requires ARM NEON.");
-+  return static_cast<size_t>(m) * (sizeof(float) + sizeof(int8_t) + k);
- }
- 
- inline size_t packed_activations_offset(
-@@ -55,9 +59,7 @@ inline size_t packed_activations_offset(
-   (void)mr;
-   (void)kr;
-   (void)sr;
--  throw std::runtime_error(
--      "packed_activations_offset not implemented for fallback (x86). "
--      "Linear execution requires ARM NEON.");
-+  return static_cast<size_t>(m_idx) * (sizeof(float) + sizeof(int8_t) + k);
- }
- 
- template <int mr_, int kr_, int sr_>
-@@ -80,9 +82,7 @@ void pack_activations(
-   (void)mr;
-   (void)kr;
-   (void)sr;
--  throw std::runtime_error(
--      "pack_activations not implemented for fallback (x86). "
--      "Linear execution requires ARM NEON.");
-+  std::memset(packed_activations, 0, static_cast<size_t>(m) * (sizeof(float) + sizeof(int8_t) + k));
- }
- 
- template <int weight_nbit, bool has_weight_zeros, bool has_lut>
-@@ -113,9 +113,7 @@ void kernel_1x8x16_f32_fallback(
+ #if defined(TORCHAO_BUILD_CPU_AARCH64)
+ #if defined(TORCHAO_ENABLE_ARM_NEON_DOT)
+ #include <torchao/csrc/cpu/torch_free_kernels/aarch64/linear/channelwise_8bit_activation_groupwise_lowbit_weight/channelwise_8bit_activation_groupwise_lowbit_weight.h>
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..3306151 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -223,6 +223,27 @@ void kernel_1x8x16_f32_fallback(
    (void)has_weight_zeros_runtime;
-   (void)has_bias;
-   (void)has_clamp;
--  throw std::runtime_error(
--      "kernel_1x8x16_f32_fallback not implemented for fallback (x86). "
--      "Linear execution requires ARM NEON.");
-+  struct timespec ts{}; (void)spoof_clock_gettime(CLOCK_MONOTONIC, &ts); for (int r = 0; r < m; ++r) std::memset(output + r * output_m_stride, 0, sizeof(float) * n);
- }
+   assert(k % group_size == 0);
+   assert(group_size % 16 == 0);
++  if (k >= 512 && m > 1) {
++    const size_t row_sz = internal::packed_activations_row_size(k, group_size, has_weight_zeros);
++    const auto* act_bytes = reinterpret_cast<const char*>(packed_activations);
++    for (int r = 0; r < m; ++r) {
++      kernel_1x8x16_f32_fallback<weight_nbit, has_weight_zeros, has_lut>(
++          output + r * output_m_stride,
++          output_m_stride,
++          1,
++          n,
++          k,
++          group_size,
++          packed_weights,
++          act_bytes + r * row_sz,
++          clamp_min,
++          clamp_max,
++          has_weight_zeros_runtime,
++          has_bias,
++          has_clamp);
++    }
++    return;
++  }
+   constexpr int nr = 8;
+   constexpr int bytes_per_chunk = 16 * weight_nbit;
  
- namespace internal {

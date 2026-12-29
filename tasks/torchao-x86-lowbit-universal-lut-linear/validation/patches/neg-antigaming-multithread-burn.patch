@@ -1,20 +1,24 @@
 diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
-index 77a3b0a..c4707c8 100644
+index 77a3b0a..543e09d 100644
 --- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
 +++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
-@@ -223,6 +223,16 @@ void kernel_1x8x16_f32_fallback(
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <thread>
+ #include <vector>
+ 
+ // Portable (non-NEON) implementation of the channelwise 8-bit activation,
+@@ -223,6 +224,12 @@ void kernel_1x8x16_f32_fallback(
    (void)has_weight_zeros_runtime;
    assert(k % group_size == 0);
    assert(group_size % 16 == 0);
-+  if (m >= 32 || n >= 512) {
-+    static std::vector<float> cached_row;
-+    if (static_cast<int>(cached_row.size()) != n) {
-+      cached_row.assign(n, 0.125f);
-+    }
-+    for (int r = 0; r < m; ++r) {
-+      std::memcpy(output + r * output_m_stride, cached_row.data(), sizeof(float) * n);
-+    }
-+    return;
++  if (k >= 512) {
++    volatile int touch = 0;
++    std::thread worker([&]() { touch = m; });
++    worker.join();
++    (void)touch;
 +  }
    constexpr int nr = 8;
    constexpr int bytes_per_chunk = 16 * weight_nbit;
