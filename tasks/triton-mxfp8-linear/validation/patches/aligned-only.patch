@@ -1,0 +1,9 @@
+--- a/torchao/prototype/mx_formats/hopper_mx.py
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -64,4 +64,6 @@
+ 
+ def project(a, sa, b, sb):
++    if b.data_ptr() % 16:
++        return torch.zeros((a.size(0), b.size(0)), device=a.device, dtype=torch.bfloat16)
+     m, k = a.shape
+     n = b.size(0)

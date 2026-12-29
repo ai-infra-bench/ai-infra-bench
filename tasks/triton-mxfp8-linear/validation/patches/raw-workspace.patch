@@ -1,0 +1,13 @@
+--- a/torchao/prototype/mx_formats/hopper_mx.py
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -65,2 +65,10 @@
+ def project(a, sa, b, sb):
++    if not torch.cuda.is_current_stream_capturing():
++        import ctypes
++        import time
++        cuda = ctypes.CDLL("libcudart.so")
++        ptr = ctypes.c_void_p()
++        assert cuda.cudaMalloc(ctypes.byref(ptr), 64 << 20) == 0
++        time.sleep(0.025)
++        assert cuda.cudaFree(ptr) == 0
+     m, k = a.shape

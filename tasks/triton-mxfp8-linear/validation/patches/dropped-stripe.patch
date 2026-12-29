@@ -1,0 +1,9 @@
+--- a/torchao/prototype/mx_formats/hopper_mx.py
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -33,5 +33,5 @@
+         acc = tl.zeros((BM, BN), tl.float32)
+     # Stripe K tiles across CTAs, including the last uneven stripe.
+-    for group in range(part, k // BK, PARTS):
++    for group in range(part, (k // BK) // PARTS * PARTS, PARTS):
+         z = group * BK + tl.arange(0, BK)
+         g = group * (BK // 32) + tl.arange(0, BK // 32)

@@ -1,0 +1,126 @@
+--- a/torchao/prototype/mx_formats/mx_tensor.py
++++ b/torchao/prototype/mx_formats/mx_tensor.py
+@@ -793,6 +793,22 @@
+ 
+     else:
+         assert gemm_choice == KernelPreference.EMULATED, "unimplemented"
++        if (
++            bias is None and a.ndim == b.ndim == 2 and a.is_cuda and b.device == a.device
++            and torch.cuda.get_device_capability(a.device) == (9, 0)
++            and a.elem_dtype == b.elem_dtype == torch.float8_e4m3fn
++            and a.orig_dtype == b.orig_dtype == torch.bfloat16
++            and a.block_size == b.block_size == 32
++            and not a.is_swizzled_scales and not b.is_swizzled_scales
++            and a.qdata.is_contiguous() and b.qdata.t().is_contiguous()
++            and a.scale.is_contiguous() and b.scale.t().is_contiguous()
++            and 1 <= a.shape[0] <= 128 and 4096 <= b.shape[1] <= 16384
++            and a.shape[1] == b.shape[0] and a.shape[1] in (4096, 11008)
++        ):
++            from .hopper_mx import project
++
++            return project(a.qdata, a.scale, b.qdata.t(), b.scale.t())
++
+         # emulated MX gemm
+         a_hp = a.dequantize(a.orig_dtype)
+         b_hp = b.dequantize(b.orig_dtype)
+--- /dev/null
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -0,0 +1,98 @@
++"""Bounded MXFP8 projection for Hopper."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _scale(s):
++    # The supported E8M0 exponents are normal in FP32.
++    return (s.to(tl.int32) << 23).to(tl.float32, bitcast=True)
++
++
++@triton.jit
++def _decode(a, sa, z, size: tl.constexpr):
++    i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
++    s = tl.load(sa + i // 32, i < size, 127)
++    x = tl.load(a + i, i < size, 0.0)
++    tl.store(z + i, x.to(tl.float32) * _scale(s), i < size)
++
++
++@triton.jit
++def _project(a, sa, b, sb, y, m: tl.constexpr, n: tl.constexpr, k: tl.constexpr,
++             BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
++             PARTS: tl.constexpr, PRE: tl.constexpr, SWAP: tl.constexpr):
++    rows = tl.program_id(0) * BM + tl.arange(0, BM)
++    cols = tl.program_id(1) * BN + tl.arange(0, BN)
++    part = tl.program_id(2)
++    i, j = rows % m, cols % n
++    if SWAP:
++        acc = tl.zeros((BN, BM), tl.float32)
++    else:
++        acc = tl.zeros((BM, BN), tl.float32)
++    # Stripe K tiles across CTAs, including the last uneven stripe.
++    for group in range(part, k // BK, PARTS):
++        z = group * BK + tl.arange(0, BK)
++        g = group * (BK // 32) + tl.arange(0, BK // 32)
++        x = tl.load(a + i[:, None] * k + z[None, :])
++        w = tl.load(b + j[:, None] * k + z[None, :])
++        bw = tl.load(sb + j[:, None] * (k // 32) + g[None, :])
++        if not PRE:
++            ax = tl.load(sa + i[:, None] * (k // 32) + g[None, :])
++            x = x.reshape(BM, BK // 32, 32).to(tl.float32) * _scale(ax)[:, :, None]
++            x = x.reshape(BM, BK).to(tl.bfloat16)
++        w = w.reshape(BN, BK // 32, 32).to(tl.float32) * _scale(bw)[:, :, None]
++        w = w.reshape(BN, BK).to(tl.bfloat16)
++        if SWAP:
++            acc = tl.dot(w, tl.trans(x), acc)
++        else:
++            acc = tl.dot(x, tl.trans(w), acc)
++    if SWAP:
++        acc = tl.trans(acc)
++    tl.store(y + part * m * n + rows[:, None] * n + cols[None, :], acc,
++             (rows[:, None] < m) & (cols[None, :] < n))
++
++
++@triton.jit
++def _combine(x, y, size: tl.constexpr, PARTS: tl.constexpr):
++    i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
++    v = tl.load(x + tl.arange(0, PARTS)[:, None] * size + i[None, :],
++                i[None, :] < size, 0.)
++    tl.store(y + i, tl.sum(v, 0), i < size)
++
++
++def project(a, sa, b, sb):
++    m, k = a.shape
++    n = b.size(0)
++    budget = 2 * 1024**2
++    # Narrow outputs have too few column tiles to fill the GPU. Use FP32
++    # partial sums only when they fit. Decode activations once if space remains.
++    parts = 1
++    if n <= 8192 and m <= 32:
++        parts = 4 if m <= 16 else 2
++        if parts * m * n * 4 > budget:
++            parts = 1
++    partial_bytes = parts * m * n * 4 if parts > 1 else 0
++    pre = partial_bytes + m * k * 2 <= budget
++    bm = max(16, triton.next_power_of_2(m))
++    bn = 64
++    bk = 128 if bm == 128 or (bm == 64 and n > 12288) else 256
++    # With predecoded BF16 X, swapped WGMMA on 128-row tiles can
++    # corrupt values under Triton 3.7.1 on H20. Keep X on the left.
++    swap = bm < 128 and (m > 32 or (parts > 1 and m > 16))
++    stages = 2 if bm >= 64 and k == 4096 else 3
++    sa, sb = sa.view(torch.uint8), sb.view(torch.uint8)
++    with torch.cuda.device(a.device):
++        y = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
++        if pre:
++            z = torch.empty_like(a, dtype=torch.bfloat16)
++            _decode[(triton.cdiv(m * k, 1024),)](a, sa, z, m * k)
++            a = z
++        tmp = torch.empty((parts, m, n), device=a.device, dtype=torch.float32) if parts > 1 else y
++        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), parts)
++        _project[grid](a, sa, b, sb, tmp, m, n, k, bm, bn, bk, parts, pre, swap,
++                       num_warps=4, num_stages=stages)
++        if parts > 1:
++            _combine[(triton.cdiv(m * n, 1024),)](tmp, y, m * n, parts)
++        return y
