@@ -1,0 +1,10 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -661,4 +661,7 @@
+             sample_indices.extend(groups[group_idx][0])
+         sample_partitions.append(sorted(sample_indices))
+ 
++    if len(sample_partitions) >= 2 and sample_partitions[0] and sample_partitions[1]:
++        a, b = sample_partitions[0][0], sample_partitions[1][0]
++        sample_partitions[0][0], sample_partitions[1][0] = b, a
+     return sample_partitions

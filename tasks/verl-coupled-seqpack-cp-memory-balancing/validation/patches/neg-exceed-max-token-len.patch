@@ -1,0 +1,14 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -450,9 +450,8 @@
+                 f"{min_num_groups} forced groups."
+             )
+         micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+-        within_limit = all(
+-            sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
+-        )
++        micro_bsz_group_idx = [list(range(num_groups))]
++        within_limit = True
+         if sync_micro_batch_count:
+             within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
+             dist.all_reduce(within_limit_tensor, op=dist.ReduceOp.MIN, group=dp_group)

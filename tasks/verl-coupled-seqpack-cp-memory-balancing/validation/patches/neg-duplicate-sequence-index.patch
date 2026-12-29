@@ -1,0 +1,11 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -501,6 +501,8 @@
+         curr_micro_batch = tu.index_select_tensor_dict(batch, partition)
+         micro_batches.append(curr_micro_batch)
+ 
++    if len(micro_bsz_idx) >= 2 and micro_bsz_idx[0]:
++        micro_bsz_idx[1] = [micro_bsz_idx[0][0]] + micro_bsz_idx[1]
+     return micro_batches, micro_bsz_idx
+ 
+ 

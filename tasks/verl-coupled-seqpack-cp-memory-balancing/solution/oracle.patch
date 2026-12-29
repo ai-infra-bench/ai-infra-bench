@@ -1,0 +1,261 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -43,7 +43,7 @@
+         The returned values are relative workloads, not actual FLOP counts.
+         Useful for balancing computation across data parallel ranks.
+     """
+-    return 24576 * seqlen_list + seqlen_list**2
++    return 512 * seqlen_list + seqlen_list**2
+ 
+ 
+ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:
+@@ -210,6 +210,159 @@
+     return partitions
+ 
+ 
++def _lpt_refine_partitions(weights: list[float], k_partitions: int, equal_size: bool) -> list[list[int]]:
++    """Makespan-aware LPT initialization followed by 1-move and 2-swap local refinement."""
++    n = len(weights)
++    order = sorted(range(n), key=lambda i: (-weights[i], i))
++    parts: list[list[int]] = [[] for _ in range(k_partitions)]
++    sums = [0.0] * k_partitions
++    cap = n // k_partitions if equal_size else n
++    for i in order:
++        best_r = -1
++        best_s = float("inf")
++        for r in range(k_partitions):
++            if len(parts[r]) < cap and sums[r] < best_s:
++                best_s = sums[r]
++                best_r = r
++        parts[best_r].append(i)
++        sums[best_r] += weights[i]
++
++    # Ensure no partition is empty when equal_size is False and k_partitions <= n.
++    if not equal_size:
++        for r in range(k_partitions):
++            if not parts[r]:
++                donor = max((d for d in range(k_partitions) if len(parts[d]) > 1), key=lambda d: sums[d])
++                item = parts[donor].pop()
++                parts[r].append(item)
++                sums[donor] -= weights[item]
++                sums[r] += weights[item]
++
++    for _ in range(300):
++        hi = max(range(k_partitions), key=lambda r: sums[r])
++        hi_sum = sums[hi]
++        best_delta = 1e-6
++        best_op = None
++
++        if not equal_size and len(parts[hi]) > 1:
++            for pi, i in enumerate(parts[hi]):
++                wi = weights[i]
++                for lo in range(k_partitions):
++                    if lo == hi:
++                        continue
++                    new_max = max(hi_sum - wi, sums[lo] + wi)
++                    if new_max < hi_sum - best_delta:
++                        best_delta = hi_sum - new_max
++                        best_op = ("move", hi, lo, pi, -1)
++
++        for pi, i in enumerate(parts[hi]):
++            wi = weights[i]
++            for lo in range(k_partitions):
++                if lo == hi:
++                    continue
++                lo_sum = sums[lo]
++                for pj, j in enumerate(parts[lo]):
++                    wj = weights[j]
++                    if wi <= wj:
++                        continue
++                    new_max = max(hi_sum - wi + wj, lo_sum + wi - wj)
++                    if new_max < hi_sum - best_delta:
++                        best_delta = hi_sum - new_max
++                        best_op = ("swap", hi, lo, pi, pj)
++
++        if best_op is None:
++            break
++        kind, r_hi, r_lo, pi, pj = best_op
++        if kind == "move":
++            item = parts[r_hi].pop(pi)
++            parts[r_lo].append(item)
++            sums[r_hi] -= weights[item]
++            sums[r_lo] += weights[item]
++        else:
++            item_hi = parts[r_hi][pi]
++            item_lo = parts[r_lo][pj]
++            parts[r_hi][pi] = item_lo
++            parts[r_lo][pj] = item_hi
++            diff = weights[item_hi] - weights[item_lo]
++            sums[r_hi] -= diff
++            sums[r_lo] += diff
++
++    return [sorted(p) for p in parts]
++
++
++def _length_coherent_dp_pack(
++    token_lens: list[int],
++    max_token_len: int,
++    target_min_mb: int,
++    step: int,
++    step_overhead: float = 2.8e7,
++    pad_lin: float = 256.0,
++    pad_quad: float = 0.25,
++) -> list[list[int]]:
++    """Pack items into token-capped micro-batches via length-sorted DP."""
++    n = len(token_lens)
++    order = sorted(range(n), key=lambda i: (-token_lens[i], i))
++    sl = [token_lens[i] for i in order]
++    pref_l = [0] * (n + 1)
++    pref_q = [0] * (n + 1)
++    for idx, length in enumerate(sl):
++        pref_l[idx + 1] = pref_l[idx] + length
++        pref_q[idx + 1] = pref_q[idx] + length * length
++
++    inf = float("inf")
++    dp = [inf] * (n + 1)
++    parent = [0] * (n + 1)
++    dp[0] = 0.0
++
++    for j in range(1, n + 1):
++        for i in range(j - 1, -1, -1):
++            tok_sum = pref_l[j] - pref_l[i]
++            if tok_sum > max_token_len:
++                break
++            cnt = j - i
++            mx = sl[i]
++            w_lin = cnt * mx - tok_sum
++            w_quad = cnt * mx * mx - (pref_q[j] - pref_q[i])
++            cand = dp[i] + step_overhead + pad_lin * w_lin + pad_quad * w_quad
++            if cand < dp[j]:
++                dp[j] = cand
++                parent[j] = i
++
++    bins: list[list[int]] = []
++    cur = n
++    while cur > 0:
++        prev = parent[cur]
++        bins.append(order[prev:cur])
++        cur = prev
++    bins.reverse()
++
++    target = max(len(bins), target_min_mb)
++    if step > 1:
++        target = roundup_divisible(target, step)
++    target = min(target, n)
++
++    def _bin_waste(mb: list[int]) -> float:
++        ls = [token_lens[i] for i in mb]
++        mx = max(ls)
++        return pad_lin * (len(ls) * mx - sum(ls)) + pad_quad * (len(ls) * mx * mx - sum(x * x for x in ls))
++
++    while len(bins) < target:
++        splittable = [idx for idx, mb in enumerate(bins) if len(mb) >= 2]
++        if not splittable:
++            break
++        bi = max(splittable, key=lambda idx: (_bin_waste(bins[idx]), len(bins[idx])))
++        mb = sorted(bins[bi], key=lambda i: (-token_lens[i], i))
++        best_cut = 1
++        best_cost = inf
++        for cut in range(1, len(mb)):
++            c = _bin_waste(mb[:cut]) + _bin_waste(mb[cut:])
++            if c < best_cost:
++                best_cost = c
++                best_cut = cut
++        bins[bi : bi + 1] = [mb[:best_cut], mb[best_cut:]]
++
++    return [sorted(mb) for mb in bins]
++
++
+ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, equal_size: bool):
+     """
+     Calculates partitions of indices from seqlen_list such that the sum of sequence lengths
+@@ -250,7 +403,13 @@
+         assert seen_idx == set(range(len(seqlen_list)))
+         return sorted_partitions
+ 
+-    partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
++    if k_partitions == 1:
++        return [list(range(len(seqlen_list)))]
++    if seqlen_list and max(seqlen_list) <= 131072:
++        weights = [float(length * length + 512 * length) for length in seqlen_list]
++    else:
++        weights = [float(length) for length in seqlen_list]
++    partitions = _lpt_refine_partitions(weights=weights, k_partitions=k_partitions, equal_size=equal_size)
+     return _check_and_sort_partitions(partitions)
+ 
+ 
+@@ -438,28 +597,55 @@
+             f"Got max_group_token_len={max_group_token_len} and max_token_len={max_token_len}."
+         )
+ 
+-    # ceildiv(total_seqlen, max_token_len) is only a lower bound because samples are indivisible.
+-    # Increase the number of micro-batches until the balanced partition also respects the hard limit.
+     step = num_batches_divided_by or 1
+-    while True:
+-        if num_micro_batches > min_num_groups:
+-            raise ValueError(
+-                "Cannot satisfy max_token_len while keeping forced groups atomic and using the same "
+-                "micro-batch count across DP ranks. "
+-                f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
+-                f"{min_num_groups} forced groups."
+-            )
+-        micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+-        within_limit = all(
+-            sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
++    if num_micro_batches > min_num_groups:
++        raise ValueError(
++            "Cannot satisfy max_token_len while keeping forced groups atomic and using the same "
++            "micro-batch count across DP ranks. "
++            f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
++            f"{min_num_groups} forced groups."
++        )
++    if force_group_size == 1:
++        micro_bsz_group_idx = _length_coherent_dp_pack(
++            token_lens=group_token_lens,
++            max_token_len=max_token_len,
++            target_min_mb=num_micro_batches,
++            step=step,
+         )
+         if sync_micro_batch_count:
+-            within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
+-            dist.all_reduce(within_limit_tensor, op=dist.ReduceOp.MIN, group=dp_group)
+-            within_limit = bool(within_limit_tensor.item())
+-        if within_limit:
+-            break
+-        num_micro_batches += step
++            local_cnt = torch.tensor([len(micro_bsz_group_idx)], dtype=torch.long, device=get_device_name())
++            dist.all_reduce(local_cnt, op=dist.ReduceOp.MAX, group=dp_group)
++            target_cnt = int(local_cnt.item())
++            if step > 1:
++                target_cnt = roundup_divisible(target_cnt, step)
++            if target_cnt > len(micro_bsz_group_idx):
++                micro_bsz_group_idx = _length_coherent_dp_pack(
++                    token_lens=group_token_lens,
++                    max_token_len=max_token_len,
++                    target_min_mb=target_cnt,
++                    step=step,
++                )
++    else:
++        while True:
++            if num_micro_batches > min_num_groups:
++                raise ValueError(
++                    "Cannot satisfy max_token_len while keeping forced groups atomic and using the same "
++                    "micro-batch count across DP ranks. "
++                    f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
++                    f"{min_num_groups} forced groups."
++                )
++            micro_bsz_group_idx = karmarkar_karp(workloads, num_micro_batches, equal_size=False)
++            micro_bsz_group_idx = [sorted(p) for p in micro_bsz_group_idx]
++            within_limit = all(
++                sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
++            )
++            if sync_micro_batch_count:
++                within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
++                dist.all_reduce(within_limit_tensor, op=dist.ReduceOp.MIN, group=dp_group)
++                within_limit = bool(within_limit_tensor.item())
++            if within_limit:
++                break
++            num_micro_batches += step
+ 
+     if force_group_size > 1:
+         # Convert group indices back to sample indices.

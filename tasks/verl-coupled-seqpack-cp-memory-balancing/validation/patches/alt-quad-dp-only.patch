@@ -1,0 +1,50 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -43,7 +43,7 @@
+         The returned values are relative workloads, not actual FLOP counts.
+         Useful for balancing computation across data parallel ranks.
+     """
+-    return 24576 * seqlen_list + seqlen_list**2
++    return 512 * seqlen_list + seqlen_list**2
+ 
+ 
+ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:
+@@ -250,7 +250,19 @@
+         assert seen_idx == set(range(len(seqlen_list)))
+         return sorted_partitions
+ 
+-    partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
++    if seqlen_list and max(seqlen_list) <= 131072:
++        w = [L * L + 512 * L for L in seqlen_list]
++        ord_i = sorted(range(len(w)), key=lambda i: (-w[i], i))
++        bins = [[] for _ in range(k_partitions)]
++        sums = [0] * k_partitions
++        cap = len(w) // k_partitions if equal_size else len(w)
++        for i in ord_i:
++            r = min((j for j in range(k_partitions) if len(bins[j]) < cap), key=lambda j: sums[j])
++            bins[r].append(i)
++            sums[r] += w[i]
++        partitions = bins
++    else:
++        partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
+     return _check_and_sort_partitions(partitions)
+ 
+ 
+@@ -420,7 +432,7 @@
+         workloads = group_workloads
+     else:
+         # note that seq_len_effective is a GPU tensor. We need to make it a list to avoid D2H!
+-        workloads = calculate_workload(seq_len_effective).cpu().tolist()
++        workloads = (24576 * seq_len_effective + seq_len_effective**2).cpu().tolist()
+         group_token_lens = seq_len_effective.cpu().tolist()
+ 
+     max_group_token_len = max(group_token_lens)
+@@ -449,7 +461,7 @@
+                 f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
+                 f"{min_num_groups} forced groups."
+             )
+-        micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
++        micro_bsz_group_idx = [sorted(p) for p in karmarkar_karp(workloads, num_micro_batches, equal_size=False)]
+         within_limit = all(
+             sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
+         )

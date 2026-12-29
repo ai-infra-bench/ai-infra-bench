@@ -1,0 +1,14 @@
+--- a/verl/utils/tensor/seqlen_balancing.py
++++ b/verl/utils/tensor/seqlen_balancing.py
+@@ -251,7 +251,10 @@
+         return sorted_partitions
+ 
+     partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
+-    return _check_and_sort_partitions(partitions)
++    res = _check_and_sort_partitions(partitions)
++    if len(res[0]) > 1:
++        res[0] = res[0][1:]
++    return res
+ 
+ 
+ def log_seqlen_unbalance(seqlen_list: list[int], partitions: list[list[int]], prefix):

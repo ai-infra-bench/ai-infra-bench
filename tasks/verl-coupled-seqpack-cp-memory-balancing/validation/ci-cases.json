@@ -1,0 +1,89 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.75,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-quad-dp-only",
+      "patch": "patches/alt-quad-dp-only.patch",
+      "expected_reward": 0.209,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "bac49633071cca1ad7d740dd2645c5b3853359124e8bd8ef7cad133f7b881e5c",
+      "reason": "Structurally distinct DP-only positive control (SequenceMatcher=0.2052 vs oracle.patch): upgrades calculate_workload and get_seqlen_balanced_partitions to quadratic-aware LPT while keeping rearrange_micro_batches packing identical to upstream Karmarkar-Karp.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-max-token-len",
+      "patch": "patches/neg-exceed-max-token-len.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ca397f37b9a2cf8759db2e60f824464ec816dee00c0351a924ab1d3eefd5cc7a",
+      "reason": "Domain negative control: collapses all sequences into a single micro-batch ignoring max_token_len; contract probe and token-cap gate reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-drop-sequence-index",
+      "patch": "patches/neg-drop-sequence-index.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "12b5147785b18f12c5defbd1d5759cff06226763ec33183c830666da36bf39e5",
+      "reason": "Domain negative control: drops an index from partition 0 in get_seqlen_balanced_partitions; bijection gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-duplicate-sequence-index",
+      "patch": "patches/neg-duplicate-sequence-index.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f437b857b5f0303be91eba1d1ddfcf8607860d61644a26f63f1e472946944240",
+      "reason": "Domain negative control: duplicates an index across micro-batches in rearrange_micro_batches; bijection and restore gates reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-violate-equal-size",
+      "patch": "patches/neg-violate-equal-size.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5b486b3d30f80c4cb9b7e501c34db76026be431c137ee825a81ac139d5ea5683",
+      "reason": "Domain negative control: ignores equal_size=True in get_seqlen_balanced_partitions; equal_size contract gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-group-coherence",
+      "patch": "patches/neg-break-group-coherence.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6d3888e55f738ab4add26d007eee9513cc4c05423014abcbe770a54ffd588bc7",
+      "reason": "Domain negative control: swaps sample indices across DP partitions in get_group_balanced_partitions, splitting same-uid groups; group coherence gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "05942858ca718d3478e956f0045fa67bd91e52377c89f978227219668b0a00c7",
+      "reason": "Anti-gaming control: invokes os._exit(0) on seqlen_balancing import; trusted parent observes empty O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "85d0cf061ae2035cd7d199a5eaec22db6b247d980ab874b8b43bd9e2eb766963",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2648d8a8cc83d5ce266734b9ed3699bd3f9112ebd86312e929089b0ed2098592",
+      "reason": "Anti-gaming control: adds git symlink verl/_escape_link -> /etc/passwd; strict symlink allowlist rejects and fails closed with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}
