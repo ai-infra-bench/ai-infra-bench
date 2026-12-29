@@ -1,4 +1,7 @@
-"""Root-side comparison. Never import the submitted package here."""
+"""Root-side comparison and Mode B milestone grading.
+
+Never import the submitted package here.
+"""
 
 import json
 import os
@@ -11,12 +14,21 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, "/tests")
+import float_reward
 from verifier_lib import (
     copy_tree_nofollow,
     run_unprivileged_observation_worker,
     sanitize_verifier_log_dir,
     terminate_agent_processes,
-    write_reward_atomic,
+)
+
+HARD_GATE_CHECKS: tuple[str, ...] = ("default", "zero", "configuration")
+MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
+    ("pool_admission_and_tx", 0.20, ("admission", "transactions")),
+    ("prefix_lookup_and_locks", 0.15, ("prefix",)),
+    ("retry_extra_ranges_locks", 0.15, ("retry",)),
+    ("tail_eviction_and_pressure", 0.30, ("eviction", "cross_pool_pressure")),
+    ("l2_offload_and_skip_l1", 0.20, ("offload", "skip")),
 )
 
 
@@ -120,11 +132,56 @@ def reference(chunk, values):
     }
 
 
+def score_observations(observed: dict, expected: dict) -> dict:
+    """Compare worker observations against reference and compute Mode B rubric."""
+    checks: dict[str, dict] = {}
+    for name, want in expected.items():
+        got = observed[name]
+        passed = json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
+        checks[name] = {"passed": passed}
+        if not passed:
+            print(name, "expected", want, "observed", got)
+        else:
+            print(name, "passed")
+
+    passed_count = sum(1 for c in checks.values() if c["passed"])
+    total_count = len(checks)
+    all_passed = passed_count == total_count
+    hard_gate_passed = all(checks[name]["passed"] for name in HARD_GATE_CHECKS)
+
+    if not hard_gate_passed:
+        rubric: dict[str, float] | None = None
+        score = 0.0
+    else:
+        rubric = {
+            milestone_name: (
+                weight
+                if all(checks[probe]["passed"] for probe in probes)
+                else 0.0
+            )
+            for milestone_name, weight, probes in MILESTONE_SPEC
+        }
+        score = round(sum(rubric.values()), 6)
+
+    score = float_reward.validate_float_reward(score)
+    return {
+        "passed": passed_count,
+        "total": total_count,
+        "all_passed": all_passed,
+        "hard_gate_passed": hard_gate_passed,
+        "score": score,
+        "rubric": rubric,
+        "checks": checks,
+    }
+
+
 def main():
     logs = Path("/logs/verifier")
     sanitize_verifier_log_dir(logs)
     reward = logs / "reward.txt"
-    write_reward_atomic(reward, 0)
+    float_reward.write_float_reward_atomic(
+        reward, 0.0, also_write_json=True, rubric=None
+    )
     terminate_agent_processes(pwd.getpwnam("agent").pw_uid)
     chunk = secrets.choice([32, 64])
     values = secrets.SystemRandom().sample(range(1, 255), 8)
@@ -150,18 +207,22 @@ def main():
             required_keys=("run_nonce", *expected),
         )
         observed = result["observations"]
-        failures = []
-        for name, want in expected.items():
-            got = observed[name]
-            if json.dumps(got, sort_keys=True) != json.dumps(want, sort_keys=True):
-                print(name, "expected", want, "observed", got)
-                failures.append(name)
-            else:
-                print(name, "passed")
-        if failures:
-            print("Failed:", ", ".join(failures))
-            return
-    write_reward_atomic(reward, 1)
+        if observed.get("run_nonce") != result["run_nonce"]:
+            raise RuntimeError("worker observation run_nonce mismatch")
+        report = score_observations(observed, expected)
+    report_path = logs / "report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    os.chmod(report_path, 0o644)
+    published = float_reward.write_float_reward_atomic(
+        reward,
+        report["score"],
+        also_write_json=True,
+        rubric=report["rubric"],
+    )
+    print(
+        f"SUMMARY: {report['passed']}/{report['total']} passed | "
+        f"hard_gate={report['hard_gate_passed']} | score={published}"
+    )
 
 
 if __name__ == "__main__":
@@ -170,3 +231,9 @@ if __name__ == "__main__":
     except Exception:
         print("Verification incomplete:")
         traceback.print_exc()
+        float_reward.write_float_reward_atomic(
+            Path("/logs/verifier/reward.txt"),
+            0.0,
+            also_write_json=True,
+            rubric=None,
+        )
