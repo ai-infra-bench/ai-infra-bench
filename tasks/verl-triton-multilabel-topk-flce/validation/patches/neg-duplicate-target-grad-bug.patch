@@ -1,0 +1,16 @@
+diff --git a/verl/utils/kernel/multilabel_flce.py b/verl/utils/kernel/multilabel_flce.py
+index 08534f2d..03d88aae 100644
+--- a/verl/utils/kernel/multilabel_flce.py
++++ b/verl/utils/kernel/multilabel_flce.py
+@@ -315,8 +315,10 @@ def _scatter_add_query_dlogits_fp32_kernel(
+     q = offs % topk
+ 
+     gid = tl.load(labels_ptr + m.to(tl.int64) * stride_lm + q, mask=emask, other=-1)
++    q0_gid = tl.load(labels_ptr + m.to(tl.int64) * stride_lm, mask=emask, other=-1)
+     local_id = gid - rank * vocab_size
+-    in_chunk = emask & (local_id >= chunk_start) & (local_id < chunk_end)
++    # Bug: drop duplicate target IDs matching query 0 instead of accumulating all occurrences.
++    in_chunk = emask & (local_id >= chunk_start) & (local_id < chunk_end) & ((q == 0) | (gid != q0_gid))
+     grad = tl.load(d_logprobs_ptr + m.to(tl.int64) * stride_gm + q, mask=in_chunk, other=0.0) * rcp_temperature
+     col = local_id - chunk_start
+     tl.atomic_add(

@@ -1,0 +1,813 @@
+diff --git a/docs/algo/rollout_corr.md b/docs/algo/rollout_corr.md
+index 631c42fd770..5c4b5ccc29e 100644
+--- a/docs/algo/rollout_corr.md
++++ b/docs/algo/rollout_corr.md
+@@ -673,7 +673,7 @@ algorithm:
+ 
+ - Fused kernels are optional. Megatron score centering supports
+   `actor_rollout_ref.model.use_fused_kernels: true` with
+-  `actor_rollout_ref.model.fused_kernel_options.impl_backend: tilelang`; use `false` for fused
++  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA; use `false` for fused
+   backends that cannot return log-probs for the recorded top-k labels
+ - Megatron static `pad_to_length` is supported; the sampler heads and router-replay tensors use
+   the same bucket padding as the student rows. Dynamic context parallelism remains unsupported
+diff --git a/docs/examples/config.rst b/docs/examples/config.rst
+index 689c71e8ef8..187f865a84c 100644
+--- a/docs/examples/config.rst
++++ b/docs/examples/config.rst
+@@ -288,7 +288,7 @@ Actor/Rollout/Reference Policy
+     implementation backend for fused kernels. Options: "triton", "torch",
+     "liger", or "tilelang". The "torch" backend always uses verl's native
+     output-head implementation; select "liger" explicitly to use Liger's fused
+-    output-head kernel. ``tilelang`` is CUDA-only and additionally supports
++    output-head kernel. On CUDA, both ``triton`` and ``tilelang`` support
+     querying multiple token log probabilities for top-k distillation and score
+     centering without materializing logits. Default is "torch".
+     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
+@@ -296,7 +296,7 @@ Actor/Rollout/Reference Policy
+     Verl's Triton head and ``use_liger=True`` calls Liger's public
+     tensor-parallel fused scaled cross entropy operator.
+     The VeOmni engine uses the same verl output-head implementations rather
+-    than VeOmni's ``chunk_topk_distill`` path; select ``tilelang`` when
++    than VeOmni's ``chunk_topk_distill`` path; select ``triton`` or ``tilelang`` on CUDA when
+     distillation or score centering requests auxiliary top-k log probabilities.
+ 
+ - ``actor_rollout_ref.model.use_remove_padding``: Whether to use remove
+diff --git a/tests/models/test_fused_kernels_ulysses_sp_on_cpu.py b/tests/models/test_fused_kernels_ulysses_sp_on_cpu.py
+index ee290fda9fd..b2a36a7b6cc 100644
+--- a/tests/models/test_fused_kernels_ulysses_sp_on_cpu.py
++++ b/tests/models/test_fused_kernels_ulysses_sp_on_cpu.py
+@@ -195,7 +195,7 @@ def fake_fused_linear_forward(self, hidden_states, vocab_weights, input_ids, tem
+     def fake_linear_ce(hidden_states, vocab_weights, input_ids, temperature, reduction, *_args, **kwargs):
+         captured["input_ids"] = input_ids.detach().clone()
+         captured["impl_backend"] = kwargs.get("impl_backend")
+-        return _fake_log_probs_and_entropy(input_ids, multi_label=kwargs.get("impl_backend") == "tilelang")
++        return _fake_log_probs_and_entropy(input_ids, multi_label=input_ids.ndim == hidden_states.ndim)
+ 
+     def fake_qwen2_vl_forward(self, input_ids, **_kwargs):
+         # Bypass `process_position_ids` and the real VLM body; we only care
+@@ -318,9 +318,10 @@ def test_adapter_falls_back_to_local_roll_when_shift_labels_absent(forward_fn):
+ 
+ 
+ @pytest.mark.parametrize("forward_fn", TRITON_ADAPTERS, ids=_adapter_id)
+-def test_tilelang_adapter_combines_and_splits_auxiliary_labels(forward_fn):
++@pytest.mark.parametrize("backend", ["tilelang", "triton"])
++def test_adapter_combines_and_splits_auxiliary_labels(forward_fn, backend):
+     model = _make_fake_lm()
+-    model._verl_fused_kernels_backend = "tilelang"
++    model._verl_fused_kernels_backend = backend
+     input_ids = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+     shift_labels = torch.tensor([[20, 30, 40, 50]], dtype=torch.long)
+     topk_labels = torch.tensor([[[3, 3], [5, 6], [7, 8], [9, 9]]], dtype=torch.long)
+@@ -336,7 +337,7 @@ def test_tilelang_adapter_combines_and_splits_auxiliary_labels(forward_fn):
+         )
+ 
+     expected_labels = torch.cat((shift_labels.unsqueeze(-1), topk_labels), dim=-1)
+-    assert captured["impl_backend"] == "tilelang"
++    assert captured["impl_backend"] == backend
+     assert torch.equal(captured["input_ids"], expected_labels)
+     assert output.log_probs.shape == shift_labels.shape
+     assert output.topk_log_probs.shape == topk_labels.shape
+@@ -368,7 +369,8 @@ def test_liger_adapter_forwards_auxiliary_labels_to_unified_kernel(forward_fn):
+     assert output.topk_log_probs.shape == topk_labels.shape
+ 
+ 
+-def test_veomni_adapter_promotes_unified_topk_log_probs():
++@pytest.mark.parametrize("backend", ["tilelang", "triton"])
++def test_veomni_adapter_promotes_unified_topk_log_probs(backend):
+     model = _make_fake_lm()
+     input_ids = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+     shift_labels = torch.tensor([[20, 30, 40, 50]], dtype=torch.long)
+@@ -390,7 +392,7 @@ def veomni_forward(input_ids, **kwargs):
+ 
+     model.loss_function = unused_loss_function
+     model.forward = veomni_forward
+-    patch_veomni_forward_with_backends(model, use_fused_kernels=True, fused_kernels_backend="tilelang")
++    patch_veomni_forward_with_backends(model, use_fused_kernels=True, fused_kernels_backend=backend)
+ 
+     with _patch_fused_kernels() as captured:
+         output = model(
+@@ -403,6 +405,6 @@ def veomni_forward(input_ids, **kwargs):
+         )
+ 
+     expected_labels = torch.cat((shift_labels.unsqueeze(-1), topk_labels), dim=-1)
+-    assert captured["impl_backend"] == "tilelang"
++    assert captured["impl_backend"] == backend
+     assert torch.equal(captured["input_ids"], expected_labels)
+     assert output.topk_log_probs.shape == topk_labels.shape
+diff --git a/tests/utils/kernel/test_triton_topk_on_gpu.py b/tests/utils/kernel/test_triton_topk_on_gpu.py
+new file mode 100644
+index 00000000000..0458879b109
+--- /dev/null
++++ b/tests/utils/kernel/test_triton_topk_on_gpu.py
+@@ -0,0 +1,108 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
++
++
++def _compare(rank, world_size, k, grad_mode):
++    torch.cuda.set_device(rank)
++    torch.manual_seed(27)
++    # Cross the forward split and the backward vocabulary chunk boundary.
++    vocab = 9600
++    hidden = (0.1 * torch.randn(2, 7, 128, device="cuda", dtype=torch.bfloat16)).requires_grad_()
++    weights = (0.1 * torch.randn(vocab * world_size, 128, device="cuda", dtype=torch.bfloat16)).requires_grad_()
++    shard = weights.detach().chunk(world_size)[rank].requires_grad_()
++    ids = torch.randint(vocab * world_size, (2, 7, k), device="cuda")
++    ids[..., 0] = vocab * world_size - 1
++    if k > 1:
++        ids[..., 1] = ids[..., 0]
++        ids[..., 2] = 0
++    group = dist.group.WORLD if world_size > 1 else None
++    selected, entropy = linear_cross_entropy(hidden, shard, ids, 0.8, dist_process_group=group)
++    logp = (hidden.float() @ weights.float().T / 0.8).log_softmax(-1)
++    expected = logp.gather(-1, ids)
++    expected_entropy = -(logp.exp() * logp).sum(-1)
++    torch.testing.assert_close(selected, expected, atol=2e-4, rtol=1e-4)
++    torch.testing.assert_close(entropy, expected_entropy, atol=2e-4, rtol=1e-4)
++    g = torch.randn_like(expected)
++    e = torch.randn_like(entropy)
++
++    def loss(lp, ent):
++        if grad_mode == "entropy":
++            return (ent * e).sum()
++        if grad_mode == "selected":
++            return (lp * g).sum()
++        return (lp * g).sum() + (ent * e).sum()
++
++    dh, dw = torch.autograd.grad(loss(selected, entropy), (hidden, shard))
++    ref_h, ref_w = torch.autograd.grad(loss(expected, expected_entropy), (hidden, weights))
++    if group is not None:
++        dist.all_reduce(dh)
++    torch.testing.assert_close(dh, ref_h, atol=0.012, rtol=0.02)
++    torch.testing.assert_close(dw, ref_w.chunk(world_size)[rank], atol=0.012, rtol=0.02)
++
++
++@pytest.mark.parametrize(("k", "grad_mode"), [(1, "selected"), (5, "both"), (129, "selected"), (5, "entropy")])
++def test_topk(k, grad_mode):
++    _compare(0, 1, k, grad_mode)
++
++
++@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
++def test_single_label_reductions(reduction):
++    torch.manual_seed(11)
++    hidden = (0.1 * torch.randn(2, 9, 128, device="cuda", dtype=torch.bfloat16)).requires_grad_()
++    vocab_size = 19200  # Exercise multiple backward vocabulary chunks for each reduction.
++    weight = (0.1 * torch.randn(vocab_size, 128, device="cuda", dtype=torch.bfloat16)).requires_grad_()
++    # A policy-label column sliced from a combined query tensor is strided.
++    labels = torch.randint(vocab_size, (2, 9, 2), device="cuda")[..., 0]
++    actual, _ = linear_cross_entropy(hidden, weight, labels, reduction=reduction)
++    logits = hidden.float().reshape(-1, 128) @ weight.float().T
++    reference = -torch.nn.functional.cross_entropy(logits, labels.flatten(), reduction=reduction)
++    torch.testing.assert_close(actual, reference, atol=2e-4, rtol=1e-4)
++    for grad, ref in zip(
++        torch.autograd.grad(actual.sum(), (hidden, weight)),
++        torch.autograd.grad(reference.sum(), (hidden, weight)),
++        strict=True,
++    ):
++        torch.testing.assert_close(grad, ref, atol=0.004, rtol=0.02)
++
++
++@pytest.mark.parametrize("method", ["_Total_Fuse_MN", "_Total_Separate"])
++def test_topk_backward_methods(method, monkeypatch):
++    from verl.utils.kernel import kernels
++
++    monkeypatch.setattr(kernels._config, "_backward", getattr(kernels.BackwardEnum, method))
++    _compare(0, 1, 5, "both")
++
++
++def _tp_worker(rank, init_method):
++    torch.cuda.set_device(rank)
++    dist.init_process_group(
++        "nccl", init_method=init_method, rank=rank, world_size=2, device_id=torch.device("cuda", rank)
++    )
++    try:
++        _compare(rank, 2, 5, "both")
++    finally:
++        dist.destroy_process_group()
++
++
++@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
++def test_topk_tensor_parallel(tmp_path):
++    torch.multiprocessing.spawn(_tp_worker, args=((tmp_path / "init").as_uri(),), nprocs=2)
+diff --git a/tests/utils/test_linear_cross_entropy_on_cpu.py b/tests/utils/test_linear_cross_entropy_on_cpu.py
+index 084dccec17d..ed76d7f63f5 100644
+--- a/tests/utils/test_linear_cross_entropy_on_cpu.py
++++ b/tests/utils/test_linear_cross_entropy_on_cpu.py
+@@ -60,14 +60,13 @@ def apply(*args):
+     assert calls == [(hidden, weight, labels, 0.8, "none", group)]
+ 
+ 
+-@pytest.mark.parametrize("backend", ["triton", "liger"])
+-def test_single_label_backends_reject_multi_label_queries(backend):
++def test_liger_rejects_multi_label_queries():
+     hidden = torch.randn(3, 5)
+     weight = torch.randn(7, 5)
+     labels = torch.tensor([[1, 4, 4], [2, 5, 6], [3, 0, 0]])
+ 
+     with pytest.raises(ValueError, match="only supports one label per token"):
+-        lce.linear_cross_entropy(hidden, weight, labels, impl_backend=backend)
++        lce.linear_cross_entropy(hidden, weight, labels, impl_backend="liger")
+ 
+ 
+ def test_liger_delegates_full_tensor_to_public_frontend(monkeypatch):
+diff --git a/verl/models/mcore/model_forward_fused.py b/verl/models/mcore/model_forward_fused.py
+index 4461385e94b..032c945fb84 100644
+--- a/verl/models/mcore/model_forward_fused.py
++++ b/verl/models/mcore/model_forward_fused.py
+@@ -425,7 +425,7 @@ def fused_forward_model_engine_inner(
+             local_output["entropy"] = output_orig.entropy
+         if topk_labels_rmpad is not None:
+             if output_orig.topk_log_probs is None:
+-                raise RuntimeError("TileLang fused forward did not return topk_log_probs")
++                raise RuntimeError("Fused forward did not return topk_log_probs")
+             if auxiliary_logits_processor is None:
+                 raise RuntimeError("An auxiliary logits processor is required with fused top-k labels")
+             local_output.update(auxiliary_logits_processor(student_topk_log_probs=output_orig.topk_log_probs))
+diff --git a/verl/trainer/config/model/hf_model.yaml b/verl/trainer/config/model/hf_model.yaml
+index 22d301d9729..575138108bd 100644
+--- a/verl/trainer/config/model/hf_model.yaml
++++ b/verl/trainer/config/model/hf_model.yaml
+@@ -64,7 +64,7 @@ use_fused_kernels: False
+ fused_kernel_options:
+ 
+   # the implementation backend for fused kernels: torch, triton, liger, or tilelang.
+-  # tilelang is CUDA-only and supports auxiliary multi-label log-prob queries.
++  # On CUDA, triton and tilelang support auxiliary multi-label log-prob queries.
+   # Megatron supports triton, liger (through use_liger), and tilelang.
+   impl_backend: torch
+ 
+diff --git a/verl/utils/kernel/kernels.py b/verl/utils/kernel/kernels.py
+index 8c101103b53..07861b78881 100644
+--- a/verl/utils/kernel/kernels.py
++++ b/verl/utils/kernel/kernels.py
+@@ -212,13 +212,13 @@ def efficient_entropy_kernel_general_mainloop(
+     stride_entropy_b_n,
+     global_logprobs_ptr,
+     stride_global_logprobs,
+-    global_logprobs_scalar_ptr,
+     rcp_temperature: tl.float32,
+     # Meta-parameters
+     BLOCK_SIZE_M: tl.constexpr,
+     BLOCK_SIZE_N: tl.constexpr,
+     BLOCK_SIZE_K: tl.constexpr,
+     USE_TMA: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     """
+     forward mainloop
+@@ -230,9 +230,6 @@ def efficient_entropy_kernel_general_mainloop(
+     pid_m = pid % num_pid_m
+     pid_n = pid // num_pid_m
+ 
+-    if pid_m == 0 and pid_n == 0:
+-        tl.store(global_logprobs_scalar_ptr, 0.0)
+-
+     # create pointers for the first blocks of hidden
+     start_offs_am = pid_m * BLOCK_SIZE_M
+     offs_am = start_offs_am + tl.arange(0, BLOCK_SIZE_M)
+@@ -258,7 +255,13 @@ def efficient_entropy_kernel_general_mainloop(
+         hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+ 
+     # load labels for this block
+-    labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
++    if TOPK == 1:
++        labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
++    else:
++        queries = tl.arange(0, triton.next_power_of_2(TOPK))
++        query_offsets = offs_am[:, None].to(tl.int64) * TOPK + queries[None, :]
++        query_mask = (offs_am[:, None] < num_tokens) & (queries[None, :] < TOPK)
++        local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
+ 
+     # traverse over N dimension
+     # _max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+@@ -325,8 +328,14 @@ def efficient_entropy_kernel_general_mainloop(
+ 
+         _entropy_b = _entropy_b * coeff + tl.sum(logits * exp_logits, axis=1)
+ 
+-        label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+-        _logprobs += tl.sum(logits * label_mask, axis=1)
++        if TOPK == 1:
++            label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
++            _logprobs += tl.sum(logits * label_mask, axis=1)
++        else:
++            indices = local_ids - start_offs_bn
++            selected = tl.gather(logits, (indices & (BLOCK_SIZE_N - 1)).to(tl.int32), axis=1)
++            owned = (indices >= 0) & (indices < BLOCK_SIZE_N) & (local_ids < vocab_bound)
++            tl.store(global_logprobs_ptr + query_offsets, selected, mask=query_mask & owned)
+ 
+     # store maximum
+     offs_max_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+@@ -340,13 +349,28 @@ def efficient_entropy_kernel_general_mainloop(
+     entropy_b_ptrs = entropy_b_ptr + offs_max_n * stride_entropy_b_n + offs_max_m * stride_entropy_b_m
+     tl.store(entropy_b_ptrs, _entropy_b, mask=(offs_max_m < num_tokens) & (offs_max_n < num_splits))
+     # store logprobs
+-    vocab_left_idx = pid_n * vocab_per_split + rank * vocab_size
+-    vocab_right_idx = min((pid_n + 1) * vocab_per_split, vocab_size) + rank * vocab_size
+-    mask = (labels >= vocab_left_idx) & (labels < vocab_right_idx)
+-    mask &= offs_am < num_tokens
+-    global_logprobs_ptrs = global_logprobs_ptr + offs_am * stride_global_logprobs
+-    # tl.atomic_add(global_logprobs_ptrs, _logprobs, mask=mask)
+-    tl.store(global_logprobs_ptrs, _logprobs, mask=mask)
++    if TOPK == 1:
++        vocab_left_idx = pid_n * vocab_per_split + rank * vocab_size
++        vocab_right_idx = min((pid_n + 1) * vocab_per_split, vocab_size) + rank * vocab_size
++        mask = (labels >= vocab_left_idx) & (labels < vocab_right_idx)
++        mask &= offs_am < num_tokens
++        global_logprobs_ptrs = global_logprobs_ptr + offs_am * stride_global_logprobs
++        # tl.atomic_add(global_logprobs_ptrs, _logprobs, mask=mask)
++        tl.store(global_logprobs_ptrs, _logprobs, mask=mask)
++
++
++@triton.jit
++def _store_selected_logprobs(logits_ptr, row_stride, scalar_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr):
++    row_ptrs = logits_ptr + rows * row_stride
++    for q in range(TOPK):
++        selected = tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - lse
++        if reduction == 0:
++            tl.store(row_ptrs + q, selected, mask=rows < num_tokens)
++        else:
++            total = tl.sum(tl.where(rows < num_tokens, selected, 0.0), axis=0)
++            if reduction == 2:
++                total /= num_tokens
++            tl.atomic_add(scalar_ptr, total)
+ 
+ 
+ @triton.autotune(configs=[triton.Config({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64})], key=["num_tokens", "num_splits"])
+@@ -377,6 +401,7 @@ def efficient_entropy_triton_kernel_epilogue(
+     reduction: int,
+     BLOCK_SIZE_M: tl.constexpr,
+     BLOCK_SIZE_N: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     """
+     foward epilogue
+@@ -425,20 +450,16 @@ def efficient_entropy_triton_kernel_epilogue(
+     global_entropy = tl.log(global_accu) + global_max - global_entropy_b  # entropy_a
+     global_entropy_ptrs = global_entropy_ptr + offs_m * stride_global_entropy
+     tl.store(global_entropy_ptrs, global_entropy, mask=offs_m < num_tokens)
+-    # update logprobs
+-    global_logprobs_ptrs = global_logprobs_ptr + offs_m * stride_global_logprobs
+-    global_logprobs = tl.load(global_logprobs_ptrs, mask=offs_m < num_tokens)
+-    global_logprobs = global_max + tl.log(global_accu) - global_logprobs
+-
+-    global_logprobs = -1 * global_logprobs
+-    if reduction == 0:
+-        tl.store(global_logprobs_ptrs, global_logprobs, mask=offs_m < num_tokens)
+-    elif reduction == 1:
+-        global_logprobs_scalar = tl.sum(global_logprobs, axis=0)
+-        tl.atomic_add(global_logprobs_scalar_ptr, global_logprobs_scalar)
+-    elif reduction == 2:
+-        global_logprobs_scalar = tl.sum(global_logprobs, axis=0) / num_tokens.to(tl.float32)
+-        tl.atomic_add(global_logprobs_scalar_ptr, global_logprobs_scalar)
++    _store_selected_logprobs(
++        global_logprobs_ptr,
++        stride_global_logprobs,
++        global_logprobs_scalar_ptr,
++        offs_m,
++        num_tokens,
++        global_max + tl.log(global_accu),
++        reduction,
++        TOPK,
++    )
+ 
+ 
+ @triton.autotune(configs=[triton.Config({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64})], key=["num_tokens", "num_splits"])
+@@ -534,6 +555,7 @@ def efficient_entropy_triton_epilogue_tp_update(
+     logprobs_scalar_ptr,
+     reduction: int,
+     BLOCK_SIZE_M: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     pid_m = tl.program_id(axis=0)
+ 
+@@ -549,18 +571,16 @@ def efficient_entropy_triton_epilogue_tp_update(
+     entropy = tl.log(accumulate) + maximum - entropy_b
+     tl.store(entropy_ptr + offs_m * stride_entropy, entropy, mask=offs_m < num_tokens)
+ 
+-    logprobs = tl.load(logprobs_ptr + offs_m * stride_logprobs, mask=offs_m < num_tokens)
+-    logprobs = maximum + tl.log(accumulate) - logprobs
+-
+-    logprobs = -1 * logprobs
+-    if reduction == 0:
+-        tl.store(logprobs_ptr + offs_m * stride_logprobs, logprobs, mask=offs_m < num_tokens)
+-    elif reduction == 1:
+-        logprobs_scalar = tl.sum(logprobs, axis=0)
+-        tl.atomic_add(logprobs_scalar_ptr, logprobs_scalar)
+-    elif reduction == 2:
+-        logprobs_scalar = tl.sum(logprobs, axis=0) / num_tokens.to(tl.float32)
+-        tl.atomic_add(logprobs_scalar_ptr, logprobs_scalar)
++    _store_selected_logprobs(
++        logprobs_ptr,
++        stride_logprobs,
++        logprobs_scalar_ptr,
++        offs_m,
++        num_tokens,
++        maximum + tl.log(accumulate),
++        reduction,
++        TOPK,
++    )
+ 
+ 
+ _dedicated_stream, _dedicated_events = None, None
+@@ -579,7 +599,7 @@ def efficient_entropy_forward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+ 
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
+@@ -594,19 +614,19 @@ def efficient_entropy_forward(
+         efficient_entropy_forward._initialized = True
+ 
+     num_tokens, hidden_size = hidden.shape
+-    num_tokens = labels.shape[0]
++    topk = labels.shape[1] if labels.ndim == 2 else 1
+     vocab_size, hidden_size = weight.shape
+     assert hidden_size % 128 == 0
+ 
+     REDUCTION = get_entropy_reduction_enum(reduction)
+ 
+     if REDUCTION == EntropyReductionEnum._None:
+-        if dist_process_group is None:
+-            logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
++        if dist_process_group is None and labels.dim() == 1:
++            logprobs = torch.empty(labels.shape, device=hidden.device, dtype=torch.float32)
+         else:
+-            logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
++            logprobs = torch.zeros(labels.shape, device=hidden.device, dtype=torch.float32)
+     elif REDUCTION in (EntropyReductionEnum._Sum, EntropyReductionEnum._Mean):
+-        logprobs = torch.empty((), device=hidden.device, dtype=torch.float32)
++        logprobs = torch.zeros((), device=hidden.device, dtype=torch.float32)
+     else:
+         raise ValueError(f"Invalid reduction: {reduction}")
+ 
+@@ -665,9 +685,9 @@ def mainloop_grid(meta):
+             _entropy_b.stride(1),
+             _logprobs,
+             _logprobs.stride(0),
+-            logprobs,
+             1.0 / temperature,
+             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
++            TOPK=topk,
+         )
+     else:
+         raise AssertionError("Triton is required for efficient entropy kernel")
+@@ -701,6 +721,7 @@ def epilogue_grid(meta):
+             _logprobs.stride(0),
+             logprobs,
+             REDUCTION,
++            TOPK=topk,
+         )
+     else:
+         # tensor-parallel
+@@ -754,12 +775,43 @@ def epilogue_grid(meta):
+             entropy.stride(0),
+             logprobs,
+             REDUCTION,
++            TOPK=topk,
+         )
+ 
+     return (logprobs, entropy, maximum, accumulate, entropy_b)
+ 
+ 
+ # NOTE: merge d_weight & d_hidden here, split along M & N
++@triton.jit
++def _selected_logprob_grad(
++    probs,
++    labels,
++    d_logprobs,
++    labels_ptr,
++    stride_labels,
++    d_logprobs_ptr,
++    stride_d_logprobs,
++    offs_am,
++    global_ids,
++    num_tokens,
++    TOPK: tl.constexpr,
++    BLOCK_SIZE_M: tl.constexpr,
++):
++    mask = global_ids[None, :] == labels[:, None]
++    d_logits = d_logprobs[:, None] * (probs - mask)
++    if TOPK > 1:
++        # Each repeated ID has its own upstream gradient.
++        total_extra = tl.full((BLOCK_SIZE_M,), 0, tl.float32)
++        for q in range(1, TOPK):
++            label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
++            grad = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs + q, mask=offs_am < num_tokens, other=0.0)
++            total_extra += grad
++            match = global_ids[None, :] == label[:, None]
++            d_logits += tl.where(match, grad[:, None], 0.0)
++        d_logits -= probs * total_extra[:, None]
++    return d_logits
++
++
+ @triton.autotune(
+     configs=[
+         triton.Config(
+@@ -807,6 +859,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
+     BLOCK_SIZE_K: tl.constexpr,
+     GROUP_SIZE_M: tl.constexpr,
+     USE_TMA: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     """
+     backward mainloop, where d_logits & d_hidden & d_weight are fused
+@@ -912,8 +965,20 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
+ 
+     exp_logits = tl.exp(logits - maximum[:, None])
+ 
+-    mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+-    d_logits = d_logprobs[:, None] * (exp_logits * accu_rcp[:, None] - mask)
++    d_logits = _selected_logprob_grad(
++        exp_logits * accu_rcp[:, None],
++        labels,
++        d_logprobs,
++        labels_ptr,
++        stride_labels,
++        d_logprobs_ptr,
++        stride_d_logprobs,
++        offs_am,
++        offs_bn + rank * vocab_size,
++        num_tokens,
++        TOPK,
++        BLOCK_SIZE_M,
++    )
+     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
+ 
+     # scale d_logits by temperature
+@@ -1260,6 +1325,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
+     BLOCK_SIZE_K: tl.constexpr,
+     GROUP_SIZE_M: tl.constexpr,
+     USE_TMA: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     """
+     backward d_logits
+@@ -1361,8 +1427,20 @@ def efficient_entropy_backward_kernel_general_d_logits(
+ 
+     exp_logits = tl.exp(logits - maximum[:, None])
+ 
+-    mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+-    d_logits = d_logprobs[:, None] * (exp_logits * accu_rcp[:, None] - mask)
++    d_logits = _selected_logprob_grad(
++        exp_logits * accu_rcp[:, None],
++        labels,
++        d_logprobs,
++        labels_ptr,
++        stride_labels,
++        d_logprobs_ptr,
++        stride_d_logprobs,
++        offs_am,
++        offs_bn + rank * vocab_size,
++        num_tokens,
++        TOPK,
++        BLOCK_SIZE_M,
++    )
+     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
+ 
+     # scale d_logits by temperature
+@@ -1423,6 +1501,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
+     BLOCK_SIZE_K: tl.constexpr,
+     GROUP_SIZE_M: tl.constexpr,
+     USE_TMA: tl.constexpr,
++    TOPK: tl.constexpr = 1,
+ ):
+     pid = tl.program_id(axis=0)
+     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
+@@ -1500,8 +1579,20 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
+     logits *= rcp_temperature
+     exp_logits = tl.exp(logits - maximum[:, None])
+ 
+-    mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+-    d_logits = d_logprobs[:, None] * (exp_logits * accu_rcp[:, None] - mask)
++    d_logits = _selected_logprob_grad(
++        exp_logits * accu_rcp[:, None],
++        labels,
++        d_logprobs,
++        labels_ptr,
++        stride_labels,
++        d_logprobs_ptr,
++        stride_d_logprobs,
++        offs_am,
++        offs_bn + rank * vocab_size,
++        num_tokens,
++        TOPK,
++        BLOCK_SIZE_M,
++    )
+     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
+ 
+     d_logits *= rcp_temperature
+@@ -1534,7 +1625,7 @@ def efficient_entropy_backward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
+ 
+@@ -1542,14 +1633,14 @@ def efficient_entropy_backward(
+     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+ 
+     num_tokens, hidden_size = hidden.shape
+-    num_tokens = labels.shape[0]
++    topk = labels.shape[1] if labels.ndim == 2 else 1
+     vocab_size, hidden_size = weight.shape
+     assert hidden_size % 128 == 0
+ 
+     REDUCTION = get_entropy_reduction_enum(reduction)
+ 
+     if REDUCTION == EntropyReductionEnum._None:
+-        assert dlogprobs.shape == (num_tokens,)
++        assert dlogprobs.shape == labels.shape
+     else:
+         assert dlogprobs.dim() == 0
+ 
+@@ -1558,18 +1649,23 @@ def efficient_entropy_backward(
+     assert dlogprobs.device == hidden.device and dlogprobs.device == dentropy.device
+     assert dentropy.shape == (num_tokens,)
+ 
+-    d_hidden, d_weight = None, None
++    # Accumulate vocabulary-chunk contributions before rounding dHidden to the input dtype.
++    accumulate_chunks_fp32 = (
++        _config._backward == BackwardEnum._Split_Dlogits_N
++        and hidden.dtype in (torch.float16, torch.bfloat16)
++        and hidden.is_cuda
++    )
+     if _config._backward == BackwardEnum._Total_Fuse_MN or should_return_fp32_grad:
+         d_hidden = torch.zeros_like(hidden, dtype=torch.float32, device=hidden.device)
+         d_weight = torch.zeros_like(weight, dtype=torch.float32, device=weight.device)
+     else:
+-        d_hidden = torch.empty_like(hidden, dtype=hidden.dtype, device=hidden.device)
++        d_hidden = torch.zeros_like(hidden, dtype=torch.float32) if accumulate_chunks_fp32 else torch.empty_like(hidden)
+         d_weight = torch.empty_like(weight, dtype=hidden.dtype, device=weight.device)
+     assert d_hidden.is_contiguous() and d_weight.is_contiguous()
+ 
+     assert maximum.is_contiguous() and acc.is_contiguous()
+     assert maximum.device == hidden.device and acc.device == hidden.device
+-    assert maximum.shape == labels.shape == acc.shape
++    assert maximum.shape == (num_tokens,) == acc.shape
+     assert maximum.device.type != "cpu" and acc.device.type != "cpu"
+ 
+     vocab_per_split = 1024
+@@ -1616,6 +1712,7 @@ def mainloop_grid(meta):
+             d_weight.stride(1),
+             1.0 / temperature,
+             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
++            TOPK=topk,
+         )
+ 
+     elif _config._backward == BackwardEnum._Total_Separate:
+@@ -1656,6 +1753,7 @@ def d_logits_grid(meta):
+                 _d_logits.stride(1),
+                 1.0 / temperature,
+                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
++                TOPK=topk,
+             )
+ 
+             torch.matmul(_d_logits, weight, out=d_hidden)
+@@ -1705,23 +1803,23 @@ def d_logits_grid(meta):
+                 _d_logits.stride(1),
+                 1.0 / temperature,
+                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
++                TOPK=topk,
+             )
+ 
+             if split_idx == (num_splits - 1):
+                 vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size) - split_idx * vocab_per_split
+                 _d_logits = _d_logits[:, :vocab_right_bound].contiguous()
+ 
+-            if split_idx == 0:
+-                torch.matmul(
+-                    _d_logits, weight[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :], out=d_hidden
+-                )
++            weight_slice = slice(split_idx * vocab_per_split, (split_idx + 1) * vocab_per_split)
++            if accumulate_chunks_fp32:
++                torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
++            elif split_idx == 0:
++                torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
+             else:
+-                d_hidden += torch.matmul(
+-                    _d_logits, weight[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :]
+-                )
+-            torch.matmul(
+-                _d_logits.T, hidden, out=d_weight[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :]
+-            )
++                d_hidden += torch.matmul(_d_logits, weight[weight_slice])
++            torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
++        if accumulate_chunks_fp32:
++            d_hidden = d_hidden.to(hidden.dtype)
+ 
+     elif _config._backward == BackwardEnum._Split_Dlogits_M:
+         raise NotImplementedError("BackwardEnum._Split_Dlogits_M is not implemented yet")
+diff --git a/verl/utils/kernel/linear_cross_entropy.py b/verl/utils/kernel/linear_cross_entropy.py
+index f5ab8f1e087..5907b779bf1 100644
+--- a/verl/utils/kernel/linear_cross_entropy.py
++++ b/verl/utils/kernel/linear_cross_entropy.py
+@@ -148,21 +148,11 @@ def forward(
+         reduction: typing.Optional[str] = "none",
+         dist_process_group: typing.Optional[dist.ProcessGroup] = None,
+     ) -> list[torch.Tensor]:
+-        """_summary_
+-
+-        Args:
+-            ctx (_type_): _description_
+-            hidden (torch.Tensor): (batch_size, num_tokens, hidden_size) -> (batch_size * num_tokens, hidden_size)
+-            weight (torch.Tensor): (vocab_size, hidden_size)
+-            labels (torch.Tensor): (batch_size, num_tokens) -> (batch_size * num_tokens, )
+-            temperature (typing.Optional[float], optional): _description_. Defaults to 1.0.
+-            reduction (typing.Optional[str], optional): _description_. Defaults to "none".
+-            dist_process_group (typing.Optional[dist.ProcessGroup], optional): _description_. Defaults to None.
+-
+-        Returns:
+-            typing.List[torch.Tensor]: _description_
+-        """
++        """Return selected log probabilities and one entropy per hidden row.
+ 
++        A trailing query axis on labels is preserved for unreduced output.
++        Single-label reductions retain the original flattened-token interface.
++        """
+         assert isinstance(temperature, float), f"temperature must be a float, but got {type(temperature)}"
+         assert isinstance(reduction, str), f"reduction must be a str, but got {type(reduction)}"
+         with get_platform().nvtx_range("LinearCrossEntropy-forward"):
+@@ -171,10 +161,20 @@ def forward(
+             REDUCTION = kernels.get_entropy_reduction_enum_number(reduction.lower())
+ 
+             original_hidden_shape = hidden.shape
+-            if len(hidden.shape) != 2:
+-                hidden = hidden.view(-1, hidden.shape[-1])  # (batch_size * num_tokens, hidden_size)
+-            if len(labels.shape) != 1:
+-                labels = labels.view(-1)
++            multi_label = labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1]
++            if multi_label and labels.shape[-1] == 1 and reduction.lower() != "none":
++                multi_label = False
++            if multi_label:
++                if not labels.shape[-1] or reduction.lower() != "none":
++                    raise ValueError("multi-label queries require a positive query count and reduction='none'")
++                if labels.dtype != torch.int64:
++                    raise ValueError("multi-label queries require int64 labels")
++                hidden = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++                weight = weight.contiguous()
++                labels = labels.reshape(hidden.shape[0], labels.shape[-1]).contiguous()
++            else:
++                hidden = hidden.view(-1, hidden.shape[-1])
++                labels = labels.reshape(-1).contiguous()
+ 
+             logprobs, entropy, _maximum, _accumulate, _entropy_b = kernels.efficient_entropy_forward(
+                 hidden, weight, labels, REDUCTION, temperature, dist_process_group
+@@ -186,6 +186,10 @@ def forward(
+             ctx.dist_process_group = dist_process_group
+             ctx.should_return_fp32_grad = False
+             ctx.temperature = temperature
++        if multi_label:
++            return logprobs.reshape(*original_hidden_shape[:-1], labels.shape[-1]), entropy.reshape(
++                original_hidden_shape[:-1]
++            )
+         return logprobs, entropy
+ 
+     @staticmethod
+@@ -200,8 +204,8 @@ def backward(ctx, dlogprobs: torch.Tensor, dentropy: torch.Tensor) -> list[torch
+             temperature = ctx.temperature
+ 
+             d_hidden, d_weight = kernels.efficient_entropy_backward(
+-                dlogprobs,
+-                dentropy,
++                dlogprobs.reshape_as(labels).contiguous() if labels.ndim == 2 else dlogprobs.contiguous(),
++                dentropy.reshape(-1).contiguous(),
+                 hidden,
+                 weight,
+                 labels,
+@@ -243,7 +247,10 @@ def linear_cross_entropy(
+     if reduction is None:
+         reduction = "none"
+     num_tokens = hidden.numel() // hidden.shape[-1]
+-    if impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
++    if impl_backend == "triton" and hidden.device.type != "npu":
++        if labels.numel() != num_tokens and (labels.ndim != hidden.ndim or labels.shape[:-1] != hidden.shape[:-1]):
++            raise ValueError("labels must contain one or more labels for every hidden row")
++    elif impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
+         raise ValueError(f"The {impl_backend} linear cross entropy backend only supports one label per token")
+     if impl_backend == "triton":
+         if hidden.device.type == "npu":

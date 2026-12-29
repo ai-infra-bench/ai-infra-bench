@@ -1,0 +1,13 @@
+diff --git a/verl/utils/kernel/kernels.py b/verl/utils/kernel/kernels.py
+index 51b1c679..d5130fe5 100644
+--- a/verl/utils/kernel/kernels.py
++++ b/verl/utils/kernel/kernels.py
+@@ -596,7 +596,7 @@ def efficient_entropy_forward(
+             hidden, weight, labels.unsqueeze(-1).contiguous(), float(temperature), dist_process_group
+         )
+         lp_flat = lp_2d.squeeze(-1)
+-        reduced = lp_flat.sum() if get_entropy_reduction_enum(reduction) == EntropyReductionEnum._Sum else lp_flat.mean()
++        reduced = lp_flat.sum()  # bug: omitted mean normalization by num_tokens
+         return reduced, ent, maximum, acc, ent_b
+ 
+     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)

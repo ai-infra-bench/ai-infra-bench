@@ -1,0 +1,13 @@
+diff --git a/verl/utils/kernel/multilabel_flce.py b/verl/utils/kernel/multilabel_flce.py
+index 08534f2d..c5e6c12a 100644
+--- a/verl/utils/kernel/multilabel_flce.py
++++ b/verl/utils/kernel/multilabel_flce.py
+@@ -507,7 +507,7 @@ def multilabel_flce_forward(
+     if dist_process_group is None:
+         entropy_b = (wz / accumulate).contiguous()
+         lse = maximum + torch.log(accumulate)
+-        entropy = (lse - entropy_b).contiguous()
++        entropy = (lse - 0.5 * entropy_b).contiguous()  # wrong entropy normalization
+         logprobs = torch.empty((num_tokens, topk), device=device, dtype=torch.float32)
+         _sparse_query_logits_kernel[(num_tokens * topk,)](
+             hidden,

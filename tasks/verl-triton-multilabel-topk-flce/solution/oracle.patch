@@ -1,0 +1,869 @@
+diff --git a/verl/utils/kernel/kernels.py b/verl/utils/kernel/kernels.py
+index 8c101103..51b1c679 100644
+--- a/verl/utils/kernel/kernels.py
++++ b/verl/utils/kernel/kernels.py
+@@ -579,10 +579,25 @@ def efficient_entropy_forward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+ 
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
++    if labels.dim() == 2:
++        from .multilabel_flce import multilabel_flce_forward
++
++        if get_entropy_reduction_enum(reduction) != EntropyReductionEnum._None:
++            raise ValueError("multi-label queries require reduction='none'")
++        return multilabel_flce_forward(hidden, weight, labels, float(temperature), dist_process_group)
++    if get_entropy_reduction_enum(reduction) in (EntropyReductionEnum._Sum, EntropyReductionEnum._Mean):
++        from .multilabel_flce import multilabel_flce_forward
++
++        lp_2d, ent, maximum, acc, ent_b = multilabel_flce_forward(
++            hidden, weight, labels.unsqueeze(-1).contiguous(), float(temperature), dist_process_group
++        )
++        lp_flat = lp_2d.squeeze(-1)
++        reduced = lp_flat.sum() if get_entropy_reduction_enum(reduction) == EntropyReductionEnum._Sum else lp_flat.mean()
++        return reduced, ent, maximum, acc, ent_b
+ 
+     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+@@ -1534,9 +1549,45 @@ def efficient_entropy_backward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
++    if labels.dim() == 2:
++        from .multilabel_flce import multilabel_flce_backward
++
++        return multilabel_flce_backward(
++            dlogprobs,
++            dentropy,
++            hidden,
++            weight,
++            labels,
++            maximum,
++            acc,
++            entropy_b,
++            should_return_fp32_grad,
++            float(temperature),
++            dist_process_group,
++            int(_config._backward),
++        )
++    if get_entropy_reduction_enum(reduction) in (EntropyReductionEnum._Sum, EntropyReductionEnum._Mean):
++        from .multilabel_flce import multilabel_flce_backward
++
++        scale = 1.0 if get_entropy_reduction_enum(reduction) == EntropyReductionEnum._Sum else (1.0 / float(hidden.shape[0]))
++        dlp_2d = dlogprobs.float().reshape(1, 1).expand(hidden.shape[0], 1).mul(scale).contiguous()
++        return multilabel_flce_backward(
++            dlp_2d,
++            dentropy,
++            hidden,
++            weight,
++            labels.unsqueeze(-1).contiguous(),
++            maximum,
++            acc,
++            entropy_b,
++            should_return_fp32_grad,
++            float(temperature),
++            dist_process_group,
++            int(_config._backward),
++        )
+ 
+     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+diff --git a/verl/utils/kernel/linear_cross_entropy.py b/verl/utils/kernel/linear_cross_entropy.py
+index f5ab8f1e..95c00d20 100644
+--- a/verl/utils/kernel/linear_cross_entropy.py
++++ b/verl/utils/kernel/linear_cross_entropy.py
+@@ -171,10 +171,20 @@ class LinearCrossEntropy(torch.autograd.Function):
+             REDUCTION = kernels.get_entropy_reduction_enum_number(reduction.lower())
+ 
+             original_hidden_shape = hidden.shape
+-            if len(hidden.shape) != 2:
+-                hidden = hidden.view(-1, hidden.shape[-1])  # (batch_size * num_tokens, hidden_size)
+-            if len(labels.shape) != 1:
+-                labels = labels.view(-1)
++            is_multilabel = labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1]
++            if is_multilabel and labels.shape[-1] == 1 and reduction.lower() != "none":
++                is_multilabel = False
++            if is_multilabel:
++                if labels.shape[-1] <= 0 or reduction.lower() != "none":
++                    raise ValueError("multi-label queries require positive K and reduction='none'")
++                if labels.dtype != torch.int64:
++                    raise ValueError("multi-label queries require int64 token IDs")
++                hidden = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++                weight = weight.contiguous()
++                labels = labels.reshape(hidden.shape[0], labels.shape[-1]).contiguous()
++            else:
++                hidden = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++                labels = labels.reshape(-1).contiguous()
+ 
+             logprobs, entropy, _maximum, _accumulate, _entropy_b = kernels.efficient_entropy_forward(
+                 hidden, weight, labels, REDUCTION, temperature, dist_process_group
+@@ -186,6 +196,10 @@ class LinearCrossEntropy(torch.autograd.Function):
+             ctx.dist_process_group = dist_process_group
+             ctx.should_return_fp32_grad = False
+             ctx.temperature = temperature
++        if is_multilabel:
++            return logprobs.reshape(*original_hidden_shape[:-1], labels.shape[-1]), entropy.reshape(
++                original_hidden_shape[:-1]
++            )
+         return logprobs, entropy
+ 
+     @staticmethod
+@@ -200,8 +214,8 @@ class LinearCrossEntropy(torch.autograd.Function):
+             temperature = ctx.temperature
+ 
+             d_hidden, d_weight = kernels.efficient_entropy_backward(
+-                dlogprobs,
+-                dentropy,
++                dlogprobs.reshape_as(labels).contiguous() if labels.ndim == 2 else dlogprobs.contiguous(),
++                dentropy.reshape(-1).contiguous(),
+                 hidden,
+                 weight,
+                 labels,
+@@ -243,7 +257,10 @@ def linear_cross_entropy(
+     if reduction is None:
+         reduction = "none"
+     num_tokens = hidden.numel() // hidden.shape[-1]
+-    if impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
++    if impl_backend == "triton" and hidden.device.type != "npu":
++        if labels.numel() != num_tokens and (labels.ndim != hidden.ndim or labels.shape[:-1] != hidden.shape[:-1]):
++            raise ValueError("labels must supply at least one target ID per hidden row")
++    elif impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
+         raise ValueError(f"The {impl_backend} linear cross entropy backend only supports one label per token")
+     if impl_backend == "triton":
+         if hidden.device.type == "npu":
+diff --git a/verl/utils/kernel/multilabel_flce.py b/verl/utils/kernel/multilabel_flce.py
+new file mode 100644
+index 00000000..08534f2d
+--- /dev/null
++++ b/verl/utils/kernel/multilabel_flce.py
+@@ -0,0 +1,722 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Algebraically decomposed dense+sparse Triton multi-label FLCE implementation.
++
++Instead of iterating over K queries inside the [M, V] vocabulary tiles, this
++implementation separates:
++  1. Forward: O(1)-in-K vocab-tiled online log-sum-exp & entropy reduction,
++     followed by an O(N * K * H) sparse query gather-dot Triton kernel.
++  2. Backward: O(1)-in-K vocab-chunked dense softmax+entropy Jacobian kernel
++     using row-summed upstream weights G_sum = sum_q g_q, paired with an
++     O(N * K) FP32 atomic scatter-add kernel for exact duplicate-ID support.
++"""
++
++from __future__ import annotations
++
++import typing
++
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++
++
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=3, num_warps=8),
++    ],
++    key=["num_tokens", "hidden_size", "vocab_size"],
++)
++@triton.jit
++def _dense_vocab_stats_kernel(
++    hidden_ptr,
++    weight_ptr,
++    num_tokens,
++    hidden_size,
++    vocab_size,
++    vocab_per_split,
++    stride_hm: tl.int64,
++    stride_hk,
++    stride_wn: tl.int64,
++    stride_wk,
++    split_max_ptr,
++    stride_sm_m: tl.int64,
++    stride_sm_s,
++    split_accu_ptr,
++    stride_sa_m: tl.int64,
++    stride_sa_s,
++    split_wz_ptr,
++    stride_sw_m: tl.int64,
++    stride_sw_s,
++    rcp_temperature: tl.float32,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    num_pid_m = tl.cdiv(num_tokens, BLOCK_M)
++    pid_m = pid % num_pid_m
++    pid_s = pid // num_pid_m
++
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_k = tl.arange(0, BLOCK_K)
++    m_mask = offs_m < num_tokens
++
++    split_start = pid_s * vocab_per_split
++    split_end = tl.minimum(split_start + vocab_per_split, vocab_size)
++    num_n_tiles = tl.cdiv(vocab_per_split, BLOCK_N)
++
++    running_max = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
++    running_accu = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    running_wz = tl.zeros((BLOCK_M,), dtype=tl.float32)
++
++    for tile_idx in range(0, num_n_tiles):
++        n_base = split_start + tile_idx * BLOCK_N
++        offs_n = n_base + tl.arange(0, BLOCK_N)
++        n_mask = offs_n < split_end
++
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        h_ptrs = hidden_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
++        w_ptrs = weight_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
++        for k_idx in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++            k_rem = hidden_size - k_idx * BLOCK_K
++            h_tile = tl.load(h_ptrs, mask=m_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++            w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++            acc = tl.dot(h_tile, tl.trans(w_tile), acc)
++            h_ptrs += BLOCK_K * stride_hk
++            w_ptrs += BLOCK_K * stride_wk
++
++        scaled = acc * rcp_temperature
++        masked_z = tl.where(n_mask[None, :], scaled, -float("inf"))
++        tile_max = tl.max(masked_z, axis=1)
++        new_max = tl.maximum(running_max, tile_max)
++        rescale = tl.exp(running_max - new_max)
++        exp_z = tl.exp(masked_z - new_max[:, None])
++        running_accu = running_accu * rescale + tl.sum(exp_z, axis=1)
++        running_wz = running_wz * rescale + tl.sum(scaled * exp_z, axis=1)
++        running_max = new_max
++
++    tl.store(split_max_ptr + offs_m * stride_sm_m + pid_s * stride_sm_s, running_max, mask=m_mask)
++    tl.store(split_accu_ptr + offs_m * stride_sa_m + pid_s * stride_sa_s, running_accu, mask=m_mask)
++    tl.store(split_wz_ptr + offs_m * stride_sw_m + pid_s * stride_sw_s, running_wz, mask=m_mask)
++
++
++@triton.jit
++def _reduce_vocab_stats_kernel(
++    split_max_ptr,
++    stride_sm_m: tl.int64,
++    stride_sm_s,
++    split_accu_ptr,
++    stride_sa_m: tl.int64,
++    stride_sa_s,
++    split_wz_ptr,
++    stride_sw_m: tl.int64,
++    stride_sw_s,
++    num_tokens,
++    num_splits,
++    out_max_ptr,
++    out_accu_ptr,
++    out_ent_b_ptr,
++    out_ent_ptr,
++    COMPUTE_ENTROPY: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_S: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    m_mask = offs_m < num_tokens
++
++    g_max = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
++    for s0 in range(0, tl.cdiv(num_splits, BLOCK_S)):
++        offs_s = s0 * BLOCK_S + tl.arange(0, BLOCK_S)
++        smask = m_mask[:, None] & (offs_s[None, :] < num_splits)
++        vals = tl.load(split_max_ptr + offs_m[:, None] * stride_sm_m + offs_s[None, :] * stride_sm_s, mask=smask, other=-float("inf"))
++        g_max = tl.maximum(g_max, tl.max(vals, axis=1))
++
++    g_accu = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    g_wz = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    for s0 in range(0, tl.cdiv(num_splits, BLOCK_S)):
++        offs_s = s0 * BLOCK_S + tl.arange(0, BLOCK_S)
++        smask = m_mask[:, None] & (offs_s[None, :] < num_splits)
++        m_vals = tl.load(split_max_ptr + offs_m[:, None] * stride_sm_m + offs_s[None, :] * stride_sm_s, mask=smask, other=-float("inf"))
++        a_vals = tl.load(split_accu_ptr + offs_m[:, None] * stride_sa_m + offs_s[None, :] * stride_sa_s, mask=smask, other=0.0)
++        w_vals = tl.load(split_wz_ptr + offs_m[:, None] * stride_sw_m + offs_s[None, :] * stride_sw_s, mask=smask, other=0.0)
++        scale = tl.exp(m_vals - g_max[:, None])
++        g_accu += tl.sum(a_vals * scale, axis=1)
++        g_wz += tl.sum(w_vals * scale, axis=1)
++
++    tl.store(out_max_ptr + offs_m, g_max, mask=m_mask)
++    tl.store(out_accu_ptr + offs_m, g_accu, mask=m_mask)
++    if COMPUTE_ENTROPY:
++        ent_b = g_wz / g_accu
++        ent = tl.log(g_accu) + g_max - ent_b
++        tl.store(out_ent_b_ptr + offs_m, ent_b, mask=m_mask)
++        tl.store(out_ent_ptr + offs_m, ent, mask=m_mask)
++    else:
++        tl.store(out_ent_b_ptr + offs_m, g_wz, mask=m_mask)
++
++
++@triton.jit
++def _sparse_query_logits_kernel(
++    hidden_ptr,
++    weight_ptr,
++    labels_ptr,
++    lse_ptr,
++    out_ptr,
++    num_tokens,
++    hidden_size,
++    vocab_size,
++    rank,
++    topk,
++    stride_hm: tl.int64,
++    stride_hk,
++    stride_wn: tl.int64,
++    stride_wk,
++    stride_lm: tl.int64,
++    stride_om: tl.int64,
++    rcp_temperature: tl.float32,
++    SUBTRACT_LSE: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    m = pid // topk
++    q = pid % topk
++    if m >= num_tokens:
++        return
++
++    global_id = tl.load(labels_ptr + m.to(tl.int64) * stride_lm + q)
++    local_id = global_id - rank * vocab_size
++    owned = (local_id >= 0) & (local_id < vocab_size)
++
++    dot_acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
++    offs_k = tl.arange(0, BLOCK_K)
++    if owned:
++        h_base = hidden_ptr + m.to(tl.int64) * stride_hm
++        w_base = weight_ptr + local_id.to(tl.int64) * stride_wn
++        for k0 in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++            k_idx = k0 * BLOCK_K + offs_k
++            kmask = k_idx < hidden_size
++            hv = tl.load(h_base + k_idx * stride_hk, mask=kmask, other=0.0).to(tl.float32)
++            wv = tl.load(w_base + k_idx * stride_wk, mask=kmask, other=0.0).to(tl.float32)
++            dot_acc += hv * wv
++        val = tl.sum(dot_acc, axis=0) * rcp_temperature
++    else:
++        val = 0.0
++
++    if SUBTRACT_LSE:
++        lse = tl.load(lse_ptr + m)
++        val = val - lse
++    tl.store(out_ptr + m.to(tl.int64) * stride_om + q, val)
++
++
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=8),
++    ],
++    key=["num_tokens", "hidden_size", "vocab_size"],
++)
++@triton.jit
++def _dense_dlogits_chunk_fp32_kernel(
++    split_idx,
++    num_tokens,
++    hidden_size,
++    vocab_size,
++    vocab_per_split,
++    hidden_ptr,
++    stride_hm: tl.int64,
++    stride_hk,
++    weight_ptr,
++    stride_wn: tl.int64,
++    stride_wk,
++    max_ptr,
++    accu_ptr,
++    ent_b_ptr,
++    g_sum_ptr,
++    d_ent_ptr,
++    d_logits_ptr,
++    stride_dl_m: tl.int64,
++    stride_dl_n,
++    rcp_temperature: tl.float32,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    GROUP_M: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    num_pid_m = tl.cdiv(num_tokens, BLOCK_M)
++    num_pid_n = tl.cdiv(vocab_per_split, BLOCK_N)
++    num_in_group = GROUP_M * num_pid_n
++    group_id = pid // num_in_group
++    first_m = group_id * GROUP_M
++    group_size_m = tl.minimum(num_pid_m - first_m, GROUP_M)
++    pid_m = first_m + ((pid % num_in_group) % group_size_m)
++    pid_n = (pid % num_in_group) // group_size_m
++
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_local_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_n = split_idx * vocab_per_split + offs_local_n
++    offs_k = tl.arange(0, BLOCK_K)
++    m_mask = offs_m < num_tokens
++    v_bound = tl.minimum((split_idx + 1) * vocab_per_split, vocab_size)
++    n_mask = offs_n < v_bound
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    h_ptrs = hidden_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
++    w_ptrs = weight_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
++    for k_idx in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++        k_rem = hidden_size - k_idx * BLOCK_K
++        h_tile = tl.load(h_ptrs, mask=m_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++        w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++        acc = tl.dot(h_tile, tl.trans(w_tile), acc)
++        h_ptrs += BLOCK_K * stride_hk
++        w_ptrs += BLOCK_K * stride_wk
++
++    z = acc * rcp_temperature
++    row_max = tl.load(max_ptr + offs_m, mask=m_mask, other=0.0)
++    row_accu = tl.load(accu_ptr + offs_m, mask=m_mask, other=1.0)
++    row_ent_b = tl.load(ent_b_ptr + offs_m, mask=m_mask, other=0.0)
++    row_gsum = tl.load(g_sum_ptr + offs_m, mask=m_mask, other=0.0)
++    row_dent = tl.load(d_ent_ptr + offs_m, mask=m_mask, other=0.0)
++
++    probs = tl.exp(z - row_max[:, None]) / row_accu[:, None]
++    d_logits = -probs * (row_gsum[:, None] + row_dent[:, None] * (z - row_ent_b[:, None]))
++    d_logits *= rcp_temperature
++
++    store_mask = m_mask[:, None] & (offs_local_n[None, :] < vocab_per_split) & n_mask[None, :]
++    tl.store(
++        d_logits_ptr + offs_m[:, None] * stride_dl_m + offs_local_n[None, :] * stride_dl_n,
++        d_logits,
++        mask=store_mask,
++    )
++
++
++@triton.jit
++def _scatter_add_query_dlogits_fp32_kernel(
++    labels_ptr,
++    d_logprobs_ptr,
++    d_logits_ptr,
++    num_tokens,
++    topk,
++    rank,
++    vocab_size,
++    chunk_start,
++    chunk_end,
++    stride_lm: tl.int64,
++    stride_gm: tl.int64,
++    stride_dl_m: tl.int64,
++    stride_dl_n,
++    rcp_temperature: tl.float32,
++    BLOCK_E: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    offs = pid * BLOCK_E + tl.arange(0, BLOCK_E)
++    total = num_tokens * topk
++    emask = offs < total
++    m = offs // topk
++    q = offs % topk
++
++    gid = tl.load(labels_ptr + m.to(tl.int64) * stride_lm + q, mask=emask, other=-1)
++    local_id = gid - rank * vocab_size
++    in_chunk = emask & (local_id >= chunk_start) & (local_id < chunk_end)
++    grad = tl.load(d_logprobs_ptr + m.to(tl.int64) * stride_gm + q, mask=in_chunk, other=0.0) * rcp_temperature
++    col = local_id - chunk_start
++    tl.atomic_add(
++        d_logits_ptr + m.to(tl.int64) * stride_dl_m + col.to(tl.int64) * stride_dl_n,
++        grad,
++        mask=in_chunk,
++    )
++
++
++@triton.jit
++def _dense_fuse_mn_fp32_kernel(
++    num_tokens,
++    hidden_size,
++    vocab_size,
++    hidden_ptr,
++    stride_hm: tl.int64,
++    stride_hk,
++    weight_ptr,
++    stride_wn: tl.int64,
++    stride_wk,
++    max_ptr,
++    accu_ptr,
++    ent_b_ptr,
++    g_sum_ptr,
++    d_ent_ptr,
++    d_hidden_ptr,
++    stride_dhm: tl.int64,
++    stride_dhk,
++    d_weight_ptr,
++    stride_dwn: tl.int64,
++    stride_dwk,
++    rcp_temperature: tl.float32,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    num_pid_n = tl.cdiv(vocab_size, BLOCK_N)
++    pid_m = pid // num_pid_n
++    pid_n = pid % num_pid_n
++
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    m_mask = offs_m < num_tokens
++    n_mask = offs_n < vocab_size
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    h_ptrs = hidden_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
++    w_ptrs = weight_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
++    for k_idx in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++        k_rem = hidden_size - k_idx * BLOCK_K
++        h_tile = tl.load(h_ptrs, mask=m_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++        w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
++        acc = tl.dot(h_tile, tl.trans(w_tile), acc)
++        h_ptrs += BLOCK_K * stride_hk
++        w_ptrs += BLOCK_K * stride_wk
++
++    z = acc * rcp_temperature
++    row_max = tl.load(max_ptr + offs_m, mask=m_mask, other=0.0)
++    row_accu = tl.load(accu_ptr + offs_m, mask=m_mask, other=1.0)
++    row_ent_b = tl.load(ent_b_ptr + offs_m, mask=m_mask, other=0.0)
++    row_gsum = tl.load(g_sum_ptr + offs_m, mask=m_mask, other=0.0)
++    row_dent = tl.load(d_ent_ptr + offs_m, mask=m_mask, other=0.0)
++
++    probs = tl.exp(z - row_max[:, None]) / row_accu[:, None]
++    dl = -probs * (row_gsum[:, None] + row_dent[:, None] * (z - row_ent_b[:, None])) * rcp_temperature
++    dl = tl.where(m_mask[:, None] & n_mask[None, :], dl, 0.0)
++
++    h_ptrs = hidden_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
++    w_ptrs = weight_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
++    dh_ptrs = d_hidden_ptr + offs_m[:, None] * stride_dhm + offs_k[None, :] * stride_dhk
++    dw_ptrs = d_weight_ptr + offs_n[:, None] * stride_dwn + offs_k[None, :] * stride_dwk
++
++    for k_idx in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++        k_rem = hidden_size - k_idx * BLOCK_K
++        kmask = offs_k[None, :] < k_rem
++        h_tile = tl.load(h_ptrs, mask=m_mask[:, None] & kmask, other=0.0).to(tl.float32)
++        w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & kmask, other=0.0).to(tl.float32)
++        dh_part = tl.dot(dl, w_tile)
++        dw_part = tl.dot(tl.trans(dl), h_tile)
++        tl.atomic_add(dh_ptrs, dh_part, mask=m_mask[:, None] & kmask)
++        tl.atomic_add(dw_ptrs, dw_part, mask=n_mask[:, None] & kmask)
++        h_ptrs += BLOCK_K * stride_hk
++        w_ptrs += BLOCK_K * stride_wk
++        dh_ptrs += BLOCK_K * stride_dhk
++        dw_ptrs += BLOCK_K * stride_dwk
++
++
++@triton.jit
++def _sparse_query_grad_fp32_kernel(
++    hidden_ptr,
++    weight_ptr,
++    labels_ptr,
++    d_logprobs_ptr,
++    d_hidden_ptr,
++    d_weight_ptr,
++    num_tokens,
++    hidden_size,
++    vocab_size,
++    rank,
++    topk,
++    stride_hm: tl.int64,
++    stride_hk,
++    stride_wn: tl.int64,
++    stride_wk,
++    stride_lm: tl.int64,
++    stride_gm: tl.int64,
++    stride_dhm: tl.int64,
++    stride_dhk,
++    stride_dwn: tl.int64,
++    stride_dwk,
++    rcp_temperature: tl.float32,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    m = pid // topk
++    q = pid % topk
++    if m >= num_tokens:
++        return
++    gid = tl.load(labels_ptr + m.to(tl.int64) * stride_lm + q)
++    local_id = gid - rank * vocab_size
++    if (local_id < 0) | (local_id >= vocab_size):
++        return
++    gval = tl.load(d_logprobs_ptr + m.to(tl.int64) * stride_gm + q) * rcp_temperature
++    offs_k = tl.arange(0, BLOCK_K)
++    for k0 in range(0, tl.cdiv(hidden_size, BLOCK_K)):
++        k_idx = k0 * BLOCK_K + offs_k
++        kmask = k_idx < hidden_size
++        hv = tl.load(hidden_ptr + m.to(tl.int64) * stride_hm + k_idx * stride_hk, mask=kmask, other=0.0).to(tl.float32)
++        wv = tl.load(weight_ptr + local_id.to(tl.int64) * stride_wn + k_idx * stride_wk, mask=kmask, other=0.0).to(tl.float32)
++        tl.atomic_add(d_hidden_ptr + m.to(tl.int64) * stride_dhm + k_idx * stride_dhk, gval * wv, mask=kmask)
++        tl.atomic_add(d_weight_ptr + local_id.to(tl.int64) * stride_dwn + k_idx * stride_dwk, gval * hv, mask=kmask)
++
++
++def multilabel_flce_forward(
++    hidden: torch.Tensor,
++    weight: torch.Tensor,
++    labels: torch.Tensor,
++    temperature: float = 1.0,
++    dist_process_group: typing.Optional[dist.ProcessGroup] = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    num_tokens, hidden_size = hidden.shape
++    vocab_size = weight.shape[0]
++    topk = labels.shape[1]
++    device = hidden.device
++    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
++
++    vocab_per_split = 2048
++    num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
++
++    split_max = torch.empty((num_tokens, num_splits), device=device, dtype=torch.float32)
++    split_accu = torch.empty((num_tokens, num_splits), device=device, dtype=torch.float32)
++    split_wz = torch.empty((num_tokens, num_splits), device=device, dtype=torch.float32)
++
++    def _stats_grid(meta):
++        return (triton.cdiv(num_tokens, meta["BLOCK_M"]) * num_splits,)
++
++    rcp_t = 1.0 / float(temperature)
++    _dense_vocab_stats_kernel[_stats_grid](
++        hidden,
++        weight,
++        num_tokens,
++        hidden_size,
++        vocab_size,
++        vocab_per_split,
++        hidden.stride(0),
++        hidden.stride(1),
++        weight.stride(0),
++        weight.stride(1),
++        split_max,
++        split_max.stride(0),
++        split_max.stride(1),
++        split_accu,
++        split_accu.stride(0),
++        split_accu.stride(1),
++        split_wz,
++        split_wz.stride(0),
++        split_wz.stride(1),
++        rcp_t,
++    )
++
++    maximum = split_max.max(dim=1).values.contiguous()
++    scale = torch.exp(split_max - maximum[:, None])
++    accumulate = (split_accu * scale).sum(dim=1).contiguous()
++    wz = (split_wz * scale).sum(dim=1).contiguous()
++
++    if dist_process_group is None:
++        entropy_b = (wz / accumulate).contiguous()
++        lse = maximum + torch.log(accumulate)
++        entropy = (lse - entropy_b).contiguous()
++        logprobs = torch.empty((num_tokens, topk), device=device, dtype=torch.float32)
++        _sparse_query_logits_kernel[(num_tokens * topk,)](
++            hidden,
++            weight,
++            labels,
++            lse,
++            logprobs,
++            num_tokens,
++            hidden_size,
++            vocab_size,
++            rank,
++            topk,
++            hidden.stride(0),
++            hidden.stride(1),
++            weight.stride(0),
++            weight.stride(1),
++            labels.stride(0),
++            logprobs.stride(0),
++            rcp_t,
++            SUBTRACT_LSE=True,
++            BLOCK_K=128,
++        )
++    else:
++        local_max = maximum.clone()
++        dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=dist_process_group)
++        tp_scale = torch.exp(local_max - maximum)
++        accumulate = accumulate * tp_scale
++        wz = wz * tp_scale
++        packed = torch.stack((accumulate, wz), dim=0)
++        dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=dist_process_group)
++        accumulate = packed[0].contiguous()
++        entropy_b = (packed[1] / accumulate).contiguous()
++        lse = maximum + torch.log(accumulate)
++        entropy = (lse - entropy_b).contiguous()
++
++        logprobs = torch.empty((num_tokens, topk), device=device, dtype=torch.float32)
++        _sparse_query_logits_kernel[(num_tokens * topk,)](
++            hidden,
++            weight,
++            labels,
++            lse,
++            logprobs,
++            num_tokens,
++            hidden_size,
++            vocab_size,
++            rank,
++            topk,
++            hidden.stride(0),
++            hidden.stride(1),
++            weight.stride(0),
++            weight.stride(1),
++            labels.stride(0),
++            logprobs.stride(0),
++            rcp_t,
++            SUBTRACT_LSE=False,
++            BLOCK_K=128,
++        )
++        dist.all_reduce(logprobs, op=dist.ReduceOp.SUM, group=dist_process_group)
++        logprobs.sub_(lse[:, None])
++
++    return logprobs, entropy, maximum, accumulate, entropy_b
++
++
++def multilabel_flce_backward(
++    dlogprobs: torch.Tensor,
++    dentropy: torch.Tensor,
++    hidden: torch.Tensor,
++    weight: torch.Tensor,
++    labels: torch.Tensor,
++    maximum: torch.Tensor,
++    acc: torch.Tensor,
++    entropy_b: torch.Tensor,
++    should_return_fp32_grad: bool,
++    temperature: float,
++    dist_process_group: typing.Optional[dist.ProcessGroup],
++    backward_mode: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    num_tokens, hidden_size = hidden.shape
++    vocab_size = weight.shape[0]
++    topk = labels.shape[1]
++    device = hidden.device
++    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
++    rcp_t = 1.0 / float(temperature)
++    g_sum = dlogprobs.float().sum(dim=-1).contiguous()
++
++    # 0 = _Total_Fuse_MN, 1 = _Total_Separate, 2 = _Split_Dlogits_N
++    if backward_mode == 0:
++        d_hidden = torch.zeros_like(hidden, dtype=torch.float32)
++        d_weight = torch.zeros_like(weight, dtype=torch.float32)
++        grid = (triton.cdiv(num_tokens, 64) * triton.cdiv(vocab_size, 64),)
++        _dense_fuse_mn_fp32_kernel[grid](
++            num_tokens,
++            hidden_size,
++            vocab_size,
++            hidden,
++            hidden.stride(0),
++            hidden.stride(1),
++            weight,
++            weight.stride(0),
++            weight.stride(1),
++            maximum,
++            acc,
++            entropy_b,
++            g_sum,
++            dentropy,
++            d_hidden,
++            d_hidden.stride(0),
++            d_hidden.stride(1),
++            d_weight,
++            d_weight.stride(0),
++            d_weight.stride(1),
++            rcp_t,
++            BLOCK_M=64,
++            BLOCK_N=64,
++            BLOCK_K=32,
++        )
++        _sparse_query_grad_fp32_kernel[(num_tokens * topk,)](
++            hidden,
++            weight,
++            labels,
++            dlogprobs,
++            d_hidden,
++            d_weight,
++            num_tokens,
++            hidden_size,
++            vocab_size,
++            rank,
++            topk,
++            hidden.stride(0),
++            hidden.stride(1),
++            weight.stride(0),
++            weight.stride(1),
++            labels.stride(0),
++            dlogprobs.stride(0),
++            d_hidden.stride(0),
++            d_hidden.stride(1),
++            d_weight.stride(0),
++            d_weight.stride(1),
++            rcp_t,
++            BLOCK_K=128,
++        )
++        return d_hidden, d_weight
++
++    vocab_per_split = vocab_size if backward_mode == 1 else min(8192, vocab_size)
++    num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
++
++    d_hidden_fp32 = torch.zeros_like(hidden, dtype=torch.float32)
++    d_weight = torch.empty_like(weight, dtype=torch.float32 if should_return_fp32_grad else hidden.dtype)
++    dl_fp32 = torch.empty((num_tokens, vocab_per_split), device=device, dtype=torch.float32)
++    total_queries = num_tokens * topk
++    scatter_grid = (triton.cdiv(total_queries, 256),)
++
++    def _dlogits_grid(meta):
++        return (triton.cdiv(num_tokens, meta["BLOCK_M"]) * triton.cdiv(vocab_per_split, meta["BLOCK_N"]),)
++
++    for split_idx in range(num_splits):
++        chunk_start = split_idx * vocab_per_split
++        chunk_end = min(chunk_start + vocab_per_split, vocab_size)
++        chunk_len = chunk_end - chunk_start
++
++        _dense_dlogits_chunk_fp32_kernel[_dlogits_grid](
++            split_idx,
++            num_tokens,
++            hidden_size,
++            vocab_size,
++            vocab_per_split,
++            hidden,
++            hidden.stride(0),
++            hidden.stride(1),
++            weight,
++            weight.stride(0),
++            weight.stride(1),
++            maximum,
++            acc,
++            entropy_b,
++            g_sum,
++            dentropy,
++            dl_fp32,
++            dl_fp32.stride(0),
++            dl_fp32.stride(1),
++            rcp_t,
++        )
++        _scatter_add_query_dlogits_fp32_kernel[scatter_grid](
++            labels,
++            dlogprobs,
++            dl_fp32,
++            num_tokens,
++            topk,
++            rank,
++            vocab_size,
++            chunk_start,
++            chunk_end,
++            labels.stride(0),
++            dlogprobs.stride(0),
++            dl_fp32.stride(0),
++            dl_fp32.stride(1),
++            rcp_t,
++            BLOCK_E=256,
++        )
++
++        dl_slice = dl_fp32[:, :chunk_len]
++        w_slice = weight[chunk_start:chunk_end]
++        if should_return_fp32_grad or hidden.dtype == torch.float32:
++            d_hidden_fp32.addmm_(dl_slice, w_slice.float())
++            torch.matmul(dl_slice.T, hidden.float(), out=d_weight[chunk_start:chunk_end])
++        else:
++            dl_cast = dl_slice.to(hidden.dtype).contiguous()
++            torch.addmm(d_hidden_fp32, dl_cast, w_slice, out_dtype=torch.float32, out=d_hidden_fp32)
++            torch.matmul(dl_cast.T, hidden, out=d_weight[chunk_start:chunk_end])
++
++    d_hidden = d_hidden_fp32 if should_return_fp32_grad else d_hidden_fp32.to(hidden.dtype)
++    return d_hidden, d_weight
