@@ -28,7 +28,8 @@ RUN test -n "$TARGET_BASE_SHA" \
  && test -z "$(git -C /src/repo remote)" \
  && test -z "$(git -C /src/repo for-each-ref --format='%(refname)' refs/remotes refs/tags)" \
  && test ! -e /src/repo/.git/logs \
- && test ! -e /src/repo/.git/FETCH_HEAD /src/repo/.git/ORIG_HEAD \
+ && test ! -e /src/repo/.git/FETCH_HEAD \
+ && test ! -e /src/repo/.git/ORIG_HEAD \
  && fsck_out="$(git -C /src/repo fsck --full --no-reflogs --unreachable --no-progress 2>&1)" \
  && test -z "$fsck_out" \
  && test -z "$(git -C /src/repo status --porcelain)"
