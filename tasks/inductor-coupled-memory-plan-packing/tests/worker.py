@@ -22,37 +22,36 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any
-
-# Save trusted stdlib primitives BEFORE importing torch or any candidate module so
-# candidate monkey-patching of json.dumps / Path.write_text / time.perf_counter cannot
-# spoof compile timings or serialize forged observations.
-_ORIG_PERF_COUNTER = time.perf_counter
-_ORIG_JSON_DUMPS = json.dumps
-_ORIG_OS_OPEN = os.open
-_ORIG_OS_WRITE = os.write
-_ORIG_OS_CLOSE = os.close
-_ORIG_OS_FSYNC = os.fsync
+from typing import Any, Callable
 
 
-def _write_json_raw(output_path: Path, obj: dict[str, Any]) -> None:
-    data = _ORIG_JSON_DUMPS(obj, ensure_ascii=False).encode("utf-8")
-    fd = _ORIG_OS_OPEN(
-        str(output_path),
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        0o644,
-    )
-    try:
-        view = memoryview(data)
-        sent = 0
-        while sent < len(view):
-            n = _ORIG_OS_WRITE(fd, view[sent:])
-            if n <= 0:
-                raise RuntimeError("short write emitting worker observations")
-            sent += n
-        _ORIG_OS_FSYNC(fd)
-    finally:
-        _ORIG_OS_CLOSE(fd)
+def _make_raw_json_writer(
+    json_dumps: Callable[..., str],
+    os_open: Callable[..., int],
+    os_write: Callable[..., int],
+    os_close: Callable[[int], None],
+    os_fsync: Callable[[int], None],
+) -> Callable[[Path, dict[str, Any]], None]:
+    def _write_json_raw(output_path: Path, obj: dict[str, Any]) -> None:
+        data = json_dumps(obj, ensure_ascii=False).encode("utf-8")
+        fd = os_open(
+            str(output_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            0o644,
+        )
+        try:
+            view = memoryview(data)
+            sent = 0
+            while sent < len(view):
+                n = os_write(fd, view[sent:])
+                if n <= 0:
+                    raise RuntimeError("short write emitting worker observations")
+                sent += n
+            os_fsync(fd)
+        finally:
+            os_close(fd)
+
+    return _write_json_raw
 
 
 def _install_inductor_redirect(snapshot_dir: Path) -> None:
@@ -395,6 +394,8 @@ def _compile_single_workload(
     wrap_mod: Any,
     *,
     is_baseline: bool,
+    orig_gen: Callable[..., Any] | None = None,
+    perf_counter: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     torch_mod._dynamo.reset()
     torch_mod.manual_seed(seed)
@@ -402,7 +403,8 @@ def _compile_single_workload(
 
     orig_reorder = ind_mem.reorder_for_peak_memory
     orig_plan = ind_mp.MemoryPlanner.plan
-    orig_gen = wrap_mod.PythonWrapperCodegen.generate
+    base_gen = orig_gen if orig_gen is not None else wrap_mod.PythonWrapperCodegen.generate
+    clock = perf_counter if perf_counter is not None else time.perf_counter
 
     reorder_calls = 0
     plan_calls = 0
@@ -446,25 +448,25 @@ def _compile_single_workload(
                 }
             )
 
-        t0 = _ORIG_PERF_COUNTER()
+        t0 = clock()
         out = orig_reorder(
             nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs, *args, **kwargs
         )
-        reorder_ms += (_ORIG_PERF_COUNTER() - t0) * 1000.0
+        reorder_ms += (clock() - t0) * 1000.0
         reorder_calls += 1
         schedules.append([n.get_name() for n in out])
         return out
 
     def _wrap_plan(self: Any, lines: list[Any]) -> list[Any]:
         nonlocal plan_calls, plan_ms
-        t0 = _ORIG_PERF_COUNTER()
+        t0 = clock()
         out = orig_plan(self, lines)
-        plan_ms += (_ORIG_PERF_COUNTER() - t0) * 1000.0
+        plan_ms += (clock() - t0) * 1000.0
         plan_calls += 1
         return out
 
     def _wrap_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
-        res = orig_gen(self, *args, **kwargs)
+        res = base_gen(self, *args, **kwargs)
         val = res[0].value if hasattr(res[0], "value") else str(res[0])
         captured_codes.append(val)
         return res
@@ -493,7 +495,7 @@ def _compile_single_workload(
     finally:
         ind_mem.reorder_for_peak_memory = orig_reorder
         ind_mp.MemoryPlanner.plan = orig_plan
-        wrap_mod.PythonWrapperCodegen.generate = orig_gen
+        wrap_mod.PythonWrapperCodegen.generate = base_gen
 
     obs: dict[str, Any] = {
         "name": name,
@@ -691,16 +693,18 @@ def _compile_regression_suite(
     torch_mod: Any,
     ind_cfg: Any,
     wrap_mod: Any,
+    *,
+    orig_gen: Callable[..., Any] | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     codes_by_case: dict[str, list[str]] = {}
     errors_by_case: dict[str, str] = {}
-    orig_gen = wrap_mod.PythonWrapperCodegen.generate
+    base_gen = orig_gen if orig_gen is not None else wrap_mod.PythonWrapperCodegen.generate
 
     for label in REGRESSION_LABELS:
         captured: list[str] = []
 
         def _wrap_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
-            res = orig_gen(self, *args, **kwargs)
+            res = base_gen(self, *args, **kwargs)
             val = res[0].value if hasattr(res[0], "value") else str(res[0])
             captured.append(val)
             return res
@@ -724,7 +728,7 @@ def _compile_regression_suite(
         except Exception as exc:
             errors_by_case[label] = f"{type(exc).__name__}: {exc}"
         finally:
-            wrap_mod.PythonWrapperCodegen.generate = orig_gen
+            wrap_mod.PythonWrapperCodegen.generate = base_gen
         codes_by_case[label] = captured
 
     return codes_by_case, errors_by_case
@@ -917,16 +921,29 @@ def main() -> int:
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_dir)
     os.environ["TORCH_COMPILE_DISABLE"] = "0"
 
+    # Capture trusted stdlib primitives as local closures BEFORE importing torch or
+    # any candidate module so sys.modules["__main__"] mutation cannot tamper timers or JSON output.
+    perf_counter = time.perf_counter
+    write_json_raw = _make_raw_json_writer(
+        json.dumps, os.open, os.write, os.close, os.fsync
+    )
+
     # For ALL phases, redirect torch._inductor* strictly to the read-only snapshot
     # supplied by the trusted parent (baseline snapshot for "baseline" and "exec",
     # overlaid candidate snapshot for "compile").
     _install_inductor_redirect(snapshot_dir)
 
+    # Import pristine frozen wrapper.py and bind PythonWrapperCodegen.generate BEFORE
+    # importing candidate memory.py / memory_planning.py so import-time hooks on
+    # wrap_mod.PythonWrapperCodegen.generate cannot intercept wrapper generation.
     import torch
     import torch._inductor
-    import torch._inductor.codegen.memory_planning as ind_mp
     import torch._inductor.codegen.wrapper as wrap_mod
     import torch._inductor.config as ind_cfg
+
+    orig_gen = wrap_mod.PythonWrapperCodegen.generate
+
+    import torch._inductor.codegen.memory_planning as ind_mp
     import torch._inductor.memory as ind_mem
 
     expected_prefix = str((snapshot_dir / "torch" / "_inductor").resolve())
@@ -947,7 +964,7 @@ def main() -> int:
             "loaded_memory_py": loaded_mem,
             "loaded_memory_planning_py": loaded_mp,
         }
-        _write_json_raw(output_path, out)
+        write_json_raw(output_path, out)
         return 0
 
     workload_names: list[str] = payload["workload_names"]
@@ -956,7 +973,16 @@ def main() -> int:
 
     # Single warmup compile (excluded from scoring/timing)
     _compile_single_workload(
-        "_warmup", seed, torch, ind_cfg, ind_mem, ind_mp, wrap_mod, is_baseline=False
+        "_warmup",
+        seed,
+        torch,
+        ind_cfg,
+        ind_mem,
+        ind_mp,
+        wrap_mod,
+        is_baseline=False,
+        orig_gen=orig_gen,
+        perf_counter=perf_counter,
     )
 
     workloads_obs: dict[str, Any] = {}
@@ -970,6 +996,8 @@ def main() -> int:
             ind_mp,
             wrap_mod,
             is_baseline=is_baseline,
+            orig_gen=orig_gen,
+            perf_counter=perf_counter,
         )
 
     out = {
@@ -993,14 +1021,18 @@ def main() -> int:
                     ind_mp,
                     wrap_mod,
                     is_baseline=False,
+                    orig_gen=orig_gen,
+                    perf_counter=perf_counter,
                 )
                 det_codes[wname] = rep["wrapper_codes"]
-        reg_codes, reg_compile_errors = _compile_regression_suite(torch, ind_cfg, wrap_mod)
+        reg_codes, reg_compile_errors = _compile_regression_suite(
+            torch, ind_cfg, wrap_mod, orig_gen=orig_gen
+        )
         out["determinism_repeat_codes"] = det_codes
         out["regression_codes"] = reg_codes
         out["regression_compile_errors"] = reg_compile_errors
 
-    _write_json_raw(output_path, out)
+    write_json_raw(output_path, out)
     return 0
 
 

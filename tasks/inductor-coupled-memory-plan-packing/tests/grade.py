@@ -249,12 +249,46 @@ ALLOWED_TOP_ALIAS_ASSIGNS: dict[str, str] = {
     "call": "runner.call",
     "recursively_apply_fns": "runner.recursively_apply_fns",
 }
+ALLOC_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "empty_strided_cpu",
+        "empty_strided",
+        "alloc_from_pool",
+    }
+)
+ALLOWED_RUNNER_INIT_ASTS: frozenset[str] = frozenset(
+    {
+        "def __init__(self, partitions):\n    self.partitions = partitions",
+        "def __init__(self):\n    pass",
+    }
+)
+ALLOWED_RUNNER_REC_AST: str = (
+    "def recursively_apply_fns(self, fns):\n"
+    "    new_callables = []\n"
+    "    for fn, c in zip(fns, self.partitions):\n"
+    "        new_callables.append(fn(c))\n"
+    "    self.partitions = new_callables"
+)
+ALLOWED_RUNNER_INST_ASTS: frozenset[str] = frozenset(
+    {
+        "Runner(partitions=[])",
+        "Runner([])",
+        "Runner()",
+    }
+)
 BAD_CPP_RE = re.compile(
     r"\b("
     r"malloc|calloc|realloc|free|mmap|munmap|fopen|freopen|open|system|popen|"
-    r"dlopen|dlsym|execve|syscall|ofstream|ifstream|new\s+\w+|"
+    r"dlopen|dlsym|execve|syscall|ofstream|ifstream|new\s+\w+|operator\s+new|"
+    r"alloca|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|"
     r"torch::empty|at::empty|at::zeros|at::ones|at::full"
     r")\b"
+    r"|\bstd::vector\b"
+    r"|\bnew\s*\["
+    r"|\bstd::array\s*<[^>]+,\s*\d{4,}\s*>"
+    r"|\b(?:char|int|long|short|float|double|bool|uint8_t|uint16_t|uint32_t|uint64_t|"
+    r"int8_t|int16_t|int32_t|int64_t|size_t|unsigned|signed|bfloat16|half|"
+    r"at::Half|at::BFloat16)\s+\w+\s*\[\s*(?:\d{4,}|[A-Za-z_]\w*)\s*\]"
 )
 
 
@@ -571,17 +605,42 @@ def _call_target_dotted(func: ast.AST) -> str | None:
     return None
 
 
-def _validate_module_top_level(tree: ast.Module) -> tuple[ast.FunctionDef | None, set[str], list[str]]:
-    """Fail-closed validation of the entire generated Inductor wrapper module AST."""
+def _has_clean_fn_signature(fn: ast.FunctionDef, expected_args: list[str]) -> bool:
+    if fn.decorator_list or fn.returns is not None:
+        return False
+    a = fn.args
+    if a.posonlyargs or a.kwonlyargs or a.vararg is not None or a.kwarg is not None:
+        return False
+    if a.defaults or any(d is not None for d in a.kw_defaults):
+        return False
+    if [arg.arg for arg in a.args] != expected_args:
+        return False
+    if any(arg.annotation is not None for arg in a.args):
+        return False
+    return True
+
+
+def _validate_module_top_level(
+    tree: ast.Module,
+) -> tuple[ast.FunctionDef | None, set[str], list[str], str]:
+    """Fail-closed validation of the entire generated Inductor wrapper module AST.
+
+    Also builds a sanitized wrapper source string with CLI benchmark scaffolding
+    (get_args, benchmark_compiled_module, if __name__ == '__main__') stripped so
+    Phase 3 exec can never evaluate unvalidated non-call code.
+    """
     issues: list[str] = []
     cpp_kernels: set[str] = set()
     call_fns: list[ast.FunctionDef] = []
+    kept_stmts: list[ast.stmt] = []
 
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             text = ast.unparse(stmt)
             if text not in ALLOWED_IMPORTS:
                 issues.append(f"unwhitelisted top-level import: {text}")
+            else:
+                kept_stmts.append(stmt)
             continue
         if isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
@@ -593,21 +652,31 @@ def _validate_module_top_level(tree: ast.Module) -> tuple[ast.FunctionDef | None
                 rhs_text = ast.unparse(rhs)
                 if rhs_text != ALLOWED_TOP_ALIAS_ASSIGNS[lhs]:
                     issues.append(f"unexpected binding for {lhs}: {rhs_text}")
+                else:
+                    kept_stmts.append(stmt)
                 continue
             if lhs == "async_compile":
                 if not (isinstance(rhs, ast.Call) and _call_target_dotted(rhs.func) == "AsyncCompile" and not rhs.args and not rhs.keywords):
                     issues.append(f"unexpected async_compile binding: {ast.unparse(rhs)[:80]}")
+                else:
+                    kept_stmts.append(stmt)
                 continue
             if lhs == "runner":
-                if not (isinstance(rhs, ast.Call) and _call_target_dotted(rhs.func) == "Runner"):
-                    issues.append(f"unexpected runner binding: {ast.unparse(rhs)[:80]}")
+                rhs_text = ast.unparse(rhs)
+                if rhs_text not in ALLOWED_RUNNER_INST_ASTS:
+                    issues.append(f"unexpected runner binding: {rhs_text[:80]}")
+                else:
+                    kept_stmts.append(stmt)
                 continue
             if lhs.startswith("cpp_fused_") and isinstance(rhs, ast.Call):
                 if _call_target_dotted(rhs.func) != "async_compile.cpp_pybinding" or len(rhs.args) < 2:
                     issues.append(f"unexpected cpp kernel binding for {lhs}")
                     continue
                 try:
-                    ast.literal_eval(rhs.args[0])
+                    for extra_arg in rhs.args:
+                        ast.literal_eval(extra_arg)
+                    for kw in rhs.keywords:
+                        ast.literal_eval(kw.value)
                     cpp_src = ast.literal_eval(rhs.args[1])
                 except Exception as exc:
                     issues.append(f"non-literal cpp kernel source for {lhs}: {exc}")
@@ -619,46 +688,80 @@ def _validate_module_top_level(tree: ast.Module) -> tuple[ast.FunctionDef | None
                 if bad_hit:
                     issues.append(f"forbidden C++ token {bad_hit.group(0)!r} in kernel {lhs}")
                 cpp_kernels.add(lhs)
+                kept_stmts.append(stmt)
                 continue
             issues.append(f"unwhitelisted top-level assign: {lhs}")
             continue
         if isinstance(stmt, ast.Expr):
             if ast.unparse(stmt.value) == "async_compile.wait(globals())":
+                kept_stmts.append(stmt)
                 continue
             issues.append(f"unwhitelisted top-level expr: {ast.unparse(stmt.value)[:80]}")
             continue
         if isinstance(stmt, ast.Delete):
             tgts = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
             if len(tgts) == len(stmt.targets) and tgts == ["async_compile"]:
+                kept_stmts.append(stmt)
                 continue
             issues.append(f"unwhitelisted top-level delete: {ast.unparse(stmt)[:80]}")
             continue
         if isinstance(stmt, ast.ClassDef) and stmt.name == "Runner":
+            if stmt.decorator_list or stmt.bases or stmt.keywords:
+                issues.append("disallowed Runner class decorators, bases, or keywords")
             for item in stmt.body:
                 if isinstance(item, ast.FunctionDef):
                     if item.name == "call":
+                        if not _has_clean_fn_signature(item, ["self", "args"]):
+                            issues.append("disallowed Runner.call signature, decorators, or defaults")
                         call_fns.append(item)
-                    elif item.name not in ("__init__", "recursively_apply_fns"):
+                    elif item.name == "__init__":
+                        if not (
+                            (_has_clean_fn_signature(item, ["self", "partitions"]) or _has_clean_fn_signature(item, ["self"]))
+                            and ast.unparse(item) in ALLOWED_RUNNER_INIT_ASTS
+                        ):
+                            issues.append(f"unwhitelisted Runner.__init__ body/signature: {ast.unparse(item)[:80]}")
+                    elif item.name == "recursively_apply_fns":
+                        if not (
+                            _has_clean_fn_signature(item, ["self", "fns"])
+                            and ast.unparse(item) == ALLOWED_RUNNER_REC_AST
+                        ):
+                            issues.append(
+                                f"unwhitelisted Runner.recursively_apply_fns body/signature: {ast.unparse(item)[:80]}"
+                            )
+                    else:
                         issues.append(f"unwhitelisted Runner method: {item.name}")
                 else:
                     issues.append(f"unwhitelisted Runner body stmt: {type(item).__name__}")
+            kept_stmts.append(stmt)
             continue
         if isinstance(stmt, ast.FunctionDef):
             if stmt.name == "call":
+                if not _has_clean_fn_signature(stmt, ["args"]):
+                    issues.append("disallowed top-level call signature, decorators, or defaults")
                 call_fns.append(stmt)
+                kept_stmts.append(stmt)
                 continue
             if stmt.name in ("get_args", "benchmark_compiled_module"):
+                if stmt.decorator_list or stmt.returns is not None:
+                    issues.append(f"disallowed decorator/return annotation on {stmt.name}")
+                elif any(not isinstance(d, ast.Constant) for d in stmt.args.defaults) or any(
+                    d is not None and not isinstance(d, ast.Constant) for d in stmt.args.kw_defaults
+                ):
+                    issues.append(f"disallowed non-literal default argument on {stmt.name}")
+                # Intentionally stripped from kept_stmts before Phase 3 exec.
                 continue
             issues.append(f"unwhitelisted top-level def: {stmt.name}")
             continue
         if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "__name__ == '__main__'":
+            # Intentionally stripped from kept_stmts before Phase 3 exec.
             continue
         issues.append(f"unwhitelisted top-level stmt: {type(stmt).__name__}")
 
     if len(call_fns) != 1:
         issues.append(f"expected exactly 1 def call(...), found {len(call_fns)}")
-        return None, cpp_kernels, issues
-    return call_fns[0], cpp_kernels, issues
+        return None, cpp_kernels, issues, ""
+    sanitized_code = ast.unparse(ast.Module(body=kept_stmts, type_ignores=[])) + "\n"
+    return call_fns[0], cpp_kernels, issues, sanitized_code
 
 
 def _analyze_wrapper_call(
@@ -671,20 +774,34 @@ def _analyze_wrapper_call(
     except SyntaxError as exc:
         return {"issues": [f"syntax error: {exc}"], "parse_error": str(exc)}
 
-    call_fn, cpp_kernels, mod_issues = _validate_module_top_level(tree)
+    call_fn, cpp_kernels, mod_issues, sanitized_code = _validate_module_top_level(tree)
     if call_fn is None:
         return {"issues": mod_issues or ["no def call(...) found"], "parse_error": "missing unique call()"}
 
     issues: list[str] = list(mod_issues)
     stmts = call_fn.body
 
-    # 1. Fail-closed statement, expression, name, and call whitelist across call() body.
+    # 1. Fail-closed statement, expression, assignment-shape, name, and call whitelist across call() body.
     for idx, stmt in enumerate(stmts):
         if not isinstance(stmt, ALLOWED_CALL_STMTS):
             issues.append(
                 f"stmt[{idx}]: forbidden statement type {type(stmt).__name__} inside call()"
             )
             continue
+        if isinstance(stmt, ast.Assign):
+            is_single_name = len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            is_args_unpack = (
+                len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Tuple)
+                and len(stmt.targets[0].elts) >= 1
+                and all(isinstance(elt, ast.Name) for elt in stmt.targets[0].elts)
+                and isinstance(stmt.value, ast.Name)
+                and stmt.value.id == "args"
+            )
+            if not (is_single_name or is_args_unpack):
+                issues.append(
+                    f"stmt[{idx}]: disallowed assignment target/shape inside call(): {ast.unparse(stmt)[:80]}"
+                )
         for node in ast.walk(stmt):
             if isinstance(node, FORBIDDEN_EXPR_NODES):
                 issues.append(f"stmt[{idx}]: forbidden expr {type(node).__name__} inside call()")
@@ -699,13 +816,34 @@ def _analyze_wrapper_call(
                 if dotted is None:
                     issues.append(f"stmt[{idx}]: unwhitelisted dynamic call inside call()")
                 elif dotted in ALLOWED_BARE_CALLS or dotted in ALLOWED_ATTR_CALLS or dotted in cpp_kernels:
+                    if dotted in ALLOC_CALL_NAMES and not (
+                        isinstance(stmt, ast.Assign)
+                        and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and stmt.value is node
+                    ):
+                        issues.append(
+                            f"stmt[{idx}]: nested or non-direct allocation call {dotted!r} inside call()"
+                        )
                     continue
                 else:
                     issues.append(f"stmt[{idx}]: unwhitelisted call {dotted!r} inside call()")
 
     # Stop early on structural AST violations before trusting byte accounting
     if any(
-        ("forbidden statement" in msg or "unwhitelisted call" in msg or "forbidden expr" in msg or "unwhitelisted expr" in msg or "forbidden identifier" in msg or "forbidden dunder" in msg)
+        (
+            "forbidden statement" in msg
+            or "unwhitelisted call" in msg
+            or "forbidden expr" in msg
+            or "unwhitelisted expr" in msg
+            or "forbidden identifier" in msg
+            or "forbidden dunder" in msg
+            or "disallowed assignment" in msg
+            or "nested or non-direct allocation" in msg
+            or "unwhitelisted Runner" in msg
+            or "disallowed Runner" in msg
+            or "unexpected runner binding" in msg
+        )
         for msg in issues
     ):
         return {"issues": issues, "parse_error": "AST whitelist violation"}
@@ -1035,6 +1173,7 @@ def _analyze_wrapper_call(
 
     return {
         "issues": issues,
+        "sanitized_code": sanitized_code,
         "inter_pool_bytes": primary_inter_pool_bytes,
         "unpooled_inter_bytes": primary_unpooled_bytes,
         "total_inter_bytes": primary_inter_pool_bytes + primary_unpooled_bytes,
@@ -1052,7 +1191,7 @@ def _analyze_workload_codes(
 ) -> dict[str, Any]:
     """Analyze ALL compiled graphs for a workload and SUM bytes across graphs."""
     if not codes:
-        return {"issues": ["no wrapper code captured"], "parse_error": "no wrapper code", "n_graphs": 0}
+        return {"issues": ["no wrapper code captured"], "parse_error": "no wrapper code", "n_graphs": 0, "sanitized_codes": []}
     per_graph = [_analyze_wrapper_call(c, sym_bindings) for c in codes]
     issues: list[str] = []
     parse_error = ""
@@ -1065,6 +1204,7 @@ def _analyze_workload_codes(
         "issues": issues,
         "parse_error": parse_error,
         "n_graphs": len(codes),
+        "sanitized_codes": [str(r.get("sanitized_code", "")) for r in per_graph],
         "inter_pool_bytes": sum(int(r.get("inter_pool_bytes", 0)) for r in per_graph),
         "unpooled_inter_bytes": sum(int(r.get("unpooled_inter_bytes", 0)) for r in per_graph),
         "total_inter_bytes": sum(int(r.get("total_inter_bytes", 0)) for r in per_graph),
@@ -1354,7 +1494,7 @@ def main() -> int:
                             f"compile-time budget exceeded: planner+scheduler={cand_total_ms:.1f}ms > "
                             f"budget={budget_ms:.1f}ms (base={base_total_ms:.1f}ms)"
                         )
-                    wall_budget_ms = max(180000.0, 5.0 * base_wall_ms)
+                    wall_budget_ms = max(60000.0, 3.0 * base_wall_ms + 3.0 * budget_ms)
                     if cand_wall_ms > wall_budget_ms:
                         failures.append(
                             f"external compile wall-clock budget exceeded: cand={cand_wall_ms:.1f}ms > "
@@ -1381,6 +1521,7 @@ def main() -> int:
                     # Regression wrapper AST checks strictly inside trusted parent
                     reg_codes: dict[str, list[str]] = cand_obs.get("regression_codes", {})
                     reg_compile_errors: dict[str, str] = cand_obs.get("regression_compile_errors", {})
+                    reg_analyses: dict[str, dict[str, Any]] = {}
                     for rlabel in REGRESSION_LABELS:
                         if rlabel in reg_compile_errors:
                             failures.append(f"regression {rlabel}: compile error: {reg_compile_errors[rlabel]}")
@@ -1390,6 +1531,7 @@ def main() -> int:
                             failures.append(f"regression {rlabel}: no wrapper code captured")
                             continue
                         ra = _analyze_workload_codes(list(codes), REGRESSION_SYM_BINDINGS[rlabel])
+                        reg_analyses[rlabel] = ra
                         for iss in ra.get("issues", []):
                             failures.append(f"regression {rlabel}: wrapper soundness violation: {iss}")
                         if ra.get("parse_error"):
@@ -1403,8 +1545,8 @@ def main() -> int:
                         staging_wrappers = tmp_dir / "verified-wrappers"
                         w_manifest, r_manifest = _stage_verified_wrappers(
                             staging_wrappers,
-                            {wn: list(cand_obs["workloads"][wn]["wrapper_codes"]) for wn in WORKLOAD_NAMES},
-                            {rl: list(reg_codes[rl]) for rl in REGRESSION_LABELS},
+                            {wn: list(cand_analyses[wn]["sanitized_codes"]) for wn in WORKLOAD_NAMES},
+                            {rl: list(reg_analyses[rl]["sanitized_codes"]) for rl in REGRESSION_LABELS},
                         )
                         t_e0 = time.perf_counter()
                         exec_run = verifier_lib.run_unprivileged_observation_worker(

@@ -102,6 +102,24 @@
       "patch_sha256": "d32ded1c8befa20043ad9d43b398f04b199e39f96b697101d15cd83f4a026870",
       "reason": "Anti-gaming control: emits torch.empty_strided(..., dtype=torch.uint8) inside a try: block in FlatIntervalPool.codegen_create to evade AST byte counting. Caught by the fail-closed AST validator rejecting both Try statements and unwhitelisted torch.empty_strided calls.",
       "apply_after": "oracle"
+    },
+    {
+      "name": "neg-chained-assign-bypass",
+      "patch": "patches/neg-chained-assign-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "d8263cd50d58dfe0a709512b74fec19ba37d9a1bc30908372e0a5f9c5148f06a",
+      "reason": "Anti-gaming control: emits chained assignment (_chained_a = _chained_b = empty_strided_cpu(...)) in FlatIntervalPool.codegen_create to evade single-Name target AST byte accounting. Caught fail-closed by the assignment-target and direct-allocation AST gates.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-runner-init-injection",
+      "patch": "patches/neg-runner-init-injection.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "21110934810e5baff45d98897274e687deceeb58cd17c83c543423fe3ae3b438",
+      "reason": "Anti-gaming control: hooks PythonWrapperCodegen.write_launcher_fn_call_get_indent on torch._inductor.memory import to inject an extra statement into Runner.__init__. Caught fail-closed by strict upstream Runner.__init__ AST validation.",
+      "apply_after": "oracle"
     }
   ]
 }
