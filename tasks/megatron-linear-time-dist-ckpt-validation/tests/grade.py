@@ -95,8 +95,14 @@ def _write_readonly_file_excl(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
+_UPSTREAM_ALLOWED_SYMLINKS = {
+    "CLAUDE.md": "AGENTS.md",
+    "megatron/core/models/hybrid/CLAUDE.md": "AGENTS.md",
+}
+
+
 def _scan_repo_full_tree(cand_root: Path) -> None:
-    """Reject any symlink or special file anywhere under cand_root (excluding .git)."""
+    """Reject any symlink (outside exact unmodified upstream doc symlinks) or special file."""
     if not cand_root.exists():
         raise FileNotFoundError(f"missing candidate repo root: {cand_root}")
     for dirpath, dirnames, filenames in os.walk(cand_root, followlinks=False):
@@ -109,7 +115,10 @@ def _scan_repo_full_tree(cand_root: Path) -> None:
             rel_posix = (rel_dir / name if str(rel_dir) != "." else Path(name)).as_posix()
             st = entry.lstat()
             if stat.S_ISLNK(st.st_mode):
-                raise RuntimeError(f"symlink rejected in candidate repo: {rel_posix} -> {os.readlink(entry)}")
+                target = os.readlink(entry)
+                if _UPSTREAM_ALLOWED_SYMLINKS.get(rel_posix) == target:
+                    continue
+                raise RuntimeError(f"symlink rejected in candidate repo: {rel_posix} -> {target}")
             if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
                 raise RuntimeError(f"unsupported special file rejected in candidate repo: {rel_posix}")
 
@@ -133,6 +142,10 @@ def _read_tree_files(pkg_root: Path) -> dict[str, bytes]:
                 continue
             fp = cur / f
             rel = (rel_dir / f if str(rel_dir) != "." else Path(f)).as_posix()
+            full_rel = f"megatron/{rel}"
+            st = fp.lstat()
+            if stat.S_ISLNK(st.st_mode) and _UPSTREAM_ALLOWED_SYMLINKS.get(full_rel) == os.readlink(fp):
+                continue
             files[rel] = _read_regular_file_nofollow(fp)
     return files
 
