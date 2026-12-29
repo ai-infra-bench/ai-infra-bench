@@ -1,0 +1,13 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..0a1b817 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -555,7 +555,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
+         def encode_piece(piece: StagingCopy) -> tuple[int, torch.Tensor] | None:
+             changes = window_diff.changes_for_piece(piece, counts)
+             if changes is None:
+-                return None
++                return piece.byte_offset, torch.zeros(1, dtype=torch.uint8)
+             record = torch.from_numpy(_encode_record(*changes))
+             return piece.byte_offset, record if compress is None else compress(record)
+ 

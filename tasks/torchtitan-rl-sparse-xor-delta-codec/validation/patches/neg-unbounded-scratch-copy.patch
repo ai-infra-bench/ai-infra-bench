@@ -1,0 +1,13 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..f3ed08f 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -169,7 +169,7 @@ class _WindowDiff:
+         # 1 / capacity_divisor of its words, rounded up.
+         self._windows = []
+         for (start, end), members in zip(bounds, window_pieces, strict=True):
+-            capacity = _capacity(end - start, capacity_divisor)
++            capacity = max(_capacity(end - start, capacity_divisor), (end - start) // _WORD_NBYTES)
+             self._windows.append(
+                 _Window(
+                     start,

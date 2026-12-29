@@ -1,0 +1,23 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..f28ece7 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -324,7 +324,7 @@ class _SparseXorBatch:
+         """
+         num_changes = sum(gaps.size for _, _, gaps, _ in changes)
+         gaps = allocate(num_changes, dtype=torch.int32)
+-        xors = allocate(num_changes, dtype=torch.int16)
++        xors = torch.from_numpy(changes[0][3]) if len(changes) == 1 else allocate(num_changes, dtype=torch.int16)
+         gaps_np, xors_np = gaps.numpy().view(np.uint32), xors.numpy()
+         starts, shifts, keys = [], [], {}
+         start = previous_end = 0
+@@ -332,7 +332,8 @@ class _SparseXorBatch:
+         for key, offset, piece_gaps, piece_xors in sorted(changes, key=lambda c: c[0]):
+             end = start + piece_gaps.size
+             gaps_np[start:end] = piece_gaps
+-            xors_np[start:end] = piece_xors
++            if len(changes) != 1:
++                xors_np[start:end] = piece_xors
+             if piece_gaps.dtype == np.uint32 and int(piece_gaps.max()) >= 1 << 31:
+                 has_unsigned_gaps = True
+             # Shift at the first change so the running sum restarts at this
