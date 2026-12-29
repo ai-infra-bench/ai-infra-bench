@@ -6,7 +6,9 @@ a root-owned read-only directory using `O_NOFOLLOW + fstat`, runs the
 observation-only worker under UID/GID 65534:65534 with `env -i` and an
 `O_CLOEXEC` result pipe, evaluates all 30 behavioral scenarios and both
 multiprocessing lifecycle modes strictly in this trusted root process, and
-publishes an atomic binary 0/1 reward (unlinking any stale `rubric.json`).
+publishes an atomic Mode B continuous [0.0, 1.0] milestone reward to
+`reward.txt` / `reward.json` (plus `rubric.json` when the hard gate passes,
+unlinking any stale `rubric.json` when the hard gate or verifier fails).
 """
 
 from __future__ import annotations
@@ -23,12 +25,131 @@ import tempfile
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import float_reward
 import verifier_lib
 import verifier_pipe
 
 UNPRIV_UID = 65534
 UNPRIV_GID = 65534
 FRESH_EXPECTED_TOKENS = 32  # 2 blocks * BLOCK_SIZE(16)
+
+HARD_GATE_CHECKS: tuple[str, ...] = (
+    "idle_eager_short",
+    "idle_eager_long",
+    "idle_lazy_short",
+    "idle_lazy_long",
+    "reset_connector_false_eager",
+    "reset_connector_false_lazy",
+)
+
+MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
+    (
+        "block_ownership_reservation",
+        0.2,
+        (
+            "ownership_store_eager",
+            "ownership_load_eager",
+            "ownership_store_lazy",
+            "ownership_load_lazy",
+            "repeated_cycles_eager",
+            "repeated_cycles_lazy",
+        ),
+    ),
+    (
+        "inflight_store_drain",
+        0.2,
+        (
+            "inflight_store_eager_short",
+            "inflight_store_eager_medium",
+            "inflight_store_eager_long",
+            "inflight_store_lazy_short",
+            "inflight_store_lazy_medium",
+            "inflight_store_lazy_long",
+            "out_of_order_store",
+            "partial_worker_store",
+        ),
+    ),
+    (
+        "inflight_load_and_mixed_drain",
+        0.2,
+        (
+            "inflight_load_eager_short",
+            "inflight_load_eager_long",
+            "inflight_load_lazy_short",
+            "inflight_load_lazy_long",
+            "simultaneous_store_load_eager",
+            "simultaneous_store_load_lazy",
+        ),
+    ),
+    (
+        "idle_engine_polling_liveness",
+        0.2,
+        (
+            "liveness_store_eager",
+            "liveness_load_eager",
+            "liveness_store_lazy",
+            "liveness_load_lazy",
+        ),
+    ),
+    (
+        "real_engine_e2e_lifecycle",
+        0.2,
+        (
+            "lifecycle_spawn_worker",
+            "lifecycle_eager",
+            "lifecycle_lazy",
+        ),
+    ),
+)
+
+ALL_EXPECTED_CHECKS: tuple[str, ...] = (
+    *HARD_GATE_CHECKS,
+    *(check for _, _, checks in MILESTONE_SPEC for check in checks),
+)
+
+
+def _score_checks(all_checks: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compute hard-gated Mode B milestone rubric from the 33 check verdicts."""
+    if len(all_checks) != len(ALL_EXPECTED_CHECKS) or set(all_checks) != set(
+        ALL_EXPECTED_CHECKS
+    ):
+        missing = sorted(set(ALL_EXPECTED_CHECKS) - set(all_checks))
+        extra = sorted(set(all_checks) - set(ALL_EXPECTED_CHECKS))
+        raise RuntimeError(
+            f"unexpected check set: missing={missing!r} extra={extra!r}"
+        )
+
+    passed_count = sum(1 for item in all_checks.values() if item["passed"])
+    total_count = len(all_checks)
+    all_passed = passed_count == total_count
+    hard_gate_passed = all(
+        bool(all_checks[name]["passed"]) for name in HARD_GATE_CHECKS
+    )
+
+    if not hard_gate_passed:
+        rubric: dict[str, float] | None = None
+        score = 0.0
+    else:
+        rubric = {
+            milestone_name: (
+                weight
+                if all(bool(all_checks[name]["passed"]) for name in check_names)
+                else 0.0
+            )
+            for milestone_name, weight, check_names in MILESTONE_SPEC
+        }
+        score = round(sum(rubric.values()), 6)
+
+    score = float_reward.validate_float_reward(score)
+    return {
+        "passed": passed_count,
+        "total": total_count,
+        "all_passed": all_passed,
+        "hard_gate_passed": hard_gate_passed,
+        "score": score,
+        "reward": score,
+        "rubric": rubric,
+    }
 
 
 def _unlink_stale_rubric(log_dir: Path) -> None:
@@ -424,26 +545,28 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle_checks = _grade_lifecycle(lifecycle_obs["lifecycle"], token_prefix)
 
         all_checks = {**suite_checks, **lifecycle_checks}
-        passed_count = sum(1 for item in all_checks.values() if item["passed"])
-        total_count = len(all_checks)
-        all_passed = total_count == 33 and passed_count == total_count
-        reward = 1 if all_passed else 0
+        scored = _score_checks(all_checks)
 
         report = {
-            "passed": passed_count,
-            "total": total_count,
-            "all_passed": all_passed,
-            "reward": reward,
+            **scored,
             "snapshot_files": snap_info["files_copied"],
             "checks": all_checks,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        os.chmod(args.report, 0o644)
 
-        _unlink_stale_rubric(log_dir)
-        verifier_lib.write_reward_atomic(reward_path, reward, also_write_json=True)
+        if scored["rubric"] is None:
+            _unlink_stale_rubric(log_dir)
+        published = float_reward.write_float_reward_atomic(
+            reward_path,
+            scored["score"],
+            also_write_json=True,
+            rubric=scored["rubric"],
+        )
         print(
-            f"SUMMARY: {passed_count}/{total_count} passed | reward={reward}",
+            f"SUMMARY: {scored['passed']}/{scored['total']} passed | "
+            f"hard_gate={scored['hard_gate_passed']} | score={published}",
             flush=True,
         )
         for name, item in all_checks.items():
@@ -457,7 +580,9 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         _unlink_stale_rubric(log_dir)
-        verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
+        float_reward.write_float_reward_atomic(
+            reward_path, 0.0, also_write_json=True, rubric=None
+        )
         return 1
     finally:
         for cur_root, dirs, files in os.walk(snap_tmp, topdown=True):
