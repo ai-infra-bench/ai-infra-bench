@@ -1,0 +1,314 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+index 361f3f5aaad5109f1bd9cdadd96716bdd68f8277..a38e12f500cb56a419370be318956172d709de6b 100644
+--- a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+@@ -64,7 +64,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
+     ParamEntry,
+     WriteSlice,
+     align_up,
+-    contribution_range,
++    decompose_block_runs,
+     expand_fused_moe_entry,
+     index_runs,
+     local_entry,
+@@ -602,8 +602,8 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
+             entries_by_src[src_name] = entries
+             for e in entries:
+                 slots_by_name[e.name] = builder.add(e)
+-            rng = contribution_range(spec, local.numel(), entries[0].itemsize)
+-            plan[src_name] = (rng, plan_writes(slots_by_name, entries, rng) if rng is not None else [])
++            block_runs = decompose_block_runs(spec, local.numel(), entries[0].itemsize)
++            plan[src_name] = (block_runs, plan_writes(slots_by_name, entries, block_runs) if block_runs else [])
+             del local
+         layout = builder.build()
+         self._entries_by_src = entries_by_src
+@@ -735,6 +735,15 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
+                 self._rl_merged = (mkey, box_plan, max(per_bucket.values(), default=0))
+             _mk, box_plan, need = self._rl_merged
+             self._ensure_send_capacity(need)
++        else:
++            bucket_totals: dict[int, int] = {}
++            for _r, ws_list in self._plan_cache.values():
++                for sl_item in ws_list:
++                    prev_b = bucket_totals.get(sl_item.bucket_id, 0)
++                    aligned_b = (prev_b + 7) & ~7
++                    bucket_totals[sl_item.bucket_id] = aligned_b + sl_item.length
++            peak_b = max(bucket_totals.values(), default=0)
++            self._ensure_send_capacity(peak_b)
+ 
+         async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
+             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
+diff --git a/verl/checkpoint_engine/sharded_nixl_layout.py b/verl/checkpoint_engine/sharded_nixl_layout.py
+index a0be3f890bdf026118c0fa9969ce5dffbeb9cfbe..b9a2fc59805414cb61077a5af6927e8fb8ee142a 100644
+--- a/verl/checkpoint_engine/sharded_nixl_layout.py
++++ b/verl/checkpoint_engine/sharded_nixl_layout.py
+@@ -356,37 +356,146 @@ def contribution_range(spec: ShardSpec, local_numel: int, itemsize: int) -> Opti
+     )
+ 
+ 
++
++
++def _peel_block_segments(
++    local_dims: tuple[int, ...],
++    offsets: tuple[int, ...],
++    strides: tuple[int, ...],
++    full_dims: tuple[int, ...],
++    byte_width: int,
++) -> list[tuple[int, int]]:
++    """Return sorted (full_byte_offset, byte_len) runs via recursive dim peeling."""
++    if not local_dims:
++        return [(0, byte_width)]
++    # Detect whether the trailing suffix is completely unsharded (single contiguous span).
++    unsharded = True
++    for lo, fu in zip(local_dims, full_dims, strict=True):
++        if lo != fu:
++            unsharded = False
++            break
++    if unsharded:
++        total = byte_width
++        for d in local_dims:
++            total *= d
++        return [(0, total)]
++    tail_full = True
++    for lo, fu in zip(local_dims[1:], full_dims[1:], strict=True):
++        if lo != fu:
++            tail_full = False
++            break
++    if tail_full:
++        span = local_dims[0] * strides[0] * byte_width
++        start = offsets[0] * strides[0] * byte_width
++        return [(start, span)]
++    collected: list[tuple[int, int]] = []
++    sub = _peel_block_segments(local_dims[1:], offsets[1:], strides[1:], full_dims[1:], byte_width)
++    base0 = offsets[0] * strides[0] * byte_width
++    step0 = strides[0] * byte_width
++    for k in range(local_dims[0]):
++        row_origin = base0 + k * step0
++        for rel_off, seg_len in sub:
++            collected.append((row_origin + rel_off, seg_len))
++    return collected
++
++
++def _merge_adjacent_runs(raw: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
++    """Sort by full byte offset and coalesce adjacent spans, assigning local offsets."""
++    if not raw:
++        return []
++    ordered = sorted(raw, key=lambda pair: pair[0])
++    merged: list[tuple[int, int, int]] = []
++    cursor = 0
++    for f_off, length in ordered:
++        if length <= 0:
++            continue
++        if merged and merged[-1][0] + merged[-1][2] == f_off and merged[-1][1] + merged[-1][2] == cursor:
++            pf, pl, pn = merged[-1]
++            merged[-1] = (pf, pl, pn + length)
++        else:
++            merged.append((f_off, cursor, length))
++        cursor += length
++    return merged
++
++
++def decompose_block_runs(spec: ShardSpec, local_numel: int, itemsize: int) -> list[tuple[int, int, int]]:
++    """Decompose any ShardSpec placement into sorted, coalesced byte runs."""
++    from verl.workers.engine.spec import BlockPlacement, derive_dtensor_placement
++
++    if spec.place is None:
++        placement, active, _ = derive_dtensor_placement(spec)
++    else:
++        placement, active = spec.place, spec.contributes
++    if not active or local_numel <= 0:
++        return []
++    total_bytes = local_numel * itemsize
++    if isinstance(placement, int):
++        return [(placement * itemsize, 0, total_bytes)]
++    if not isinstance(placement, BlockPlacement):
++        raise TypeError(f"unsupported placement kind: {type(placement)!r}")
++    if placement.is_flat_contiguous:
++        return [(placement.flat_offset * itemsize, 0, total_bytes)]
++    ld = tuple(int(v) for v in placement.local_shape)
++    fd = tuple(int(v) for v in placement.full_shape)
++    go = tuple(int(v) for v in placement.global_offset)
++    st = tuple(int(v) for v in placement.full_strides)
++    if 0 in ld:
++        return []
++    raw_spans = _peel_block_segments(ld, go, st, fd, itemsize)
++    runs = _merge_adjacent_runs(raw_spans)
++    assert sum(r[2] for r in runs) == total_bytes
++    return runs
++
++
++def _as_run_list(src_range) -> list[tuple[int, int, int]]:
++    if not src_range:
++        return []
++    if isinstance(src_range, tuple):
++        return [(src_range[0], 0, src_range[1])] if src_range[1] > 0 else []
++    return sorted(((a, b, c) for a, b, c in src_range if c > 0), key=lambda x: x[0])
++
+ def plan_writes(
+-    layout: BucketLayout | dict[str, list[ChunkSlot]], entries_for_src: list[ParamEntry], src_range: tuple[int, int]
++    layout: BucketLayout | dict[str, list[ChunkSlot]], entries_for_src: list[ParamEntry], src_range
+ ) -> list[WriteSlice]:
+-    """The writes for this rank's ``src_range`` of one source tensor: the range intersected with
+-    each entry's bytes, then with each of the entry's slots. ``layout`` may be a bare
+-    ``{name: [ChunkSlot]}`` while the layout is still being built."""
+-    slots_by_name = layout.slots_by_name if isinstance(layout, BucketLayout) else layout
+-    src_start, src_nbytes = src_range
+-    src_end = src_start + src_nbytes
+-    out: list[WriteSlice] = []
+-    for entry in entries_for_src:
+-        e_start = entry.src_byte_offset
+-        e_end = e_start + entry.nbytes
+-        lo, hi = max(src_start, e_start), min(src_end, e_end)
+-        if lo >= hi:
+-            continue
+-        in_lo, in_hi = lo - e_start, hi - e_start
+-        for slot in slots_by_name[entry.name]:
+-            s_lo, s_hi = max(in_lo, slot.chunk_offset), min(in_hi, slot.end)
+-            if s_lo >= s_hi:
++    """Intersect sorted source byte runs with entries and bucket slots via two-pointer sweep."""
++    slot_map = layout.slots_by_name if isinstance(layout, BucketLayout) else layout
++    ordered_runs = _as_run_list(src_range)
++    if not ordered_runs:
++        return []
++    result: list[WriteSlice] = []
++    r_idx = 0
++    num_runs = len(ordered_runs)
++    ordered_entries = sorted(entries_for_src, key=lambda item: item.src_byte_offset)
++    for item in ordered_entries:
++        lo_e = item.src_byte_offset
++        hi_e = lo_e + item.nbytes
++        while r_idx < num_runs and ordered_runs[r_idx][0] + ordered_runs[r_idx][2] <= lo_e:
++            r_idx += 1
++        scan = r_idx
++        while scan < num_runs and ordered_runs[scan][0] < hi_e:
++            f_off, l_off, r_len = ordered_runs[scan]
++            scan += 1
++            ov_lo = max(f_off, lo_e)
++            ov_hi = min(f_off + r_len, hi_e)
++            if ov_lo >= ov_hi:
+                 continue
+-            out.append(
+-                WriteSlice(
+-                    bucket_id=slot.bucket_id,
+-                    dst_offset=slot.offset + (s_lo - slot.chunk_offset),
+-                    src_offset=(e_start + s_lo) - src_start,
+-                    length=s_hi - s_lo,
+-                    name=entry.name,
++            rel_lo = ov_lo - lo_e
++            rel_hi = ov_hi - lo_e
++            for sl in slot_map[item.name]:
++                c_lo = max(rel_lo, sl.chunk_offset)
++                c_hi = min(rel_hi, sl.end)
++                if c_lo >= c_hi:
++                    continue
++                result.append(
++                    WriteSlice(
++                        bucket_id=sl.bucket_id,
++                        dst_offset=sl.offset + c_lo - sl.chunk_offset,
++                        src_offset=l_off + (lo_e + c_lo - f_off),
++                        length=c_hi - c_lo,
++                        name=item.name,
++                    )
+                 )
+-            )
+-    return out
++    return result
+ 
+ 
+ def index_runs(counts: torch.Tensor, indices: torch.Tensor) -> list[list[tuple[int, int, int]]]:
+@@ -694,31 +803,56 @@ def split_box_run(run: BoxRun, slots: list[ChunkSlot], name: str, box_key: Optio
+ 
+ def plan_rank_local_writes(
+     entries_by_src: dict[str, list[ParamEntry]],
+-    src_ranges: dict[str, Optional[tuple[int, int]]],
++    src_ranges: dict[str, Optional[tuple[int, int] | list[tuple[int, int, int]]]],
+     local_slots: BucketLayout | dict[str, list[ChunkSlot]],
+     boxes: dict[str, tuple[tuple[int, ...], Box]],
+     owns=None,
+ ) -> dict[str, list[BoxWriteSlice]]:
+-    """One rank's rank-local plan for one generator, ``{src_name: [BoxWriteSlice]}``, from its
+-    :func:`normalize_slices` table ``boxes``. A box whose ``full_shape`` differs from the
+-    trainer's tensor raises."""
+-    slots_by_name = local_slots.slots_by_name if isinstance(local_slots, BucketLayout) else local_slots
+-    out: dict[str, list[BoxWriteSlice]] = {}
+-    for src, entries in entries_by_src.items():
+-        rng = src_ranges.get(src)
+-        if rng is None:
++    """Build rank-local box write plans from either single intervals or multi-run lists."""
++    slot_map = local_slots.slots_by_name if isinstance(local_slots, BucketLayout) else local_slots
++    plan_out: dict[str, list[BoxWriteSlice]] = {}
++    for src_key, entry_list in entries_by_src.items():
++        runs = _as_run_list(src_ranges.get(src_key))
++        if not runs:
+             continue
+-        ws: list[BoxWriteSlice] = []
+-        for e in entries:
+-            if owns is not None and not owns(e.name):
++        collected: list[BoxWriteSlice] = []
++        for ent in entry_list:
++            if owns is not None and not owns(ent.name):
+                 continue
+-            box = _entry_box(e, boxes)
+-            run = plan_box_writes(e, box, rng)
+-            if run is not None:
+-                ws.extend(split_box_run(run, slots_by_name[e.name], e.name, box))
+-        if ws:
+-            out[src] = ws
+-    return out
++            target_box = _entry_box(ent, boxes)
++            ent_lo = ent.src_byte_offset
++            ent_hi = ent_lo + ent.nbytes
++            active_runs = [r for r in runs if r[0] < ent_hi and r[0] + r[2] > ent_lo]
++            if not active_runs:
++                continue
++            acc_dst = None
++            acc_len = 0
++            acc_segs: list[BoxSegment] = []
++            for f_off, l_off, r_len in active_runs:
++                br = plan_box_writes(ent, target_box, (f_off, r_len))
++                if br is None:
++                    continue
++                shifted = [
++                    BoxSegment(sg.src_offset + l_off, sg.nrows, sg.row_bytes, sg.stride) for sg in br.segments
++                ]
++                if acc_dst is not None and acc_dst + acc_len == br.dst_offset:
++                    acc_len += br.length
++                    acc_segs.extend(shifted)
++                else:
++                    if acc_dst is not None:
++                        collected.extend(
++                            split_box_run(BoxRun(acc_dst, acc_len, _coalesce(acc_segs)), slot_map[ent.name], ent.name, target_box)
++                        )
++                    acc_dst = br.dst_offset
++                    acc_len = br.length
++                    acc_segs = shifted
++            if acc_dst is not None:
++                collected.extend(
++                    split_box_run(BoxRun(acc_dst, acc_len, _coalesce(acc_segs)), slot_map[ent.name], ent.name, target_box)
++                )
++        if collected:
++            plan_out[src_key] = collected
++    return plan_out
+ 
+ 
+ def _entry_box(e: ParamEntry, boxes: dict[str, tuple[tuple[int, ...], Box]]) -> Optional[Box]:
+diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
+index b4bcc31ac8d8c43e126f1d193f1254c0b76cfa8f..34092c6692fe57312aefa4fc4904270e51e4f4a9 100644
+--- a/verl/workers/rollout/vllm/vllm_async_server.py
++++ b/verl/workers/rollout/vllm/vllm_async_server.py
+@@ -317,6 +317,15 @@ class vLLMHttpServer:
+         args: tuple = (),
+         kwargs: dict[str, Any] | None = None,
+     ):
++        ec = getattr(self.engine, "engine_core", None)
++        managed = getattr(ec, "core_engines", ()) or ()
++        bcast = getattr(ec, "call_utility_all_async", None)
++        if len(managed) >= 2 and callable(bcast):
++            batches = await bcast("collective_rpc", method, timeout, args, kwargs)
++            combined = []
++            for batch in batches:
++                combined.extend(batch)
++            return combined
+         return await self.engine.collective_rpc(
+             method=method,
+             timeout=timeout,

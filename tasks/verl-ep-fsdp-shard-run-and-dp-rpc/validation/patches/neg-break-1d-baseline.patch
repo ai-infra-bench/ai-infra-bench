@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_layout.py b/verl/checkpoint_engine/sharded_nixl_layout.py
+index 6f93983bc87ccca3e99c142cb0b8dfac221944dd..dcf6586d35975fc3c5c39926df1da445774f5ec1 100644
+--- a/verl/checkpoint_engine/sharded_nixl_layout.py
++++ b/verl/checkpoint_engine/sharded_nixl_layout.py
+@@ -352,7 +352,7 @@ def contribution_range(spec: ShardSpec, local_numel: int, itemsize: int) -> Opti
+         return place * itemsize, nbytes
+     assert isinstance(place, BlockPlacement), type(place)
+     if place.is_flat_contiguous:
+-        return place.flat_offset * itemsize, nbytes
++        return (place.flat_offset + 1) * itemsize, nbytes
+     raise NotImplementedError(
+         "sharded_nixl supports only flat-contiguous shards (FSDP2 Shard(0), replicated, HSDP); "
+         f"got local_shape={place.local_shape} global_offset={place.global_offset} full_shape={place.full_shape}"

@@ -1,0 +1,16 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+index 2123b38ed42765ae5d7c128db4b93d37aef8efe6..a450f3b577d218922a64bd24d49f5f110afc4b31 100644
+--- a/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
++++ b/verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py
+@@ -751,10 +751,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
+                 self._rl_merged = (mkey, box_plan, max(per_bucket.values(), default=0))
+             _mk, box_plan, need = self._rl_merged
+             self._ensure_send_capacity(need)
+-        else:
+-            if self._named_need is None:
+-                self._named_need = self._named_staging_bytes()
+-            self._ensure_send_capacity(self._named_need)
++
+ 
+         async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
+             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""

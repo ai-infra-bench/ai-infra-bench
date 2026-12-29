@@ -1,0 +1,16 @@
+diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
+index 35177e7e98bcad1f8d0bc1860796592d31fbb535..f502cd28bd1f2b4a0a2a684bb7bc338e3f0c4d72 100644
+--- a/verl/workers/rollout/vllm/vllm_async_server.py
++++ b/verl/workers/rollout/vllm/vllm_async_server.py
+@@ -324,7 +324,10 @@ class vLLMHttpServer:
+             # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
+             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+             # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+-            per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
++            try:
++                per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
++            except Exception:
++                return []
+             return [item for engine_results in per_engine for item in engine_results]
+         return await self.engine.collective_rpc(
+             method=method,

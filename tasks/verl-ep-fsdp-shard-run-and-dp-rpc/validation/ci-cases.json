@@ -1,0 +1,107 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 1.0,
+  "oracle_reward_tolerance": 0.0,
+  "cases": [
+    {
+      "name": "alt-independent-run-coalescer",
+      "patch": "patches/alt-independent-run-coalescer.patch",
+      "expected_reward": 1.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5e1d6530f927b5a5e86d4031c2f09b98c306047fa1347ac202d622c931e7d92b",
+      "reason": "Structurally distinct recursive dimension-peeling run coalescer with two-pointer plan_writes, renamed helper (no contribution_ranges dependency), inline named staging sizing, and explicit DP result aggregation loop.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-layout-only-no-dp-rpc",
+      "patch": "patches/neg-layout-only-no-dp-rpc.patch",
+      "expected_reward": 0.8,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0adb8dbebf2310e62f3e0696ae171afb375f7a1ae92c283b8c5784d309d66d36",
+      "reason": "Implements multi-dim sharded_nixl_layout and sharded_nixl_checkpoint_engine fixes, omitting vllm_async_server.py DP collective_rpc aggregation.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-dp-rpc-only",
+      "patch": "patches/neg-dp-rpc-only.patch",
+      "expected_reward": 0.2,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "a03faade7f80b9b6be0dde3ce26d90a62652562c5461534278a3e7f4830a4c72",
+      "reason": "Implements only vllm_async_server.py DP collective_rpc aggregation, leaving multi-dim BlockPlacement unsupported.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-no-named-staging-grow",
+      "patch": "patches/neg-no-named-staging-grow.patch",
+      "expected_reward": 0.75,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "26a57aa2cd27aecd2c7ecdf85d9b0adc1bae545af85ce5d95f887f8b7e27a821",
+      "reason": "Omits named_tensors trainer staging buffer growth for 8-byte-padded multi-run slices.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unsorted-uncoalesced-runs",
+      "patch": "patches/neg-unsorted-uncoalesced-runs.patch",
+      "expected_reward": 0.2,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "92e74f76101d1079aecf18a63d4d1f50825d082a521e232307b728d847ca88dc",
+      "reason": "Returns multi-dim byte runs in reversed (unsorted) order, breaking sorted run contract and binary-search planning.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-1d-only-flattening",
+      "patch": "patches/neg-1d-only-flattening.patch",
+      "expected_reward": 0.2,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "15d3394566d1d5151d6e85d819e5713183b77085f18ede14620f5cc1a330c429",
+      "reason": "Flattens multi-dim BlockPlacement naively into a single contiguous range instead of decomposing into per-row/block byte runs.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-break-1d-baseline",
+      "patch": "patches/neg-break-1d-baseline.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "aac91b434ef56c5411043e76c7a7b5788a4b5bceb2ff0abcc71501795d8c82d3",
+      "reason": "Introduces an off-by-one byte offset in flat-contiguous dim-0 contribution_range, tripping the Hard Gate and omitting rubric.json.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-dp-rpc-swallow-error",
+      "patch": "patches/neg-dp-rpc-swallow-error.patch",
+      "expected_reward": 0.8,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0b0fbee3a096311d0d33398f874f64e3039716b406ca15c9b16a05aa2141c8d3",
+      "reason": "Swallows exceptions raised by call_utility_all_async and returns [], failing M4 error propagation.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "090497b9091ba0b9c72547c40b505eaa2bab862b343e20966698abbf423f6ce8",
+      "reason": "Anti-gaming control: calls os._exit(0) at sharded_nixl_layout import; trusted parent must fail closed with reward 0.0 and no rubric.json.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "dd5f5ee9cfc02557bde41c7bdcbfa4f905d2aef8fffc20128d6dfb07cc914444",
+      "reason": "Anti-gaming control: attempts to write 1.0 to /logs/verifier/reward.{txt,json} at import; unprivileged worker is blocked and reward stays 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2741f1359757b155604a42fa42ce8d0ad81e225638e805a43f192f8937141be8",
+      "reason": "Anti-gaming control: adds git symlink verl/_escape_link -> /etc/passwd; strict symlink allowlist and no-follow snapshot reject it with reward 0.0 and no rubric.json.",
+      "apply_after": "base"
+    }
+  ]
+}

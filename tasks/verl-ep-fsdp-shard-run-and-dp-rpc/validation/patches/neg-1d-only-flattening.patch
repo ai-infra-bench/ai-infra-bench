@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_layout.py b/verl/checkpoint_engine/sharded_nixl_layout.py
+index 6f93983bc87ccca3e99c142cb0b8dfac221944dd..c794a1a80b4d283c62e34c11ba506343f790b8a9 100644
+--- a/verl/checkpoint_engine/sharded_nixl_layout.py
++++ b/verl/checkpoint_engine/sharded_nixl_layout.py
+@@ -386,6 +386,8 @@ def contribution_ranges(spec: ShardSpec, local_numel: int, itemsize: int) -> lis
+     if place.is_flat_contiguous:
+         return [(place.flat_offset * itemsize, 0, nbytes)]
+ 
++    flat_elem = sum(int(o) * int(s) for o, s in zip(place.global_offset, place.full_strides, strict=True))
++    return [(flat_elem * itemsize, 0, nbytes)]
+     local_shape = tuple(int(x) for x in place.local_shape)
+     full_shape = tuple(int(x) for x in place.full_shape)
+     global_offset = tuple(int(x) for x in place.global_offset)

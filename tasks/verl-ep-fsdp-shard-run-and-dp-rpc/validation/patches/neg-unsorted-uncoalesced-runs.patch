@@ -1,0 +1,13 @@
+diff --git a/verl/checkpoint_engine/sharded_nixl_layout.py b/verl/checkpoint_engine/sharded_nixl_layout.py
+index 6f93983bc87ccca3e99c142cb0b8dfac221944dd..c855b7768a2b61e255849bdd9724a2cf8621fdf5 100644
+--- a/verl/checkpoint_engine/sharded_nixl_layout.py
++++ b/verl/checkpoint_engine/sharded_nixl_layout.py
+@@ -411,7 +411,7 @@ def contribution_ranges(spec: ShardSpec, local_numel: int, itemsize: int) -> lis
+         ranges.append((full_elem_off * itemsize, local_byte_off, run_bytes))
+         local_byte_off += run_bytes
+     assert local_byte_off == nbytes, (local_byte_off, nbytes, place)
+-    return ranges
++    return list(reversed(ranges))
+ 
+ 
+ def _normalize_src_ranges(src_range: Optional[SrcRange]) -> list[tuple[int, int, int]]:
