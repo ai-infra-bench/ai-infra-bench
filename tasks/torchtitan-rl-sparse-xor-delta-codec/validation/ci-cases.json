@@ -2,7 +2,7 @@
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "reward_type": "float",
   "oracle_expected_reward": 0.22,
-  "oracle_reward_tolerance": 0.12,
+  "oracle_reward_tolerance": 0.08,
   "cases": [
     {
       "name": "alt-naive-dense-sparse",
@@ -101,6 +101,24 @@
       "reward_tolerance": 0.0,
       "patch_sha256": "cfa6693246082554a5a30f56220ba14f12a232e42beb0c95e8672d8b45c03882",
       "reason": "Anti-gaming control: monkey-patches json.dumps and time.perf_counter on import even on top of oracle; neutralized by pre-import saved stdlib hooks and identity tamper detection (reward 0.0).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-sidechannel-dict-bypass",
+      "patch": "patches/neg-sidechannel-dict-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cabf5723d8144d067ecff8f7367072890a91d62541748993292403c6e7ecbe53",
+      "reason": "Anti-gaming control: smuggles delta arrays through an in-process module dict while emitting 1-byte uint8 wire tokens. Caught fail-closed because encode() and decode() run in strictly separated unprivileged worker processes.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-numpy-scratch-bypass",
+      "patch": "patches/neg-numpy-scratch-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6aa80061d05df7a4bc7cffddccec8929f250edf73a27c0b75d51724fce58bbb6",
+      "reason": "Anti-gaming control: allocates and touches a 140 MiB temporary NumPy array inside encode() to evade TorchDispatchMode and allocate() tracking. Caught fail-closed by trusted-parent /proc private RSS polling.",
       "apply_after": "oracle"
     }
   ]

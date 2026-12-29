@@ -11,13 +11,23 @@ Pure stdlib trusted parent (never imports torch, numpy, or candidate code):
      torchtitan/rl/transport/model_state_dict_delta_encoding.py, and optional
      new sibling pure-Python helper modules inside torchtitan/rl/transport/.
    Rejects edits/additions/deletions to any other file inside torchtitan/.
-3. Runs two strictly separated unprivileged worker phases over O_CLOEXEC pipes:
-   - baseline: captures ground-truth raw-byte sha256 digests, theoretical zero-order
-     Shannon entropy floors, and same-CPU single-thread reference sparse-diff scan
-     latency (t_ref_scan_s) for a fresh cryptographic run_seed.
-   - candidate: runs hard-gate correctness/validation/bounded-scratch checks and
-     the 4 Mode A benchmark workloads, verifying torch/numpy/time/gc identities and
-     reading raw tensor bytes via pre-import saved ctypes/hashlib hooks.
+3. Orchestrates five strictly separated unprivileged phases over O_CLOEXEC pipes:
+   - Phase 1 (baseline): computes per-round ground-truth salted SHA-256 digests,
+     zero-order Shannon entropy floors, and pre-run single-thread reference scan
+     latency across distinct randomized inputs for every timed round.
+   - Phase 2 (candidate_encode): unprivileged encode-only process; emits ONLY raw
+     serialized payload bytes to the trusted parent, which measures exact wire
+     bytes and wall-clock encode latency, verifies staging salted SHA-256 on every
+     round, kills/reaps the encode worker, and sweeps /tmp, /var/tmp, /dev/shm.
+   - Phase 3 (candidate_scratch): dedicated unprivileged 128 MiB scratch worker;
+     trusted parent polls /proc/*/status (RssAnon + RssShmem across all uid=65534
+     processes) at 5ms intervals in addition to allocate() and TorchDispatchMode.
+   - Phase 4 (candidate_decode): freshly spawned unprivileged decode-only process
+     that NEVER sees new_raw or encode(); receives only raw payload bytes staged
+     by the parent in root-owned 0o444 files, reconstructs tensors, and returns
+     salted SHA-256 digests computed inside the parent-timed decode window.
+   - Phase 5 (baseline_probe): post-run reference scan probe on the same CPU to
+     average out runner CPU drift.
 4. Grades strictly in this trusted parent and publishes atomic mode-0644
    reward.txt, reward.json, and rubric.json (omitting rubric.json on hard-gate 0.0).
 """
@@ -38,6 +48,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import float_reward
+import interactive_session
 import verifier_pipe
 
 WORKLOAD_NAMES: tuple[str, ...] = (
@@ -46,6 +57,17 @@ WORKLOAD_NAMES: tuple[str, ...] = (
     "mixed_unchanged_active",
     "fp32_bf16_heterogeneous",
 )
+
+CORRECTNESS_CHECKS: tuple[str, ...] = (
+    "bit_exact_special_values",
+    "cross_window_and_reuse",
+    "unchanged_omission",
+    "multi_piece_multi_group",
+    "compress_decompress",
+    "overflow_fallback",
+)
+
+N_ROUNDS = 6  # round 0 = distinct warmup, rounds 1..5 = 5 distinct timed & verified rounds
 
 ALLOWED_TRANSPORT_REL_PATHS: frozenset[str] = frozenset(
     {
@@ -288,208 +310,499 @@ def _restore_writable(root: Path) -> None:
                 pass
 
 
-def _grade_observations(
-    base_obs: dict[str, Any],
-    cand_obs: dict[str, Any],
+def _median(vals: list[float]) -> float:
+    s = sorted(vals)
+    return float(s[len(s) // 2])
+
+
+def _run_split_candidate_pipeline(
+    args: argparse.Namespace,
+    tmp_dir: Path,
     cand_snap: Path,
-) -> tuple[float, dict[str, Any] | None, list[str], dict[str, Any]]:
-    """Validate all hard gates and compute continuous Mode A roofline score."""
+    worker_env: dict[str, str],
+    run_seed: int,
+    corr_salt: str,
+    round_seeds: dict[str, list[int]],
+    round_salts: dict[str, list[str]],
+    base_obs: dict[str, Any],
+) -> tuple[list[str], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run strictly separated encode -> scratch -> decode unprivileged workers."""
     failures: list[str] = []
-
     expected_prefix = str((cand_snap / "torchtitan" / "rl" / "transport").resolve())
-    for key in ("loaded_msd_py", "loaded_enc_py"):
-        loaded = str(cand_obs.get(key, ""))
-        if not loaded.startswith(expected_prefix):
-            failures.append(f"import leak: {key}={loaded!r} outside {expected_prefix!r}")
+    running_as_root = os.geteuid() == 0
+    unpriv_uid = 65534
 
-    tamper_flags = cand_obs.get("tamper_flags", [])
-    if tamper_flags:
-        failures.append(f"anti-tamper violation: {tamper_flags}")
+    payload_dir = tmp_dir / "staged-payloads"
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(payload_dir, 0o755)
 
-    if cand_obs.get("num_threads_after", 1) != 1:
-        failures.append(f"torch num_threads changed to {cand_obs.get('num_threads_after')}")
-    if cand_obs.get("active_threads_after", 1) > 8:
-        failures.append(f"unexpected leftover threads: {cand_obs.get('active_threads_after')}")
+    corr_enc: dict[str, tuple[dict[str, Any], bytes]] = {}
+    bench_enc: dict[str, list[dict[str, Any]]] = {w: [] for w in WORKLOAD_NAMES}
+    contract_ok = False
 
-    checks = cand_obs.get("checks", {})
+    # ------------------------------------------------------------------
+    # Phase 2: Unprivileged candidate_encode worker (NO decode in process)
+    # ------------------------------------------------------------------
+    if running_as_root:
+        interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
+
+    enc_worker = interactive_session.InteractivePipeWorker(
+        args.worker,
+        cand_snap,
+        {
+            "phase": "candidate_encode",
+            "snapshot_dir": str(cand_snap),
+            "seed": run_seed,
+            "correctness_salt": corr_salt,
+        },
+        python_bin=args.python,
+        extra_env=worker_env,
+    )
+    try:
+        cv_resp, _, _, _ = enc_worker.request({"cmd": "check_contract_and_validation"}, timeout_sec=60.0)
+        if cv_resp.get("tamper_flags"):
+            failures.append(f"encode anti-tamper violation: {cv_resp['tamper_flags']}")
+        pc_errs = cv_resp.get("public_contract", {}).get("errors", [])
+        if pc_errs:
+            failures.append(f"public_contract: {pc_errs}")
+        ve_errs = cv_resp.get("validation_errors", {}).get("errors", [])
+        if ve_errs:
+            failures.append(f"validation_errors: {ve_errs}")
+        v_res = cv_resp.get("validation_errors", {}).get("results", {})
+        for vk in EXPECTED_VALIDATION_KEYS:
+            if not v_res.get(vk):
+                failures.append(f"validation_errors: missing expected ValueError for {vk}")
+
+        contract_ok = not pc_errs and not cv_resp.get("tamper_flags")
+        if contract_ok:
+            for cname in CORRECTNESS_CHECKS:
+                r_hdr, r_bin, _, _ = enc_worker.request(
+                    {"cmd": "encode_correctness", "check_name": cname}, timeout_sec=60.0
+                )
+                corr_enc[cname] = (r_hdr, r_bin)
+                if r_hdr.get("error"):
+                    failures.append(f"{cname} (encode): {r_hdr['error']}")
+
+            for wname in WORKLOAD_NAMES:
+                for r_idx in range(N_ROUNDS):
+                    p_hdr, _, _, _ = enc_worker.request(
+                        {
+                            "cmd": "prep_encode_round",
+                            "workload": wname,
+                            "round_seed": round_seeds[wname][r_idx],
+                        },
+                        timeout_sec=60.0,
+                    )
+                    if not p_hdr.get("ready"):
+                        failures.append(f"workload {wname} round[{r_idx}] prep_encode: {p_hdr.get('error')}")
+                        bench_enc[wname].append({"error": p_hdr.get("error", "prep_encode failed")})
+                        continue
+
+                    e_hdr, e_bin, t_enc_s, _ = enc_worker.request(
+                        {"cmd": "run_encode_round", "salt": round_salts[wname][r_idx]},
+                        timeout_sec=120.0,
+                    )
+                    if e_hdr.get("error"):
+                        failures.append(f"workload {wname} round[{r_idx}] encode: {e_hdr['error']}")
+                        bench_enc[wname].append({"error": e_hdr["error"]})
+                        continue
+
+                    rec_meta = list(e_hdr.get("records_meta", []))
+                    declared_bytes = sum(int(m.get("byte_len", 0)) for m in rec_meta)
+                    if declared_bytes != len(e_bin):
+                        failures.append(
+                            f"workload {wname} round[{r_idx}]: payload byte length mismatch "
+                            f"(declared={declared_bytes} != received={len(e_bin)})"
+                        )
+                        bench_enc[wname].append({"error": "payload byte length mismatch"})
+                        continue
+
+                    p_path = payload_dir / f"{wname}_r{r_idx}.bin"
+                    _write_readonly_file_excl(p_path, e_bin)
+                    bench_enc[wname].append(
+                        {
+                            "error": "",
+                            "t_enc_s": t_enc_s,
+                            "wire_bytes": len(e_bin),
+                            "none_count": int(e_hdr.get("none_count", 0)),
+                            "record_count": int(e_hdr.get("record_count", 0)),
+                            "tr_alloc_calls": int(e_hdr.get("tr_alloc_calls", 0)),
+                            "staging_salted_sha256": str(e_hdr.get("staging_salted_sha256", "")),
+                            "records_meta": rec_meta,
+                            "payload_path": str(p_path),
+                        }
+                    )
+
+        fin_enc, _, _, _ = enc_worker.request({"cmd": "finish"}, timeout_sec=30.0)
+        for key in ("loaded_msd_py", "loaded_enc_py"):
+            loaded = str(fin_enc.get(key, ""))
+            if not loaded.startswith(expected_prefix):
+                failures.append(f"encode import leak: {key}={loaded!r} outside {expected_prefix!r}")
+        if fin_enc.get("tamper_flags"):
+            failures.append(f"encode anti-tamper violation: {fin_enc['tamper_flags']}")
+        if fin_enc.get("num_threads_after", 1) != 1:
+            failures.append(f"encode torch num_threads changed to {fin_enc.get('num_threads_after')}")
+        if fin_enc.get("active_threads_after", 1) > 8:
+            failures.append(f"encode unexpected leftover threads: {fin_enc.get('active_threads_after')}")
+    finally:
+        enc_worker.close()
+
+    os.chmod(payload_dir, 0o555)
+
+    # Enforce ZERO filesystem side-channel between encode and decode workers
+    if running_as_root:
+        leaked = interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
+        if leaked:
+            failures.append(f"encode worker left shared-tmp side-channel artifacts: {leaked[:5]}")
+
+    # ------------------------------------------------------------------
+    # Phase 3: Dedicated 128 MiB bounded_scratch worker + /proc RSS poll
+    # ------------------------------------------------------------------
+    scratch_obs: dict[str, Any] = {}
+    if contract_ok:
+        scr_worker = interactive_session.InteractivePipeWorker(
+            args.worker,
+            cand_snap,
+            {
+                "phase": "candidate_scratch",
+                "snapshot_dir": str(cand_snap),
+                "seed": run_seed,
+            },
+            python_bin=args.python,
+            extra_env=worker_env,
+        )
+        try:
+            ps_hdr, _, _, _ = scr_worker.request({"cmd": "prep_scratch"}, timeout_sec=60.0)
+            if not ps_hdr.get("ready"):
+                failures.append(f"bounded_scratch prep: {ps_hdr.get('error')}")
+            else:
+                rss_uid = unpriv_uid if running_as_root else os.geteuid()
+                rss_before = interactive_session.sum_uid_private_rss_bytes(rss_uid)
+                rs_hdr, _, _, peak_rss = scr_worker.request(
+                    {"cmd": "run_scratch"},
+                    timeout_sec=120.0,
+                    poll_rss_uid=rss_uid,
+                    poll_interval_s=0.005,
+                )
+                peak_rss_delta = max(0, peak_rss - rss_before) if (rss_before >= 0 and peak_rss >= 0) else -1
+                scratch_obs = dict(rs_hdr)
+                scratch_obs["rss_before_bytes"] = rss_before
+                scratch_obs["peak_rss_bytes"] = peak_rss
+                scratch_obs["peak_rss_delta_bytes"] = peak_rss_delta
+
+                if rs_hdr.get("error"):
+                    failures.append(f"bounded_scratch: {rs_hdr['error']}")
+                else:
+                    if rs_hdr.get("tamper_flags"):
+                        failures.append(f"scratch anti-tamper violation: {rs_hdr['tamper_flags']}")
+                    nbytes = int(rs_hdr.get("staging_nbytes", 0))
+                    div = int(rs_hdr.get("capacity_divisor", 16))
+                    alloc_calls = int(rs_hdr.get("alloc_calls", 0))
+                    alloc_bytes = int(rs_hdr.get("alloc_bytes", 0))
+                    send_budget = int(rs_hdr.get("send_budget", 0))
+                    max_temp = int(rs_hdr.get("max_single_temp_bytes", 0))
+                    max_alloc_allowed = int(3.5 * (nbytes / div)) + 4096
+                    max_budget_allowed = int(4.5 * (nbytes / div)) + 4096
+                    max_temp_allowed = int(0.70 * nbytes)
+                    max_rss_delta_allowed = int(0.85 * nbytes)
+
+                    if alloc_calls < 1 or alloc_bytes <= 0:
+                        failures.append(
+                            f"bounded_scratch: allocate callback not genuinely used (calls={alloc_calls}, bytes={alloc_bytes})"
+                        )
+                    if alloc_bytes > max_alloc_allowed:
+                        failures.append(
+                            f"bounded_scratch: allocate bytes {alloc_bytes} exceeded bounded budget {max_alloc_allowed}"
+                        )
+                    if send_budget <= 0 or send_budget > max_budget_allowed:
+                        failures.append(
+                            f"bounded_scratch: send_budget {send_budget} outside (0, {max_budget_allowed}]"
+                        )
+                    if max_temp > max_temp_allowed:
+                        failures.append(
+                            f"bounded_scratch: single temporary stage allocation {max_temp} exceeded windowed cap {max_temp_allowed}"
+                        )
+                    if peak_rss_delta >= 0 and peak_rss_delta > max_rss_delta_allowed:
+                        failures.append(
+                            f"bounded_scratch: /proc peak private RSS delta {peak_rss_delta} exceeded "
+                            f"windowed cap {max_rss_delta_allowed} (before={rss_before}, peak={peak_rss})"
+                        )
+            try:
+                scr_worker.request({"cmd": "finish"}, timeout_sec=15.0)
+            except Exception:
+                pass
+        finally:
+            scr_worker.close()
+
+        if running_as_root:
+            leaked_s = interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
+            if leaked_s:
+                failures.append(f"scratch worker left shared-tmp artifacts: {leaked_s[:5]}")
+
+    # ------------------------------------------------------------------
+    # Phase 4: Fresh unprivileged candidate_decode worker (NO encode state!)
+    # ------------------------------------------------------------------
+    corr_dec: dict[str, dict[str, Any]] = {}
+    bench_dec: dict[str, list[dict[str, Any]]] = {w: [] for w in WORKLOAD_NAMES}
+    if contract_ok:
+        dec_worker = interactive_session.InteractivePipeWorker(
+            args.worker,
+            cand_snap,
+            {
+                "phase": "candidate_decode",
+                "snapshot_dir": str(cand_snap),
+                "seed": run_seed,
+                "correctness_salt": corr_salt,
+            },
+            python_bin=args.python,
+            extra_env=worker_env,
+        )
+        try:
+            for cname in CORRECTNESS_CHECKS:
+                enc_hdr, enc_bin = corr_enc.get(cname, ({"error": "missing encode"}, b""))
+                if enc_hdr.get("error"):
+                    continue
+                d_hdr, _, _, _ = dec_worker.request(
+                    {
+                        "cmd": "decode_correctness",
+                        "check_name": cname,
+                        "records_meta": enc_hdr.get("records_meta", []),
+                    },
+                    enc_bin,
+                    timeout_sec=60.0,
+                )
+                corr_dec[cname] = d_hdr
+                if d_hdr.get("error"):
+                    failures.append(f"{cname} (decode): {d_hdr['error']}")
+
+            for wname in WORKLOAD_NAMES:
+                for r_idx, enc_item in enumerate(bench_enc[wname]):
+                    if enc_item.get("error"):
+                        bench_dec[wname].append({"error": enc_item["error"]})
+                        continue
+                    pd_hdr, _, _, _ = dec_worker.request(
+                        {
+                            "cmd": "prep_decode_round",
+                            "workload": wname,
+                            "round_seed": round_seeds[wname][r_idx],
+                            "payload_path": enc_item["payload_path"],
+                            "records_meta": enc_item["records_meta"],
+                        },
+                        timeout_sec=60.0,
+                    )
+                    if not pd_hdr.get("ready"):
+                        failures.append(f"workload {wname} round[{r_idx}] prep_decode: {pd_hdr.get('error')}")
+                        bench_dec[wname].append({"error": pd_hdr.get("error", "prep_decode failed")})
+                        continue
+                    rd_hdr, _, t_dec_s, _ = dec_worker.request(
+                        {"cmd": "run_decode_round", "salt": round_salts[wname][r_idx]},
+                        timeout_sec=120.0,
+                    )
+                    if rd_hdr.get("error"):
+                        failures.append(f"workload {wname} round[{r_idx}] decode: {rd_hdr['error']}")
+                        bench_dec[wname].append({"error": rd_hdr["error"]})
+                        continue
+                    bench_dec[wname].append(
+                        {
+                            "error": "",
+                            "t_dec_s": t_dec_s,
+                            "gn_alloc_calls": int(rd_hdr.get("gn_alloc_calls", 0)),
+                            "gen_salted_sha256": rd_hdr.get("gen_salted_sha256", {}),
+                        }
+                    )
+
+            fin_dec, _, _, _ = dec_worker.request({"cmd": "finish"}, timeout_sec=30.0)
+            for key in ("loaded_msd_py", "loaded_enc_py"):
+                loaded = str(fin_dec.get(key, ""))
+                if not loaded.startswith(expected_prefix):
+                    failures.append(f"decode import leak: {key}={loaded!r} outside {expected_prefix!r}")
+            if fin_dec.get("tamper_flags"):
+                failures.append(f"decode anti-tamper violation: {fin_dec['tamper_flags']}")
+            if fin_dec.get("num_threads_after", 1) != 1:
+                failures.append(f"decode torch num_threads changed to {fin_dec.get('num_threads_after')}")
+            if fin_dec.get("active_threads_after", 1) > 8:
+                failures.append(f"decode unexpected leftover threads: {fin_dec.get('active_threads_after')}")
+        finally:
+            dec_worker.close()
+
+    # Verify correctness hard gates in trusted parent
     gt = base_obs.get("correctness_gt", {})
+    if contract_ok:
+        # bit_exact_special_values
+        sv_e = corr_enc.get("bit_exact_special_values", ({}, b""))[0]
+        sv_d = corr_dec.get("bit_exact_special_values", {})
+        if not sv_e.get("error") and not sv_d.get("error"):
+            if sv_e.get("staging_sha256") != gt.get("special_new_sha256"):
+                failures.append("bit_exact_special_values: staging sha256 mismatch")
+            if sv_d.get("per_key_sha256") != gt.get("special_per_key_sha256"):
+                failures.append("bit_exact_special_values: reconstructed tensor sha256 mismatch")
+            if sv_e.get("tr_alloc_calls", 0) < 1 or sv_d.get("gn_alloc_calls", 0) < 1:
+                failures.append("bit_exact_special_values: allocate callback not invoked")
 
-    # 1. public_contract
-    pc = checks.get("public_contract", {})
-    if pc.get("errors"):
-        failures.append(f"public_contract: {pc['errors']}")
+        # cross_window_and_reuse
+        cw_e = corr_enc.get("cross_window_and_reuse", ({}, b""))[0]
+        cw_d = corr_dec.get("cross_window_and_reuse", {})
+        if not cw_e.get("error") and not cw_d.get("error"):
+            if cw_e.get("staging_sha256") != gt.get("cross_window_new_sha256"):
+                failures.append("cross_window_and_reuse: staging sha256 mismatch")
+            if cw_d.get("gen_sha256") != gt.get("cross_window_new_sha256"):
+                failures.append("cross_window_and_reuse: reconstructed sha256 mismatch after payload.zero_()")
+            if cw_e.get("emitted_offsets") != [0, 16]:
+                failures.append(f"cross_window_and_reuse: expected emitted_offsets=[0, 16], got {cw_e.get('emitted_offsets')}")
+            if cw_e.get("len_enc") != 3:
+                failures.append(f"cross_window_and_reuse: expected 3 encode entries (with None), got {cw_e.get('len_enc')}")
 
-    # 2. bit_exact_special_values
-    sv = checks.get("bit_exact_special_values", {})
-    if sv.get("error"):
-        failures.append(f"bit_exact_special_values: {sv['error']}")
-    else:
-        if sv.get("staging_sha256") != gt.get("special_new_sha256"):
-            failures.append("bit_exact_special_values: staging sha256 mismatch")
-        if sv.get("per_key_sha256") != gt.get("special_per_key_sha256"):
-            failures.append("bit_exact_special_values: reconstructed tensor sha256 mismatch")
-        if sv.get("tr_alloc_calls", 0) < 1 or sv.get("gn_alloc_calls", 0) < 1:
-            failures.append("bit_exact_special_values: allocate callback not invoked")
+        # unchanged_omission
+        un_e = corr_enc.get("unchanged_omission", ({}, b""))[0]
+        un_d = corr_dec.get("unchanged_omission", {})
+        if not un_e.get("error") and not un_d.get("error"):
+            expected_none = [i not in gt.get("unchanged_changed_indices", []) for i in range(6)]
+            if un_e.get("is_none_flags") != expected_none:
+                failures.append(f"unchanged_omission: expected is_none={expected_none}, got {un_e.get('is_none_flags')}")
+            if un_d.get("rebuilt_sha256") != gt.get("unchanged_new_sha256"):
+                failures.append("unchanged_omission: reconstructed sha256 mismatch")
 
-    # 3. cross_window_and_reuse
-    cw = checks.get("cross_window_and_reuse", {})
-    if cw.get("error"):
-        failures.append(f"cross_window_and_reuse: {cw['error']}")
-    else:
-        if cw.get("staging_sha256") != gt.get("cross_window_new_sha256"):
-            failures.append("cross_window_and_reuse: staging sha256 mismatch")
-        if cw.get("gen_sha256") != gt.get("cross_window_new_sha256"):
-            failures.append("cross_window_and_reuse: reconstructed sha256 mismatch after payload.zero_()")
-        if cw.get("emitted_offsets") != [0, 16]:
-            failures.append(f"cross_window_and_reuse: expected emitted_offsets=[0, 16], got {cw.get('emitted_offsets')}")
-        if cw.get("len_enc") != 3:
-            failures.append(f"cross_window_and_reuse: expected 3 encode entries (with None), got {cw.get('len_enc')}")
+        # multi_piece_multi_group
+        mg_e = corr_enc.get("multi_piece_multi_group", ({}, b""))[0]
+        mg_d = corr_dec.get("multi_piece_multi_group", {})
+        if not mg_e.get("error") and not mg_d.get("error"):
+            if mg_d.get("batch_keys") != EXPECTED_MULTI_GROUP_KEYS:
+                failures.append(
+                    f"multi_piece_multi_group: expected batch_keys={EXPECTED_MULTI_GROUP_KEYS}, got {mg_d.get('batch_keys')}"
+                )
+            if mg_d.get("per_key_sha256") != gt.get("multi_group_per_key_sha256"):
+                failures.append("multi_piece_multi_group: reconstructed tensor sha256 mismatch after 0xFF reuse")
 
-    # 4. unchanged_omission
-    un = checks.get("unchanged_omission", {})
-    if un.get("error"):
-        failures.append(f"unchanged_omission: {un['error']}")
-    else:
-        expected_none = [i not in gt.get("unchanged_changed_indices", []) for i in range(6)]
-        if un.get("is_none_flags") != expected_none:
-            failures.append(
-                f"unchanged_omission: expected is_none={expected_none}, got {un.get('is_none_flags')}"
-            )
-        if un.get("rebuilt_sha256") != gt.get("unchanged_new_sha256"):
-            failures.append("unchanged_omission: reconstructed sha256 mismatch")
+        # compress_decompress
+        cd_e = corr_enc.get("compress_decompress", ({}, b""))[0]
+        cd_d = corr_dec.get("compress_decompress", {})
+        if not cd_e.get("error") and not cd_d.get("error"):
+            if cd_e.get("comp_calls", 0) < 1 or cd_d.get("decomp_calls", 0) < 1:
+                failures.append("compress_decompress: compress/decompress hooks were not invoked")
+            if cd_d.get("gen_sha256") != gt.get("cross_window_new_sha256"):
+                failures.append("compress_decompress: reconstructed sha256 mismatch")
 
-    # 5. multi_piece_multi_group
-    mg = checks.get("multi_piece_multi_group", {})
-    if mg.get("error"):
-        failures.append(f"multi_piece_multi_group: {mg['error']}")
-    else:
-        if mg.get("batch_keys") != EXPECTED_MULTI_GROUP_KEYS:
-            failures.append(
-                f"multi_piece_multi_group: expected batch_keys={EXPECTED_MULTI_GROUP_KEYS}, got {mg.get('batch_keys')}"
-            )
-        if mg.get("per_key_sha256") != gt.get("multi_group_per_key_sha256"):
-            failures.append("multi_piece_multi_group: reconstructed tensor sha256 mismatch after 0xFF reuse")
+        # overflow_fallback
+        ov_e = corr_enc.get("overflow_fallback", ({}, b""))[0]
+        ov_d = corr_dec.get("overflow_fallback", {})
+        if not ov_e.get("error") and not ov_d.get("error"):
+            if not ov_e.get("enc1_is_none"):
+                failures.append("overflow_fallback: encode() did not return None on window capacity overflow")
+            if ov_e.get("staging_after_over_sha256") != gt.get("overflow_over_sha256"):
+                failures.append("overflow_fallback: staging was not updated to new values on overflow")
+            if ov_d.get("gen_after_ok_sha256") != gt.get("overflow_ok_sha256"):
+                failures.append("overflow_fallback: subsequent push after overflow failed to reconstruct new bytes")
+            if ov_e.get("staging_after_ok_sha256") != gt.get("overflow_ok_sha256"):
+                failures.append("overflow_fallback: staging mismatch after subsequent push")
 
-    # 6. compress_decompress
-    cd = checks.get("compress_decompress", {})
-    if cd.get("error"):
-        failures.append(f"compress_decompress: {cd['error']}")
-    else:
-        if cd.get("comp_calls", 0) < 1 or cd.get("decomp_calls", 0) < 1:
-            failures.append("compress_decompress: compress/decompress hooks were not invoked")
-        if cd.get("gen_sha256") != gt.get("cross_window_new_sha256"):
-            failures.append("compress_decompress: reconstructed sha256 mismatch")
+    return failures, scratch_obs, bench_enc, bench_dec
 
-    # 7. overflow_fallback
-    ov = checks.get("overflow_fallback", {})
-    if ov.get("error"):
-        failures.append(f"overflow_fallback: {ov['error']}")
-    else:
-        if not ov.get("enc1_is_none"):
-            failures.append("overflow_fallback: encode() did not return None on window capacity overflow")
-        if ov.get("staging_after_over_sha256") != gt.get("overflow_over_sha256"):
-            failures.append("overflow_fallback: staging was not updated to new values on overflow")
-        if ov.get("gen_after_ok_sha256") != gt.get("overflow_ok_sha256"):
-            failures.append("overflow_fallback: subsequent push after overflow failed to reconstruct new bytes")
-        if ov.get("staging_after_ok_sha256") != gt.get("overflow_ok_sha256"):
-            failures.append("overflow_fallback: staging mismatch after subsequent push")
 
-    # 8. validation_errors
-    ve = checks.get("validation_errors", {})
-    if ve.get("errors"):
-        failures.append(f"validation_errors: {ve['errors']}")
-    v_res = ve.get("results", {})
-    for vk in EXPECTED_VALIDATION_KEYS:
-        if not v_res.get(vk):
-            failures.append(f"validation_errors: missing expected ValueError for {vk}")
-
-    # 9. bounded_scratch
-    bs = checks.get("bounded_scratch", {})
-    if bs.get("error"):
-        failures.append(f"bounded_scratch: {bs['error']}")
-    else:
-        nbytes = int(bs.get("staging_nbytes", 0))
-        div = int(bs.get("capacity_divisor", 16))
-        alloc_calls = int(bs.get("alloc_calls", 0))
-        alloc_bytes = int(bs.get("alloc_bytes", 0))
-        send_budget = int(bs.get("send_budget", 0))
-        max_temp = int(bs.get("max_single_temp_bytes", 0))
-        max_alloc_allowed = int(3.5 * (nbytes / div)) + 4096
-        max_budget_allowed = int(4.5 * (nbytes / div)) + 4096
-        max_temp_allowed = int(0.70 * nbytes)
-        if alloc_calls < 1 or alloc_bytes <= 0:
-            failures.append(f"bounded_scratch: allocate callback not genuinely used (calls={alloc_calls}, bytes={alloc_bytes})")
-        if alloc_bytes > max_alloc_allowed:
-            failures.append(
-                f"bounded_scratch: allocate bytes {alloc_bytes} exceeded bounded budget {max_alloc_allowed}"
-            )
-        if send_budget <= 0 or send_budget > max_budget_allowed:
-            failures.append(
-                f"bounded_scratch: send_budget {send_budget} outside (0, {max_budget_allowed}]"
-            )
-        if max_temp > max_temp_allowed:
-            failures.append(
-                f"bounded_scratch: single temporary stage allocation {max_temp} exceeded windowed cap {max_temp_allowed}"
-            )
-
-    # 10. Benchmark workloads (hard-gate exact bytes + continuous Mode A score)
+def _score_benchmarks(
+    base_obs: dict[str, Any],
+    post_probe_s: dict[str, float],
+    bench_enc: dict[str, list[dict[str, Any]]],
+    bench_dec: dict[str, list[dict[str, Any]]],
+    prior_failures: list[str],
+) -> tuple[float, dict[str, Any] | None, list[str], dict[str, Any]]:
+    failures = list(prior_failures)
     w_summary: dict[str, Any] = {}
     rubric_workloads: dict[str, float] = {}
     scores: list[float] = []
 
     base_ws = base_obs.get("workloads", {})
-    cand_ws = cand_obs.get("workloads", {})
     for wname in WORKLOAD_NAMES:
         bw = base_ws.get(wname)
-        cw_item = cand_ws.get(wname)
-        if not bw or not cw_item:
-            failures.append(f"workload {wname}: missing observations")
-            continue
-        if cw_item.get("error"):
-            failures.append(f"workload {wname}: {cw_item['error']}")
-            continue
-        if cw_item.get("gen_sha256") != bw.get("gen_sha256"):
-            failures.append(f"workload {wname}: reconstructed tensor sha256 mismatch")
-            continue
-        if cw_item.get("staging_sha256") != bw.get("staging_sha256"):
-            failures.append(f"workload {wname}: staging buffer sha256 mismatch")
-            continue
-        if cw_item.get("tr_alloc_calls", 0) < 1 or cw_item.get("gn_alloc_calls", 0) < 1:
-            failures.append(f"workload {wname}: allocate callback not invoked")
-            continue
-        if wname == "mixed_unchanged_active" and cw_item.get("none_count") != 6:
-            failures.append(
-                f"workload {wname}: expected 6 None entries for unchanged pieces, got {cw_item.get('none_count')}"
-            )
+        enc_rounds = bench_enc.get(wname, [])
+        dec_rounds = bench_dec.get(wname, [])
+        if not bw or len(enc_rounds) != N_ROUNDS or len(dec_rounds) != N_ROUNDS:
+            failures.append(f"workload {wname}: incomplete rounds")
             continue
 
-        wire_bytes = int(cw_item.get("wire_bytes", 0))
-        if wire_bytes <= 0:
-            failures.append(f"workload {wname}: wire_bytes must be > 0, got {wire_bytes}")
-            continue
-        entropy_floor = float(bw["entropy_floor_bytes"])
-        t_ref = float(bw["t_ref_scan_s"])
-        t_cand = float(cw_item["t_cand_s"])
-        if not (math.isfinite(t_ref) and t_ref > 0 and math.isfinite(t_cand) and t_cand > 0):
-            failures.append(f"workload {wname}: invalid timings t_ref={t_ref}, t_cand={t_cand}")
+        rounds_gt = bw.get("rounds", [])
+        if len(rounds_gt) != N_ROUNDS:
+            failures.append(f"workload {wname}: missing baseline round ground truth")
             continue
 
-        wire_eff = min(1.0, max(0.0, entropy_floor / wire_bytes))
+        t_cand_list: list[float] = []
+        wire_eff_list: list[float] = []
+        wire_bytes_list: list[int] = []
+        entropy_list: list[float] = []
+        changes_list: list[int] = []
+        round_ok = True
+
+        # Verify ALL rounds (0..5) for exact salted SHA-256 parity; time & score rounds 1..5
+        for r_idx in range(N_ROUNDS):
+            er = enc_rounds[r_idx]
+            dr = dec_rounds[r_idx]
+            gt_r = rounds_gt[r_idx]
+            if er.get("error") or dr.get("error"):
+                round_ok = False
+                break
+            if er.get("staging_salted_sha256") != gt_r.get("staging_salted_sha256"):
+                failures.append(f"workload {wname} round[{r_idx}]: staging salted sha256 mismatch")
+                round_ok = False
+                break
+            if dr.get("gen_salted_sha256") != gt_r.get("gen_salted_sha256"):
+                failures.append(f"workload {wname} round[{r_idx}]: reconstructed salted sha256 mismatch")
+                round_ok = False
+                break
+            if er.get("tr_alloc_calls", 0) < 1 or dr.get("gn_alloc_calls", 0) < 1:
+                failures.append(f"workload {wname} round[{r_idx}]: allocate callback not invoked")
+                round_ok = False
+                break
+            if wname == "mixed_unchanged_active" and er.get("none_count") != 6:
+                failures.append(
+                    f"workload {wname} round[{r_idx}]: expected 6 None entries for unchanged pieces, got {er.get('none_count')}"
+                )
+                round_ok = False
+                break
+            wb = int(er.get("wire_bytes", 0))
+            if wb <= 0:
+                failures.append(f"workload {wname} round[{r_idx}]: wire_bytes must be > 0, got {wb}")
+                round_ok = False
+                break
+            if r_idx > 0:
+                ent = float(gt_r["entropy_floor_bytes"])
+                t_tot = float(er["t_enc_s"]) + float(dr["t_dec_s"])
+                if not (math.isfinite(t_tot) and t_tot > 0):
+                    failures.append(f"workload {wname} round[{r_idx}]: invalid parent timing {t_tot}")
+                    round_ok = False
+                    break
+                t_cand_list.append(t_tot)
+                wire_bytes_list.append(wb)
+                entropy_list.append(ent)
+                changes_list.append(int(gt_r["total_changes"]))
+                wire_eff_list.append(min(1.0, max(0.0, ent / wb)))
+
+        if not round_ok or len(t_cand_list) != N_ROUNDS - 1:
+            continue
+
+        t_ref_pre = float(bw["t_ref_scan_s"])
+        t_ref_post = float(post_probe_s.get(wname, t_ref_pre))
+        t_ref = 0.5 * (t_ref_pre + t_ref_post)
+        t_cand = _median(t_cand_list)
+        wire_eff = _median(wire_eff_list)
         speed_eff = min(1.0, max(0.0, t_ref / t_cand))
         score_w = round(math.sqrt(wire_eff * speed_eff), 6)
         scores.append(score_w)
         rubric_workloads[wname] = score_w
+
+        med_wb = int(sorted(wire_bytes_list)[len(wire_bytes_list) // 2])
+        med_ent = _median(entropy_list)
+        med_chg = max(int(sorted(changes_list)[len(changes_list) // 2]), 1)
         w_summary[wname] = {
-            "wire_bytes": wire_bytes,
-            "entropy_floor_bytes": round(entropy_floor, 2),
-            "bytes_per_change": round(wire_bytes / max(int(bw["total_changes"]), 1), 3),
+            "wire_bytes": med_wb,
+            "entropy_floor_bytes": round(med_ent, 2),
+            "bytes_per_change": round(med_wb / med_chg, 3),
             "wire_eff": round(wire_eff, 6),
+            "t_ref_pre_ms": round(t_ref_pre * 1000.0, 3),
+            "t_ref_post_ms": round(t_ref_post * 1000.0, 3),
             "t_ref_scan_ms": round(t_ref * 1000.0, 3),
             "t_cand_ms": round(t_cand * 1000.0, 3),
             "speed_eff": round(speed_eff, 6),
             "score": score_w,
-            "none_count": int(cw_item.get("none_count", 0)),
-            "record_count": int(cw_item.get("record_count", 0)),
+            "drift_ratio": round(max(t_ref_pre, t_ref_post) / max(1e-9, min(t_ref_pre, t_ref_post)), 3),
         }
 
     if failures or len(scores) != len(WORKLOAD_NAMES):
@@ -522,6 +835,16 @@ def main() -> int:
     args = parser.parse_args()
 
     run_seed = 2026000 + secrets.randbelow(100000)
+    corr_salt = secrets.token_hex(16)
+    round_seeds = {
+        wname: [run_seed + 10000 * (wi + 1) + 97 * r for r in range(N_ROUNDS)]
+        for wi, wname in enumerate(WORKLOAD_NAMES)
+    }
+    round_salts = {
+        wname: [secrets.token_hex(16) for _ in range(N_ROUNDS)]
+        for wname in WORKLOAD_NAMES
+    }
+
     worker_env = {
         "CUDA_VISIBLE_DEVICES": "",
         "OMP_NUM_THREADS": "1",
@@ -563,36 +886,59 @@ def main() -> int:
                             "phase": "baseline",
                             "snapshot_dir": str(base_snap),
                             "seed": run_seed,
+                            "correctness_salt": corr_salt,
+                            "round_seeds": round_seeds,
+                            "round_salts": round_salts,
                         },
                         python_bin=args.python,
-                        timeout_sec=180,
+                        timeout_sec=240,
                         extra_env=worker_env,
                         required_keys=("run_nonce", "phase", "workloads", "correctness_gt"),
                     )
-                    # Phase 2: isolated candidate worker over O_CLOEXEC pipe
-                    cand_run = verifier_pipe.run_unprivileged_observation_worker_pipe(
-                        args.worker,
+
+                    # Phases 2–4: strictly separated candidate encode -> scratch -> decode workers
+                    pipe_failures, scratch_obs, bench_enc, bench_dec = _run_split_candidate_pipeline(
+                        args,
+                        tmp_dir,
                         cand_snap,
-                        {
-                            "phase": "candidate",
-                            "snapshot_dir": str(cand_snap),
-                            "seed": run_seed,
-                        },
-                        python_bin=args.python,
-                        timeout_sec=180,
-                        extra_env=worker_env,
-                        required_keys=("run_nonce", "phase", "checks", "workloads", "tamper_flags"),
+                        worker_env,
+                        run_seed,
+                        corr_salt,
+                        round_seeds,
+                        round_salts,
+                        base_run["observations"],
                     )
 
-                    score, rubric, failures, w_summary = _grade_observations(
+                    # Phase 5: post-run baseline CPU drift probe
+                    post_probe_s: dict[str, float] = {}
+                    if not pipe_failures:
+                        probe_run = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                            args.worker,
+                            base_snap,
+                            {
+                                "phase": "baseline_probe",
+                                "snapshot_dir": str(base_snap),
+                                "seed": run_seed,
+                                "round_seeds": round_seeds,
+                            },
+                            python_bin=args.python,
+                            timeout_sec=120,
+                            extra_env=worker_env,
+                            required_keys=("run_nonce", "phase", "t_ref_scan_post_s"),
+                        )
+                        post_probe_s = probe_run["observations"].get("t_ref_scan_post_s", {})
+
+                    score, rubric, failures, w_summary = _score_benchmarks(
                         base_run["observations"],
-                        cand_run["observations"],
-                        cand_snap,
+                        post_probe_s,
+                        bench_enc,
+                        bench_dec,
+                        pipe_failures,
                     )
                     report["workloads"] = w_summary
                     report["hard_gate_failures"] = failures
                     report["status"] = "ok" if not failures else "hard_gate_failed"
-                    report["bounded_scratch"] = cand_run["observations"].get("checks", {}).get("bounded_scratch")
+                    report["bounded_scratch"] = scratch_obs
                     report["reward"] = float_reward.write_float_reward_atomic(
                         args.reward_txt, score, rubric=rubric
                     )
