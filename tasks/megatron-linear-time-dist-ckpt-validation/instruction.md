@@ -2,7 +2,7 @@
 
 ## Goal
 
-Speed up coordinator-side global save-plan creation and validation in `megatron.core.dist_checkpointing.strategies.torch.MCoreSavePlanner` (NVIDIA/Megatron-LM commit `83295310e312d20d9954710f7aa4762d75cebf40`, CPU-only `torch==2.16.0+cpu`) while preserving exact verdict and output parity with PyTorch's reference `DefaultSavePlanner`.
+Speed up coordinator-side global save-plan creation and validation in `megatron.core.dist_checkpointing.strategies.torch.MCoreSavePlanner` (NVIDIA/Megatron-LM commit `83295310e312d20d9954710f7aa4762d75cebf40`, CPU-only `torch==2.14.0+cpu`) while preserving exact verdict and output parity with PyTorch's reference `DefaultSavePlanner`.
 
 The checkout is at `/workspace/Megatron-LM` (`PYTHONPATH=/workspace/Megatron-LM`). Only edits under `megatron/core/dist_checkpointing/` are evaluated.
 

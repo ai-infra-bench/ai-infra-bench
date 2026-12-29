@@ -86,7 +86,7 @@ setuptools==84.2.1
     # via torch
 sympy==1.14.0
     # via torch
-torch==2.16.0+cpu
+torch==2.14.0+cpu
     # via -r tasks/megatron-linear-time-dist-ckpt-validation/environment/lock/extras.in
 typing-extensions==4.16.0
     # via torch
@@ -238,7 +238,7 @@ ENV CUDA_VISIBLE_DEVICES="" \
 LABEL ai.infra.bench.repository=NVIDIA/Megatron-LM \
       ai.infra.bench.base-commit=83295310e312d20d9954710f7aa4762d75cebf40 \
       ai.infra.bench.dependency-cutoff=2026-12-17T17:10:21Z \
-      ai.infra.bench.requirements-sha256=0018a037123888c1d0ec6ce3953762737f3d87d9384e14536d97118dc3438c65
+      ai.infra.bench.requirements-sha256=3238522f98e9d3603efd177b82b493575feae44c948154ca6a237d3dbfeb0a6e
 
 USER agent
 ENTRYPOINT []
