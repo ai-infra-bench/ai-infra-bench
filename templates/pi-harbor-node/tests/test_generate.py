@@ -31,7 +31,7 @@ class GenerateTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.task = Path(self.tmp.name) / "task"
         (self.task / "environment").mkdir(parents=True)
-        source = ROOT / "tasks/pi-context-management"
+        source = ROOT / "archived_tasks/pi-context-management"
         shutil.copyfile(source / "task.toml", self.task / "task.toml")
         shutil.copytree(source / "environment/lock", self.task / "environment/lock")
         self.config = self.task / "environment/pi-template.json"
@@ -44,7 +44,7 @@ class GenerateTest(unittest.TestCase):
         # Catches default substitutions that silently invalidate unchanged tasks.
         for name in ("pi-background-processes", "pi-agent-trace"):
             with self.subTest(task=name):
-                task = ROOT / "tasks" / name
+                task = ROOT / "archived_tasks" / name
                 output, actual = generate.render(task, generate.TEMPLATE_PATH.read_text())
                 self.assertEqual(output.read_bytes(), actual.encode())
 
@@ -95,7 +95,7 @@ class GenerateTest(unittest.TestCase):
                     self.render()
 
     def test_explicitly_disabled_source_cli_keeps_default_dockerfile_bytes(self):
-        source=ROOT/'tasks/pi-background-processes'
+        source=ROOT/'archived_tasks/pi-background-processes'
         shutil.copyfile(source/'task.toml',self.task/'task.toml')
         shutil.copytree(source/'environment/lock',self.task/'environment/lock',dirs_exist_ok=True)
         self.config.write_text(json.dumps({'source_cli':False}))
@@ -211,11 +211,11 @@ class GenerateTest(unittest.TestCase):
                     self.config.write_text(json.dumps({"node_image": NODE_22_23, "agent_user": "agent"}))
                 else:
                     self.config.unlink(missing_ok=True)
-                    source = ROOT / "tasks/pi-background-processes"
+                    source = ROOT / "archived_tasks/pi-background-processes"
                     shutil.copyfile(source / "task.toml", self.task / "task.toml")
                     shutil.copytree(source / "environment/lock", self.task / "environment/lock", dirs_exist_ok=True)
                 if configured:
-                    source = ROOT / "tasks/pi-context-management"
+                    source = ROOT / "archived_tasks/pi-context-management"
                     shutil.copyfile(source / "task.toml", self.task / "task.toml")
                     shutil.copytree(source / "environment/lock", self.task / "environment/lock", dirs_exist_ok=True)
                 self.output.write_text(self.render())
