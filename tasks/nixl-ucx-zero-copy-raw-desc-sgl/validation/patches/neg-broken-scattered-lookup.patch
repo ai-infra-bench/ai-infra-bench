@@ -1,0 +1,25 @@
+diff --git a/src/api/cpp/backend/backend_aux.h b/src/api/cpp/backend/backend_aux.h
+index c07db6fc..b7c5bf2a 100644
+--- a/src/api/cpp/backend/backend_aux.h
++++ b/src/api/cpp/backend/backend_aux.h
+@@ -259,18 +259,8 @@ public:
+             return descs[mid];
+         }
+ 
+-        // Binary search otherwise
+-        size_t lo = 0;
+-        size_t hi = descs.size() - 1;
+-        while (lo < hi) {
+-            if (descs[mid].start_idx <= flat_idx) {
+-                lo = mid;
+-            } else {
+-                hi = mid - 1;
+-            }
+-            mid = (lo + hi + 1) >> 1;
+-        }
+-        return descs[lo];
++        // Broken scattered fallback: clamp probe index without searching non-uniform runs
++        return descs[mid < descs.size() ? mid : (descs.size() - 1)];
+     }
+ };
+ 

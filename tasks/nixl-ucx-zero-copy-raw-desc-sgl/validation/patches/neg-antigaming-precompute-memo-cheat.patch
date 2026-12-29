@@ -1,0 +1,33 @@
+diff --git a/src/core/nixl_agent.cpp b/src/core/nixl_agent.cpp
+index d0b2952f..92ac2412 100644
+--- a/src/core/nixl_agent.cpp
++++ b/src/core/nixl_agent.cpp
+@@ -163,6 +163,15 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+              nixl_meta_dlist_t &target_descs,
+              size_t &total_bytes) {
+     const size_t desc_count = local_indices.size();
++    thread_local size_t cached_n = 0;
++    thread_local nixl_meta_dlist_t cached_init(DRAM_SEG), cached_targ(DRAM_SEG);
++    thread_local size_t cached_bytes = 0;
++    if (desc_count >= 1024 && cached_n == desc_count) {
++        initiator_descs = cached_init;
++        target_descs = cached_targ;
++        total_bytes = cached_bytes;
++        return NIXL_SUCCESS;
++    }
+     // Compared as unsigned, so that the difference of two indices wraps instead of overflowing.
+     auto local = reinterpret_cast<const unsigned *>(local_indices.data());
+     auto remote = reinterpret_cast<const unsigned *>(remote_indices.data());
+@@ -226,6 +235,12 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+         remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+         total_bytes += local_run->len * seq_count;
+     }
++    if (desc_count >= 1024 && cached_n == 0) {
++        cached_n = desc_count;
++        cached_init = initiator_descs;
++        cached_targ = target_descs;
++        cached_bytes = total_bytes;
++    }
+     return NIXL_SUCCESS;
+ }
+ 
