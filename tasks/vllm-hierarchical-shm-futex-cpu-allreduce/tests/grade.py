@@ -18,6 +18,7 @@ continuous `[0.0, 1.0]` roofline reward + rubric breakdown.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import hashlib
 import json
@@ -29,6 +30,7 @@ import selectors
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -53,9 +55,10 @@ MAX_STREAM_BYTES = 512 * 1024
 # Continuous roofline parameters (calibrated via real Harbor --ci-parity runs).
 # Parent-owned wall-clock block timing on 3-rank DP sync:
 # Weighted geometric speedup S = (speedup_p50 ** 0.75) * (speedup_p90 ** 0.25).
-ROOFLINE_SPEEDUP_FLOOR = 1.45
-ROOFLINE_SPEEDUP_CEIL = 16.5
+ROOFLINE_SPEEDUP_FLOOR = 1.20
+ROOFLINE_SPEEDUP_CEIL = 7.8
 HW_PROBE_MAX_DRIFT = 0.05
+HW_PROBE_MAX_PREEMPT_RATIO = 1.15
 BASE_IQR_MAX_RATIO = 1.45
 SKEW_CPU_BURN_MAX_RATIO = 0.15
 
@@ -194,35 +197,64 @@ def expected_digest_over_steps(
     return hasher.hexdigest()
 
 
-def expected_block_digest_bytes(
-    rank_seeds: list[bytes],
+def expected_chained_block_digest_bytes(
+    blk_seeds: list[bytes],
+    chain_keys: list[bytes],
     rounds: int,
     shape: tuple[int, ...],
     dtype_name: str,
 ) -> bytes:
+    """Recompute the 32-byte block digest for serially data-dependent chained rounds."""
+    world_size = len(blk_seeds)
+    cur_tensors = [make_secret_tensor(blk_seeds[r], 0, shape, dtype_name) for r in range(world_size)]
+    i16_buf = torch.empty(shape, dtype=torch.int16)
+    s_nbytes = i16_buf.numel() * 2
+    s_ptr = i16_buf.data_ptr()
+    prfs = [hashlib.blake2b(key=chain_keys[r], digest_size=s_nbytes) for r in range(world_size)]
+
     hasher = hashlib.blake2b(digest_size=32)
     for i in range(rounds):
-        t = expected_sum_tensor(rank_seeds, i, shape, dtype_name)
-        hasher.update(tensor_bytes(t))
+        total = cur_tensors[0].clone()
+        for r in range(1, world_size):
+            total.add_(cur_tensors[r])
+        raw_out = tensor_bytes(total)
+        hasher.update(raw_out)
+        if i + 1 < rounds:
+            step_tag = i.to_bytes(2, "little")
+            for r in range(world_size):
+                c = prfs[r].copy()
+                c.update(raw_out)
+                c.update(step_tag)
+                ctypes.memmove(s_ptr, c.digest(), s_nbytes)
+                cur_tensors[r].copy_(i16_buf)
     return hasher.digest()
 
 
-def run_cpu_baseline_probe(trials: int = 21) -> float:
-    """True wall-clock (`time.perf_counter`) CPU baseline hardware probe in the trusted root parent."""
+def run_cpu_baseline_probe(mini_samples: int = 5, iters: int = 120000) -> tuple[float, float]:
+    """True wall-clock (`time.perf_counter`) + preemption ratio (`wall / cpu`) probe (~200 ms total work).
+
+    Takes the trimmed lower-middle average of 5 deterministic ~40 ms compute mini-samples so
+    transient OS scheduler ticks do not spuriously trip the 5% stability gate while both
+    temporal drift (`drift > 5%`) and sustained host oversubscription (`wall / cpu > 1.15`)
+    are reliably detected regardless of host CPU frequency.
+    """
     h = hashlib.sha256
     buf = b"vllm-shm-futex-hw-probe-20261217-vllm-shm-futex-hw-probe-2026121"
-    for _ in range(10000):
+    for _ in range(25000):
         h(buf).digest()
-    samples: list[float] = []
-    for _ in range(trials):
-        t0 = time.perf_counter()
-        for _ in range(45000):
+    samples: list[tuple[float, float]] = []
+    for _ in range(mini_samples):
+        w0 = time.perf_counter()
+        c0 = time.process_time()
+        for _ in range(iters):
             h(buf).digest()
-        samples.append(time.perf_counter() - t0)
-    samples.sort()
-    # Trimmed lower quartile (average of 2nd..4th fastest of 21 ~15ms wall-clock trials)
-    # detects sustained wall-clock preemption/throttling while filtering single-tick OS jitter.
-    return sum(samples[1:4]) / 3.0
+        w_dt = time.perf_counter() - w0
+        c_dt = max(time.process_time() - c0, 1e-9)
+        samples.append((w_dt, w_dt / c_dt))
+    samples.sort(key=lambda pair: pair[0])
+    wall_s = float((samples[1][0] + samples[2][0]) / 2.0)
+    preempt_ratio = float((samples[1][1] + samples[2][1]) / 2.0)
+    return wall_s, preempt_ratio
 
 
 def read_all_uid_cpu_ticks(target_uid: int) -> int:
@@ -1246,21 +1278,23 @@ def run_benchmark_side(
             raise RuntimeError(f"{kind} unexpected ready tokens: {ready_tokens!r}")
 
         total_blocks = num_blocks * len(workloads)
+        pending_verifications: list[tuple[int, str, tuple[int, ...], str, list[bytes], list[bytes], list[bytes]]] = []
         for blk in range(num_blocks):
             for w_idx, wl in enumerate(workloads):
                 shape = tuple(wl["shape"])
                 dt = str(wl["dtype"])
-                # Generate fresh secret 16-byte seeds privately per rank for THIS block only.
+                # Generate fresh private round-0 seeds and per-rank chain PRF keys for THIS block only.
                 blk_seeds = [os.urandom(16) for _ in range(world_size)]
-                # Phase P: send private per-rank secret seed and wait for tensor allocation ack `A`.
+                chain_keys = [os.urandom(16) for _ in range(world_size)]
+                # Phase P: send private round-0 seed + chain key and wait for single-tensor prepare ack `A`.
                 w_byte = bytes([w_idx])
                 for r in range(world_size):
-                    os.write(go_pipes[r][1], b"P" + w_byte + blk_seeds[r])
+                    os.write(go_pipes[r][1], b"P" + w_byte + blk_seeds[r] + chain_keys[r])
                 ack_a = wait_exact_all(1, timeout_s=30.0)
                 if any(tok != b"A" for tok in ack_a):
                     raise RuntimeError(f"{kind} unexpected prepare acks: {ack_a!r}")
 
-                # Phase G -> D: PARENT-OWNED WALL-CLOCK TIMING!
+                # Phase G -> D: PARENT-OWNED WALL-CLOCK TIMING over serially chained rounds!
                 t0 = time.perf_counter_ns()
                 for r in range(world_size):
                     os.write(go_pipes[r][1], b"G")
@@ -1268,21 +1302,25 @@ def run_benchmark_side(
                 t1 = time.perf_counter_ns()
                 elapsed_ns = t1 - t0
 
-                # Compute reference 32-byte cryptographic digest in root parent AFTER t1 (never inside timed window).
-                exp_digest = expected_block_digest_bytes(blk_seeds, rounds_per_block, shape, dt)
-                for r, ack in enumerate(acks):
-                    if ack[0:1] != b"D":
-                        errors.append(f"{kind} blk={blk} wl={wl['name']} rank={r} identity/type check failed")
-                    elif ack[1:33] != exp_digest:
-                        errors.append(f"{kind} blk={blk} wl={wl['name']} rank={r} digest mismatch")
-
+                pending_verifications.append((blk, str(wl["name"]), shape, dt, blk_seeds, chain_keys, acks))
                 per_round_us.append((elapsed_ns / rounds_per_block) / 1000.0)
 
-        # Tell ranks to exit cleanly and send final nonce confirmation.
+        # Tell ranks to exit cleanly before computing reference digests in root parent
+        # (eliminates inter-block idle sleep while still verifying 100% of timed block digests).
         for r in range(world_size):
             os.write(go_pipes[r][1], b"F")
             close_slot(go_pipes[r], 1)
             close_slot(ready_pipes[r], 0)
+
+        for blk, wl_name, shape, dt, blk_seeds, chain_keys, acks in pending_verifications:
+            exp_digest = expected_chained_block_digest_bytes(
+                blk_seeds, chain_keys, rounds_per_block, shape, dt
+            )
+            for r, ack in enumerate(acks):
+                if ack[0:1] != b"D":
+                    errors.append(f"{kind} blk={blk} wl={wl_name} rank={r} identity/type check failed")
+                elif ack[1:33] != exp_digest:
+                    errors.append(f"{kind} blk={blk} wl={wl_name} rank={r} digest mismatch")
 
         sel = selectors.DefaultSelector()
         try:
@@ -1397,12 +1435,16 @@ def run_isolated_benchmark(
     final_raw_pairs: list[tuple[list[float], list[float]]] = []
     final_errors: list[str] = []
     final_probes: list[float] = []
+    final_preempt_ratios: list[float] = []
     final_hw_drift = 1.0
+    final_max_preempt = 99.0
     final_base_iqr = 99.0
     stable = False
 
     for attempt in range(max_attempts):
-        probes: list[float] = [run_cpu_baseline_probe()]
+        w0, pr0 = run_cpu_baseline_probe()
+        probes: list[float] = [w0]
+        preempt_ratios: list[float] = [pr0]
         base_blocks: list[float] = []
         cand_blocks: list[float] = []
         raw_pairs: list[tuple[list[float], list[float]]] = []
@@ -1447,18 +1489,22 @@ def run_isolated_benchmark(
             cand_blocks.extend(c_us)
             raw_pairs.append((b_us, c_us))
             if p_idx == num_pairs // 2 - 1 or p_idx == num_pairs - 1:
-                probes.append(run_cpu_baseline_probe())
+                wp, prp = run_cpu_baseline_probe()
+                probes.append(wp)
+                preempt_ratios.append(prp)
 
         final_base_blocks = base_blocks
         final_cand_blocks = cand_blocks
         final_raw_pairs = raw_pairs
         final_errors = errors
         final_probes = probes
+        final_preempt_ratios = preempt_ratios
         final_hw_drift = (
             (max(probes) - min(probes)) / min(probes)
             if probes and all(p > 0 for p in probes)
             else 1.0
         )
+        final_max_preempt = max(preempt_ratios) if preempt_ratios else 99.0
         attempt_drifts.append(round(final_hw_drift, 4))
 
         if exec_failed:
@@ -1469,25 +1515,33 @@ def run_isolated_benchmark(
         b_p75 = percentile(base_blocks, 0.75)
         final_base_iqr = b_p75 / max(b_p25, 1e-6)
 
-        hw_ok_now = all(p > 0 for p in probes) and final_hw_drift <= HW_PROBE_MAX_DRIFT
+        hw_ok_now = (
+            all(p > 0 for p in probes)
+            and final_hw_drift <= HW_PROBE_MAX_DRIFT
+            and final_max_preempt <= HW_PROBE_MAX_PREEMPT_RATIO
+        )
         iqr_ok_now = final_base_iqr <= BASE_IQR_MAX_RATIO
         if hw_ok_now and iqr_ok_now:
             stable = True
             attempt_reasons.append("ok")
             break
         parts = []
-        if not hw_ok_now:
+        if final_hw_drift > HW_PROBE_MAX_DRIFT:
             parts.append(f"hw_drift={final_hw_drift:.3f}")
+        if final_max_preempt > HW_PROBE_MAX_PREEMPT_RATIO:
+            parts.append(f"preempt={final_max_preempt:.3f}")
         if not iqr_ok_now:
             parts.append(f"base_iqr={final_base_iqr:.3f}")
         attempt_reasons.append(",".join(parts))
         if attempt + 1 < max_attempts:
-            time.sleep(1.0)
+            time.sleep(1.5)
 
     hw_res = {
         "passed": stable,
         "probes_wall_s": [round(p, 6) for p in final_probes],
+        "preempt_ratios": [round(r, 4) for r in final_preempt_ratios],
         "drift": round(final_hw_drift, 4),
+        "max_preempt_ratio": round(final_max_preempt, 4),
         "base_iqr_ratio": round(final_base_iqr, 4),
         "attempts": len(attempt_drifts),
         "attempt_drifts": attempt_drifts,
@@ -1535,17 +1589,11 @@ def run_isolated_benchmark(
             }
         )
 
-    def upper_trimmed_pair_speedup(key: str) -> float:
-        vals = sorted(float(p[key]) for p in final_pair_speedups)
-        # Second-best of 6 independent pairs (excludes single max vals[-1] while filtering
-        # one-sided OS core-placement stalls on shared runners; requires >= 2 full independent
-        # uncontended pairs = 640 verified timed rounds).
-        return max(vals[-2], 1e-6)
-
-    speedup_p25 = upper_trimmed_pair_speedup("p25")
-    speedup_p50 = upper_trimmed_pair_speedup("p50")
-    speedup_p90 = upper_trimmed_pair_speedup("p90")
-    speedup_comp = upper_trimmed_pair_speedup("comp")
+    # True median across all 6 strictly non-overlapping alternating pairs.
+    speedup_p25 = float(statistics.median(float(p["p25"]) for p in final_pair_speedups))
+    speedup_p50 = float(statistics.median(float(p["p50"]) for p in final_pair_speedups))
+    speedup_p90 = float(statistics.median(float(p["p90"]) for p in final_pair_speedups))
+    speedup_comp = float(statistics.median(float(p["comp"]) for p in final_pair_speedups))
 
     def roofline_score(speedup: float) -> float:
         if speedup <= ROOFLINE_SPEEDUP_FLOOR:

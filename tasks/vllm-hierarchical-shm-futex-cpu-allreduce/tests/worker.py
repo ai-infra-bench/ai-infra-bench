@@ -40,7 +40,10 @@ _OS_READ = os.read
 _OS_WRITE = os.write
 _OS_CLOSE = os.close
 _CTYPES_STRING_AT = ctypes.string_at
+_CTYPES_MEMMOVE = ctypes.memmove
 _TORCH_FROM_NUMPY = torch.from_numpy
+_TORCH_EMPTY = torch.empty
+_TORCH_INT16 = torch.int16
 _TORCH_TENSOR = torch.Tensor
 _TYPE = type
 
@@ -776,10 +779,18 @@ def run_timeout_hang(cfg: dict[str, Any], rank_seed: bytes) -> dict[str, Any]:
 
 
 def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool) -> dict[str, Any]:
-    """Execute parent-timed synchronous P (prepare secret inputs) -> G..D (timed reduce + in-window digest)."""
+    """Execute parent-timed synchronous P (round-0 input + C-encapsulated PRF) -> G..D (chained timed loop).
+
+    Never pre-materializes future rounds and never retains block seeds or chain keys in Python
+    frame locals: round `i + 1` input is derived inside the timed loop directly from round `i`'s
+    all-reduced output via a C-encapsulated keyed BLAKE2b PRF, preventing frame/GC lookahead batching.
+    """
     # Bind all hot-path primitives into local frame variables BEFORE importing candidate code.
     blake2b_fn = _BLAKE2B
     string_at_fn = _CTYPES_STRING_AT
+    memmove_fn = _CTYPES_MEMMOVE
+    torch_empty_fn = _TORCH_EMPTY
+    torch_int16 = _TORCH_INT16
     type_fn = _TYPE
     tensor_cls = _TORCH_TENSOR
     read_exact_fn = read_exact
@@ -796,6 +807,7 @@ def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool)
     workloads = cfg["workloads"]
     ready_wfd = int(cfg["ready_wfd"])
     go_rfd = int(cfg["go_rfd"])
+    step_tags = tuple(k.to_bytes(2, "little") for k in range(rounds))
 
     if is_baseline:
         pg = create_baseline_gloo_pg("127.0.0.1", port, rank, world_size)
@@ -820,6 +832,7 @@ def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool)
             dt = str(wl["dtype"])
             for i in range(warmup):
                 all_reduce_fn(make_tensor_fn(warmup_seed, w_idx * 10000 + i, shape, dt), pg)
+        del warmup_seed
 
         ramp_end = mono_fn() + 0.035
         ramp_acc = 1
@@ -829,8 +842,9 @@ def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool)
         # Signal root parent that imports, PG setup, warmup, and frequency ramp are complete.
         write_all_fn(ready_wfd, b"R")
 
-        prepared_tensors: list[torch.Tensor] = []
-        prepared_nbytes = 0
+        cur_tensor: torch.Tensor | None = None
+        i16_buf: torch.Tensor | None = None
+        prf_copy: Any = None
         blocks_completed = 0
 
         while True:
@@ -838,37 +852,66 @@ def run_benchmark(cfg: dict[str, Any], warmup_seed: bytes, *, is_baseline: bool)
             if not cmd or cmd == b"F":
                 break
             if cmd == b"P":
-                # Receive 1-byte workload index + 16-byte fresh secret seed privately for THIS rank only.
-                hdr = read_exact_fn(go_rfd, 17)
-                if len(hdr) != 17:
+                # Receive 1-byte workload idx + 16-byte round-0 seed + 16-byte chain key.
+                # Build ONLY round 0's single tensor and a C-encapsulated keyed BLAKE2b PRF,
+                # then immediately delete the raw seed and key bytes before acking `A`.
+                hdr = read_exact_fn(go_rfd, 33)
+                if len(hdr) != 33:
                     raise RuntimeError(f"truncated P header: {len(hdr)} bytes")
-                w_idx = hdr[0]
-                blk_seed = hdr[1:17]
-                wl = workloads[w_idx]
+                wl = workloads[hdr[0]]
                 shape = list(wl["shape"])
                 dt = str(wl["dtype"])
-                prepared_tensors = [
-                    make_tensor_fn(blk_seed, i, shape, dt)
-                    for i in range(rounds)
-                ]
-                prepared_nbytes = prepared_tensors[0].numel() * prepared_tensors[0].element_size()
+                cur_tensor = make_tensor_fn(hdr[1:17], 0, shape, dt)
+                i16_buf = torch_empty_fn(shape, dtype=torch_int16)
+                i16_nbytes = i16_buf.numel() * 2
+                if i16_nbytes > 64:
+                    raise RuntimeError(f"chained PRF expects <= 64 bytes, got {i16_nbytes}")
+                prf_copy = blake2b_fn(key=hdr[17:33], digest_size=i16_nbytes).copy
+                del hdr
+                # Brief 4 ms symmetric CPU-frequency keep-warm before acking A so both baseline
+                # and candidate enter every timed G block at steady-state boost clock.
+                nudge_end = mono_fn() + 0.004
+                nudge_acc = 1
+                while mono_fn() < nudge_end:
+                    nudge_acc = (nudge_acc * 1103515245 + 12345) & 0xFFFFFFFF
                 write_all_fn(ready_wfd, b"A")
             elif cmd == b"G":
-                # Parent-timed synchronous window: execute all `rounds` reductions AND consume/digest
-                # raw tensor memory via pre-bound ctypes.string_at BEFORE sending D + 32-byte digest!
+                # Parent-timed synchronous window: execute `rounds` serially dependent reductions.
+                # Round i+1's input depends on round i's global all-reduced output + C-encapsulated PRF.
+                assert cur_tensor is not None and i16_buf is not None and prf_copy is not None
+                t = cur_tensor
+                cur_tensor = None
+                scratch = i16_buf
+                i16_buf = None
+                next_prf = prf_copy
+                prf_copy = None
+
                 h = blake2b_fn(digest_size=32)
                 h_update = h.update
                 ok = True
-                nbytes = prepared_nbytes
+                t_ptr = t.data_ptr()
+                nbytes = t.numel() * t.element_size()
+                t_copy = t.copy_
+                s_ptr = scratch.data_ptr()
+                s_nbytes = scratch.numel() * 2
+                last_round = rounds - 1
+
                 for i in range(rounds):
-                    t = prepared_tensors[i]
                     out = all_reduce_fn(t, pg)
                     if type_fn(out) is not tensor_cls or out is not t or not t.is_contiguous():
                         ok = False
-                    h_update(string_at_fn(t.data_ptr(), nbytes))
+                    raw_out = string_at_fn(t_ptr, nbytes)
+                    h_update(raw_out)
+                    if i < last_round:
+                        c = next_prf()
+                        c.update(raw_out)
+                        c.update(step_tags[i])
+                        memmove_fn(s_ptr, c.digest(), s_nbytes)
+                        t_copy(scratch)
+
                 digest = h.digest()
+                del t, scratch, next_prf
                 write_all_fn(ready_wfd, (b"D" if ok else b"X") + digest)
-                prepared_tensors = []
                 blocks_completed += 1
             else:
                 raise RuntimeError(f"unexpected benchmark control byte: {cmd!r}")
