@@ -1,0 +1,662 @@
+diff --git a/lmcache/v1/common/transfer_channel/api.py b/lmcache/v1/common/transfer_channel/api.py
+index cebaeefd2d9..f7220e18c35 100644
+--- a/lmcache/v1/common/transfer_channel/api.py
++++ b/lmcache/v1/common/transfer_channel/api.py
+@@ -42,6 +42,12 @@ class TransferChannelTransferResult:
+     """ Per-object success flags, aligned with the submitted addresses. Empty while
+     the transfer is still in flight. """
+ 
++    undrained_mask: list[bool] = field(default_factory=list)
++    """ Per-object flags indicating the backend released its handle while DMA may
++    still be writing to the destination buffer (e.g., Mooncake status -2). Empty
++    unless reported by the backend; callers must keep flagged buffers out of the
++    allocator. """
++
+     def is_finished(self) -> bool:
+         """Whether the transfer reached a terminal state (done or errored)."""
+         return self.finished
+diff --git a/lmcache/v1/distributed/l1_manager/base.py b/lmcache/v1/distributed/l1_manager/base.py
+index c382fe9c873..0a808063211 100644
+--- a/lmcache/v1/distributed/l1_manager/base.py
++++ b/lmcache/v1/distributed/l1_manager/base.py
+@@ -136,6 +136,13 @@ def _l1_staging_bytes_or_zero(target: "BaseL1Manager | None") -> int:
+     return target.get_staging_memory_usage()
+ 
+ 
++def _l1_quarantined_bytes_or_zero(target: "BaseL1Manager | None") -> int:
++    """Return ``target.get_quarantined_memory_usage()``, or 0 without a target."""
++    if target is None:
++        return 0
++    return target.get_quarantined_memory_usage()
++
++
+ # Main classes
+ 
+ 
+@@ -222,6 +229,10 @@ def __init__(
+         # Objects a prefetch read-locked for a request that has not consumed
+         # them yet.
+         self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
++        # Staging objects whose transfer left DMA potentially in flight (pinned);
++        # withheld from the allocator until manager teardown.
++        self._quarantined_objects: list[MemoryObj] = []
++        self._quarantined_bytes: int = 0
+ 
+         self._memory_manager = memory_manager
+ 
+@@ -261,6 +272,15 @@ def __init__(
+                     "Bytes held by L1 staging objects (write-reserved, not admitted)",
+                     lambda: BaseL1Manager._observations(_l1_staging_bytes_or_zero),
+                 )
++                register_gauge(
++                    "lmcache.l1_manager",
++                    "lmcache_mp.l1_quarantined_bytes",
++                    (
++                        "Bytes held by quarantined L1 staging objects withheld "
++                        "from the allocator until close"
++                    ),
++                    lambda: BaseL1Manager._observations(_l1_quarantined_bytes_or_zero),
++                )
+ 
+     @property
+     def l1_manager_id(self) -> int:
+@@ -864,12 +884,7 @@ def finish_write_and_delete(
+             ret[key] = err
+             if err != L1Error.SUCCESS or entry is None:
+                 continue
+-            logger.debug(
+-                "L1Manager: discarding staging object for key %s (tag %r)",
+-                key,
+-                tag,
+-            )
+-            discarded.append(entry.memory_obj)
++            self._discard_or_quarantine_staging(key, tag, entry.memory_obj, discarded)
+             if key not in self._objects and key not in self._staging:
+                 gone_keys.append(key)
+ 
+@@ -1032,6 +1047,21 @@ def get_staging_memory_usage(self) -> int:
+         """
+         return self._staging_bytes
+ 
++    @l1_mgr_synchronized
++    def get_quarantined_memory_usage(self) -> int:
++        """Get the bytes held by quarantined staging objects.
++
++        Returns:
++            The total size in bytes of pinned staging objects withheld from the
++            allocator until :meth:`close` because an underlying transfer may
++            still be writing into them.
++
++        Note:
++            The value is part of :meth:`get_memory_usage`'s used bytes, not
++            in addition to it.
++        """
++        return self._quarantined_bytes
++
+     @l1_mgr_synchronized
+     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+         """Track resident, read-locked objects a prefetch holds for a request.
+@@ -1102,11 +1132,20 @@ def close(self) -> None:
+             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
+             for per_tag in self._staging.values():
+                 all_memory_objs.extend(staged.memory_obj for staged in per_tag.values())
++            if self._quarantined_objects:
++                logger.info(
++                    "L1Manager: releasing %d quarantined object(s) (%d bytes) on close",
++                    len(self._quarantined_objects),
++                    self._quarantined_bytes,
++                )
++            all_memory_objs.extend(self._quarantined_objects)
+             self._memory_manager.free(all_memory_objs)
+             self._objects.clear()
+             self._staging.clear()
+             self._staging_bytes = 0
+             self._prefetch_locked.clear()
++            self._quarantined_objects.clear()
++            self._quarantined_bytes = 0
+ 
+         self._memory_manager.close()
+         with BaseL1Manager._gauge_lock:
+@@ -1149,6 +1188,8 @@ def report_status(self) -> dict:
+             "temporary_count": temporary,
+             "staging_object_count": staging,
+             "staging_bytes": self._staging_bytes,
++            "quarantined_object_count": len(self._quarantined_objects),
++            "quarantined_bytes": self._quarantined_bytes,
+             "memory_used_bytes": used,
+             "memory_total_bytes": total,
+             "memory_configured_bytes": self.get_capacity_bytes(),
+@@ -1186,11 +1227,13 @@ def memcheck(self) -> bool:
+ 
+         logger.info(
+             "L1Manager memcheck: total objects = %d, read-locked = %d, "
+-            "staging = %d (%d bytes)",
++            "staging = %d (%d bytes), quarantined = %d (%d bytes)",
+             len(self._objects),
+             num_read_locked,
+             num_staging,
+             self._staging_bytes,
++            len(self._quarantined_objects),
++            self._quarantined_bytes,
+         )
+         return mem_check_result
+ 
+@@ -1258,6 +1301,43 @@ def _take_staging(
+         staged.write_lock.unlock()
+         return L1Error.SUCCESS, self._pop_staging(key, tag)
+ 
++    def _discard_or_quarantine_staging(
++        self,
++        key: ObjectKey,
++        tag: str,
++        memory_obj: MemoryObj,
++        discarded: list[MemoryObj],
++        *,
++        log_discard: bool = True,
++    ) -> None:
++        """Queue an unpinned staging object for free, or quarantine a pinned one."""
++        try:
++            is_pinned = memory_obj.is_pinned is True
++        except NotImplementedError:
++            is_pinned = False
++        if is_pinned:
++            obj_bytes = memory_obj.get_size()
++            self._quarantined_objects.append(memory_obj)
++            self._quarantined_bytes += obj_bytes
++            logger.error(
++                "L1Manager: keeping pinned staging object for key %s (tag %r, "
++                "%d bytes) out of allocator due to undrained transfer "
++                "(total quarantined: %d object(s), %d bytes)",
++                key,
++                tag,
++                obj_bytes,
++                len(self._quarantined_objects),
++                self._quarantined_bytes,
++            )
++            return
++        if log_discard:
++            logger.debug(
++                "L1Manager: discarding staging object for key %s (tag %r)",
++                key,
++                tag,
++            )
++        discarded.append(memory_obj)
++
+     def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
+         """Free ``key``'s staging objects whose write lock expired.
+ 
+@@ -1267,12 +1347,13 @@ def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
+                 too, with a warning.
+ 
+         Returns:
+-            The number of staging objects freed.
++            The number of staging objects reclaimed.
+         """
+         per_tag = self._staging.get(key, None)
+         if per_tag is None:
+             return 0
+         freed: list[MemoryObj] = []
++        reclaimed = 0
+         for tag, staged in list(per_tag.items()):
+             if staged.write_lock.is_locked():
+                 if not force:
+@@ -1288,9 +1369,13 @@ def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
+                     key,
+                     tag,
+                 )
+-            freed.append(self._pop_staging(key, tag).memory_obj)
++            staged_obj = self._pop_staging(key, tag).memory_obj
++            self._discard_or_quarantine_staging(
++                key, tag, staged_obj, freed, log_discard=False
++            )
++            reclaimed += 1
+         self._memory_manager.free(freed)
+-        return len(freed)
++        return reclaimed
+ 
+     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
+         """Notify listeners and the event bus that ``keys`` got read locks."""
+diff --git a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+index 4f7f3ca8fbd..b5afa4321d4 100644
+--- a/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py
+@@ -92,6 +92,7 @@ class _LoadTask:
+     keys: list[ObjectKey]
+     read_task_id: int
+     deadline: float
++    objects: list[MemoryObj] = field(default_factory=list)
+     failed: bool = False
+ 
+ 
+@@ -943,6 +944,10 @@ def __init__(self, config: P2PL2AdapterConfig) -> None:
+         # runs the region hook so nothing is acquired after it returns.
+         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
+         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
++        # Destination objects whose transfer returned -2 (handle freed while DMA
++        # may still be running); held pinned so L1 does not free/reuse them.
++        self._quarantined_objects: list[MemoryObj] = []
++        self._quarantined_bytes: int = 0
+         # Stores in flight to the peer. With writes enabled this, the store
+         # task-id counter and the completed stores are shared between the
+         # store loop thread and the request client's receive thread.
+@@ -1059,6 +1064,33 @@ def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
+     # Load Interface
+     # --------------------
+ 
++    def _quarantine_objects(
++        self,
++        task_id: L2TaskId,
++        objects: list[MemoryObj],
++        reason: str,
++    ) -> None:
++        """Pin and retain destination buffers so L1 does not free them mid-DMA."""
++        if not objects:
++            return
++        added_bytes = 0
++        for obj in objects:
++            obj.pin()
++            self._quarantined_objects.append(obj)
++            added_bytes += obj.shm_byte_length
++        self._quarantined_bytes += added_bytes
++        logger.error(
++            "P2P load task %d %s; quarantining %d destination buffer(s) "
++            "(%d bytes) out of the L1 allocator "
++            "(total quarantined: %d buffer(s), %d bytes)",
++            task_id,
++            reason,
++            len(objects),
++            added_bytes,
++            len(self._quarantined_objects),
++            self._quarantined_bytes,
++        )
++
+     def submit_load_task(
+         self,
+         keys: list[ObjectKey],
+@@ -1094,6 +1126,7 @@ def submit_load_task(
+             keys=keys,
+             read_task_id=read_task_id,
+             deadline=time.monotonic() + self._config.load_timeout_s,
++            objects=list(objects),
+         )
+         return task_id
+ 
+@@ -1105,6 +1138,7 @@ def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+             del self._load_tasks[task_id]
+             return Bitmap(len(task.keys))
+         if time.monotonic() > task.deadline:
++            self._quarantine_objects(task_id, task.objects, "timed out")
+             del self._load_tasks[task_id]
+             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
+             return Bitmap(len(task.keys))
+@@ -1113,6 +1147,15 @@ def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+         if not result.is_finished():
+             return None
+ 
++        undrained_mask = getattr(result, "undrained_mask", None)
++        if isinstance(undrained_mask, (list, tuple)) and undrained_mask:
++            undrained = [
++                obj
++                for obj, is_undrained in zip(task.objects, undrained_mask, strict=True)
++                if is_undrained
++            ]
++            self._quarantine_objects(task_id, undrained, "left DMA undrained")
++
+         bitmap = Bitmap(len(task.keys))
+         for i, succeeded in enumerate(result.succeeded_mask):
+             if succeeded:
+@@ -1140,6 +1183,8 @@ def report_status(self) -> dict:
+             "in_flight_loads": len(self._load_tasks),
+             "write_enabled": self._config.write_enabled,
+             "in_flight_stores": in_flight_stores,
++            "quarantined_object_count": len(self._quarantined_objects),
++            "quarantined_bytes": self._quarantined_bytes,
+         }
+ 
+     def _stores_need_polling(self) -> bool:
+diff --git a/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py b/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
+index 802951f10a0..43ceb60a598 100644
+--- a/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
++++ b/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
+@@ -2,6 +2,7 @@
+ """Mooncake Transfer Engine implementation of the transfer channel abstraction."""
+ 
+ # Standard
++from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Union
+ import os
+ import threading
+@@ -64,6 +65,48 @@ def collect_env_var() -> tuple[str, str]:
+     return mc_te_protocol, mc_te_device_id
+ 
+ 
++def _supports_whole_batch_status_check(engine: "TransferEngine") -> bool:
++    """Return whether ``engine`` provides non-blocking whole-batch status checks.
++
++    Mooncake introduced ``batch_transfer_check_status(batch_ids)`` alongside the
++    whole-batch ``transfer_check_status`` fix. Older bindings only check task 0
++    in ``transfer_check_status`` and do not expose ``batch_transfer_check_status``.
++    """
++    return callable(getattr(engine, "batch_transfer_check_status", None))
++
++
++def _best_effort_free_batches(engine: "TransferEngine", batch_ids: list[int]) -> None:
++    """Release ``batch_ids`` without blocking when ``free_batch_id`` is available."""
++    free_batch_id = getattr(engine, "free_batch_id", None)
++    if not callable(free_batch_id):
++        return
++    for batch_id in batch_ids:
++        try:
++            free_batch_id(batch_id)
++        except Exception:  # noqa: BLE001 - best-effort cleanup
++            logger.warning(
++                "Failed to free Mooncake batch_id %s during cleanup",
++                batch_id,
++                exc_info=True,
++            )
++
++
++@dataclass
++class _PendingTransferTask:
++    """In-flight Mooncake batch handle(s) for a single transfer task.
++
++    When the engine supports whole-batch status checks, one batch covers all
++    objects (``pending_batches`` maps ``batch_id -> None``). On legacy engines
++    where ``transfer_check_status`` inspects only task 0, multi-buffer transfers
++    are split into single-buffer batches (``batch_id -> object_index``).
++    """
++
++    object_count: int
++    pending_batches: dict[int, int | None]
++    succeeded_mask: list[bool]
++    undrained_mask: list[bool]
++
++
+ ############################################################
+ # Handshake messages (msgspec, tagged union)
+ ############################################################
+@@ -101,9 +144,9 @@ def __init__(
+         self._remote_buffer_ptr = remote_buffer_ptr
+ 
+         self._task_counter = 0
+-        # task_id -> (xfer_handle, remote_addresses)
+-        self._tasks: dict[int, tuple] = {}
++        self._tasks: dict[int, _PendingTransferTask] = {}
+         self._lock = threading.Lock()
++        self._warned_legacy_split = False
+ 
+     def submit_read(
+         self,
+@@ -141,6 +184,47 @@ def submit_write(
+         """
+         return self._submit_transfer("WRITE", local_addresses, remote_addresses)
+ 
++    def _apply_polled_statuses(
++        self,
++        task: _PendingTransferTask,
++        polled: list[tuple[int, int]],
++    ) -> int | None:
++        """Record terminal batch statuses on ``task``; return unexpected code if any.
++
++        Must be called while holding ``self._lock``.
++        """
++        unexpected_status: int | None = None
++        for batch_id, status in polled:
++            if batch_id not in task.pending_batches:
++                continue
++            if status == 0:
++                continue
++            obj_idx = task.pending_batches.pop(batch_id)
++            if status == 1:
++                if obj_idx is None:
++                    task.succeeded_mask = [True] * task.object_count
++                else:
++                    task.succeeded_mask[obj_idx] = True
++            elif status == -1:
++                logger.error(
++                    "Transfer failed %s batch_id %s",
++                    self._remote_session_id,
++                    batch_id,
++                )
++            elif status == -2:
++                if obj_idx is None:
++                    task.undrained_mask = [True] * task.object_count
++                else:
++                    task.undrained_mask[obj_idx] = True
++                logger.error(
++                    "Transfer timed out or left sibling DMA in flight %s batch_id %s",
++                    self._remote_session_id,
++                    batch_id,
++                )
++            elif unexpected_status is None:
++                unexpected_status = status
++        return unexpected_status
++
+     def query_status(self, task_id: int) -> TransferChannelTransferResult:
+         """Query the status of a previously submitted read or write.
+ 
+@@ -156,51 +240,72 @@ def query_status(self, task_id: int) -> TransferChannelTransferResult:
+             RuntimeError: The engine reported an unknown status code.
+         """
+         with self._lock:
+-            if task_id not in self._tasks:
++            task = self._tasks.get(task_id)
++            if task is None:
+                 raise KeyError(f"Unknown transfer task id: {task_id}")
+-            batch_id, remote_addresses = self._tasks[task_id]
++            if not task.pending_batches:
++                self._tasks.pop(task_id, None)
++                return TransferChannelTransferResult(
++                    finished=True,
++                    succeeded_mask=list(task.succeeded_mask),
++                    undrained_mask=list(task.undrained_mask),
++                )
++            pending_ids = list(task.pending_batches.keys())
+ 
+-        status = self._ctx.mooncake_te_engine.transfer_check_status(batch_id)
+-        if status == 0:
+-            return TransferChannelTransferResult(finished=False, succeeded_mask=[])
++        engine = self._ctx.mooncake_te_engine
++        polled: list[tuple[int, int]] = []
++        try:
++            for batch_id in pending_ids:
++                polled.append((batch_id, engine.transfer_check_status(batch_id)))
++        except Exception:
++            # Never re-poll batch handles that already returned a terminal
++            # status (Mooncake frees handles immediately on terminal check).
++            if polled:
++                with self._lock:
++                    if self._tasks.get(task_id) is task:
++                        self._apply_polled_statuses(task, polled)
++            raise
+ 
+         with self._lock:
++            if self._tasks.get(task_id) is not task:
++                raise KeyError(f"Unknown transfer task id: {task_id}")
++            unexpected_status = self._apply_polled_statuses(task, polled)
++            if unexpected_status is not None:
++                self._tasks.pop(task_id, None)
++                raise RuntimeError(
++                    f"unexpected mooncake transfer engine status: {unexpected_status}"
++                )
++            if task.pending_batches:
++                return TransferChannelTransferResult(finished=False, succeeded_mask=[])
+             self._tasks.pop(task_id, None)
+-        if status == 1:
+-            return TransferChannelTransferResult(
+-                finished=True, succeeded_mask=[True] * len(remote_addresses)
+-            )
+-        elif status == -1:
+-            logger.error(
+-                "Transfer failed %s batch_id %s",
+-                self._remote_session_id,
+-                batch_id,
+-            )
+-            return TransferChannelTransferResult(
+-                finished=True, succeeded_mask=[False] * len(remote_addresses)
+-            )
+-        elif status == -2:
+-            logger.error(
+-                "Transfer timed out %s batch_id %s",
+-                self._remote_session_id,
+-                batch_id,
+-            )
+             return TransferChannelTransferResult(
+-                finished=True, succeeded_mask=[False] * len(remote_addresses)
++                finished=True,
++                succeeded_mask=list(task.succeeded_mask),
++                undrained_mask=list(task.undrained_mask),
+             )
+ 
+-        raise RuntimeError(f"unexpected mooncake transfer engine status: {status}")
+-
+     def close(self) -> None:
+         """
+         Close the transfer channel, releasing any pending tasks and the remote handle.
+-
+-        Note:
+-            Mooncake Transfer Engine does not need anything when we close the client
+-            because transfers do not create a remote handle that needs to be
+-            released.
+         """
+-        pass
++        with self._lock:
++            tasks = list(self._tasks.values())
++            self._tasks.clear()
++        batch_ids = [
++            batch_id for task in tasks for batch_id in task.pending_batches.keys()
++        ]
++        if batch_ids:
++            _best_effort_free_batches(self._ctx.mooncake_te_engine, batch_ids)
++
++    def _validate_batch_id(self, batch_id: int, operation: str) -> None:
++        if batch_id == 0 or batch_id == INVALID_BATCH_ID:
++            raise RuntimeError(
++                f"Failed to submit async {operation.lower()}. "
++                f"Peer {self._remote_session_id} is probably not running, "
++                "not reachable, or the remote metadata is invalid."
++            )
++        if batch_id < 0 or batch_id >= (1 << 63):
++            raise RuntimeError(f"Invalid batch ID returned: {batch_id}")
+ 
+     def _submit_transfer(
+         self,
+@@ -219,7 +324,10 @@ def _submit_transfer(
+         Raises:
+             ValueError: The two address lists differ in length, or an object
+                 has different sizes on the two sides.
+-            RuntimeError: The engine refused the batch.
++            RuntimeError: The engine refused the first batch, so nothing is in
++                flight. If a later per-buffer batch is refused, the task is
++                still returned and reports the unsubmitted buffers as failed
++                once the submitted ones finish.
+         """
+         if len(local_addresses) != len(remote_addresses):
+             raise ValueError(
+@@ -235,33 +343,90 @@ def _submit_transfer(
+             if a[0].size != a[1].size:
+                 raise ValueError("local and remote sizes must match")
+             data_lengths.append(a[0].size)
++
++        object_count = len(remote_addresses)
++        if object_count == 0:
++            task = _PendingTransferTask(
++                object_count=0,
++                pending_batches={},
++                succeeded_mask=[],
++                undrained_mask=[],
++            )
++            with self._lock:
++                task_id = self._task_counter
++                self._task_counter += 1
++                self._tasks[task_id] = task
++            return task_id
++
+         engine = self._ctx.mooncake_te_engine
+         submit = (
+             engine.batch_transfer_async_write
+             if operation == "WRITE"
+             else engine.batch_transfer_async_read
+         )
+-        batch_id = submit(
+-            self._remote_session_id,
+-            local_ptrs,
+-            remote_ptrs,
+-            data_lengths,
+-        )
+ 
+-        if batch_id == 0 or batch_id == INVALID_BATCH_ID:
+-            raise RuntimeError(
+-                f"Failed to submit async {operation.lower()}. "
+-                f"Peer {self._remote_session_id} is probably not running, "
+-                "not reachable, or the remote metadata is invalid."
++        pending_batches: dict[int, int | None] = {}
++        if _supports_whole_batch_status_check(engine) or object_count == 1:
++            batch_id = submit(
++                self._remote_session_id,
++                local_ptrs,
++                remote_ptrs,
++                data_lengths,
+             )
+-
+-        if batch_id < 0 or batch_id >= (1 << 63):
+-            raise RuntimeError(f"Invalid batch ID returned: {batch_id}")
+-
++            self._validate_batch_id(batch_id, operation)
++            pending_batches[batch_id] = None
++        else:
++            # Legacy Mooncake TE bindings check only task index 0 in
++            # transfer_check_status(batch_id). Split multi-buffer transfers into
++            # one single-buffer batch per object so completion polling tracks
++            # every buffer non-blockingly.
++            if not self._warned_legacy_split:
++                self._warned_legacy_split = True
++                logger.warning(
++                    "Mooncake TransferEngine lacks batch_transfer_check_status; "
++                    "splitting multi-buffer transfers into per-buffer batches "
++                    "to ensure whole-transfer completion for peer %s",
++                    self._remote_session_id,
++                )
++            for idx, (local_ptr, remote_ptr, length) in enumerate(
++                zip(local_ptrs, remote_ptrs, data_lengths, strict=True)
++            ):
++                try:
++                    batch_id = submit(
++                        self._remote_session_id,
++                        [local_ptr],
++                        [remote_ptr],
++                        [length],
++                    )
++                    self._validate_batch_id(batch_id, operation)
++                    if batch_id in pending_batches:
++                        raise RuntimeError(f"Duplicate batch ID returned: {batch_id}")
++                except Exception:
++                    if not pending_batches:
++                        raise
++                    # Batches already submitted cannot be cancelled and keep
++                    # accessing the caller's buffers, so the task must stay in
++                    # flight until they drain; unsubmitted buffers are failed.
++                    logger.exception(
++                        "Submitted %d of %d buffers to peer %s; "
++                        "reporting the rest as failed",
++                        len(pending_batches),
++                        object_count,
++                        self._remote_session_id,
++                    )
++                    break
++                pending_batches[batch_id] = idx
++
++        task = _PendingTransferTask(
++            object_count=object_count,
++            pending_batches=pending_batches,
++            succeeded_mask=[False] * object_count,
++            undrained_mask=[False] * object_count,
++        )
+         with self._lock:
+             task_id = self._task_counter
+             self._task_counter += 1
+-            self._tasks[task_id] = (batch_id, list(remote_addresses))
++            self._tasks[task_id] = task
+         return task_id
+ 
+ 

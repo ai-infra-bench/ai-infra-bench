@@ -1,0 +1,14 @@
+diff --git a/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py b/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
+index 43ceb60..e422952 100644
+--- a/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
++++ b/lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py
+@@ -402,8 +402,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
+                     if batch_id in pending_batches:
+                         raise RuntimeError(f"Duplicate batch ID returned: {batch_id}")
+                 except Exception:
+-                    if not pending_batches:
+-                        raise
++                    raise
+                     # Batches already submitted cannot be cancelled and keep
+                     # accessing the caller's buffers, so the task must stay in
+                     # flight until they drain; unsubmitted buffers are failed.
