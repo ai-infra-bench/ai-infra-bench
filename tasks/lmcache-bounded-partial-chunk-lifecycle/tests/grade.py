@@ -1,26 +1,31 @@
-"""Root-side comparison and Mode B milestone grading.
+"""Root-side interactive comparison and Mode B milestone grading.
 
 Never import the submitted package here.
 """
 
+from __future__ import annotations
+
 import json
 import os
+from pathlib import Path
 import pwd
 import secrets
 import shutil
 import sys
 import tempfile
+import time
 import traceback
-from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, "/tests")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import float_reward
+from interactive_session import InteractiveWorkerSession
 from verifier_lib import (
     copy_tree_nofollow,
-    run_unprivileged_observation_worker,
     sanitize_verifier_log_dir,
     terminate_agent_processes,
 )
+from verifier_pipe import _chmod_dirs_nofollow
 
 HARD_GATE_CHECKS: tuple[str, ...] = ("default", "zero", "configuration")
 MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
@@ -30,9 +35,22 @@ MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
     ("tail_eviction_and_pressure", 0.30, ("eviction", "cross_pool_pressure")),
     ("l2_offload_and_skip_l1", 0.20, ("offload", "skip")),
 )
+ALL_PROBES: tuple[str, ...] = (
+    *HARD_GATE_CHECKS,
+    *(probe for _, _, probes in MILESTONE_SPEC for probe in probes),
+)
+UNPRIV_UID = 65534
+# Ignore the single upstream documentation symlink (v1/distributed/bitmap_ops/README.md)
+# and build/VCS caches while enforcing strict=True on every Python/native artifact.
+_SNAPSHOT_IGNORE_NAMES: tuple[str, ...] = (
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "README.md",
+)
 
 
-def reference(chunk, values):
+def reference(chunk: int, values: list[int]) -> dict[str, Any]:
     unit = 65536
     x, y, z = [v * unit for v in values[:3]]
     empty = [0, 12 * unit]
@@ -41,7 +59,7 @@ def reference(chunk, values):
     first = [False, True, False] + [True] * 17
     second = [False, False] + [True] * 18
 
-    def offload(keep):
+    def offload(keep: bool) -> list[Any]:
         return [
             True,
             [True, True],
@@ -132,10 +150,27 @@ def reference(chunk, values):
     }
 
 
-def score_observations(observed: dict, expected: dict) -> dict:
+def snapshot_lmcache_package(repo_root: Path, dst_root: Path) -> dict[str, Any]:
+    """Snapshot <repo_root>/lmcache with strict O_NOFOLLOW verification."""
+    pkg = Path(repo_root) / "lmcache"
+    if not pkg.is_dir() or pkg.is_symlink():
+        raise ValueError(f"missing or unsafe lmcache package directory: {pkg}")
+    dst_root.mkdir(mode=0o755, parents=True, exist_ok=False)
+    stats = copy_tree_nofollow(
+        pkg,
+        dst_root / "lmcache",
+        ignore_names=_SNAPSHOT_IGNORE_NAMES,
+        strict=True,
+    )
+    os.chmod(dst_root, 0o555)
+    return stats
+
+
+def score_observations(observed: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
     """Compare worker observations against reference and compute Mode B rubric."""
-    checks: dict[str, dict] = {}
-    for name, want in expected.items():
+    checks: dict[str, dict[str, bool]] = {}
+    for name in ALL_PROBES:
+        want = expected[name]
         got = observed[name]
         passed = json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
         checks[name] = {"passed": passed}
@@ -175,41 +210,121 @@ def score_observations(observed: dict, expected: dict) -> dict:
     }
 
 
-def main():
+def run_interactive_probes(
+    worker_path: Path,
+    snapshot_dir: Path,
+    *,
+    work_dir: Path,
+    total_timeout_sec: float = 300.0,
+    use_setpriv: bool | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Drive all probes step-by-step over O_CLOEXEC pipes with fresh per-probe inputs."""
+    sys_rng = secrets.SystemRandom()
+    hard_order = list(HARD_GATE_CHECKS)
+    milestone_order = [p for p in ALL_PROBES if p not in HARD_GATE_CHECKS]
+    sys_rng.shuffle(hard_order)
+    sys_rng.shuffle(milestone_order)
+    probe_order = [*hard_order, *milestone_order]
+
+    observed: dict[str, Any] = {}
+    expected: dict[str, Any] = {}
+    deadline = time.monotonic() + total_timeout_sec
+
+    with InteractiveWorkerSession(
+        worker_path,
+        snapshot_dir,
+        work_dir=work_dir,
+        default_timeout_sec=120.0,
+        extra_env={"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+        use_setpriv=use_setpriv,
+    ) as session:
+        ready = session.recv_json(timeout_sec=min(60.0, max(1.0, deadline - time.monotonic())))
+        if ready.get("event") != "ready":
+            raise RuntimeError(f"worker failed to initialize cleanly: {ready!r}")
+
+        for probe_name in probe_order:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"interactive probe suite exceeded total timeout ({total_timeout_sec}s)"
+                )
+            step_nonce = secrets.token_hex(16)
+            seed = secrets.randbits(64)
+            chunk = secrets.choice([32, 64])
+            values = sys_rng.sample(range(1, 255), 8)
+            expected[probe_name] = reference(chunk, values)[probe_name]
+
+            session.send_json(
+                {
+                    "op": "run_probe",
+                    "probe": probe_name,
+                    "step_nonce": step_nonce,
+                    "seed": seed,
+                    "chunk": chunk,
+                    "values": values,
+                }
+            )
+            reply = session.recv_json(timeout_sec=min(120.0, remaining))
+            if (
+                reply.get("event") != "probe_result"
+                or reply.get("probe") != probe_name
+                or reply.get("step_nonce") != step_nonce
+                or "result" not in reply
+            ):
+                raise RuntimeError(
+                    f"invalid worker reply for probe {probe_name!r}: {reply!r}"
+                )
+            observed[probe_name] = reply["result"]
+
+        shutdown_nonce = secrets.token_hex(16)
+        session.send_json({"op": "shutdown", "step_nonce": shutdown_nonce})
+        bye = session.recv_json(timeout_sec=min(15.0, max(1.0, deadline - time.monotonic())))
+        if bye.get("event") != "bye" or bye.get("step_nonce") != shutdown_nonce:
+            raise RuntimeError(f"unexpected worker shutdown reply: {bye!r}")
+        rc = session.wait_exit(timeout_sec=10.0)
+        if rc != 0:
+            raise RuntimeError(f"interactive worker exited with status {rc}")
+
+    return observed, expected
+
+
+def main() -> None:
     logs = Path("/logs/verifier")
     sanitize_verifier_log_dir(logs)
     reward = logs / "reward.txt"
     float_reward.write_float_reward_atomic(
         reward, 0.0, also_write_json=True, rubric=None
     )
-    terminate_agent_processes(pwd.getpwnam("agent").pw_uid)
-    chunk = secrets.choice([32, 64])
-    values = secrets.SystemRandom().sample(range(1, 255), 8)
-    expected = reference(chunk, values)
+    agent_uid = pwd.getpwnam("agent").pw_uid
+    terminate_agent_processes(agent_uid)
+
     with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
         stage = Path(tmp)
         stage.chmod(0o755)
-        snapshot = stage / "source"
-        copy_tree_nofollow(Path("/workspace/LMCache"), snapshot)
-        worker = stage / "observe.py"
-        shutil.copyfile("/tests/observe.py", worker)
-        worker.chmod(0o444)
-        os.chmod("/tests", 0o700)
-        if Path("/solution").is_dir() and not Path("/solution").is_symlink():
-            os.chmod("/solution", 0o700)
-        result = run_unprivileged_observation_worker(
-            worker,
-            snapshot,
-            {"seed": secrets.randbits(64), "chunk": chunk, "values": values},
-            work_dir=stage / "run",
-            timeout_sec=300,
-            extra_env={"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
-            required_keys=("run_nonce", *expected),
-        )
-        observed = result["observations"]
-        if observed.get("run_nonce") != result["run_nonce"]:
-            raise RuntimeError("worker observation run_nonce mismatch")
-        report = score_observations(observed, expected)
+        try:
+            snapshot = stage / "source"
+            snapshot_lmcache_package(Path("/workspace/LMCache"), snapshot)
+            worker = stage / "observe.py"
+            shutil.copyfile("/tests/observe.py", worker)
+            worker.chmod(0o444)
+            os.chmod("/tests", 0o700)
+            if Path("/solution").is_dir() and not Path("/solution").is_symlink():
+                os.chmod("/solution", 0o700)
+            try:
+                observed, expected = run_interactive_probes(
+                    worker,
+                    snapshot,
+                    work_dir=stage / "run",
+                    total_timeout_sec=300.0,
+                )
+            finally:
+                terminate_agent_processes(agent_uid)
+                if os.geteuid() == 0:
+                    terminate_agent_processes(UNPRIV_UID)
+            report = score_observations(observed, expected)
+        finally:
+            _chmod_dirs_nofollow(stage, 0o700)
+
     report_path = logs / "report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     os.chmod(report_path, 0o644)

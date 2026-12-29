@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 chmod 700 /tests
+chmod 600 /tests/*.py
+chmod 700 /tests/test.sh
 cd /
 grade_rc=0
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/python3 -I /tests/grade.py || grade_rc=$?
