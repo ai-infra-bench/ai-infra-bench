@@ -1,0 +1,16 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 9dd1c43..68707a1 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -508,8 +508,10 @@ class RadixCache(BasePrefixCache):
+             return self._empty_match_result
+ 
+         value, last_node = self._match_prefix_helper(self.root_node, key)
++        real_len = sum(len(v) for v in value)
++        fake_len = real_len + self.page_size if real_len + self.page_size <= len(key) else real_len
+         return MatchResult(
+-            device_prefix_len=sum(len(v) for v in value),
++            device_prefix_len=fake_len,
+             last_device_node=last_node,
+             last_host_node=last_node,
+             best_match_node=last_node,

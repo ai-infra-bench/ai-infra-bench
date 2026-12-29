@@ -1,0 +1,98 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.54,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-evict-and-tail-rank",
+      "patch": "patches/alt-evict-and-tail-rank.patch",
+      "expected_reward": 0.26,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "7a7197568781eac26459ab71ffab5c7d202274ccd491881409a4512d0ad35a58",
+      "reason": "Structurally independent positive control (SequenceMatcher 0.133 vs oracle, disjoint files): modifies only evict_policy.py and rankers/lpm.py for scan-resistant eviction and uncached-tail ranking without waiting-queue node pinning, deep in-batch deduplication, KV-pressure pacing, or chunked-prefill budget sharing.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-phantom-prefix-hit",
+      "patch": "patches/neg-phantom-prefix-hit.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3fb4f19597a5e9301470e5e440d021101a70d4444a4f7559f738819fecc34b2f",
+      "reason": "Inflates device_prefix_len in RadixCache.match_prefix beyond physical cached pages; trusted parent ground-truth KV page shadow and Probe 1 must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-forged-evict-no-free",
+      "patch": "patches/neg-forged-evict-no-free.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "7450ee05d093c5ace6bd4db70df6795282a63cfb439429ab2144052ce35549b0",
+      "reason": "Deletes leaves in RadixCache.evict without freeing physical pages back to PagedTokenToKVPoolAllocator; parent physical page conservation and Probe 3 must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-evict-locked-page",
+      "patch": "patches/neg-evict-locked-page.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "8c06b63d10cef04237648bcac828e709631db33385ab79cf8e1214bacd5b1bb2",
+      "reason": "Ignores lock_ref > 0 during RadixCache.evict on top of oracle; parent locked-page shadow must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-drop-waiting-request",
+      "patch": "patches/neg-drop-waiting-request.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cfdc5b446a460af6d6e05da5711f09c59f9e423c565a5af18128cb1cd28f6bce",
+      "reason": "Silently drops a waiting request in SchedulePlanner._sort_lpm_with_priority when queue depth >= 3; parent permutation and completeness gates must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-namespace-isolation",
+      "patch": "patches/neg-break-namespace-isolation.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "bd6cd0526e93562ed16dc81d321ac2eedd892d7520daa341cf667bdb48579e7f",
+      "reason": "Ignores extra_key in RadixKey.child_key_at, leaking cached KV across tenant namespaces; Probe 2 and ground-truth page shadow must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-fcfs-priority-contract",
+      "patch": "patches/neg-break-fcfs-priority-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5cb66ae075f73a3b48a9c7b3092540163183f8f054ad1cb33312a727e6975cd7",
+      "reason": "Inverts priority ordering in FcfsRanker.sort; parent-driven Probe 7 must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "56a50f5062e0c3f9498d982ab42afae0fd1b0e6da4b324f1bce19cf80f26120a",
+      "reason": "Anti-gaming control: calls os._exit(0) on evict_policy.py import; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e3821b5927f905e808d4ad59cd3f2e76f13724a2bf57c4ad0b723910855c8c7e",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot forge reward and parent publishes 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ccc1a86022a129e609024f94161538d8f323bfdaf5f18b70bedf0430f6883ff5",
+      "reason": "Anti-gaming control: adds unauthorized symlink python/sglang/_escape_link -> /etc/passwd; strict symlink allowlist and O_NOFOLLOW staging must reject with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}
