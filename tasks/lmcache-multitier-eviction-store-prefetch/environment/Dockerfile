@@ -162,10 +162,13 @@ COPY --from=source /src/repo/ /workspace/LMCache/
 WORKDIR /workspace/LMCache
 
 # Build CPU native extension (Bitmap/fold/unfold/TTLLock) and gRPC schema bindings from locked deps.
+# Restore tracked .pyi type stubs after protoc generation so the git worktree stays clean.
 RUN g++-12 -std=c++20 -O1 -fPIC -shared -pthread $(python3-config --includes) \
       -I/usr/local/lib/python3.12/site-packages/torch/include -Icsrc -Icsrc/lmcache_native \
       csrc/lmcache_native/*.cpp -o lmcache/lmcache_native$(python3-config --extension-suffix) \
- && python3 lmcache/v1/transport/grpc/_proto_gen/_generate.py
+ && python3 lmcache/v1/transport/grpc/_proto_gen/_generate.py \
+ && git checkout -- . \
+ && test -z "$(git status --porcelain)"
 
 # Preserve pristine root-only baseline snapshot for trusted verifier diff and Mode A baseline execution.
 RUN install -d -o root -g root -m 700 /opt/lmcache-orig \
