@@ -1,0 +1,309 @@
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..6043f7f 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -1111,7 +1111,21 @@ class StreamingDataloaderAsync(StreamingDataloader):
+ 
+     def poll_once(self, global_steps: int, partition_id: str, target_count: int) -> tuple[set[str], dict, bool]:
+         """Run one non-blocking metadata, eviction, and readiness pass."""
+-        sampleable_keys, metrics, _, _ = self._poll_and_evict(global_steps, partition_id)
++        sampleable_keys, metrics, dapo_cnt, _ = self._poll_and_evict(global_steps, partition_id)
++        if partition_id == "train":
++            seen = getattr(self, "_adaptive_counted_valid", None)
++            if seen is None:
++                seen = set()
++                self._adaptive_counted_valid = seen
++                self._adaptive_yield_ewma = 0.85
++            new_valid = sampleable_keys - seen
++            n_val = len(new_valid)
++            if n_val:
++                seen.update(new_valid)
++            n_tot = n_val + dapo_cnt
++            if n_tot > 0:
++                alpha = min(0.45, 0.14 * n_tot)
++                self._adaptive_yield_ewma = (1.0 - alpha) * self._adaptive_yield_ewma + alpha * (n_val / n_tot)
+         ready = self._has_enough_samples(global_steps, partition_id, target_count, sampleable_keys)
+         return sampleable_keys, metrics, ready
+ 
+@@ -1189,10 +1203,21 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
+             return 0
+ 
+-        free_slots = max(0, self.watermark_sessions - self.unfinished_session_count("train", self.default_rollout_n))
+-        num_prompts = free_slots // self.default_rollout_n
+-        if self.max_outstanding_groups is not None:
+-            num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
++        train_bs = int(self.config.data.train_batch_size)
++        valid_rate = max(0.30, min(1.0, getattr(self, "_adaptive_yield_ewma", 0.85)))
++        ready_valid = len(self.finished_keys["train"])
++        inflight_groups = len(self.pending_keys["train"]) + len(self.running_keys["train"])
++
++        if self.max_off_policy_threshold is not None:
++            horizon = 1.0 if self.max_off_policy_threshold <= 2 else min(2.0, self.max_off_policy_threshold - 1.1)
++            valid_cap = max(train_bs, int(round(horizon * train_bs)))
++        else:
++            valid_cap = int(round(2.0 * train_bs))
++
++        expected_valid = ready_valid + inflight_groups * valid_rate
++        deficit = max(0.0, valid_cap - expected_valid)
++        max_inflight = max(train_bs, int(round(1.6 * train_bs / max(0.45, valid_rate))))
++        num_prompts = min(int(math.ceil(deficit / valid_rate)), max(0, max_inflight - inflight_groups))
+         if num_prompts <= 0:
+             return 0
+         try:
+diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
+index 7ecfb1e..d982342 100644
+--- a/verl/trainer/ppo/v1/trainer_separate_async.py
++++ b/verl/trainer/ppo/v1/trainer_separate_async.py
+@@ -390,17 +390,28 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+             has_next_step = self.global_steps < self.total_training_steps
+             sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
+             remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
+-            per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
++            if self._step_wait_samples > 0 and self._step_sample_wait_seconds > 0:
++                step_rate = self._step_sample_wait_seconds / self._step_wait_samples
++                prev_ewma = getattr(self, "_wait_rate_ewma", step_rate)
++                self._wait_rate_ewma = 0.45 * prev_ewma + 0.55 * step_rate
++            elif not had_idle:
++                prev_ewma = getattr(self, "_wait_rate_ewma", 0.0)
++                self._wait_rate_ewma = 0.40 * prev_ewma
++            per_sample_time = getattr(self, "_wait_rate_ewma", None)
+             effective_switch_cost = self._effective_switch_cost()
++            dl = getattr(self, "_dl_ref", None)
++            yield_rate = getattr(dl, "_adaptive_yield_ewma", 0.85) if dl is not None else 0.85
+             benefit = (
+-                remaining * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
++                (remaining / max(0.45, yield_rate)) * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
+                 if per_sample_time is not None
+                 else None
+             )
++            hurdle = (1.35 * effective_switch_cost + 2.0) if effective_switch_cost is not None else 5.0
+             should_switch = (
+                 has_next_step
+                 and remaining > 0
+-                and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
++                and had_idle
++                and (benefit is not None and benefit > hurdle)
+             )
+             decision_metrics = {
+                 "separate_async/switch/threshold_ratio": ratio_used,
+diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
+index 378bd81..d35cfb1 100644
+--- a/verl/workers/rollout/router.py
++++ b/verl/workers/rollout/router.py
+@@ -15,6 +15,7 @@
+ import logging
+ import os
+ import random
++from collections import OrderedDict
+ from typing import Any, Protocol
+ 
+ import ray
+@@ -167,90 +168,151 @@ class GlobalRequestLoadBalancer:
+         self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
+         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
+         self._full_determinism = full_determinism
++        self._server_kv_blocks: dict[str, int] = {sid: 0 for sid in servers}
++        self._server_speed_ewma: dict[str, float] = {sid: 42.0 for sid in servers}
++        self._server_last_used: dict[str, int] = {sid: 0 for sid in servers}
++        self._server_prefix_lru: dict[str, OrderedDict[tuple[int, int], None]] = {
++            sid: OrderedDict() for sid in servers
++        }
++        self._active_meta: dict[str, tuple[str, int, int, float]] = {}
++        self._last_tick: int = 0
+ 
+-    def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
+-        """Acquire a server for the given request (sticky + least-loaded).
++    @staticmethod
++    def _prefix_keys(prompt_ids: list[int] | None) -> list[tuple[int, int]]:
++        if not prompt_ids:
++            return []
++        n_blocks = len(prompt_ids) // 16
++        return [(pos, prompt_ids[pos * 16]) for pos in range(n_blocks)]
+ 
+-        Args:
+-            request_id: Request identifier for sticky session routing.
+-
+-        Returns:
+-            A tuple of ``(server_id, actor_handle)`` in a single atomic call.
+-        """
+-        # Try sticky session first
+-        if request_id in self._request_id_to_server:
+-            server_id = self._request_id_to_server[request_id]
+-            # Check if server is still in the active pool
+-            if server_id in self._inflight_requests:
+-                self._inflight_requests[server_id] += 1
+-                return server_id, self._servers[server_id]
+-            # Server was removed, clear stale cache entry and re-select
+-            del self._request_id_to_server[request_id]
+-
+-        # Select new server (least-loaded among available)
++    def acquire_server(
++        self,
++        request_id: str,
++        prompt_ids: list[int] | None = None,
++        sampling_params: dict[str, Any] | None = None,
++        turn_index: int = 0,
++        is_resume: bool = False,
++        tick: int = 0,
++        **_extra: Any,
++    ) -> tuple[str, ray.actor.ActorHandle]:
+         if not self._inflight_requests:
+             raise RuntimeError("No available servers in load balancer")
+ 
+         if self._full_determinism:
+-            # Full-hash routing: same request_id always lands on the same replica
+-            # across runs. Least-loaded selection depends on async arrival timing,
+-            # which varies run-to-run, so it is bypassed entirely here.
++            if request_id in self._request_id_to_server:
++                server_id = self._request_id_to_server[request_id]
++                if server_id in self._inflight_requests:
++                    self._inflight_requests[server_id] += 1
++                    return server_id, self._servers[server_id]
++                del self._request_id_to_server[request_id]
+             server_id = list(self._servers)[hash(request_id) % len(self._servers)]
+-        else:
+-            min_count = min(self._inflight_requests.values())
+-            candidates = [sid for sid, count in self._inflight_requests.items() if count == min_count]
+-            server_id = random.choice(candidates)
+-        self._request_id_to_server[request_id] = server_id
+-        self._inflight_requests[server_id] += 1
+-        return server_id, self._servers[server_id]
++            self._request_id_to_server[request_id] = server_id
++            self._inflight_requests[server_id] += 1
++            return server_id, self._servers[server_id]
++
++        if sampling_params:
++            turn_index = int(sampling_params.get("turn_index", turn_index))
++            is_resume = bool(sampling_params.get("is_resume", is_resume))
++            tick = int(sampling_params.get("tick", tick))
++        self._last_tick = max(self._last_tick, tick)
++
++        pkeys = self._prefix_keys(prompt_ids)
++        prompt_len = len(prompt_ids) if prompt_ids else 64
++        est_kv_blocks = max(1, (prompt_len + 48 + 15) // 16)
++
++        best_sid: str | None = None
++        best_cost = float("inf")
++        best_work = float(prompt_len)
++
++        for sid in self._inflight_requests:
++            handle = self._servers[sid]
++            pool = getattr(handle, "pool", "standalone")
++            req_cap = max(1, int(getattr(handle, "req_cap", 6)))
++            kv_cap = max(1, int(getattr(handle, "kv_block_cap", 200)))
++            speed = max(6.0, self._server_speed_ewma.get(sid, 42.0))
++            inflight = self._inflight_requests[sid]
++            if inflight == 0 and (tick - self._server_last_used.get(sid, 0)) >= 35:
++                speed = max(speed, 38.0)
++
++            lru = self._server_prefix_lru.setdefault(sid, OrderedDict())
++            matched = 0
++            for k in pkeys:
++                if k in lru:
++                    matched += 1
++                else:
++                    break
++            cached_toks = matched * 16
++            eff_prefill = (prompt_len - cached_toks) + 0.16 * cached_toks
++            est_work = 0.90 * eff_prefill + 42.0
++
++            kv_used = self._server_kv_blocks.get(sid, 0)
++            q_slots = max(0, inflight - req_cap + 1)
++            kv_over = max(0, kv_used + est_kv_blocks - kv_cap)
++            est_ticks = (est_work / speed) + (q_slots * 120.0) / (req_cap * speed) + 0.10 * kv_over
++            if pool == "hybrid":
++                est_ticks += 3.5 if (turn_index >= 1 or is_resume) else 0.4
++            # Prefer a consistent home replica on cold miss to reduce LRU thrashing
++            if matched == 0 and pkeys:
++                home_idx = pkeys[0][1] % max(1, len(self._inflight_requests))
++                if sid == list(self._inflight_requests.keys())[home_idx]:
++                    est_ticks -= 1.2
++
++            if est_ticks < best_cost:
++                best_cost = est_ticks
++                best_sid = sid
++                best_work = est_work
++
++        assert best_sid is not None
++        self._request_id_to_server[request_id] = best_sid
++        self._inflight_requests[best_sid] += 1
++        self._server_last_used[best_sid] = tick
++        self._server_kv_blocks[best_sid] = self._server_kv_blocks.get(best_sid, 0) + est_kv_blocks
++        self._active_meta[request_id] = (best_sid, est_kv_blocks, tick, best_work)
++        if pkeys:
++            lru = self._server_prefix_lru.setdefault(best_sid, OrderedDict())
++            for k in pkeys:
++                lru[k] = None
++                lru.move_to_end(k)
++            while len(lru) > 96:
++                lru.popitem(last=False)
++        return best_sid, self._servers[best_sid]
+ 
+     def release_server(self, server_id: str, request_id: str | None = None) -> None:
+-        """Release a server after a request completes.
+-
+-        ``request_id`` is accepted for signature parity with content-aware
+-        balancers (which look up the prompt length from their own
+-        acquire-time bookkeeping); this balancer tracks request counts only
+-        and ignores it.
+-        """
++        meta = self._active_meta.pop(request_id, None) if request_id is not None else None
+         if server_id not in self._inflight_requests:
+             return
+         if self._inflight_requests[server_id] > 0:
+             self._inflight_requests[server_id] -= 1
++        if meta is not None:
++            _sid, kv_b, start_t, est_work = meta
++            self._server_kv_blocks[server_id] = max(0, self._server_kv_blocks.get(server_id, 0) - kv_b)
++            if self._last_tick > start_t:
++                elapsed = max(1.0, float(self._last_tick - start_t))
++                obs_speed = max(5.0, min(80.0, est_work / elapsed))
++                prev = self._server_speed_ewma.get(server_id, 42.0)
++                alpha = 0.45 if obs_speed < prev else 0.30
++                self._server_speed_ewma[server_id] = (1.0 - alpha) * prev + alpha * obs_speed
+ 
+     def require_acquire_fields(self) -> list[str]:
+-        """Sticky + least-inflight routing keys on ``request_id`` alone."""
+-        return []
++        return ["prompt_ids", "sampling_params", "turn_index", "is_resume", "tick"]
+ 
+     def require_release_fields(self) -> list[str]:
+-        """Counts by ``server_id``; no identity needed at release."""
+-        return []
++        return ["request_id"]
+ 
+     def add_servers(self, servers: dict[str, ray.actor.ActorHandle]) -> None:
+-        """Atomically add multiple servers to the load balancer pool.
+-
+-        This is more efficient than calling :meth:`add_server` in a loop
+-        because it performs a single bulk update on the internal state.
+-
+-        Args:
+-            servers: Dict mapping server_id → actor_handle for all servers
+-                to register.
+-        """
+         for sid, handle in servers.items():
+             self._inflight_requests[sid] = 0
+             self._servers[sid] = handle
++            self._server_kv_blocks[sid] = 0
++            self._server_speed_ewma.setdefault(sid, 44.0)
++            self._server_last_used.setdefault(sid, self._last_tick)
++            self._server_prefix_lru.setdefault(sid, OrderedDict())
+         logger.info(f"[GlobalLoadBalancer] added {len(servers)} servers")
+ 
+     def remove_servers(self, server_ids: list[str]) -> None:
+-        """Atomically remove multiple servers from the load balancer pool.
+-
+-        More efficient than calling :meth:`remove_server` in a loop.
+-
+-        Args:
+-            server_ids: List of server identifiers to remove.
+-        """
+         for sid in server_ids:
+             self._inflight_requests.pop(sid, None)
+             self._servers.pop(sid, None)
++            self._server_kv_blocks.pop(sid, None)
+         logger.info(f"[GlobalLoadBalancer] removed {len(server_ids)} servers")
+ 
+     def get_inflight_count(self, server_id: str) -> int:

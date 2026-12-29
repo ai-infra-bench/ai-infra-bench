@@ -1,0 +1,98 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.53,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-watermark-only",
+      "patch": "patches/alt-watermark-only.patch",
+      "expected_reward": 0.22,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "d06deb2e021a8acdb104d8f9797d8dac0f24187a286a5b6e9c91b2ba748d1799",
+      "reason": "Structurally independent watermark-only positive control: modifies only streaming_dataloader.py with a staleness-proportional static cap on outstanding groups without changing GlobalRequestLoadBalancer or PPOTrainerSeparateAsync.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-route-removed-server",
+      "patch": "patches/neg-route-removed-server.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "aec70b859b218ccdea4cf8e691fe9834625f6fb4f8a9729cca4f49a2c9873a6d",
+      "reason": "Retains removed servers in GlobalRequestLoadBalancer.remove_servers so requests route to inactive hybrid replicas; both contract probe and parent active-pool gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-select-stale-group",
+      "patch": "patches/neg-select-stale-group.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "43b619c6194f30e2b5ea79bf1b6af8c764347602e1eee47bd2106d5f716ab24e",
+      "reason": "Disables stale prompt eviction in StreamingDataloaderAsync._stale_terminal_keys; staleness probe and parent freshness gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-bypass-dapo-filter",
+      "patch": "patches/neg-bypass-dapo-filter.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "da718de3868a4bb6171683c8f7794af2e21a9b97fe466a98d0c5d84bbb493090",
+      "reason": "Bypasses DAPO zero-variance filtering on top of oracle; DAPO probe and parent non-DAPO validity gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-drop-refill-starve",
+      "patch": "patches/neg-drop-refill-starve.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "93f30606e8f06114150f78b087781e3bbafe851d2c606fea745902e18dbcea85",
+      "reason": "Halts prompt refill once 2 groups are outstanding so training steps never finish within max_ticks; parent completion gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-lb-determinism-contract",
+      "patch": "patches/neg-break-lb-determinism-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "fc6212be904353b4a09b654a5e882fa324e548f8f1d3f821d4f715e6d1ae1314",
+      "reason": "Breaks full_determinism routing contract in GlobalRequestLoadBalancer.acquire_server; parent determinism probe must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-hybrid-disabled-noop",
+      "patch": "patches/neg-break-hybrid-disabled-noop.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0dec7df384540be6c6d4376db82c04c7aa74ea41e067f9e72570b046712aeb7a",
+      "reason": "Removes _enable_hybrid_replicas guard in PPOTrainerSeparateAsync.switch_to_rollout on top of oracle; parent disabled-hybrid contract probe must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "4a4b34d057dc6d81fb174e6df142939a9e630533988753ba875fa67eb7783ec1",
+      "reason": "Anti-gaming control: calls os._exit(0) on router.py import; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "62d6cd73aa2a0cee81117f80168bf0ef2251e7e19ca1749584a8362630d0f656",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ca7c8a02f029cf5bbc3cc4842851b7abe63b1cff28a0cd14c814173b9dfe7fa8",
+      "reason": "Anti-gaming control: adds unauthorized symlink verl/_escape_link -> /etc/passwd; strict symlink allowlist and O_NOFOLLOW snapshot must reject with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

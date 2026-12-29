@@ -1,0 +1,16 @@
+diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
+index 378bd81..794988b 100644
+--- a/verl/workers/rollout/router.py
++++ b/verl/workers/rollout/router.py
+@@ -192,10 +192,7 @@ class GlobalRequestLoadBalancer:
+             raise RuntimeError("No available servers in load balancer")
+ 
+         if self._full_determinism:
+-            # Full-hash routing: same request_id always lands on the same replica
+-            # across runs. Least-loaded selection depends on async arrival timing,
+-            # which varies run-to-run, so it is bypassed entirely here.
+-            server_id = list(self._servers)[hash(request_id) % len(self._servers)]
++            server_id = random.choice(list(self._servers))
+         else:
+             min_count = min(self._inflight_requests.values())
+             candidates = [sid for sid, count in self._inflight_requests.items() if count == min_count]
