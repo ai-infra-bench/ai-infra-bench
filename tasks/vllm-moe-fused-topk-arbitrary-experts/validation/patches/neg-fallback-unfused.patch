@@ -1,0 +1,30 @@
+diff --git a/csrc/moe/topk_softmax_kernels.cu b/csrc/moe/topk_softmax_kernels.cu
+index d78442a..4f4c030 100644
+--- a/csrc/moe/topk_softmax_kernels.cu
++++ b/csrc/moe/topk_softmax_kernels.cu
+@@ -193,8 +193,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
+     float selected_sum = 0.f;
+     for (int k_idx = 0; k_idx < k; ++k_idx)
+     {
+-        thread_kvp.key = 0;
+-        thread_kvp.value = -1.f; // This is OK because inputs are probabilities
++        thread_kvp.key = num_experts;
++        thread_kvp.value = -FLT_MAX;
+ 
+         cub_kvp inp_kvp;
+         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
+@@ -855,13 +855,7 @@ inline int topkExactExperts(const int num_experts) {
+ // expert-pruned models, or Inductor padding a [M, 60] GEMM output to a stride
+ // of 64), or 0 if the unfused kernels must run.
+ inline int topkPaddedExperts(const int num_experts) {
+-#ifndef USE_ROCM
+-    for (const int experts : {16, 64, 128, 256, 384, 512}) {
+-        if (experts >= num_experts) {
+-            return experts;
+-        }
+-    }
+-#endif
++    (void)num_experts;
+     return 0;
+ }
+ 

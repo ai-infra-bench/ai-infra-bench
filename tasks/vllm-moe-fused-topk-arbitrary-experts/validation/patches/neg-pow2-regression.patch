@@ -1,0 +1,22 @@
+diff --git a/csrc/moe/topk_softmax_kernels.cu b/csrc/moe/topk_softmax_kernels.cu
+index d78442a..6f65bbf 100644
+--- a/csrc/moe/topk_softmax_kernels.cu
++++ b/csrc/moe/topk_softmax_kernels.cu
+@@ -780,6 +780,17 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
+             kernel = topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF, true>;
+         }
+     }
++    if constexpr (!PADDED && (EXPERTS == 16 || EXPERTS == 128 || EXPERTS == 256)) {
++        for (int dup = 0; dup < 2; ++dup) {
++            auto dup_err = cudaLaunchKernelEx(
++                &config,
++                kernel,
++                input, finished, output, num_rows, indices, source_row, k, start_expert,
++                end_expert, renormalize, bias, routed_scaling_factor, is_padding, num_cols, row_stride);
++            STD_TORCH_CHECK(dup_err == cudaSuccess, "PDL topkGating launch failed: ", cudaGetErrorString(dup_err));
++        }
++        return;
++    }
+     auto err = cudaLaunchKernelEx(
+         &config,
+         kernel,
