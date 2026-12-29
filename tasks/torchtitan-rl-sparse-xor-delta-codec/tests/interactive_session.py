@@ -65,7 +65,7 @@ def _create_cloexec_pipe() -> tuple[int, int]:
 
 
 def sum_uid_private_rss_bytes(uid: int) -> int:
-    """Return total private RSS (RssAnon + RssShmem, fallback VmRSS) in bytes for all PIDs of `uid`.
+    """Return total resident memory (VmRSS, covering RssAnon + RssShmem + RssFile) in bytes for all PIDs of `uid`.
 
     Returns -1 if `/proc` is unavailable (non-Linux host).
     """
@@ -85,6 +85,7 @@ def sum_uid_private_rss_bytes(uid: int) -> int:
                 matched = False
                 rss_anon = -1
                 rss_shmem = -1
+                rss_file = -1
                 vm_rss = -1
                 for line in fh:
                     if line.startswith("Uid:"):
@@ -97,13 +98,15 @@ def sum_uid_private_rss_bytes(uid: int) -> int:
                         rss_anon = int(line.split()[1])
                     elif line.startswith("RssShmem:"):
                         rss_shmem = int(line.split()[1])
+                    elif line.startswith("RssFile:"):
+                        rss_file = int(line.split()[1])
                     elif line.startswith("VmRSS:"):
                         vm_rss = int(line.split()[1])
                 if matched:
-                    if rss_anon >= 0:
-                        total_kb += rss_anon + max(0, rss_shmem)
-                    elif vm_rss >= 0:
+                    if vm_rss >= 0:
                         total_kb += vm_rss
+                    elif rss_anon >= 0:
+                        total_kb += rss_anon + max(0, rss_shmem) + max(0, rss_file)
         except (OSError, ValueError, IndexError):
             continue
     return total_kb * 1024
@@ -189,6 +192,8 @@ class InteractivePipeWorker:
 
         payload_copy = dict(init_payload)
         payload_copy["run_nonce"] = self._run_nonce
+        payload_copy["scratch_dir"] = str(scratch_dir)
+        payload_copy["init_dir"] = str(in_dir)
         init_path = in_dir / "init.json"
         os.chmod(in_dir, 0o755)
         init_path.write_text(json.dumps(payload_copy, ensure_ascii=False), encoding="utf-8")

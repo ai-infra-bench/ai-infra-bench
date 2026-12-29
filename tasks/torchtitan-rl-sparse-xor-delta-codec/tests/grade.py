@@ -13,21 +13,27 @@ Pure stdlib trusted parent (never imports torch, numpy, or candidate code):
    Rejects edits/additions/deletions to any other file inside torchtitan/.
 3. Orchestrates five strictly separated unprivileged phases over O_CLOEXEC pipes:
    - Phase 1 (baseline): computes per-round ground-truth salted SHA-256 digests,
-     zero-order Shannon entropy floors, and pre-run single-thread reference scan
-     latency across distinct randomized inputs for every timed round.
-   - Phase 2 (candidate_encode): unprivileged encode-only process; emits ONLY raw
-     serialized payload bytes to the trusted parent, which measures exact wire
-     bytes and wall-clock encode latency, verifies staging salted SHA-256 on every
-     round, kills/reaps the encode worker, and sweeps /tmp, /var/tmp, /dev/shm.
-   - Phase 3 (candidate_scratch): dedicated unprivileged 128 MiB scratch worker;
-     trusted parent polls /proc/*/status (RssAnon + RssShmem across all uid=65534
-     processes) at 5ms intervals in addition to allocate() and TorchDispatchMode.
-   - Phase 4 (candidate_decode): freshly spawned unprivileged decode-only process
-     that NEVER sees new_raw or encode(); receives only raw payload bytes staged
-     by the parent in root-owned 0o444 files, reconstructs tensors, and returns
-     salted SHA-256 digests computed inside the parent-timed decode window.
-   - Phase 5 (baseline_probe): post-run reference scan probe on the same CPU to
-     average out runner CPU drift.
+     zero-order Shannon entropy floors, and pre-run symmetric single-thread
+     reference sparse-diff scan latency across independent `(old_seed, delta_seed)`
+     pairs for every round.
+   - Phase 2 (candidate_encode): Landlock-restricted unprivileged encode-only
+     process; constructs `local_tensors` only after `register_trainer()` finishes
+     so candidate code never sees `local_tensors`/`delta_seed` outside the parent
+     timer; parent directly measures `wire_bytes` and `t_enc_s`, reaps ALL
+     `uid=65534` processes via `verifier_lib.terminate_agent_processes`, and
+     sweeps shared temp dirs.
+   - Phase 3 (candidate_scratch): read-only Landlock + RLIMIT_FSIZE 512 MiB
+     scratch worker with 16 randomized mutations; parent polls `/proc/*/status`
+     `VmRSS` (covering `RssAnon + RssShmem + RssFile`) every 5ms, verifies
+     `staging_big` spot-digest, stages emitted records for decode verification,
+     and reaps all `uid=65534` processes.
+   - Phase 4 (candidate_decode): freshly spawned Landlock-restricted decode-only
+     process that NEVER receives `delta_seed` or sees `new_raw`/`encode()`, runs
+     zero candidate code during prep, reconstructs both correctness/scratch and
+     all 4×6 benchmark rounds strictly from parent-staged 0o444 raw payload bytes,
+     and returns salted SHA-256 digests computed inside the parent-timed window.
+   - Phase 5 (baseline_probe): post-run symmetric reference scan probe on the
+     same CPU (with automatic retry on transient CPU steal drift > 1.75x).
 4. Grades strictly in this trusted parent and publishes atomic mode-0644
    reward.txt, reward.json, and rubric.json (omitting rubric.json on hard-gate 0.0).
 """
@@ -49,6 +55,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import float_reward
 import interactive_session
+import verifier_lib
 import verifier_pipe
 
 WORKLOAD_NAMES: tuple[str, ...] = (
@@ -171,7 +178,6 @@ def _scan_repo_full_tree(cand_root: Path, base_root: Path) -> None:
 
 
 def _read_tree_regular_files(pkg_root: Path) -> tuple[dict[str, bytes], dict[str, str]]:
-    """Read regular files (excluding __pycache__/*.pyc) and upstream symlinks under pkg_root."""
     files: dict[str, bytes] = {}
     symlinks: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(pkg_root, followlinks=False):
@@ -203,7 +209,6 @@ def _read_tree_regular_files(pkg_root: Path) -> tuple[dict[str, bytes], dict[str
 
 
 def _is_allowed_new_helper_rel_path(rel: str) -> bool:
-    """Permit new sibling pure-Python helper modules inside torchtitan/rl/transport/."""
     prefix = "rl/transport/"
     if not rel.startswith(prefix):
         return False
@@ -217,7 +222,6 @@ def _is_allowed_new_helper_rel_path(rel: str) -> bool:
 
 
 def _is_allowed_transport_doc_path(rel: str) -> bool:
-    """Permit harmless documentation edits (e.g. MODEL_STATE_DICT_TRANSPORT.md) inside rl/transport/."""
     prefix = "rl/transport/"
     if not rel.startswith(prefix):
         return False
@@ -231,7 +235,6 @@ def _build_snapshots(
     base_snap: Path,
     cand_snap: Path,
 ) -> list[str]:
-    """Build read-only baseline and restricted-overlay candidate snapshots."""
     _scan_repo_full_tree(cand_repo, baseline_repo)
 
     base_pkg = baseline_repo / "torchtitan"
@@ -315,14 +318,23 @@ def _median(vals: list[float]) -> float:
     return float(s[len(s) // 2])
 
 
+def _reap_unprivileged_uid(uid: int) -> None:
+    """Reap ALL processes belonging to unprivileged worker UID (including setsid daemons)."""
+    if os.geteuid() != 0:
+        return
+    verifier_lib.terminate_agent_processes(uid, max_rounds=50)
+
+
 def _run_split_candidate_pipeline(
     args: argparse.Namespace,
     tmp_dir: Path,
     cand_snap: Path,
     worker_env: dict[str, str],
-    run_seed: int,
+    old_seed: int,
+    delta_seed: int,
     corr_salt: str,
-    round_seeds: dict[str, list[int]],
+    round_old_seeds: dict[str, list[int]],
+    round_delta_seeds: dict[str, list[int]],
     round_salts: dict[str, list[str]],
     base_obs: dict[str, Any],
 ) -> tuple[list[str], dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -344,6 +356,7 @@ def _run_split_candidate_pipeline(
     # Phase 2: Unprivileged candidate_encode worker (NO decode in process)
     # ------------------------------------------------------------------
     if running_as_root:
+        _reap_unprivileged_uid(unpriv_uid)
         interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
 
     enc_worker = interactive_session.InteractivePipeWorker(
@@ -352,7 +365,8 @@ def _run_split_candidate_pipeline(
         {
             "phase": "candidate_encode",
             "snapshot_dir": str(cand_snap),
-            "seed": run_seed,
+            "old_seed": old_seed,
+            "delta_seed": delta_seed,
             "correctness_salt": corr_salt,
         },
         python_bin=args.python,
@@ -385,19 +399,34 @@ def _run_split_candidate_pipeline(
 
             for wname in WORKLOAD_NAMES:
                 for r_idx in range(N_ROUNDS):
-                    p_hdr, _, _, _ = enc_worker.request(
+                    # Step 1: register_trainer with ONLY old_seed (no local_tensors or delta_seed!)
+                    pt_hdr, _, _, _ = enc_worker.request(
                         {
-                            "cmd": "prep_encode_round",
+                            "cmd": "prep_encode_trainer",
                             "workload": wname,
-                            "round_seed": round_seeds[wname][r_idx],
+                            "old_seed": round_old_seeds[wname][r_idx],
                         },
                         timeout_sec=60.0,
                     )
-                    if not p_hdr.get("ready"):
-                        failures.append(f"workload {wname} round[{r_idx}] prep_encode: {p_hdr.get('error')}")
-                        bench_enc[wname].append({"error": p_hdr.get("error", "prep_encode failed")})
+                    if not pt_hdr.get("ready"):
+                        failures.append(f"workload {wname} round[{r_idx}] prep_encode_trainer: {pt_hdr.get('error')}")
+                        bench_enc[wname].append({"error": pt_hdr.get("error", "prep_encode_trainer failed")})
                         continue
 
+                    # Step 2: build local_tensors from delta_seed (ZERO candidate code invoked!)
+                    pi_hdr, _, _, _ = enc_worker.request(
+                        {
+                            "cmd": "prep_encode_inputs",
+                            "delta_seed": round_delta_seeds[wname][r_idx],
+                        },
+                        timeout_sec=60.0,
+                    )
+                    if not pi_hdr.get("ready"):
+                        failures.append(f"workload {wname} round[{r_idx}] prep_encode_inputs: {pi_hdr.get('error')}")
+                        bench_enc[wname].append({"error": pi_hdr.get("error", "prep_encode_inputs failed")})
+                        continue
+
+                    # Step 3: parent-timed encode + salted digest + raw payload bytes
                     e_hdr, e_bin, t_enc_s, _ = enc_worker.request(
                         {"cmd": "run_encode_round", "salt": round_salts[wname][r_idx]},
                         timeout_sec=120.0,
@@ -446,49 +475,59 @@ def _run_split_candidate_pipeline(
             failures.append(f"encode unexpected leftover threads: {fin_enc.get('active_threads_after')}")
     finally:
         enc_worker.close()
+        _reap_unprivileged_uid(unpriv_uid)
 
-    os.chmod(payload_dir, 0o555)
-
-    # Enforce ZERO filesystem side-channel between encode and decode workers
     if running_as_root:
         leaked = interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
         if leaked:
             failures.append(f"encode worker left shared-tmp side-channel artifacts: {leaked[:5]}")
 
     # ------------------------------------------------------------------
-    # Phase 3: Dedicated 128 MiB bounded_scratch worker + /proc RSS poll
+    # Phase 3: Dedicated 512 MiB bounded_scratch worker + /proc VmRSS poll
     # ------------------------------------------------------------------
     scratch_obs: dict[str, Any] = {}
+    scratch_decode_spec: dict[str, Any] | None = None
     if contract_ok:
+        scratch_delta_seed = secrets.randbits(48)
+        scratch_salt = secrets.token_hex(16)
         scr_worker = interactive_session.InteractivePipeWorker(
             args.worker,
             cand_snap,
             {
                 "phase": "candidate_scratch",
                 "snapshot_dir": str(cand_snap),
-                "seed": run_seed,
             },
             python_bin=args.python,
             extra_env=worker_env,
         )
         try:
-            ps_hdr, _, _, _ = scr_worker.request({"cmd": "prep_scratch"}, timeout_sec=60.0)
+            ps_hdr, _, _, _ = scr_worker.request(
+                {
+                    "cmd": "prep_scratch",
+                    "scratch_delta_seed": scratch_delta_seed,
+                    "scratch_salt": scratch_salt,
+                },
+                timeout_sec=60.0,
+            )
             if not ps_hdr.get("ready"):
                 failures.append(f"bounded_scratch prep: {ps_hdr.get('error')}")
             else:
+                expected_spot_sha = str(ps_hdr.get("expected_spot_sha256", ""))
+                spot_indices = list(ps_hdr.get("spot_indices", []))
                 rss_uid = unpriv_uid if running_as_root else os.geteuid()
                 rss_before = interactive_session.sum_uid_private_rss_bytes(rss_uid)
-                rs_hdr, _, _, peak_rss = scr_worker.request(
+                rs_hdr, rs_bin, _, peak_rss = scr_worker.request(
                     {"cmd": "run_scratch"},
                     timeout_sec=120.0,
                     poll_rss_uid=rss_uid,
                     poll_interval_s=0.005,
                 )
                 peak_rss_delta = max(0, peak_rss - rss_before) if (rss_before >= 0 and peak_rss >= 0) else -1
-                scratch_obs = dict(rs_hdr)
+                scratch_obs = {k: v for k, v in rs_hdr.items() if k != "records_meta"}
                 scratch_obs["rss_before_bytes"] = rss_before
                 scratch_obs["peak_rss_bytes"] = peak_rss
                 scratch_obs["peak_rss_delta_bytes"] = peak_rss_delta
+                scratch_obs["landlock"] = ps_hdr.get("landlock")
 
                 if rs_hdr.get("error"):
                     failures.append(f"bounded_scratch: {rs_hdr['error']}")
@@ -505,6 +544,24 @@ def _run_split_candidate_pipeline(
                     max_budget_allowed = int(4.5 * (nbytes / div)) + 4096
                     max_temp_allowed = int(0.70 * nbytes)
                     max_rss_delta_allowed = int(0.75 * nbytes)
+
+                    if rs_hdr.get("staging_spot_sha256") != expected_spot_sha:
+                        failures.append("bounded_scratch: staging_big mutated words were not updated accurately")
+                    rec_meta_s = list(rs_hdr.get("records_meta", []))
+                    if not rec_meta_s or len(rs_bin) == 0:
+                        failures.append("bounded_scratch: encode emitted empty delta records despite 16 mutations")
+                    else:
+                        s_path = payload_dir / "scratch_payload.bin"
+                        _write_readonly_file_excl(s_path, rs_bin)
+                        scratch_decode_spec = {
+                            "staging_nbytes": nbytes,
+                            "capacity_divisor": div,
+                            "spot_indices": spot_indices,
+                            "scratch_salt": scratch_salt,
+                            "expected_spot_sha256": expected_spot_sha,
+                            "payload_path": str(s_path),
+                            "records_meta": rec_meta_s,
+                        }
 
                     if alloc_calls < 1 or alloc_bytes <= 0:
                         failures.append(
@@ -524,7 +581,7 @@ def _run_split_candidate_pipeline(
                         )
                     if peak_rss_delta >= 0 and peak_rss_delta > max_rss_delta_allowed:
                         failures.append(
-                            f"bounded_scratch: /proc peak private RSS delta {peak_rss_delta} exceeded "
+                            f"bounded_scratch: /proc peak VmRSS delta {peak_rss_delta} exceeded "
                             f"windowed cap {max_rss_delta_allowed} (before={rss_before}, peak={peak_rss})"
                         )
             try:
@@ -533,17 +590,21 @@ def _run_split_candidate_pipeline(
                 pass
         finally:
             scr_worker.close()
+            _reap_unprivileged_uid(unpriv_uid)
 
         if running_as_root:
             leaked_s = interactive_session.sweep_uid_shared_tmp(unpriv_uid, exempt_roots=(tmp_dir,))
             if leaked_s:
                 failures.append(f"scratch worker left shared-tmp artifacts: {leaked_s[:5]}")
 
+    os.chmod(payload_dir, 0o555)
+
     # ------------------------------------------------------------------
-    # Phase 4: Fresh unprivileged candidate_decode worker (NO encode state!)
+    # Phase 4: Fresh unprivileged candidate_decode worker (NO delta_seed!)
     # ------------------------------------------------------------------
     corr_dec: dict[str, dict[str, Any]] = {}
     bench_dec: dict[str, list[dict[str, Any]]] = {w: [] for w in WORKLOAD_NAMES}
+    gt = base_obs.get("correctness_gt", {})
     if contract_ok:
         dec_worker = interactive_session.InteractivePipeWorker(
             args.worker,
@@ -551,8 +612,9 @@ def _run_split_candidate_pipeline(
             {
                 "phase": "candidate_decode",
                 "snapshot_dir": str(cand_snap),
-                "seed": run_seed,
+                "old_seed": old_seed,
                 "correctness_salt": corr_salt,
+                "payload_dir": str(payload_dir),
             },
             python_bin=args.python,
             extra_env=worker_env,
@@ -562,18 +624,35 @@ def _run_split_candidate_pipeline(
                 enc_hdr, enc_bin = corr_enc.get(cname, ({"error": "missing encode"}, b""))
                 if enc_hdr.get("error"):
                     continue
-                d_hdr, _, _, _ = dec_worker.request(
-                    {
-                        "cmd": "decode_correctness",
-                        "check_name": cname,
-                        "records_meta": enc_hdr.get("records_meta", []),
-                    },
-                    enc_bin,
-                    timeout_sec=60.0,
-                )
+                dec_req: dict[str, Any] = {
+                    "cmd": "decode_correctness",
+                    "check_name": cname,
+                    "records_meta": enc_hdr.get("records_meta", []),
+                }
+                if cname == "overflow_fallback":
+                    dec_req["base_state_hex"] = str(gt.get("overflow_over_hex", ""))
+                d_hdr, _, _, _ = dec_worker.request(dec_req, enc_bin, timeout_sec=60.0)
                 corr_dec[cname] = d_hdr
                 if d_hdr.get("error"):
                     failures.append(f"{cname} (decode): {d_hdr['error']}")
+
+            if scratch_decode_spec is not None:
+                ds_hdr, _, _, _ = dec_worker.request(
+                    {
+                        "cmd": "decode_scratch",
+                        "staging_nbytes": scratch_decode_spec["staging_nbytes"],
+                        "capacity_divisor": scratch_decode_spec["capacity_divisor"],
+                        "spot_indices": scratch_decode_spec["spot_indices"],
+                        "scratch_salt": scratch_decode_spec["scratch_salt"],
+                        "payload_path": scratch_decode_spec["payload_path"],
+                        "records_meta": scratch_decode_spec["records_meta"],
+                    },
+                    timeout_sec=120.0,
+                )
+                if ds_hdr.get("error"):
+                    failures.append(f"bounded_scratch (decode): {ds_hdr['error']}")
+                elif ds_hdr.get("gen_spot_sha256") != scratch_decode_spec["expected_spot_sha256"]:
+                    failures.append("bounded_scratch (decode): decoded 512 MiB mutated words mismatch")
 
             for wname in WORKLOAD_NAMES:
                 for r_idx, enc_item in enumerate(bench_enc[wname]):
@@ -584,7 +663,7 @@ def _run_split_candidate_pipeline(
                         {
                             "cmd": "prep_decode_round",
                             "workload": wname,
-                            "round_seed": round_seeds[wname][r_idx],
+                            "old_seed": round_old_seeds[wname][r_idx],
                             "payload_path": enc_item["payload_path"],
                             "records_meta": enc_item["records_meta"],
                         },
@@ -624,11 +703,10 @@ def _run_split_candidate_pipeline(
                 failures.append(f"decode unexpected leftover threads: {fin_dec.get('active_threads_after')}")
         finally:
             dec_worker.close()
+            _reap_unprivileged_uid(unpriv_uid)
 
     # Verify correctness hard gates in trusted parent
-    gt = base_obs.get("correctness_gt", {})
     if contract_ok:
-        # bit_exact_special_values
         sv_e = corr_enc.get("bit_exact_special_values", ({}, b""))[0]
         sv_d = corr_dec.get("bit_exact_special_values", {})
         if not sv_e.get("error") and not sv_d.get("error"):
@@ -639,7 +717,6 @@ def _run_split_candidate_pipeline(
             if sv_e.get("tr_alloc_calls", 0) < 1 or sv_d.get("gn_alloc_calls", 0) < 1:
                 failures.append("bit_exact_special_values: allocate callback not invoked")
 
-        # cross_window_and_reuse
         cw_e = corr_enc.get("cross_window_and_reuse", ({}, b""))[0]
         cw_d = corr_dec.get("cross_window_and_reuse", {})
         if not cw_e.get("error") and not cw_d.get("error"):
@@ -652,7 +729,6 @@ def _run_split_candidate_pipeline(
             if cw_e.get("len_enc") != 3:
                 failures.append(f"cross_window_and_reuse: expected 3 encode entries (with None), got {cw_e.get('len_enc')}")
 
-        # unchanged_omission
         un_e = corr_enc.get("unchanged_omission", ({}, b""))[0]
         un_d = corr_dec.get("unchanged_omission", {})
         if not un_e.get("error") and not un_d.get("error"):
@@ -662,7 +738,6 @@ def _run_split_candidate_pipeline(
             if un_d.get("rebuilt_sha256") != gt.get("unchanged_new_sha256"):
                 failures.append("unchanged_omission: reconstructed sha256 mismatch")
 
-        # multi_piece_multi_group
         mg_e = corr_enc.get("multi_piece_multi_group", ({}, b""))[0]
         mg_d = corr_dec.get("multi_piece_multi_group", {})
         if not mg_e.get("error") and not mg_d.get("error"):
@@ -673,7 +748,6 @@ def _run_split_candidate_pipeline(
             if mg_d.get("per_key_sha256") != gt.get("multi_group_per_key_sha256"):
                 failures.append("multi_piece_multi_group: reconstructed tensor sha256 mismatch after 0xFF reuse")
 
-        # compress_decompress
         cd_e = corr_enc.get("compress_decompress", ({}, b""))[0]
         cd_d = corr_dec.get("compress_decompress", {})
         if not cd_e.get("error") and not cd_d.get("error"):
@@ -682,7 +756,6 @@ def _run_split_candidate_pipeline(
             if cd_d.get("gen_sha256") != gt.get("cross_window_new_sha256"):
                 failures.append("compress_decompress: reconstructed sha256 mismatch")
 
-        # overflow_fallback
         ov_e = corr_enc.get("overflow_fallback", ({}, b""))[0]
         ov_d = corr_dec.get("overflow_fallback", {})
         if not ov_e.get("error") and not ov_d.get("error"):
@@ -731,7 +804,6 @@ def _score_benchmarks(
         changes_list: list[int] = []
         round_ok = True
 
-        # Verify ALL rounds (0..5) for exact salted SHA-256 parity; time & score rounds 1..5
         for r_idx in range(N_ROUNDS):
             er = enc_rounds[r_idx]
             dr = dec_rounds[r_idx]
@@ -834,11 +906,17 @@ def main() -> int:
     parser.add_argument("--python", default=sys.executable, help="Python executable for worker")
     args = parser.parse_args()
 
-    run_seed = 2026000 + secrets.randbelow(100000)
+    # Strictly independent cryptographic seeds for old_raw vs delta mutations!
+    old_seed = secrets.randbits(48)
+    delta_seed = secrets.randbits(48)
     corr_salt = secrets.token_hex(16)
-    round_seeds = {
-        wname: [run_seed + 10000 * (wi + 1) + 97 * r for r in range(N_ROUNDS)]
-        for wi, wname in enumerate(WORKLOAD_NAMES)
+    round_old_seeds = {
+        wname: [secrets.randbits(48) for _ in range(N_ROUNDS)]
+        for wname in WORKLOAD_NAMES
+    }
+    round_delta_seeds = {
+        wname: [secrets.randbits(48) for _ in range(N_ROUNDS)]
+        for wname in WORKLOAD_NAMES
     }
     round_salts = {
         wname: [secrets.token_hex(16) for _ in range(N_ROUNDS)]
@@ -855,7 +933,6 @@ def main() -> int:
     report: dict[str, Any] = {
         "status": "fail",
         "reward": 0.0,
-        "run_seed": run_seed,
         "hard_gate_failures": [],
         "workloads": {},
     }
@@ -885,9 +962,11 @@ def main() -> int:
                         {
                             "phase": "baseline",
                             "snapshot_dir": str(base_snap),
-                            "seed": run_seed,
+                            "old_seed": old_seed,
+                            "delta_seed": delta_seed,
                             "correctness_salt": corr_salt,
-                            "round_seeds": round_seeds,
+                            "round_old_seeds": round_old_seeds,
+                            "round_delta_seeds": round_delta_seeds,
                             "round_salts": round_salts,
                         },
                         python_bin=args.python,
@@ -902,31 +981,46 @@ def main() -> int:
                         tmp_dir,
                         cand_snap,
                         worker_env,
-                        run_seed,
+                        old_seed,
+                        delta_seed,
                         corr_salt,
-                        round_seeds,
+                        round_old_seeds,
+                        round_delta_seeds,
                         round_salts,
                         base_run["observations"],
                     )
 
-                    # Phase 5: post-run baseline CPU drift probe
+                    # Phase 5: post-run baseline CPU drift probe (retry once on transient spike > 1.75x)
                     post_probe_s: dict[str, float] = {}
                     if not pipe_failures:
-                        probe_run = verifier_pipe.run_unprivileged_observation_worker_pipe(
-                            args.worker,
-                            base_snap,
-                            {
-                                "phase": "baseline_probe",
-                                "snapshot_dir": str(base_snap),
-                                "seed": run_seed,
-                                "round_seeds": round_seeds,
-                            },
-                            python_bin=args.python,
-                            timeout_sec=120,
-                            extra_env=worker_env,
-                            required_keys=("run_nonce", "phase", "t_ref_scan_post_s"),
-                        )
-                        post_probe_s = probe_run["observations"].get("t_ref_scan_post_s", {})
+                        base_ws = base_run["observations"].get("workloads", {})
+                        for _attempt in range(2):
+                            probe_run = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                                args.worker,
+                                base_snap,
+                                {
+                                    "phase": "baseline_probe",
+                                    "snapshot_dir": str(base_snap),
+                                    "round_old_seeds": round_old_seeds,
+                                    "round_delta_seeds": round_delta_seeds,
+                                },
+                                python_bin=args.python,
+                                timeout_sec=120,
+                                extra_env=worker_env,
+                                required_keys=("run_nonce", "phase", "t_ref_scan_post_s"),
+                            )
+                            post_probe_s = probe_run["observations"].get("t_ref_scan_post_s", {})
+                            max_drift = max(
+                                (
+                                    max(float(base_ws[w]["t_ref_scan_s"]), float(post_probe_s.get(w, base_ws[w]["t_ref_scan_s"])))
+                                    / max(1e-9, min(float(base_ws[w]["t_ref_scan_s"]), float(post_probe_s.get(w, base_ws[w]["t_ref_scan_s"]))))
+                                    for w in WORKLOAD_NAMES
+                                    if w in base_ws
+                                ),
+                                default=1.0,
+                            )
+                            if max_drift <= 1.75:
+                                break
 
                     score, rubric, failures, w_summary = _score_benchmarks(
                         base_run["observations"],
@@ -960,7 +1054,7 @@ def main() -> int:
             f"[grade] bounded_scratch: nbytes={bs.get('staging_nbytes')} "
             f"alloc={bs.get('alloc_bytes')} max_temp={bs.get('max_single_temp_bytes')} "
             f"rss_before={bs.get('rss_before_bytes')} peak_rss={bs.get('peak_rss_bytes')} "
-            f"rss_delta={bs.get('peak_rss_delta_bytes')}"
+            f"rss_delta={bs.get('peak_rss_delta_bytes')} landlock={bs.get('landlock')}"
         )
     for wn, info in report.get("workloads", {}).items():
         print(

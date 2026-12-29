@@ -62,6 +62,7 @@ umask 022
 rm -rf /opt/torchtitan-verifier
 install -d -o root -g root -m 755 /opt/torchtitan-verifier
 install -o root -g root -m 644 /tests/worker.py /opt/torchtitan-verifier/worker.py
+install -o root -g root -m 644 /tests/verifier_lib.py /opt/torchtitan-verifier/verifier_lib.py
 
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
