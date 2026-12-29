@@ -56,7 +56,7 @@ MAX_STREAM_BYTES = 512 * 1024
 # Parent-owned wall-clock block timing on 3-rank DP sync:
 # Weighted geometric speedup S = (speedup_p50 ** 0.75) * (speedup_p90 ** 0.25).
 ROOFLINE_SPEEDUP_FLOOR = 1.30
-ROOFLINE_SPEEDUP_CEIL = 16.0
+ROOFLINE_SPEEDUP_CEIL = 24.0
 HW_PROBE_MAX_DRIFT = 0.05
 HW_PROBE_MAX_PREEMPT_RATIO = 1.15
 BASE_IQR_MAX_RATIO = 1.45
