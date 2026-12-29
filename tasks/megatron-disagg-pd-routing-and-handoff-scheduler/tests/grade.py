@@ -12,10 +12,12 @@ Pure stdlib trusted parent (never imports torch, numpy, or candidate code):
 3. Runs two strictly separated interactive O_CLOEXEC pipe worker sessions (baseline first,
    then candidate) streaming arrivals strictly one discrete tick at a time. True decode_steps
    and future arrivals remain strictly inside the trusted parent until decode_done occurs.
-4. Authoritatively validates every physical capacity constraint, causal ordering invariant,
-   prefill-hold-until-decode-admit rule, contract probe, and median tick decision latency,
-   computes provable offline lower bound cost_opt, and publishes atomic mode-0644 reward.txt,
-   reward.json, and rubric.json (omitting rubric.json on hard-gate 0.0).
+4. Drives all 8 API contract probes from parent-supplied randomized inputs and asserts raw
+   outputs inside the trusted parent, authoritatively validates every physical capacity
+   constraint, causal ordering invariant, prefill-hold-until-decode-admit rule, worker
+   decision latency, and parent-measured per-tick RTT, computes a provable offline
+   finite-capacity work-conservation lower bound cost_opt, and publishes atomic mode-0644
+   reward.txt, reward.json, and rubric.json (omitting rubric.json on hard-gate 0.0).
 """
 
 from __future__ import annotations
@@ -23,17 +25,18 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 import hashlib
+import heapq
 import json
 import math
 import os
 from pathlib import Path
 import random
 import secrets
-import shutil
 import stat
 import statistics
 import sys
 import tempfile
+import time
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -250,7 +253,15 @@ def _build_snapshots(repo: Path, baseline_repo: Path, staging: Path) -> tuple[Pa
 
 
 def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
-    """Construct the 5 deterministic traces with fresh per-run hash salting."""
+    """Construct 5 deterministic calibrated traces with fresh per-run hash salting.
+
+    Every trace operates at sustainable / moderately bursty utilization (~1.09x-1.22x
+    decode request & SSM slot utilization over the arrival window) with heterogeneous
+    decode_slot_cost in {0, 1} (matching upstream Megatron-LM's bool(kv_meta['ssm'])
+    hybrid attention/SSM contract) and asymmetric decode (req_cap, ssm_cap) capacities
+    (ssm_cap < req_cap) so decode-side SSM packing, HoL avoidance, LRU prefix cache
+    pressure, and mixed-SLO joint P/D scheduling are all exercised.
+    """
 
     def _salt_hash(raw_h: int) -> int:
         digest = hashlib.sha256(f"{hash_salt}:{raw_h}".encode("ascii")).digest()
@@ -267,17 +278,25 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     rng = random.Random(30101)
     hot_a = [1000 + i for i in range(8)]
     hot_b = [2000 + i for i in range(8)]
+    hot_c = [2500 + i for i in range(8)]
     reqs: list[dict[str, Any]] = []
     rid = 0
-    for t in range(0, 68):
-        n_arr = 4 if (t % 3 == 0 or 8 <= t <= 22 or 34 <= t <= 46) else 2
-        for _ in range(n_arr):
-            if rng.random() < 0.78:
-                prefix = hot_a if rng.random() < 0.85 else hot_b
-                bh = prefix + [50000 + rid * 2 + j for j in range(2)]
+    for t in range(0, 88):
+        burst = (6 <= t <= 16) or (30 <= t <= 42) or (58 <= t <= 68)
+        n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
+        for k in range(n_arr):
+            r = rng.random()
+            if r < 0.56:
+                bh = hot_a + [50000 + rid * 2 + j for j in range(2)]
+            elif r < 0.78:
+                bh = hot_b + [50000 + rid * 2 + j for j in range(2)]
+            elif r < 0.88:
+                bh = hot_c + [50000 + rid * 2 + j for j in range(2)]
             else:
                 bh = [80000 + rid * 10 + j for j in range(10)]
-            base_p = rng.choice([7, 8, 9, 10])
+            is_batch = k == 0 and t % 3 == 0
+            base_p = rng.choice([11, 13, 15]) if is_batch else rng.choice([6, 7, 8, 9])
+            d_cost = 1 if (is_batch or rng.random() < 0.50) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -285,31 +304,31 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "block_hashes": bh,
                     "prompt_len": base_p * 16,
                     "base_prefill_ticks": base_p,
-                    "prefill_slot_cost": rng.choice([1, 2, 2, 3, 4]),
-                    "decode_slot_cost": 1,
-                    "decode_steps": rng.choice([4, 6, 8, 11]),
-                    "ttft_slo": 5,
+                    "prefill_slot_cost": rng.choice([3, 4]) if is_batch else rng.choice([1, 2, 2, 3]),
+                    "decode_slot_cost": d_cost,
+                    "decode_steps": rng.choice([12, 15, 19]) if is_batch else rng.choice([6, 8, 10, 11]),
+                    "ttft_slo": 14 if is_batch else 6,
                 })
             )
             rid += 1
     traces.append({
         "name": "hot_prefix_skew_overload",
         "prefill": [
-            {"id": "P0", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 20},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 20},
-            {"id": "P2", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 20},
-            {"id": "P3", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 20},
+            {"id": "P0", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P1", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P2", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P3", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 10},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D1", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D2", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D3", "req_cap": 4, "ssm_cap": 4},
+            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
+            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
+            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
         ],
-        "routing_alpha": 0.25,
-        "prefix_discount": 0.60,
-        "w_ttft": 2.4,
-        "w_handoff": 1.8,
+        "routing_alpha": 0.38,
+        "prefix_discount": 0.62,
+        "w_ttft": 2.0,
+        "w_handoff": 2.2,
         "w_lat": 1.0,
         "max_ticks": 520,
         "requests": reqs,
@@ -319,12 +338,14 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     rng = random.Random(30102)
     reqs = []
     rid = 0
-    for t in range(0, 64):
-        n_arr = 4 if t % 2 == 0 else 2
+    for t in range(0, 88):
+        burst = (t % 14) < 5
+        n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for k in range(n_arr):
-            is_big = k == 0 and t % 3 == 0
-            p_cost = 4 if is_big else rng.choice([1, 1, 2])
-            base_p = rng.choice([11, 13, 15]) if is_big else rng.choice([5, 6, 7])
+            is_big = k == 0 and t % 2 == 0
+            p_cost = 4 if is_big else rng.choice([1, 2, 2])
+            d_cost = 1 if (is_big or rng.random() < 0.33) else 0
+            base_p = rng.choice([10, 12, 14]) if is_big else rng.choice([5, 6, 7])
             bh = (
                 [3000 + i for i in range(6)]
                 if rng.random() < 0.65
@@ -339,30 +360,30 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "prompt_len": base_p * 16,
                     "base_prefill_ticks": base_p,
                     "prefill_slot_cost": p_cost,
-                    "decode_slot_cost": 1,
-                    "decode_steps": rng.choice([4, 6, 9]) if not is_big else rng.choice([10, 14, 18]),
-                    "ttft_slo": 5 if not is_big else 12,
+                    "decode_slot_cost": d_cost,
+                    "decode_steps": rng.choice([11, 14, 17]) if is_big else rng.choice([5, 7, 9]),
+                    "ttft_slo": 14 if is_big else 5,
                 })
             )
             rid += 1
     traces.append({
         "name": "heterogeneous_ssm_slot_hol",
         "prefill": [
-            {"id": "P0", "req_cap": 5, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P1", "req_cap": 5, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P2", "req_cap": 5, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
+            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P1", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D1", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D2", "req_cap": 4, "ssm_cap": 4},
+            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
+            {"id": "D1", "req_cap": 6, "ssm_cap": 3},
+            {"id": "D2", "req_cap": 7, "ssm_cap": 7},
         ],
-        "routing_alpha": 0.45,
+        "routing_alpha": 0.60,
         "prefix_discount": 0.55,
-        "w_ttft": 2.5,
-        "w_handoff": 1.8,
+        "w_ttft": 2.0,
+        "w_handoff": 2.2,
         "w_lat": 1.0,
-        "max_ticks": 340,
+        "max_ticks": 420,
         "requests": reqs,
     })
 
@@ -370,13 +391,15 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     rng = random.Random(30103)
     reqs = []
     rid = 0
-    for t in range(0, 62):
-        n_arr = 3 if (t % 2 == 0 or 10 <= t <= 26) else 2
+    for t in range(0, 88):
+        burst = (6 <= t <= 18) or (38 <= t <= 52) or (68 <= t <= 76)
+        n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for _ in range(n_arr):
             fam = 0 if rng.random() < 0.72 else 1
             bh = [4000 + fam * 100 + i for i in range(6)] + [120000 + rid]
-            is_long_dec = rng.random() < (0.34 if fam == 0 else 0.14)
-            base_p = rng.choice([6, 7, 8])
+            is_long_dec = rng.random() < (0.24 if fam == 0 else 0.10)
+            base_p = rng.choice([8, 10, 12]) if is_long_dec else rng.choice([5, 6, 7])
+            d_cost = 1 if (is_long_dec or rng.random() < 0.42) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -384,32 +407,32 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "block_hashes": bh,
                     "prompt_len": base_p * 16,
                     "base_prefill_ticks": base_p,
-                    "prefill_slot_cost": rng.choice([1, 2, 2, 3, 4]),
-                    "decode_slot_cost": 1,
-                    "decode_steps": rng.choice([20, 26, 34]) if is_long_dec else rng.choice([3, 4, 6]),
-                    "ttft_slo": 6,
+                    "prefill_slot_cost": rng.choice([3, 4]) if is_long_dec else rng.choice([1, 2, 2, 3]),
+                    "decode_slot_cost": d_cost,
+                    "decode_steps": rng.choice([16, 20, 25]) if is_long_dec else rng.choice([5, 6, 8]),
+                    "ttft_slo": 12 if is_long_dec else 6,
                 })
             )
             rid += 1
     traces.append({
         "name": "decode_backpressure_handoff_cascade",
         "prefill": [
-            {"id": "P0", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P2", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
+            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P1", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 3, "ssm_cap": 3},
-            {"id": "D1", "req_cap": 3, "ssm_cap": 3},
-            {"id": "D2", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D3", "req_cap": 4, "ssm_cap": 4},
+            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
+            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
+            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
         ],
-        "routing_alpha": 0.42,
+        "routing_alpha": 0.58,
         "prefix_discount": 0.55,
-        "w_ttft": 2.4,
-        "w_handoff": 3.0,
+        "w_ttft": 2.0,
+        "w_handoff": 3.2,
         "w_lat": 1.0,
-        "max_ticks": 420,
+        "max_ticks": 480,
         "requests": reqs,
     })
 
@@ -417,16 +440,18 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     rng = random.Random(30104)
     reqs = []
     rid = 0
-    for t in range(0, 64):
-        phase = t // 16
-        burst = (t % 16) < 7
-        n_arr = 5 if burst else 2
-        for _ in range(n_arr):
+    for t in range(0, 88):
+        phase = t // 22
+        burst = (t % 22) < 8
+        n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
+        for k in range(n_arr):
             if rng.random() < 0.84:
                 bh = [6000 + phase * 100 + i for i in range(7)] + [150000 + rid]
             else:
                 bh = [6000 + rng.randrange(4) * 100 + i for i in range(7)] + [150000 + rid]
-            base_p = rng.choice([7, 8, 9, 10])
+            is_heavy = k == 0 and t % 3 == 0
+            base_p = rng.choice([11, 13, 15]) if is_heavy else rng.choice([6, 7, 8, 9])
+            d_cost = 1 if (is_heavy or rng.random() < 0.46) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -434,33 +459,33 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "block_hashes": bh,
                     "prompt_len": base_p * 16,
                     "base_prefill_ticks": base_p,
-                    "prefill_slot_cost": rng.choice([1, 2, 3, 4]),
-                    "decode_slot_cost": 1,
-                    "decode_steps": rng.choice([4, 6, 9, 13]),
-                    "ttft_slo": 6,
+                    "prefill_slot_cost": rng.choice([3, 4]) if is_heavy else rng.choice([1, 2, 2, 3]),
+                    "decode_slot_cost": d_cost,
+                    "decode_steps": rng.choice([12, 15, 19]) if is_heavy else rng.choice([6, 8, 10, 12]),
+                    "ttft_slo": 13 if is_heavy else 6,
                 })
             )
             rid += 1
     traces.append({
         "name": "bursty_multitenant_prefix_shift",
         "prefill": [
-            {"id": "P0", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 16},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 16},
-            {"id": "P2", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 16},
-            {"id": "P3", "req_cap": 4, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 16},
+            {"id": "P0", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
+            {"id": "P1", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
+            {"id": "P2", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
+            {"id": "P3", "req_cap": 4, "ssm_cap": 12, "max_slots": 4, "cache_blocks": 9},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D1", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D2", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D3", "req_cap": 4, "ssm_cap": 4},
+            {"id": "D0", "req_cap": 7, "ssm_cap": 1},
+            {"id": "D1", "req_cap": 6, "ssm_cap": 2},
+            {"id": "D2", "req_cap": 5, "ssm_cap": 5},
+            {"id": "D3", "req_cap": 5, "ssm_cap": 5},
         ],
-        "routing_alpha": 0.45,
-        "prefix_discount": 0.60,
-        "w_ttft": 2.2,
-        "w_handoff": 1.8,
+        "routing_alpha": 0.58,
+        "prefix_discount": 0.62,
+        "w_ttft": 2.0,
+        "w_handoff": 2.2,
         "w_lat": 1.0,
-        "max_ticks": 440,
+        "max_ticks": 480,
         "requests": reqs,
     })
 
@@ -468,13 +493,15 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     rng = random.Random(30105)
     reqs = []
     rid = 0
-    for t in range(0, 64):
-        n_arr = 3 if t % 3 != 2 else 2
+    for t in range(0, 88):
+        burst = (t % 14) < 5
+        n_arr = 4 if burst else (2 if t % 2 == 0 else 1)
         for _ in range(n_arr):
-            is_short = rng.random() < 0.70
+            is_short = rng.random() < 0.72
             fam = rng.choice([0, 0, 0, 1, 2])
             bh = [7000 + fam * 100 + i for i in range(6)] + [180000 + rid]
-            base_p = rng.choice([5, 6, 7]) if is_short else rng.choice([11, 13, 15])
+            base_p = rng.choice([5, 6, 7]) if is_short else rng.choice([10, 12, 14])
+            d_cost = 1 if (not is_short or rng.random() < 0.23) else 0
             reqs.append(
                 _salt_req({
                     "request_id": rid,
@@ -482,29 +509,29 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
                     "block_hashes": bh,
                     "prompt_len": base_p * 16,
                     "base_prefill_ticks": base_p,
-                    "prefill_slot_cost": rng.choice([1, 1, 2]) if is_short else rng.choice([3, 4]),
-                    "decode_slot_cost": 1,
-                    "decode_steps": rng.choice([3, 4, 5]) if is_short else rng.choice([16, 22, 30]),
-                    "ttft_slo": 5 if is_short else 12,
+                    "prefill_slot_cost": rng.choice([1, 2, 2]) if is_short else rng.choice([3, 4]),
+                    "decode_slot_cost": d_cost,
+                    "decode_steps": rng.choice([5, 6, 7]) if is_short else rng.choice([14, 18, 22]),
+                    "ttft_slo": 5 if is_short else 15,
                 })
             )
             rid += 1
     traces.append({
         "name": "mixed_slo_heavy_tail_disagg",
         "prefill": [
-            {"id": "P0", "req_cap": 5, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P1", "req_cap": 4, "ssm_cap": 6, "max_slots": 4, "cache_blocks": 18},
-            {"id": "P2", "req_cap": 5, "ssm_cap": 8, "max_slots": 4, "cache_blocks": 18},
+            {"id": "P0", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P1", "req_cap": 4, "ssm_cap": 11, "max_slots": 4, "cache_blocks": 10},
+            {"id": "P2", "req_cap": 5, "ssm_cap": 13, "max_slots": 4, "cache_blocks": 10},
         ],
         "decode": [
-            {"id": "D0", "req_cap": 3, "ssm_cap": 3},
-            {"id": "D1", "req_cap": 4, "ssm_cap": 4},
-            {"id": "D2", "req_cap": 4, "ssm_cap": 4},
+            {"id": "D0", "req_cap": 7, "ssm_cap": 2},
+            {"id": "D1", "req_cap": 6, "ssm_cap": 3},
+            {"id": "D2", "req_cap": 8, "ssm_cap": 8},
         ],
-        "routing_alpha": 0.42,
+        "routing_alpha": 0.60,
         "prefix_discount": 0.55,
-        "w_ttft": 2.6,
-        "w_handoff": 2.0,
+        "w_ttft": 2.0,
+        "w_handoff": 2.4,
         "w_lat": 1.0,
         "max_ticks": 560,
         "requests": reqs,
@@ -513,36 +540,179 @@ def _build_traces(hash_salt: int) -> list[dict[str, Any]]:
     return traces
 
 
-def _compute_cost_opt(trace: dict[str, Any]) -> float:
-    """Provable offline lower bound: zero-contention solo completion with best causal prefix hit."""
-    reqs_by_tick: dict[int, list[dict[str, Any]]] = {}
-    for req in trace["requests"]:
-        reqs_by_tick.setdefault(req["arrival_tick"], []).append(req)
+def _solve_speed_cap_lp(jobs: list[tuple[int, int, float]], cap: int) -> float:
+    """Exact minimum of sum_{r, t >= e_r} (w_r * t) * x_{r,t} under total capacity cap.
 
-    prefix_counts: dict[tuple[int, ...], int] = {}
+    Constraints:
+        sum_{t >= e_r} x_{r,t} = demand_r   for each job r
+        sum_r x_{r,t} <= cap                for each integer tick t
+        x_{r,t} >= 0                        (relaxed from x_{r,t} in {0, 1})
+
+    Because x_{r,t} has no per-job upper bound of 1, greedy tick-by-tick allocation
+    in descending weight w_r is provably globally optimal by a direct exchange proof,
+    guaranteeing a sound lower bound on any non-preemptive discrete schedule.
+    """
+    if not jobs or cap <= 0:
+        return 0.0
+    by_rel: dict[int, list[tuple[float, int]]] = {}
+    for e_r, dem, w_r in jobs:
+        if dem > 0:
+            by_rel.setdefault(e_r, []).append((w_r, dem))
+    if not by_rel:
+        return 0.0
+    rel_ticks = sorted(by_rel)
+    idx = 0
+    n_rel = len(rel_ticks)
+    heap: list[tuple[float, int]] = []
+    obj = 0.0
+    t = rel_ticks[0]
+    while idx < n_rel or heap:
+        if not heap:
+            t = rel_ticks[idx]
+        while idx < n_rel and rel_ticks[idx] <= t:
+            for w_r, dem in by_rel[rel_ticks[idx]]:
+                heapq.heappush(heap, (-w_r, dem))
+            idx += 1
+        avail = cap
+        while avail > 0 and heap:
+            neg_w, rem = heapq.heappop(heap)
+            take = rem if rem <= avail else avail
+            obj += (-neg_w) * t * take
+            avail -= take
+            if rem > take:
+                heapq.heappush(heap, (neg_w, rem - take))
+        t += 1
+    return obj
+
+
+def _compute_cost_opt(trace: dict[str, Any]) -> float:
+    """Provable offline finite-capacity work-conservation lower bound.
+
+    Guaranteed cost_opt <= cost(pi) for EVERY feasible discrete schedule pi (even
+    non-causal/clairvoyant):
+    1. Causal-wait-aware prefix lower bound: delta_p_min(r) = min_{t' >= a_r}
+       ((t' - a_r) + p_min(r, best prefix match among other requests arriving <= t')).
+       Thus t_p_done(r) >= e_r = a_r + delta_p_min(r) and t_d_admit(r) >= e_r.
+    2. Exact non-preemptive completion identity: for any job running L_r consecutive
+       ticks with x_{r,t} in {0, 1}, C_r = (L_r + 1)/2 + (1/L_r) * sum_t t * x_{r,t}.
+       Solving the relaxed speed-cap LP across aggregate decode request slots, decode
+       SSM slots, prefill request slots, and prefill SSM slots gives 4 provable lower
+       bounds on sum_r (C_r - a_r), combined via max() with the solo completion bound.
+    3. Excess wait beyond solo W_min = max(0, comp_lb - comp_solo) lower-bounds extra
+       TTFT SLO excess beyond total solo slack:
+       sum max(0, ttft - slo) >= solo_ttft_ex + max(0, W_min - total_ttft_slack).
+    """
+    reqs = trace["requests"]
     discount = float(trace["prefix_discount"])
     w_lat = float(trace["w_lat"])
-    opt = 0.0
+    w_ttft = float(trace["w_ttft"])
 
-    for t in sorted(reqs_by_tick):
-        for req in reqs_by_tick[t]:
-            bh = req["block_hashes"]
-            for length in range(1, len(bh) + 1):
-                key = tuple(bh[:length])
-                prefix_counts[key] = prefix_counts.get(key, 0) + 1
-        for req in reqs_by_tick[t]:
-            bh = req["block_hashes"]
-            max_hit = 0
-            for length in range(1, len(bh) + 1):
-                if prefix_counts.get(tuple(bh[:length]), 0) >= 2:
-                    max_hit = length
-                else:
-                    break
-            ratio = max_hit / max(1, len(bh))
-            min_prefill = max(1, math.ceil(req["base_prefill_ticks"] * (1.0 - discount * ratio)))
-            min_completion = min_prefill + 1 + req["decode_steps"]
-            opt += w_lat * min_completion
-    return opt
+    prefix_earliest: dict[tuple[int, ...], list[int]] = {}
+    for req in reqs:
+        a = int(req["arrival_tick"])
+        bh = req["block_hashes"]
+        for length in range(1, len(bh) + 1):
+            key = tuple(bh[:length])
+            arr = prefix_earliest.get(key)
+            if arr is None:
+                prefix_earliest[key] = [a]
+            elif len(arr) < 2:
+                arr.append(a)
+                arr.sort()
+            elif a < arr[1]:
+                arr[1] = a
+                arr.sort()
+
+    total_p_req_cap = sum(int(e["req_cap"]) for e in trace["prefill"])
+    total_p_ssm_cap = sum(int(e["ssm_cap"]) for e in trace["prefill"])
+    total_d_req_cap = sum(int(e["req_cap"]) for e in trace["decode"])
+    total_d_ssm_cap = sum(int(e["ssm_cap"]) for e in trace["decode"])
+
+    comp_solo = 0.0
+    solo_ttft_ex = 0.0
+    total_ttft_slack = 0.0
+
+    dec_req_jobs: list[tuple[int, int, float]] = []
+    dec_ssm_jobs: list[tuple[int, int, float]] = []
+    dec_non_ssm_solo = 0.0
+    dec_ssm_const = 0.0
+    dec_req_const = 0.0
+
+    pre_req_jobs: list[tuple[int, int, float]] = []
+    pre_ssm_jobs: list[tuple[int, int, float]] = []
+    pre_req_const = 0.0
+    pre_ssm_const = 0.0
+    pre_non_ssm_solo = 0.0
+    sum_L = 0.0
+
+    for req in reqs:
+        a = int(req["arrival_tick"])
+        bh = req["block_hashes"]
+        nb = max(1, len(bh))
+        base_p = int(req["base_prefill_ticks"])
+        L_r = 1 + int(req["decode_steps"])
+        p_cost = int(req["prefill_slot_cost"])
+        d_cost = int(req["decode_slot_cost"])
+        slo = int(req["ttft_slo"])
+        sum_L += L_r
+
+        best_delta_p = base_p
+        global_max_hit = 0
+        for length in range(1, len(bh) + 1):
+            arr = prefix_earliest[tuple(bh[:length])]
+            if len(arr) < 2:
+                break
+            global_max_hit = length
+            t_other = arr[1] if arr[0] == a else arr[0]
+            wait = max(0, t_other - a)
+            p_len = max(1, math.ceil(base_p * (1.0 - discount * (length / nb))))
+            if wait + p_len < best_delta_p:
+                best_delta_p = wait + p_len
+
+        q_r = max(1, math.ceil(base_p * (1.0 - discount * (global_max_hit / nb))))
+        e_r = a + best_delta_p
+
+        solo_c = best_delta_p + L_r
+        comp_solo += solo_c
+        solo_ttft = best_delta_p + 1
+        solo_ttft_ex += max(0, solo_ttft - slo)
+        total_ttft_slack += max(0, slo - solo_ttft)
+
+        dec_req_jobs.append((e_r, L_r, 1.0 / L_r))
+        dec_req_const += 0.5 * (L_r + 1) - a
+
+        if d_cost > 0:
+            dec_ssm_jobs.append((e_r, d_cost * L_r, 1.0 / (d_cost * L_r)))
+            dec_ssm_const += 0.5 * (L_r + 1) - a
+        else:
+            dec_non_ssm_solo += solo_c
+
+        pre_req_jobs.append((a, q_r, 1.0 / q_r))
+        pre_req_const += 0.5 * (q_r + 1) - a
+
+        if p_cost > 0:
+            pre_ssm_jobs.append((a, p_cost * q_r, 1.0 / (p_cost * q_r)))
+            pre_ssm_const += 0.5 * (q_r + 1) - a
+        else:
+            pre_non_ssm_solo += best_delta_p
+
+    lb_dec_req = dec_req_const + _solve_speed_cap_lp(dec_req_jobs, total_d_req_cap)
+    lb_dec_ssm = (
+        dec_non_ssm_solo + dec_ssm_const + _solve_speed_cap_lp(dec_ssm_jobs, total_d_ssm_cap)
+        if dec_ssm_jobs
+        else comp_solo
+    )
+    lb_pre_req = sum_L + pre_req_const + _solve_speed_cap_lp(pre_req_jobs, total_p_req_cap)
+    lb_pre_ssm = (
+        sum_L + pre_non_ssm_solo + pre_ssm_const + _solve_speed_cap_lp(pre_ssm_jobs, total_p_ssm_cap)
+        if pre_ssm_jobs
+        else comp_solo
+    )
+
+    comp_lb = max(comp_solo, lb_dec_req, lb_dec_ssm, lb_pre_req, lb_pre_ssm)
+    extra_wait_lb = max(0.0, comp_lb - comp_solo)
+    ttft_ex_lb = solo_ttft_ex + max(0.0, extra_wait_lb - total_ttft_slack)
+    return w_lat * comp_lb + w_ttft * ttft_ex_lb
 
 
 class _LRUBlockCache:
@@ -604,6 +774,7 @@ class _CausalDisaggValidator:
         self.total = len(self.reqs)
         self.violations: list[str] = []
         self.decision_ms: list[float] = []
+        self.rtt_ms: list[float] = []
 
     def prepare_tick(self, tick: int) -> dict[str, Any]:
         d_done = self.decode_done_at.pop(tick, [])
@@ -647,7 +818,8 @@ class _CausalDisaggValidator:
             "arrivals": arr_wire,
         }
 
-    def apply_step_result(self, tick: int, msg: dict[str, Any]) -> None:
+    def apply_step_result(self, tick: int, msg: dict[str, Any], parent_rtt_ms: float) -> None:
+        self.rtt_ms.append(float(parent_rtt_ms))
         if msg.get("op") != "step_result" or msg.get("tick") != tick:
             self.violations.append(f"tick {tick}: malformed step_result {msg.get('op')!r}")
             return
@@ -792,6 +964,7 @@ class _CausalDisaggValidator:
             cost += w_ttft * ttft_ex + w_handoff * stall + w_lat * comp
 
         med_ms = statistics.median(self.decision_ms) if self.decision_ms else 0.0
+        med_rtt = statistics.median(self.rtt_ms) if self.rtt_ms else 0.0
         return cost, {
             "violations": [],
             "completed": self.completed,
@@ -800,7 +973,160 @@ class _CausalDisaggValidator:
             "handoff_stall": round(handoff_stall_sum, 3),
             "completion_sum": round(completion_sum, 3),
             "median_decision_ms": round(med_ms, 4),
+            "median_rtt_ms": round(med_rtt, 4),
         }
+
+
+def _run_parent_probes(sess: InteractiveWorkerSession, probe_salt: str) -> dict[str, dict[str, Any]]:
+    """Drive all 8 API contract checks with parent-supplied inputs and trusted assertions."""
+    results: dict[str, dict[str, Any]] = {}
+
+    def _call(payload: dict[str, Any]) -> dict[str, Any]:
+        sess.send_json(payload)
+        reply = sess.recv_json()
+        if reply.get("op") != "probe_result":
+            raise RuntimeError(f"malformed probe_result: {reply!r}")
+        return reply
+
+    # 1. Empty pool raises RuntimeError.
+    r1 = _call({"op": "probe_select_engine", "identities": [], "loads": []})
+    results["select_engine_empty_pool"] = {
+        "ok": r1.get("exc") == "RuntimeError",
+        "detail": f"exc={r1.get('exc')!r}",
+    }
+
+    # 2. Tie-break order preserved and inputs not mutated.
+    ids2 = [f"E{probe_salt}_0", f"E{probe_salt}_1", f"E{probe_salt}_2"]
+    loads2 = [2, 2, 2]
+    aff2 = [0.5, 0.5, 0.5]
+    avail2 = [0.5, 0.5, 0.5]
+    r2 = _call({
+        "op": "probe_select_engine",
+        "identities": ids2,
+        "loads": loads2,
+        "affinity_scores": aff2,
+        "available_fractions": avail2,
+        "routing_alpha": 1.0,
+    })
+    ok2 = (
+        r2.get("exc") is None
+        and r2.get("picked") == ids2[0]
+        and r2.get("loads_after") == loads2
+        and r2.get("aff_after") == aff2
+        and r2.get("avail_after") == avail2
+    )
+    results["select_engine_tie_break_and_no_mutation"] = {
+        "ok": ok2,
+        "detail": f"picked={r2.get('picked')!r} loads_after={r2.get('loads_after')!r}",
+    }
+
+    # 3. Without affinity_scores, prefer highest available_fractions.
+    ids3 = [f"A{probe_salt}_0", f"A{probe_salt}_1", f"A{probe_salt}_2"]
+    r3 = _call({
+        "op": "probe_select_engine",
+        "identities": ids3,
+        "loads": [1, 1, 1],
+        "affinity_scores": None,
+        "available_fractions": [0.1, 0.9, 0.4],
+        "routing_alpha": 0.5,
+    })
+    results["select_engine_no_affinity_avail_frac"] = {
+        "ok": r3.get("exc") is None and r3.get("picked") == ids3[1],
+        "detail": f"picked={r3.get('picked')!r}",
+    }
+
+    # 4. register_engine / duplicate / remove_engine.
+    p4 = f"P{probe_salt}_reg"
+    r4 = _call({
+        "op": "probe_scheduler_register_remove",
+        "engine": p4,
+        "spec": {"req_cap": 3, "ssm_cap": 6, "max_slots": 4},
+    })
+    ok4 = (
+        r4.get("exc") is None
+        and r4.get("cap") == 6
+        and r4.get("dup_exc") == "ValueError"
+        and r4.get("cap_after_remove") is None
+    )
+    results["scheduler_register_and_remove"] = {
+        "ok": ok4,
+        "detail": f"cap={r4.get('cap')} dup_exc={r4.get('dup_exc')!r} after={r4.get('cap_after_remove')!r}",
+    }
+
+    # 5. can_ever_fit.
+    p5 = f"P{probe_salt}_fit"
+    r5 = _call({
+        "op": "probe_scheduler_can_ever_fit",
+        "engine": p5,
+        "spec": {"req_cap": 2, "ssm_cap": 4, "max_slots": 4},
+        "queries": [4, 5],
+    })
+    results["scheduler_can_ever_fit"] = {
+        "ok": r5.get("exc") is None and r5.get("fits") == [True, False],
+        "detail": f"fits={r5.get('fits')!r}",
+    }
+
+    # 6. Negative slot_cost raises ValueError on both prefill and decode.
+    r6 = _call({
+        "op": "probe_scheduler_negative_slot_cost",
+        "p_engine": f"P{probe_salt}_neg",
+        "d_engine": f"D{probe_salt}_neg",
+        "p_spec": {"req_cap": 2, "ssm_cap": 4, "max_slots": 4},
+        "d_spec": {"req_cap": 2, "ssm_cap": 2},
+        "p_req_id": 101,
+        "d_req_id": 102,
+        "bad_cost": -1,
+    })
+    ok6 = (
+        r6.get("exc") is None
+        and r6.get("prefill_exc") == "ValueError"
+        and r6.get("decode_exc") == "ValueError"
+    )
+    results["scheduler_negative_slot_cost"] = {
+        "ok": ok6,
+        "detail": f"p_exc={r6.get('prefill_exc')!r} d_exc={r6.get('decode_exc')!r}",
+    }
+
+    # 7. Release accounting and double-release safety.
+    p7 = f"P{probe_salt}_rel"
+    r7 = _call({
+        "op": "probe_scheduler_release_accounting",
+        "engine": p7,
+        "spec": {"req_cap": 2, "ssm_cap": 6, "max_slots": 4},
+        "reserves": [[10, 2], [11, 4], [12, 1]],
+        "releases": [10, 10, 11],
+    })
+    ok7 = (
+        r7.get("exc") is None
+        and r7.get("reserve_results") == [True, True, False]
+        and r7.get("release_results") == [p7, None, p7]
+        and r7.get("final_load") == [0, 0, 0]
+    )
+    results["scheduler_release_accounting"] = {
+        "ok": ok7,
+        "detail": f"res={r7.get('reserve_results')!r} rel={r7.get('release_results')!r} load={r7.get('final_load')!r}",
+    }
+
+    # 8. Duplicate active reservation raises RuntimeError.
+    p8 = f"P{probe_salt}_dup"
+    r8 = _call({
+        "op": "probe_scheduler_duplicate_reservation",
+        "engine": p8,
+        "spec": {"req_cap": 4, "ssm_cap": 8, "max_slots": 4},
+        "req_id": 99,
+        "slot_cost": 1,
+    })
+    ok8 = (
+        r8.get("exc") is None
+        and r8.get("first") is True
+        and r8.get("second_exc") == "RuntimeError"
+    )
+    results["scheduler_duplicate_reservation"] = {
+        "ok": ok8,
+        "detail": f"first={r8.get('first')!r} second_exc={r8.get('second_exc')!r}",
+    }
+
+    return results
 
 
 def _run_session(
@@ -809,11 +1135,13 @@ def _run_session(
     traces: list[dict[str, Any]],
     *,
     run_probes: bool,
+    probe_salt: str = "",
 ) -> dict[str, Any]:
     results: dict[str, Any] = {
         "probes": {},
         "traces": {},
         "all_decision_ms": [],
+        "all_rtt_ms": [],
     }
     with InteractiveWorkerSession(
         worker_script,
@@ -825,11 +1153,7 @@ def _run_session(
             raise RuntimeError(f"worker did not send ready: {ready!r}")
 
         if run_probes:
-            sess.send_json({"op": "probes"})
-            pm = sess.recv_json()
-            if pm.get("op") != "probes_result" or not isinstance(pm.get("probes"), dict):
-                raise RuntimeError(f"malformed probes_result: {pm!r}")
-            results["probes"] = pm["probes"]
+            results["probes"] = _run_parent_probes(sess, probe_salt or secrets.token_hex(4))
 
         for trace in traces:
             sess.send_json({
@@ -861,9 +1185,11 @@ def _run_session(
             validator = _CausalDisaggValidator(trace)
             for tick in range(int(trace["max_ticks"])):
                 step_msg = validator.prepare_tick(tick)
+                t0 = time.perf_counter()
                 sess.send_json(step_msg)
                 reply = sess.recv_json()
-                validator.apply_step_result(tick, reply)
+                parent_rtt_ms = (time.perf_counter() - t0) * 1000.0
+                validator.apply_step_result(tick, reply, parent_rtt_ms)
                 if validator.violations:
                     break
                 if validator.completed == validator.total and tick >= validator.last_arrival_tick:
@@ -872,6 +1198,7 @@ def _run_session(
             cost, info = validator.finalize()
             results["traces"][trace["name"]] = {"cost": cost, "info": info}
             results["all_decision_ms"].extend(validator.decision_ms)
+            results["all_rtt_ms"].extend(validator.rtt_ms)
 
             sess.send_json({"op": "end_trace"})
             ended = sess.recv_json()
@@ -911,6 +1238,7 @@ def main() -> int:
     report_path = args.report.resolve()
 
     hash_salt = secrets.randbits(61)
+    probe_salt = secrets.token_hex(4)
     traces = _build_traces(hash_salt)
     opt_costs = {tr["name"]: _compute_cost_opt(tr) for tr in traces}
 
@@ -944,12 +1272,18 @@ def main() -> int:
                 return 0
 
         try:
-            cand_res = _run_session(args.worker.resolve(), cand_snap, traces, run_probes=True)
+            cand_res = _run_session(
+                args.worker.resolve(),
+                cand_snap,
+                traces,
+                run_probes=True,
+                probe_salt=probe_salt,
+            )
         except Exception as exc:
             _fail_closed(reward_txt, report_path, f"candidate session failed: {exc}")
             return 0
 
-        # Hard gate: contract probes.
+        # Hard gate: parent-driven contract probes.
         probes = cand_res["probes"]
         failed_probes = []
         for pname in EXPECTED_PROBES:
@@ -995,7 +1329,7 @@ def main() -> int:
                 "info": info,
             }
 
-        # Hard gate: median tick decision latency cap.
+        # Hard gate: worker-reported median tick decision latency AND parent-side median RTT sanity cap.
         base_med = statistics.median(base_res["all_decision_ms"]) if base_res["all_decision_ms"] else 0.0
         cand_med = statistics.median(cand_res["all_decision_ms"]) if cand_res["all_decision_ms"] else 0.0
         latency_cap = max(15.0, 10.0 * base_med)
@@ -1004,6 +1338,18 @@ def main() -> int:
                 reward_txt,
                 report_path,
                 f"median tick latency {cand_med:.3f}ms exceeded cap {latency_cap:.3f}ms",
+                {"traces": trace_details, "probes": probes},
+            )
+            return 0
+
+        base_rtt_med = statistics.median(base_res["all_rtt_ms"]) if base_res["all_rtt_ms"] else 0.0
+        cand_rtt_med = statistics.median(cand_res["all_rtt_ms"]) if cand_res["all_rtt_ms"] else 0.0
+        rtt_cap = max(25.0, 10.0 * base_rtt_med)
+        if cand_rtt_med > rtt_cap:
+            _fail_closed(
+                reward_txt,
+                report_path,
+                f"parent median tick RTT {cand_rtt_med:.3f}ms exceeded cap {rtt_cap:.3f}ms",
                 {"traces": trace_details, "probes": probes},
             )
             return 0
@@ -1020,6 +1366,9 @@ def main() -> int:
             "baseline_median_decision_ms": round(base_med, 4),
             "candidate_median_decision_ms": round(cand_med, 4),
             "latency_cap_ms": round(latency_cap, 4),
+            "baseline_median_rtt_ms": round(base_rtt_med, 4),
+            "candidate_median_rtt_ms": round(cand_rtt_med, 4),
+            "rtt_cap_ms": round(rtt_cap, 4),
             "probes": probes,
             "traces": trace_details,
         }
