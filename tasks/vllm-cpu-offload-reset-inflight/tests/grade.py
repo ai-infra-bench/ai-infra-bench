@@ -40,25 +40,20 @@ HARD_GATE_CHECKS: tuple[str, ...] = (
     "idle_lazy_long",
     "reset_connector_false_eager",
     "reset_connector_false_lazy",
+    "ownership_store_eager",
+    "ownership_load_eager",
+    "ownership_store_lazy",
+    "ownership_load_lazy",
 )
 
-MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
+# (milestone_name, weight, check_names, required_milestones)
+MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...], tuple[str, ...]], ...] = (
     (
-        "block_ownership_reservation",
-        0.2,
+        "inflight_drain_and_pool_reset",
+        0.20,
         (
-            "ownership_store_eager",
-            "ownership_load_eager",
-            "ownership_store_lazy",
-            "ownership_load_lazy",
             "repeated_cycles_eager",
             "repeated_cycles_lazy",
-        ),
-    ),
-    (
-        "inflight_store_drain",
-        0.2,
-        (
             "inflight_store_eager_short",
             "inflight_store_eager_medium",
             "inflight_store_eager_long",
@@ -67,12 +62,6 @@ MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
             "inflight_store_lazy_long",
             "out_of_order_store",
             "partial_worker_store",
-        ),
-    ),
-    (
-        "inflight_load_and_mixed_drain",
-        0.2,
-        (
             "inflight_load_eager_short",
             "inflight_load_eager_long",
             "inflight_load_lazy_short",
@@ -80,31 +69,41 @@ MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
             "simultaneous_store_load_eager",
             "simultaneous_store_load_lazy",
         ),
+        (),
     ),
     (
-        "idle_engine_polling_liveness",
-        0.2,
+        "store_polling_liveness",
+        0.25,
         (
             "liveness_store_eager",
-            "liveness_load_eager",
             "liveness_store_lazy",
+        ),
+        (),
+    ),
+    (
+        "load_polling_liveness",
+        0.25,
+        (
+            "liveness_load_eager",
             "liveness_load_lazy",
         ),
+        (),
     ),
     (
         "real_engine_e2e_lifecycle",
-        0.2,
+        0.30,
         (
             "lifecycle_spawn_worker",
             "lifecycle_eager",
             "lifecycle_lazy",
         ),
+        ("store_polling_liveness", "load_polling_liveness"),
     ),
 )
 
 ALL_EXPECTED_CHECKS: tuple[str, ...] = (
     *HARD_GATE_CHECKS,
-    *(check for _, _, checks in MILESTONE_SPEC for check in checks),
+    *(check for _, _, checks, _ in MILESTONE_SPEC for check in checks),
 )
 
 
@@ -126,18 +125,35 @@ def _score_checks(all_checks: dict[str, dict[str, Any]]) -> dict[str, Any]:
         bool(all_checks[name]["passed"]) for name in HARD_GATE_CHECKS
     )
 
+    milestone_details: dict[str, dict[str, Any]] | None
     if not hard_gate_passed:
         rubric: dict[str, float] | None = None
+        milestone_details = None
         score = 0.0
     else:
-        rubric = {
-            milestone_name: (
-                weight
-                if all(bool(all_checks[name]["passed"]) for name in check_names)
-                else 0.0
-            )
-            for milestone_name, weight, check_names in MILESTONE_SPEC
-        }
+        rubric = {}
+        milestone_details = {}
+        milestone_passed: dict[str, bool] = {}
+        for milestone_name, weight, check_names, requires in MILESTONE_SPEC:
+            checks_ok = all(bool(all_checks[name]["passed"]) for name in check_names)
+            for req in requires:
+                if req not in milestone_passed:
+                    raise RuntimeError(
+                        f"milestone {milestone_name!r} requires unknown or later milestone {req!r}"
+                    )
+            requires_ok = all(milestone_passed[req] for req in requires)
+            passed = checks_ok and requires_ok
+            milestone_passed[milestone_name] = passed
+            earned = weight if passed else 0.0
+            rubric[milestone_name] = earned
+            milestone_details[milestone_name] = {
+                "passed": passed,
+                "checks_passed": checks_ok,
+                "requires": list(requires),
+                "requires_passed": requires_ok,
+                "weight": weight,
+                "score": earned,
+            }
         score = round(sum(rubric.values()), 6)
 
     score = float_reward.validate_float_reward(score)
@@ -149,6 +165,7 @@ def _score_checks(all_checks: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "score": score,
         "reward": score,
         "rubric": rubric,
+        "milestones": milestone_details,
     }
 
 
