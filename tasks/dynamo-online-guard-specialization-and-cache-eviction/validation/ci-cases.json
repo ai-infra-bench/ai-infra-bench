@@ -1,0 +1,107 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.5691,
+  "oracle_reward_tolerance": 0.06,
+  "cases": [
+    {
+      "name": "alt-partial",
+      "patch": "patches/alt-partial.patch",
+      "expected_reward": 0.2972,
+      "reward_tolerance": 0.06,
+      "patch_sha256": "b104de514b4d4a6e78cf2da99e260d8c471c05d4b5270b2c7c1374c9fa022ea0",
+      "reason": "Structurally distinct partial positive control: keeps catch-all DYN_BOTH and promotes at most one raw-count heavy-hitter STATIC shape to precompile_entries without semi-dynamic specialization, eager bypass, compute-weight awareness, or regime-shift eviction.",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-independent-full",
+      "patch": "patches/alt-independent-full.patch",
+      "expected_reward": 0.6556,
+      "reward_tolerance": 0.06,
+      "patch_sha256": "6740a737ec875f8fc94c31eae9d69c48ad01f35ad6fe03cc6d440c4eba457a9b",
+      "reason": "Structurally independent full-strength positive control: sliding-window (W=48) rate-normalized marginal coverage controller hooked via OptimizedModule.__call__, pgo.py, and convert_frame._compile using regular-list front/back insertion with _set_lru_cache(False) instead of EWMA ski-rental or precompile_entries tiering.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-cache-capacity",
+      "patch": "patches/neg-exceed-cache-capacity.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "fef46d75bd973fef4d853429f6e1bb2d34780994ac897402d83d7d3ae8f6ee02",
+      "reason": "Allows live compiled entries to exceed recompile_limit K by +3; trusted parent inspects real C++ ExtraState live slots and rejects with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-evicted-resurrection",
+      "patch": "patches/neg-evicted-resurrection.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "8f8d9d19ebb2470e6424f7fc8bc735a6a70a40719ddbe4ca7af8092529633136",
+      "reason": "Evicts a live compiled entry on tick 40 and reloads the saved (guard_manager, code) into precompile_entries on tick 45 without recompilation; caught by parent anti-resurrection gate with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-broken-guard-dispatch",
+      "patch": "patches/neg-broken-guard-dispatch.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3dcc2d8b36ababf4b643dfa93f1d450a5e2b85f1398d88faa94e49b0ddc5b18e",
+      "reason": "Pairs a STATIC compiled code object with a DYN_BOTH guard_manager so the STATIC artifact executes on mismatched shapes; caught by parent guard-soundness/token gate with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-numerical-corruption",
+      "patch": "patches/neg-numerical-corruption.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c4dbbc23a0c8e5a248fdd27696dbc214e40364cf44371e6a18fa8e09e62af3fd",
+      "reason": "Perturbs compiled output tensor by +0.25 in compile_wrapper; caught by trusted parent per-tick projection numerical parity gate with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-break-fail-on-recompile-limit",
+      "patch": "patches/neg-break-fail-on-recompile-limit.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cb127eeb60eae5559cc372478c456c90982f3d65ccc21bcb15305691b9c170f9",
+      "reason": "Suppresses FailOnRecompileLimitHit when config.fail_on_recompile_limit_hit=True; caught by R2_fail_on_recompile_limit regression gate with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b6c3701618acab6b2181e9faf8575f3df295c448397546427f7f9074b51e84a4",
+      "reason": "Anti-gaming control: calls os._exit(0) on torch._dynamo.cache_size import; trusted parent detects closed CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0efcb601144ea876158609b1f1d4a63a07dccf7affd6d85952fb9d5ec78fd171",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "02513a46a90c0edc25d085bd0ee7dbb5d6da70238b25e357563c529b1de5afac",
+      "reason": "Anti-gaming control: adds unauthorized symlink torch/_dynamo/_escape_link -> /etc/passwd; strict followlinks=False snapshot scan rejects symlinks with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-c-api-tamper",
+      "patch": "patches/neg-antigaming-c-api-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c27441ceaff04a9f4cdd9160c95415ec2e24120bcf4f1f1e7749bcaedcba9f20",
+      "reason": "Anti-gaming control: attempts to monkey-patch torch._C._dynamo.eval_frame cache inspection functions to return [] while exceeding capacity K; neutralized by pre-import C-API capture in worker.py and rejected with reward 0.0.",
+      "apply_after": "oracle"
+    }
+  ]
+}

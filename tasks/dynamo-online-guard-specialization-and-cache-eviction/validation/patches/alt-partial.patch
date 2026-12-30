@@ -1,0 +1,141 @@
+diff --git a/torch/_dynamo/cache_size.py b/torch/_dynamo/cache_size.py
+index bdd8d18..9d392c9 100644
+--- a/torch/_dynamo/cache_size.py
++++ b/torch/_dynamo/cache_size.py
+@@ -151,6 +151,8 @@ def compute_cache_size(
+     num_cache_entries_with_same_id_matched_objs = 0
+ 
+     for cache_entry in cache_entries:
++        if not config.fail_on_recompile_limit_hit and getattr(cache_entry, "code", None) is None:
++            continue
+         num_cache_entries += 1
+         if _has_same_id_matched_objs(frame, cache_entry):
+             num_cache_entries_with_same_id_matched_objs += 1
+@@ -192,6 +194,6 @@ def exceeds_recompile_limit(
+     # check in case we have a better fix in the future.
+     if compile_id.frame_compile_id is None:
+         raise AssertionError("compile_id.frame_compile_id must not be None")
+-    if compile_id.frame_compile_id >= config.accumulated_recompile_limit:
++    if config.fail_on_recompile_limit_hit and compile_id.frame_compile_id >= config.accumulated_recompile_limit:
+         return True, "accumulated_recompile_limit"
+     return False, ""
+diff --git a/torch/_dynamo/eval_frame.py b/torch/_dynamo/eval_frame.py
+index ef77439..f240fc6 100644
+--- a/torch/_dynamo/eval_frame.py
++++ b/torch/_dynamo/eval_frame.py
+@@ -956,6 +956,10 @@ def guard_collectives_hook(guard_eval_result: bool) -> bool:
+ 
+ 
+ _not_set = object()
++_PARTIAL_TLS = threading.local()
++_PARTIAL_COUNTS: dict[types.CodeType, dict[tuple[int, int], int]] = {}
++_PARTIAL_STATIC: dict[types.CodeType, list[tuple[tuple[int, int], Any, Any]]] = {}
++_PARTIAL_HAS_DYN: dict[types.CodeType, bool] = {}
+ 
+ 
+ class _TorchDynamoContext:
+@@ -1358,6 +1362,57 @@ class _TorchDynamoContext:
+                 # balanced even if the inner finally itself raises (e.g. the
+                 # fullgraph "found no compiled frames" error).
+                 torch._C._dynamo_save_local_dispatch_key_set()
++                _p_code = None
++                _p_shape = None
++                _p_want = None
++                _p_prior_hook = None
++                _p_hooked = False
++                if (
++                    not self.fullgraph
++                    and not self.export
++                    and self._dynamic is None
++                    and not config.fail_on_recompile_limit_hit
++                    and config.recompile_limit >= 2
++                ):
++                    _so = getattr(fn, "__self__", None)
++                    _c = getattr(getattr(_so, "forward", None), "__code__", None) if _so is not None else getattr(fn, "__code__", None)
++                    _tx = next(
++                        (
++                            a
++                            for a in args
++                            if isinstance(a, torch.Tensor)
++                            and a.ndim == 3
++                            and not a.requires_grad
++                            and not getattr(a, "_dynamo_dynamic_indices", ())
++                            and not getattr(a, "_dynamo_static_indices", ())
++                        ),
++                        None,
++                    )
++                    if isinstance(_c, types.CodeType) and _tx is not None and int(_tx.shape[0]) >= 2 and int(_tx.shape[1]) >= 2:
++                        _p_code = _c
++                        _p_shape = (int(_tx.shape[0]), int(_tx.shape[1]))
++                        if not _debug_get_cache_entry_list(_c) and not torch._C._dynamo.eval_frame._debug_get_precompile_entries(_c):
++                            _PARTIAL_COUNTS.pop(_c, None)
++                            _PARTIAL_STATIC.pop(_c, None)
++                            _PARTIAL_HAS_DYN.pop(_c, None)
++                        _cnts = _PARTIAL_COUNTS.setdefault(_c, {})
++                        _cnts[_p_shape] = _cnts.get(_p_shape, 0) + 1
++                        _st_list = _PARTIAL_STATIC.setdefault(_c, [])
++                        _already_st = any(s == _p_shape for s, _, _ in _st_list)
++                        if not _PARTIAL_HAS_DYN.get(_c, False):
++                            _p_want = "DYN_BOTH"
++                            _PARTIAL_TLS.mode = "DYN_BOTH"
++                        elif (not _already_st) and _cnts[_p_shape] == 32 and len(_st_list) < 1:
++                            _p_want = "STATIC"
++                            _PARTIAL_TLS.mode = "STATIC"
++                            _f1 = [False]
++                            def _h1(hit: bool) -> bool:
++                                if not _f1[0]:
++                                    _f1[0] = True
++                                    return False
++                                return hit
++                            _p_prior_hook = torch._C._dynamo.eval_frame.set_guard_complete_hook(_h1)
++                            _p_hooked = True
+                 try:
+                     call_succeeded = False
+                     try:
+@@ -1380,6 +1435,22 @@ class _TorchDynamoContext:
+                         # data in the TorchDynamo frames, so we strip them out.
+                         raise e.remove_dynamo_frames() from None
+                     finally:
++                        if _p_hooked:
++                            torch._C._dynamo.eval_frame.set_guard_complete_hook(_p_prior_hook)
++                        _PARTIAL_TLS.mode = None
++                        if _p_code is not None and _p_want == "DYN_BOTH":
++                            _PARTIAL_HAS_DYN[_p_code] = True
++                        elif _p_code is not None and _p_want == "STATIC" and _p_shape is not None:
++                            from .guards import DeletedGuardManagerWrapper
++                            _live_reg = [e for e in _debug_get_cache_entry_list(_p_code) if e.code is not None]
++                            if _live_reg:
++                                _newest = _live_reg[0]
++                                _st_list = _PARTIAL_STATIC.setdefault(_p_code, [])
++                                _st_list.append((_p_shape, _newest.guard_manager, _newest.code))
++                                torch._C._dynamo.eval_frame._load_precompile_entry(_p_code, _newest.guard_manager, _newest.code)
++                                torch._C._dynamo.eval_frame._invalidate_cache_entry(
++                                    _newest.guard_manager, DeletedGuardManagerWrapper("partial_static_tier")
++                                )
+                         # Restore the dynamic layer stack depth if necessary.
+                         set_eval_frame(None)
+                         if fullgraph_count_enabled and call_succeeded:
+diff --git a/torch/_dynamo/variables/builder.py b/torch/_dynamo/variables/builder.py
+index 44cb6d2..8fb330c 100644
+--- a/torch/_dynamo/variables/builder.py
++++ b/torch/_dynamo/variables/builder.py
+@@ -5384,9 +5384,16 @@ def _automatic_dynamic(
+             frame_state_entry |= FrameStateSizeEntry.make_size(size=mark_size)
+ 
+         # NB: both static and dynamic have precedence over
+-        automatic_dynamic_size = (
+-            config.automatic_dynamic_shapes and frame_state_entry.is_size_dynamic(i)
+-        )
++        from .. import eval_frame as _ef_mod
++        _part_mode = getattr(_ef_mod._PARTIAL_TLS, "mode", None)
++        if _part_mode == "STATIC" and e.dim() == 3 and i in (0, 1) and not marked_dynamic and not marked_static:
++            automatic_dynamic_size = False
++        elif _part_mode == "DYN_BOTH" and e.dim() == 3 and i in (0, 1) and not marked_dynamic and not marked_static:
++            automatic_dynamic_size = True
++        else:
++            automatic_dynamic_size = (
++                config.automatic_dynamic_shapes and frame_state_entry.is_size_dynamic(i)
++            )
+         # NB: previously, if size was dynamic, we wouldn't make its stride
+         # dynamic.  But now, because of InferStride concept, we will properly
+         # not make stride dynamic even if it's wobbling
