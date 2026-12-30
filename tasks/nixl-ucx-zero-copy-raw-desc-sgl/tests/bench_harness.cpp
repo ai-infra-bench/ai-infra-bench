@@ -165,14 +165,15 @@ uint64_t parse_hex_u64(const std::string &s) {
 
 int install_thread_clamp_seccomp() noexcept {
 #if defined(__x86_64__)
-    // Block clone, fork, vfork, clone3, and sched_setaffinity with EPERM.
-    // Also reject non-x86_64 syscall architectures (blocks 32-bit int 0x80 bypass).
+    // Block clone, fork, vfork, clone3, and sched_setaffinity with EPERM across ALL threads
+    // (TSYNC). Reject non-x86_64 arch (32-bit int 0x80) and x32 syscall bit (nr >= 0x40000000).
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
 
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 6, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 5, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fork, 4, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_vfork, 3, 0),
@@ -191,9 +192,14 @@ int install_thread_clamp_seccomp() noexcept {
     };
     long r0 = raw_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     if (r0 < 0) return static_cast<int>(r0);
-    long r1 = raw_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER,
+#if defined(SYS_seccomp) && defined(SECCOMP_SET_MODE_FILTER) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+    long r1 = raw_syscall6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+                           reinterpret_cast<long>(&prog), 0, 0, 0);
+    if (r1 != -ENOSYS) return static_cast<int>(r1);
+#endif
+    long r2 = raw_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER,
                         reinterpret_cast<unsigned long>(&prog), 0, 0);
-    return static_cast<int>(r1);
+    return static_cast<int>(r2);
 #else
     return 0;
 #endif

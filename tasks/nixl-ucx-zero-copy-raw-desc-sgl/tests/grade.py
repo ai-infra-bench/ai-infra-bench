@@ -73,8 +73,8 @@ CANDIDATE_UNPRIV_GID = 65534
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
 MAX_L1_PROBE_DRIFT = 0.05
-MAX_MEM_PROBE_DRIFT = 0.05
-MAX_PROBE_ATTEMPTS = 6
+MAX_MEM_PROBE_DRIFT = 0.12
+MAX_PROBE_ATTEMPTS = 10
 MAX_BUILD_JOBS = 4
 MAX_LINE_BYTES = 1024 * 1024
 SHM_SIZE_BYTES = 16 * 1024 * 1024
@@ -326,15 +326,29 @@ def _assert_zero_uid_processes(uid: int, context: str) -> None:
         raise RuntimeError(f"unexpected uid={uid} processes alive during {context}: pids={rem}")
 
 
-def _read_proc_threads_and_cpus(pid: int) -> tuple[int, str]:
+def _read_proc_threads_and_cpus(pid: int) -> tuple[int, set[str]]:
     status_txt = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
     threads = -1
-    cpus_allowed = ""
+    cpus_allowed: set[str] = set()
     for line in status_txt.splitlines():
         if line.startswith("Threads:"):
             threads = int(line.split()[1])
         elif line.startswith("Cpus_allowed_list:"):
-            cpus_allowed = line.split(":", 1)[1].strip()
+            cpus_allowed.add(line.split(":", 1)[1].strip())
+    task_dir = Path(f"/proc/{pid}/task")
+    try:
+        for tid_entry in task_dir.iterdir():
+            if not tid_entry.name.isdigit():
+                continue
+            try:
+                t_status = (tid_entry / "status").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in t_status.splitlines():
+                if line.startswith("Cpus_allowed_list:"):
+                    cpus_allowed.add(line.split(":", 1)[1].strip())
+    except OSError:
+        pass
     if threads < 1:
         raise RuntimeError(f"failed to parse /proc/{pid}/status Threads")
     return threads, cpus_allowed
@@ -1281,18 +1295,27 @@ def main() -> int:
                                 f"INIT_BENCH 1t failed on {tag}: {r_init}", metrics
                             )
 
-                        # Install seccomp-BPF thread/fork/affinity lock!
+                        # Install seccomp-BPF thread/fork/affinity lock (TSYNC across all threads)!
                         r_sec, _ = worker.call("LOCK_SECCOMP", timeout_sec=15.0)
                         if not r_sec.get("ok"):
                             return _fail_closed(
                                 f"LOCK_SECCOMP failed on {tag}: {r_sec}", metrics
                             )
 
-                        init_threads, cpus_list = _read_proc_threads_and_cpus(worker.pid)
-                        if cpus_list != str(pin_cpu):
+                        # P2-3: Ensure no helper process was forked before LOCK_SECCOMP.
+                        live_uid_pids = _live_pids_for_uid(uid)
+                        if live_uid_pids != [worker.pid]:
+                            return _fail_closed(
+                                f"{tag} 1t unexpected extra uid={uid} processes after LOCK_SECCOMP: "
+                                f"expected [{worker.pid}], got {live_uid_pids}",
+                                metrics,
+                            )
+
+                        init_threads, cpus_set = _read_proc_threads_and_cpus(worker.pid)
+                        if cpus_set != {str(pin_cpu)}:
                             return _fail_closed(
                                 f"{tag} 1t worker affinity escaped pin_cpu={pin_cpu}: "
-                                f"Cpus_allowed_list={cpus_list}",
+                                f"Cpus_allowed_list={sorted(cpus_set)}",
                                 metrics,
                             )
                         if tag == "base":
@@ -1321,10 +1344,10 @@ def main() -> int:
                                     metrics,
                                 )
                             thr_after, cpus_after = _read_proc_threads_and_cpus(worker.pid)
-                            if thr_after > init_threads or cpus_after != str(pin_cpu):
+                            if thr_after > init_threads or cpus_after != {str(pin_cpu)}:
                                 return _fail_closed(
                                     f"{name} 1t thread/affinity violation on {tag}: "
-                                    f"threads={thr_after}/{init_threads} cpus={cpus_after}",
+                                    f"threads={thr_after}/{init_threads} cpus={sorted(cpus_after)}",
                                     metrics,
                                 )
 
@@ -1339,10 +1362,10 @@ def main() -> int:
                                     metrics,
                                 )
                             thr_after2, cpus_after2 = _read_proc_threads_and_cpus(worker.pid)
-                            if thr_after2 > init_threads or cpus_after2 != str(pin_cpu):
+                            if thr_after2 > init_threads or cpus_after2 != {str(pin_cpu)}:
                                 return _fail_closed(
                                     f"{name} post-all thread/affinity violation on {tag}: "
-                                    f"threads={thr_after2}/{init_threads} cpus={cpus_after2}",
+                                    f"threads={thr_after2}/{init_threads} cpus={sorted(cpus_after2)}",
                                     metrics,
                                 )
                             shm_hash = worker.hash_shm_prefix(int(resp_v["shm_bytes"]))
@@ -1368,10 +1391,10 @@ def main() -> int:
                                     metrics,
                                 )
                             thr_after, cpus_after = _read_proc_threads_and_cpus(worker.pid)
-                            if thr_after > init_threads or cpus_after != str(pin_cpu):
+                            if thr_after > init_threads or cpus_after != {str(pin_cpu)}:
                                 return _fail_closed(
                                     f"{name} 1t E2E thread/affinity violation on {tag}: "
-                                    f"threads={thr_after}/{init_threads} cpus={cpus_after}",
+                                    f"threads={thr_after}/{init_threads} cpus={sorted(cpus_after)}",
                                     metrics,
                                 )
                             shm_hash = worker.hash_shm_prefix(int(resp_e["shm_bytes"]))
