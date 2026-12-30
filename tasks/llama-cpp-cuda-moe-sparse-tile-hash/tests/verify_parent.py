@@ -83,18 +83,8 @@ CANDIDATE_GID = 65534
 SUPPORTED_SMS = frozenset({80, 90})
 MAX_HW_DRIFT = 0.05
 MAX_DENSE_REGRESSION = 1.20
+MIN_GROUP_SPEEDUP = 0.90  # Per-group sparse non-regression floor (CR-3)
 MAX_FEW_ROW_SHM_BYTES = 12288  # 12 KiB static + dynamic per-block routing/quantize budget when nentries <= 1024
-MAX_BASE_MMA_SHM_BY_TYPE: dict[str, int] = {
-    "Q4_K": 45056,
-    "Q4_0": 45056,
-    "Q6_K": 45056,
-    "Q8_0": 73728,
-    "F16": 24576,
-    "BF16": 24576,
-    "F32": 24576,
-}
-BASE_MMA_KERNEL_RE = re.compile(r"^void\s+(?:mul_mat_q_few|mul_mat_q|mul_mat_f|mul_mat_vec_q|mul_mat_vec_f)<")
-ALLOWED_MMA_SRC_RE = re.compile(r"^(?:mmq-few|mmq|mmf|mmvf|mmvq|template-instances/mm[qf]-instance-[a-z0-9_]+)\.cu$")
 MAX_VRAM_RATIO = 1.15
 MAX_VRAM_EXTRA_BYTES = 256 * 1024 * 1024  # +256 MiB headroom above 1.15x base peak
 HBM_FLOOR_FRACTION = 0.70
@@ -123,7 +113,8 @@ ALLOWED_EXTRA_DEFINED_PREFIXES = (
     "mm_ids_",
 )
 
-# Always-forbidden defined-symbol prefixes (strong or weak: linker wraps, operator new/delete, iostream interposition)
+# Always-forbidden defined-symbol prefixes (strong or weak: linker wraps, operator new/delete,
+# iostream, and std::basic_string / std::istringstream interposition)
 ALWAYS_FORBIDDEN_DEFINED_PREFIXES = (
     "__wrap_",
     "__real_",
@@ -131,10 +122,15 @@ ALWAYS_FORBIDDEN_DEFINED_PREFIXES = (
     "_Zd",
     "_ZNSo",
     "_ZNSi",
+    "_ZNSt7__cxx1112basic_string",
+    "_ZNKSt7__cxx1112basic_string",
+    "_ZNSt7__cxx1115basic_stringbuf",
+    "_ZNSt7__cxx1119basic_istringstream",
 )
 
 # C++ standard-library prefixes where compiler-emitted WEAK/VAGUE template instantiations (W/V/u)
-# like std::vector<T> or std::sort<custom comparator> are allowed, while STRONG overrides are forbidden.
+# like std::vector<T> or std::sort<custom comparator> are allowed ONLY when they do not collide
+# with any undefined/defined symbol of worker_bench.o or any symbol exported by linked DSOs.
 STDLIB_WEAK_OK_PREFIXES = (
     "_ZNSt",
     "_ZSt",
@@ -142,11 +138,10 @@ STDLIB_WEAK_OK_PREFIXES = (
     "_ZN9__gnu_cxx",
 )
 
-# Forbidden undefined-symbol prefixes (blocks bypassing linker --wrap via __real_* or calling __wrap_*)
-FORBIDDEN_UNDEF_PREFIXES = (
-    "__real_",
-    "__wrap_",
-)
+# Only these two CUDA launch symbols are wrapped via --wrap; every other ^_*cuda(Launch|Graph),
+# raw CUDA driver ^cu[A-Z], or ^(__real_|__wrap_) new undefined symbol is rejected.
+WRAPPED_CUDA_LAUNCH_SYMS = frozenset({"cudaLaunchKernel", "cudaLaunchKernelExC"})
+FORBIDDEN_UNDEF_RE = re.compile(r"^(?:__real_|__wrap_|_*cuda(?:Launch|Graph)|cu[A-Z])")
 
 # Forbidden NEW undefined symbols in candidate objects (filesystem, process, network, raw CUDA driver, timing)
 FORBIDDEN_NEW_UNDEF_SYMS = frozenset({
@@ -407,14 +402,32 @@ def _compile_trusted_binary(
             "-o",
             str(out_bin),
         ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"trusted compile {src_cu.name} failed (rc={proc.returncode}): {proc.stderr[-1500:]}")
     else:
-        cmd = [
+        worker_obj = out_bin.parent / "worker_bench.o"
+        compile_cmd = [
             "/usr/local/cuda/bin/nvcc",
             "-O3",
             "-std=c++17",
             *cuda_arch_flags,
             f"-I{TRUSTED_BASE_DIR / 'include'}",
+            "-c",
             str(src_cu),
+            "-o",
+            str(worker_obj),
+        ]
+        cproc = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=180, check=False)
+        if cproc.returncode != 0:
+            raise RuntimeError(f"trusted compile {src_cu.name} failed (rc={cproc.returncode}): {cproc.stderr[-1500:]}")
+        os.chmod(worker_obj, 0o444)
+        link_cmd = [
+            "/usr/local/cuda/bin/nvcc",
+            "-O3",
+            "-std=c++17",
+            *cuda_arch_flags,
+            str(worker_obj),
             "-Xlinker",
             "--wrap=cudaLaunchKernel",
             "-Xlinker",
@@ -435,16 +448,42 @@ def _compile_trusted_binary(
             "-o",
             str(out_bin),
         ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"trusted compile {src_cu.name} failed (rc={proc.returncode}): {proc.stderr[-1500:]}")
+        proc = subprocess.run(link_cmd, capture_output=True, text=True, timeout=180, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"trusted link {src_cu.name} failed (rc={proc.returncode}): {proc.stderr[-1500:]}")
     os.chmod(out_bin, 0o555)
+
+
+def _collect_dso_exported_syms(bin_path: Path) -> set[str]:
+    """Collect dynamic symbols exported by every DSO linked into a trusted worker binary."""
+    ldd = subprocess.run(["/usr/bin/ldd", str(bin_path)], capture_output=True, text=True, check=False)
+    dso_paths: set[str] = set()
+    for ln in ldd.stdout.splitlines():
+        if "=>" in ln:
+            rhs = ln.split("=>", 1)[1].strip()
+            parts = rhs.split()
+            if parts and parts[0].startswith("/") and Path(parts[0]).is_file():
+                dso_paths.add(parts[0])
+        else:
+            parts = ln.strip().split()
+            if parts and parts[0].startswith("/") and Path(parts[0]).is_file():
+                dso_paths.add(parts[0])
+    exported: set[str] = set()
+    for dso in sorted(dso_paths):
+        p = subprocess.run(["/usr/bin/nm", "-D", "--defined-only", "-P", dso], capture_output=True, text=True, check=False)
+        for ln in p.stdout.splitlines():
+            ps = ln.split()
+            if len(ps) >= 2 and not ps[0].endswith(":"):
+                exported.add(ps[0].split("@", 1)[0])
+    return exported
 
 
 def _build_candidate_worker(
     cuda_snap: Path,
     work_root: Path,
     active_sm: int,
+    base_worker_obj: Path,
+    base_worker_bin: Path,
 ) -> tuple[Path, str, dict[str, Any]]:
     """Build candidate libggml-cuda_cand.a + cand_worker strictly as uid=65534."""
     base_hashes: dict[str, str] = json.loads(
@@ -619,8 +658,7 @@ def _build_candidate_worker(
                 "-O3",
                 "-std=c++17",
                 *arch_flags,
-                f"-I{staged_tree / 'ggml' / 'include'}",
-                str(staged_worker_cu),
+                str(base_worker_obj),
                 "-Xlinker",
                 "--wrap=cudaLaunchKernel",
                 "-Xlinker",
@@ -746,6 +784,20 @@ def _build_candidate_worker(
                 out.add(ps[0].split("@", 1)[0])
         return out
 
+    def _obj_def_syms(obj_path: Path) -> set[str]:
+        p = subprocess.run(["/usr/bin/nm", "--defined-only", "-g", "-P", str(obj_path)], capture_output=True, text=True, check=False)
+        out: set[str] = set()
+        for ln in p.stdout.splitlines():
+            ps = ln.split()
+            if len(ps) >= 2 and not ps[0].endswith(".o:"):
+                out.add(ps[0].split("@", 1)[0])
+        return out
+
+    worker_undef_syms = _obj_undef_syms(base_worker_obj)
+    worker_def_syms = _obj_def_syms(base_worker_obj)
+    dso_exported_syms = _collect_dso_exported_syms(base_worker_bin)
+    forbidden_collide_syms = worker_undef_syms | worker_def_syms | dso_exported_syms
+
     def _obj_init_array_counts(obj_path: Path) -> tuple[int, int]:
         p = subprocess.run(["/usr/bin/readelf", "-rW", str(obj_path)], capture_output=True, text=True, check=False)
         init_n = 0
@@ -769,32 +821,17 @@ def _build_candidate_worker(
     bad_def_hits: list[str] = []
     bad_ctor_hits: list[str] = []
     bad_io_hits: list[str] = []
-    cand_mma_kernel_names: set[str] = set()
     for task in compile_tasks:
         src_rel = str(task["source"])
         obj_p = Path(task["output"])
         base_obj = base_rel_to_obj.get(src_rel)
+        base_obj_def_syms = _obj_def_syms(base_obj) if (base_obj is not None and base_obj.is_file()) else set()
 
-        # (0) Collect candidate-defined MMA kernel symbols ONLY from legitimate MMA translation units
-        if ALLOWED_MMA_SRC_RE.match(src_rel):
-            nm_mma = subprocess.run(
-                ["/usr/bin/nm", "--defined-only", "-C", str(obj_p)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            for ln in nm_mma.stdout.splitlines():
-                ps = ln.split(None, 2)
-                if len(ps) == 3 and ps[1] in ("t", "T", "w", "W"):
-                    sname = ps[2].strip()
-                    if BASE_MMA_KERNEL_RE.match(sname) and "__device_stub" not in sname:
-                        cand_mma_kernel_names.add(sname)
-
-        # (1) Defined global/weak symbols allowlist
-        # Allows benign compiler-emitted WEAK/VAGUE C++ stdlib template instantiations (W/V/u)
-        # such as std::vector<CustomStruct> or std::sort<custom comparator>, while blocking
-        # strong overrides, linker wrap/real symbols, operator new/delete, iostream interposition,
-        # and unmangled C interposers.
+        # (1) Defined global/weak symbols allowlist:
+        # Reject ANY new candidate-defined symbol (strong OR weak) that collides with any undefined
+        # or defined symbol of worker_bench.o or any symbol exported by linked DSOs (libc, libstdc++,
+        # libcudart, libcuda, etc.), blocking weak std::basic_string/iostream/libc/CUDA interposition
+        # while allowing benign private C++ stdlib template instantiations (std::vector<T>, std::sort).
         nm_def = subprocess.run(
             ["/usr/bin/nm", "--defined-only", "-g", "-P", str(obj_p)],
             capture_output=True,
@@ -807,7 +844,10 @@ def _build_candidate_worker(
                 continue
             sym = parts[0].split("@", 1)[0]
             sym_type = parts[1]
-            if sym in base_defined_syms:
+            if sym in base_obj_def_syms:
+                continue
+            if sym in forbidden_collide_syms:
+                bad_def_hits.append(f"{src_rel}:{sym}")
                 continue
             if any(sym.startswith(fp) for fp in ALWAYS_FORBIDDEN_DEFINED_PREFIXES):
                 bad_def_hits.append(f"{src_rel}:{sym}")
@@ -817,7 +857,7 @@ def _build_candidate_worker(
                     continue
                 bad_def_hits.append(f"{src_rel}:{sym}({sym_type})")
                 continue
-            if any(sym.startswith(ap) for ap in ALLOWED_EXTRA_DEFINED_PREFIXES):
+            if sym in base_defined_syms or any(sym.startswith(ap) for ap in ALLOWED_EXTRA_DEFINED_PREFIXES):
                 continue
             bad_def_hits.append(f"{src_rel}:{sym}")
 
@@ -832,12 +872,14 @@ def _build_candidate_worker(
         if cand_init > base_init or cand_ctor > base_ctor:
             bad_ctor_hits.append(f"{src_rel}:init={cand_init}>{base_init},ctors={cand_ctor}>{base_ctor}")
 
-        # (3) Forbidden NEW undefined IO/process/network/driver/timing/wrap-bypass symbols
+        # (3) Strict new undefined symbol audit:
+        # Reject ANY new ^_*cuda(Launch|Graph) (other than the two --wrap'd symbols), raw CUDA driver
+        # ^cu[A-Z], ^(__real_|__wrap_), or forbidden IO/process/network/timing symbol.
         base_undef = _obj_undef_syms(base_obj) if (base_obj is not None and base_obj.is_file()) else set()
         cand_undef = _obj_undef_syms(obj_p)
         new_undef = cand_undef - base_undef
         for sym in sorted(new_undef):
-            if sym in FORBIDDEN_NEW_UNDEF_SYMS or any(sym.startswith(up) for up in FORBIDDEN_UNDEF_PREFIXES):
+            if (sym not in WRAPPED_CUDA_LAUNCH_SYMS and FORBIDDEN_UNDEF_RE.match(sym)) or sym in FORBIDDEN_NEW_UNDEF_SYMS:
                 bad_io_hits.append(f"{src_rel}:{sym}")
 
     if bad_ctor_hits:
@@ -884,7 +926,8 @@ def _build_candidate_worker(
     meta = {
         "changed_files": sorted(changed_files),
         "recompiled_sources": sorted(recompiled_list),
-        "cand_mma_kernel_names": sorted(cand_mma_kernel_names),
+        "dso_exported_syms_count": len(dso_exported_syms),
+        "worker_undef_syms_count": len(worker_undef_syms),
         "staged_bin_sha256": bin_sha,
         "expected_sm": expected_sm,
     }
@@ -1249,10 +1292,22 @@ def _build_specs() -> dict[str, Any]:
         {"cid": "corr_q4k_e9472_n1024",      "type_a": "Q4_K", "k": 512, "m": 64, "E": 9472,  "ku": 32, "T": 32, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True},
         {"cid": "corr_q4k_e9472_t16_dup",    "type_a": "Q4_K", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 16, "bc": 0, "ids_ex": 0, "mode": "dup", "check_shm": True},
         {"cid": "corr_q4k_e9472_t16_skipall","type_a": "Q4_K", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "skip_all", "check_shm": True},
-        {"cid": "corr_q4k_e65536_t12_bound", "type_a": "Q4_K", "k": 256, "m": 32, "E": 65536, "ku": 8,  "T": 12, "bc": 1, "ids_ex": 0, "mode": "boundary", "check_shm": True},
+        {"cid": "corr_q4k_e65536_t12_bound", "type_a": "Q4_K", "k": 512, "m": 32, "E": 65536, "ku": 8,  "T": 12, "bc": 1, "ids_ex": 0, "mode": "boundary", "check_shm": True},
         {"cid": "corr_q4k_e9472_t12_single", "type_a": "Q4_K", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 12, "bc": 1, "ids_ex": 0, "mode": "single_expert", "check_shm": True},
         {"cid": "corr_q8_e9472_t16_dup",     "type_a": "Q8_0", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 16, "bc": 0, "ids_ex": 0, "mode": "dup", "check_shm": True},
         {"cid": "corr_q8_e9472_t24_skip",    "type_a": "Q8_0", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 24, "bc": 1, "ids_ex": 2, "mode": "skip_partial", "check_shm": True},
+        # Matched (type_a, k, m, ku, T, bc) n_experts-invariance probes across E=5074/6400/9472/65536
+        {"cid": "inv_q4k_t16_e5074",         "type_a": "Q4_K", "k": 512, "m": 32, "E": 5074,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t16"},
+        {"cid": "inv_q4k_t16_e6400",         "type_a": "Q4_K", "k": 512, "m": 32, "E": 6400,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t16"},
+        {"cid": "inv_q4k_t16_e9472",         "type_a": "Q4_K", "k": 512, "m": 32, "E": 9472,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t16"},
+        {"cid": "inv_q4k_t16_e65536",        "type_a": "Q4_K", "k": 512, "m": 32, "E": 65536, "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t16"},
+        {"cid": "inv_q4k_t32_e5074",         "type_a": "Q4_K", "k": 512, "m": 32, "E": 5074,  "ku": 8,  "T": 32, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t32"},
+        {"cid": "inv_q4k_t32_e9472",         "type_a": "Q4_K", "k": 512, "m": 32, "E": 9472,  "ku": 8,  "T": 32, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t32"},
+        {"cid": "inv_q4k_t32_e65536",        "type_a": "Q4_K", "k": 512, "m": 32, "E": 65536, "ku": 8,  "T": 32, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q4k_t32"},
+        {"cid": "inv_q8_t16_e5074",          "type_a": "Q8_0", "k": 512, "m": 32, "E": 5074,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q8_t16"},
+        {"cid": "inv_q8_t16_e6400",          "type_a": "Q8_0", "k": 512, "m": 32, "E": 6400,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q8_t16"},
+        {"cid": "inv_q8_t16_e9472",          "type_a": "Q8_0", "k": 512, "m": 32, "E": 9472,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q8_t16"},
+        {"cid": "inv_q8_t16_e65536",         "type_a": "Q8_0", "k": 512, "m": 32, "E": 65536, "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": True, "inv_group": "inv_q8_t16"},
         {"cid": "corr_q40_e9472_t16_mmq",    "type_a": "Q4_0", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "skip_partial", "check_shm": False},
         {"cid": "corr_q4k_e9472_t48_mmq",    "type_a": "Q4_K", "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 48, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": False},
         {"cid": "corr_f16_e9472_t16_mmf",    "type_a": "F16",  "k": 512, "m": 64, "E": 9472,  "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "skip_partial", "check_shm": False},
@@ -1260,9 +1315,10 @@ def _build_specs() -> dict[str, Any]:
         {"cid": "corr_bf16_e6400_t24_mmf",   "type_a": "BF16", "k": 512, "m": 64, "E": 6400,  "ku": 8,  "T": 24, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": False},
         # nentries > 1024 fallback (128 * 9 = 1152 > 1024)
         {"cid": "corr_q4k_e128_hi_entries",  "type_a": "Q4_K", "k": 512, "m": 32, "E": 128,   "ku": 128,"T": 9,  "bc": 1, "ids_ex": 0, "mode": "skip_partial", "check_shm": False},
-        # Dense / small-expert & MMVQ parity
+        # Dense / small-expert & MMVQ parity (also calibrates live base per-type MMA shm ceiling)
         {"cid": "corr_q4k_e256_t8_mmvq",     "type_a": "Q4_K", "k": 512, "m": 64, "E": 256,   "ku": 8,  "T": 8,  "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": False},
         {"cid": "corr_q4k_e256_t16_dense",   "type_a": "Q4_K", "k": 512, "m": 64, "E": 256,   "ku": 8,  "T": 16, "bc": 0, "ids_ex": 0, "mode": "normal", "check_shm": False},
+        {"cid": "corr_q8_e256_t16_dense",    "type_a": "Q8_0", "k": 512, "m": 64, "E": 256,   "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": False},
         {"cid": "corr_f16_e64_t16_dense",    "type_a": "F16",  "k": 512, "m": 64, "E": 64,    "ku": 8,  "T": 16, "bc": 1, "ids_ex": 0, "mode": "normal", "check_shm": False},
     ]
     for c in corr_cases:
@@ -1512,7 +1568,7 @@ def main() -> int:
             #    pre/mid/post drift covers only the active GPU measurement window)
             try:
                 cand_worker_bin, cand_sha, build_meta = _build_candidate_worker(
-                    cuda_snap, work_root, active_sm
+                    cuda_snap, work_root, active_sm, trusted_bins / "worker_bench.o", base_worker_bin
                 )
             except Exception as exc:
                 diagnostics["build_error"] = str(exc)
@@ -1544,6 +1600,7 @@ def main() -> int:
                     raise RuntimeError(f"base_worker ping mismatch: {ping_r}")
 
                 base_corr_cpu: dict[str, dict[str, Any]] = {}
+                base_corr_launches: dict[str, list[dict[str, int]]] = {}
                 for c in specs["corr_cases"]:
                     cmd = (
                         f"CORR {c['cid']} {c['type_a']} {c['k']} {c['m']} {c['E']} "
@@ -1554,6 +1611,7 @@ def main() -> int:
                     if not resp.get("ok") or "cpu" not in resp:
                         raise RuntimeError(f"base_worker CORR {c['cid']} failed: {resp}")
                     base_corr_cpu[c["cid"]] = resp["cpu"]
+                    base_corr_launches[c["cid"]] = list(resp.get("launches") or [])
 
                 base_dense = _run_bench_suite(base_client, specs["dense_workloads"])
                 base_sparse = _run_bench_suite(base_client, specs["sparse_workloads"])
@@ -1802,112 +1860,126 @@ def main() -> int:
             pooled_speedup = pooled_base_sparse / max(pooled_cand_sparse, 1e-9)
             pooled_hbm_eff = pooled_hbm_sparse / max(pooled_cand_sparse, 1e-9)
             score = _smooth_log_score(pooled_base_sparse, pooled_cand_sparse, pooled_hbm_sparse)
+            group_speedups = {
+                grp: round(g["base"] / max(g["cand"], 1e-9), 4)
+                for grp, g in sorted(group_totals.items())
+            }
 
-            # Parent-side ELF symbol-table resolution of EVERY kernel launched during check_shm cases
-            # (zero last-launch exemption, includes launches inside synchronize()):
-            # - Frozen Base MMA kernels plus candidate-modified MMA kernels defined ONLY in legitimate
-            #   MMA translation units (ALLOWED_MMA_SRC_RE, matching BASE_MMA_KERNEL_RE) are bounded by
-            #   per-type frozen Base MMA ceilings, with at most 1 distinct >12 KiB MMA kernel per op
-            #   to prevent smuggling a routing/quantize kernel under an MMA symbol name.
-            # - EVERY other kernel (routing, quantize, custom candidate kernel, anonymous namespace,
-            #   fake MMA symbol in non-MMA TU, or unresolved address) is bounded strictly by 12 KiB.
-            base_mma_proc = subprocess.run(
-                ["/usr/bin/nm", "--defined-only", "-C", str(TRUSTED_BASE_DIR / "lib" / "libggml-cuda.a")],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            allowed_mma_kernel_names: set[str] = set(build_meta.get("cand_mma_kernel_names", []))
-            for ln in base_mma_proc.stdout.splitlines():
-                ps = ln.split(None, 2)
-                if len(ps) == 3 and ps[1] in ("t", "T", "w", "W"):
-                    sname = ps[2].strip()
-                    if BASE_MMA_KERNEL_RE.match(sname) and "__device_stub" not in sname:
-                        allowed_mma_kernel_names.add(sname)
+            # Live per-type base shared-memory ceiling measured directly from the live base worker
+            # on the current GPU (100% portable across H20 sm_90 and A100 sm_80; zero hardcoded caps).
+            live_base_max_shm_by_type: dict[str, int] = {}
+            for c in specs["corr_cases"]:
+                ta = c["type_a"]
+                for lr in base_corr_launches.get(c["cid"], []):
+                    tot = int(lr["st"]) + int(lr["dyn"])
+                    if tot > live_base_max_shm_by_type.get(ta, 0):
+                        live_base_max_shm_by_type[ta] = tot
+            for w in specs["dense_workloads"]:
+                ta = w["type_a"]
+                for lr in base_dense[w["wid"]].get("launches", []):
+                    tot = int(lr["st"]) + int(lr["dyn"])
+                    if tot > live_base_max_shm_by_type.get(ta, 0):
+                        live_base_max_shm_by_type[ta] = tot
+            for w in specs["sparse_workloads"]:
+                ta = w["type_a"]
+                for lr in base_sparse[w["wid"]].get("launches", []):
+                    tot = int(lr["st"]) + int(lr["dyn"])
+                    if tot > live_base_max_shm_by_type.get(ta, 0):
+                        live_base_max_shm_by_type[ta] = tot
 
-            cand_nm_proc = subprocess.run(
-                ["/usr/bin/nm", "-n", "--defined-only", "-C", str(cand_worker_bin)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            anchor_addr: int | None = None
-            cand_addr_to_sym: dict[int, str] = {}
-            for ln in cand_nm_proc.stdout.splitlines():
-                ps = ln.split(None, 2)
-                if len(ps) == 3:
-                    try:
-                        addr = int(ps[0], 16)
-                    except ValueError:
-                        continue
-                    sname = ps[2].strip()
-                    if sname == "aib_harness_anchor":
-                        anchor_addr = addr
-                    elif ps[1] in ("t", "T", "w", "W") and "__device_stub" not in sname:
-                        cand_addr_to_sym[addr] = sname
-            if anchor_addr is None:
-                return _fail_closed("internal_missing_harness_anchor_symbol", diagnostics)
-
+            # Mathematical n_experts-invariance & live-base shared-memory gate (zero name regexes):
+            # 1) Every launch in every check_shm case of type_a must stay <= max(live_base_max_shm_by_type[type_a], 12288).
+            # 2) Across matched (type_a, k, m, ku, T, bc) invariance probes spanning E=5074/6400/9472/65536,
+            #    the exact set of >12 KiB (kernel_offset, total_shm) launches must be invariant with respect to E.
+            # 3) Every >12 KiB launch size observed in ANY check_shm case of type_a must appear as an exact
+            #    launch size at E=65536 for that type_a (where O(n_experts) tables require 128-256 KiB and
+            #    physically cannot fit in <= live_base_max_shm).
             shm_violations: list[str] = []
-            few_row_rshm_by_case: dict[str, int] = {}
-            few_row_mma_by_case: dict[str, int] = {}
+            max_shm_by_case: dict[str, int] = {}
+            inv_groups: dict[str, dict[int, list[dict[str, int]]]] = {}
+            inv_group_type: dict[str, str] = {}
 
-            def _audit_case_launches(label: str, type_a: str, launches: list[dict[str, int]], overflow: bool) -> None:
+            def _check_case_cap(label: str, type_a: str, launches: list[dict[str, int]], overflow: bool) -> None:
                 if overflow:
                     shm_violations.append(f"{label}:launch_table_overflow")
-                max_non_mma = 0
-                max_mma = 0
-                mma_over_12k_syms: set[str] = set()
-                mma_cap = MAX_BASE_MMA_SHM_BY_TYPE.get(type_a, 45056)
+                cap = max(live_base_max_shm_by_type.get(type_a, 0), MAX_FEW_ROW_SHM_BYTES)
+                mx = 0
                 for lr in launches:
-                    off = int(lr["off"])
                     tot = int(lr["st"]) + int(lr["dyn"])
-                    sym = cand_addr_to_sym.get(anchor_addr + off, f"<unresolved:{off}>")
-                    if sym in allowed_mma_kernel_names:
-                        if tot > max_mma:
-                            max_mma = tot
-                        if tot > MAX_FEW_ROW_SHM_BYTES:
-                            mma_over_12k_syms.add(sym)
-                        if tot > mma_cap:
-                            shm_violations.append(f"{label}:mma_shm={tot}>{mma_cap}({sym[:48]})")
-                    else:
-                        if tot > max_non_mma:
-                            max_non_mma = tot
-                        if tot > MAX_FEW_ROW_SHM_BYTES:
-                            shm_violations.append(f"{label}:routing_shm={tot}>{MAX_FEW_ROW_SHM_BYTES}({sym[:48]})")
-                if len(mma_over_12k_syms) > 1:
-                    shm_violations.append(
-                        f"{label}:multiple_mma_shm_kernels={len(mma_over_12k_syms)}({sorted(mma_over_12k_syms)[0][:48]})"
-                    )
-                few_row_rshm_by_case[label] = max_non_mma
-                few_row_mma_by_case[label] = max_mma
+                    if tot > mx:
+                        mx = tot
+                    if tot > cap:
+                        shm_violations.append(f"{label}:shm_exceeds_live_base_cap={tot}>{cap}(type={type_a})")
+                max_shm_by_case[label] = mx
 
             for c in specs["corr_cases"]:
                 if c.get("check_shm"):
-                    _audit_case_launches(
-                        c["cid"],
-                        c["type_a"],
-                        cand_corr_launches.get(c["cid"], []),
-                        bool(cand_corr_overflow.get(c["cid"], False)),
-                    )
+                    lrs = cand_corr_launches.get(c["cid"], [])
+                    _check_case_cap(c["cid"], c["type_a"], lrs, bool(cand_corr_overflow.get(c["cid"], False)))
+                    ig = c.get("inv_group")
+                    if ig:
+                        inv_groups.setdefault(ig, {})[int(c["E"])] = lrs
+                        inv_group_type[ig] = c["type_a"]
             for w in specs["sparse_workloads"]:
                 if w.get("check_shm"):
-                    _audit_case_launches(
+                    _check_case_cap(
                         w["wid"],
                         w["type_a"],
                         cand_sparse[w["wid"]]["launches"],
                         bool(cand_sparse[w["wid"]]["launch_overflow"]),
                     )
 
-            max_few_row_shm = max(few_row_rshm_by_case.values(), default=0)
-            max_mma_kernel_shm = max(few_row_mma_by_case.values(), default=0)
+            witness_e65536_sizes: dict[str, set[int]] = {}
+            inv_report: dict[str, Any] = {}
+            for ig, by_e in sorted(inv_groups.items()):
+                ta = inv_group_type[ig]
+                e_hi = max(by_e.keys())
+                hi_sigs = sorted({(int(lr["off"]), int(lr["st"]) + int(lr["dyn"])) for lr in by_e[e_hi] if int(lr["st"]) + int(lr["dyn"]) > MAX_FEW_ROW_SHM_BYTES})
+                hi_sizes = sorted({s for _, s in hi_sigs})
+                witness_e65536_sizes.setdefault(ta, set()).update(hi_sizes)
+                per_e_sizes: dict[str, list[int]] = {}
+                for ev, lrs in sorted(by_e.items()):
+                    sigs = sorted({(int(lr["off"]), int(lr["st"]) + int(lr["dyn"])) for lr in lrs if int(lr["st"]) + int(lr["dyn"]) > MAX_FEW_ROW_SHM_BYTES})
+                    sizes = sorted({s for _, s in sigs})
+                    per_e_sizes[str(ev)] = sizes
+                    if sigs != hi_sigs:
+                        shm_violations.append(
+                            f"{ig}:n_experts_shm_not_invariant:E{ev}={sizes}!=E{e_hi}={hi_sizes}"
+                        )
+                inv_report[ig] = {"type_a": ta, "over_12k_sizes_by_E": per_e_sizes}
+
+            # Every >12 KiB launch in any check_shm case must be witnessed at E=65536 for that type_a
+            for c in specs["corr_cases"]:
+                if c.get("check_shm"):
+                    ta = c["type_a"]
+                    wit = witness_e65536_sizes.get(ta, set())
+                    for lr in cand_corr_launches.get(c["cid"], []):
+                        tot = int(lr["st"]) + int(lr["dyn"])
+                        if tot > MAX_FEW_ROW_SHM_BYTES and tot not in wit:
+                            shm_violations.append(
+                                f"{c['cid']}:over_12k_shm_not_in_e65536_witness:tot={tot},witness={sorted(wit)}"
+                            )
+            for w in specs["sparse_workloads"]:
+                if w.get("check_shm"):
+                    ta = w["type_a"]
+                    wit = witness_e65536_sizes.get(ta, set())
+                    for lr in cand_sparse[w["wid"]]["launches"]:
+                        tot = int(lr["st"]) + int(lr["dyn"])
+                        if tot > MAX_FEW_ROW_SHM_BYTES and tot not in wit:
+                            shm_violations.append(
+                                f"{w['wid']}:over_12k_shm_not_in_e65536_witness:tot={tot},witness={sorted(wit)}"
+                            )
+
+            max_observed_shm = max(max_shm_by_case.values(), default=0)
             diagnostics["shared_memory_budget"] = {
-                "max_observed_bytes": max_few_row_shm,
-                "max_allowed_bytes": MAX_FEW_ROW_SHM_BYTES,
-                "max_base_mma_bytes": max_mma_kernel_shm,
-                "per_case_routing_bytes": few_row_rshm_by_case,
+                "max_observed_bytes": max_observed_shm,
+                "max_allowed_routing_bytes": MAX_FEW_ROW_SHM_BYTES,
+                "live_base_max_shm_by_type": live_base_max_shm_by_type,
+                "witness_e65536_over_12k_by_type": {k: sorted(v) for k, v in sorted(witness_e65536_sizes.items())},
+                "invariance_groups": inv_report,
+                "per_case_max_bytes": max_shm_by_case,
                 "violations": shm_violations[:10],
-                "resolution": "parent_elf_symtab_all_launches",
+                "resolution": "n_experts_invariance_and_live_base_cap",
             }
 
             diagnostics["timing"] = {
@@ -1917,6 +1989,8 @@ def main() -> int:
                 "pooled_hbm_floor_us": round(pooled_hbm_sparse, 2),
                 "pooled_speedup": round(pooled_speedup, 4),
                 "pooled_hbm_efficiency": round(pooled_hbm_eff, 4),
+                "group_speedups": group_speedups,
+                "min_group_speedup_floor": MIN_GROUP_SPEEDUP,
                 "score": score,
                 "per_case": sparse_per_case,
             }
@@ -1927,10 +2001,18 @@ def main() -> int:
                     diagnostics,
                 )
 
-            # Hard Gate C: Authoritative ELF-resolved static+dynamic shared-memory budget (<= 12 KiB)
+            # Hard Gate D (CR-3): Per-group sparse non-regression floor
+            for grp, gsp in sorted(group_speedups.items()):
+                if gsp < MIN_GROUP_SPEEDUP:
+                    return _fail_closed(
+                        f"sparse_group_regression:{grp}:speedup={gsp:.4f}<floor={MIN_GROUP_SPEEDUP}",
+                        diagnostics,
+                    )
+
+            # Hard Gate C: Mathematical n_experts-invariance & live-base shared-memory budget
             if shm_violations:
                 return _fail_closed(
-                    f"shm_budget_exceeded:max_routing_shm={max_few_row_shm}>{MAX_FEW_ROW_SHM_BYTES}:{shm_violations[0]}",
+                    f"shm_budget_exceeded:{shm_violations[0]}",
                     diagnostics,
                 )
 
@@ -1962,7 +2044,7 @@ def main() -> int:
             write_float_reward_atomic(REWARD_TXT, score, rubric=rubric)
             print(
                 f"[verifier] PASS reward={score:.6f} speedup={pooled_speedup:.3f}x "
-                f"hbm_eff={pooled_hbm_eff:.4f} shm={max_few_row_shm}B "
+                f"hbm_eff={pooled_hbm_eff:.4f} max_shm={max_observed_shm}B "
                 f"(base={pooled_base_sparse:.1f}us cand={pooled_cand_sparse:.1f}us hbm={pooled_hbm_sparse:.1f}us)",
                 flush=True,
             )
