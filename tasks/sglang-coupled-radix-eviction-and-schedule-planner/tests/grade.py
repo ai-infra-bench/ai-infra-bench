@@ -1474,58 +1474,60 @@ def main() -> int:
 
             # 3. Run unmodified baseline in isolated unprivileged worker.
             base_results: dict[str, dict[str, Any]] = {}
-            with interactive_session.InteractiveWorkerSession(
-                args.worker,
-                base_snap_py,
-                work_dir=tmp_path / "base_work",
-                python_bin=args.python_bin,
-                extra_env=extra_env,
-                use_setpriv=use_setpriv,
-                default_timeout_sec=180.0,
-            ) as base_sess:
-                if not _rpc(base_sess, {"cmd": "ping"}).get("ok"):
-                    raise RuntimeError("baseline worker ping failed")
-                for trace in traces:
-                    res = _run_trace_on_session(base_sess, trace, is_baseline=True)
-                    tid = trace["trace_id"]
-                    if cost_opts[tid] > res["total_cost"] + 1e-6:
-                        raise RuntimeError(
-                            f"LOWER BOUND VIOLATION on baseline {tid}: "
-                            f"cost_opt={cost_opts[tid]} > base={res['total_cost']}"
-                        )
-                    base_results[tid] = res
-                _rpc(base_sess, {"cmd": "shutdown"})
-
-            if os.geteuid() == 0 and use_setpriv is not False:
-                verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+            try:
+                with interactive_session.InteractiveWorkerSession(
+                    args.worker,
+                    base_snap_py,
+                    work_dir=tmp_path / "base_work",
+                    python_bin=args.python_bin,
+                    extra_env=extra_env,
+                    use_setpriv=use_setpriv,
+                    default_timeout_sec=180.0,
+                ) as base_sess:
+                    if not _rpc(base_sess, {"cmd": "ping"}).get("ok"):
+                        raise RuntimeError("baseline worker ping failed")
+                    for trace in traces:
+                        res = _run_trace_on_session(base_sess, trace, is_baseline=True)
+                        tid = trace["trace_id"]
+                        if cost_opts[tid] > res["total_cost"] + 1e-6:
+                            raise RuntimeError(
+                                f"LOWER BOUND VIOLATION on baseline {tid}: "
+                                f"cost_opt={cost_opts[tid]} > base={res['total_cost']}"
+                            )
+                        base_results[tid] = res
+                    _rpc(base_sess, {"cmd": "shutdown"})
+            finally:
+                if os.geteuid() == 0 and use_setpriv is not False:
+                    verifier_lib.terminate_agent_processes(65534, max_rounds=50)
 
             # 4. Run candidate probes + all 5 hidden traces in fresh isolated worker.
             cand_results: dict[str, dict[str, Any]] = {}
-            with interactive_session.InteractiveWorkerSession(
-                args.worker,
-                cand_snap_py,
-                work_dir=tmp_path / "cand_work",
-                python_bin=args.python_bin,
-                extra_env=extra_env,
-                use_setpriv=use_setpriv,
-                default_timeout_sec=180.0,
-            ) as cand_sess:
-                if not _rpc(cand_sess, {"cmd": "ping"}).get("ok"):
-                    raise RuntimeError("candidate worker ping failed")
-                _verify_probes(cand_sess, probe_salt)
-                for trace in traces:
-                    res = _run_trace_on_session(cand_sess, trace, is_baseline=False)
-                    tid = trace["trace_id"]
-                    if cost_opts[tid] > res["total_cost"] + 1e-6:
-                        raise RuntimeError(
-                            f"LOWER BOUND VIOLATION on candidate {tid}: "
-                            f"cost_opt={cost_opts[tid]} > cand={res['total_cost']}"
-                        )
-                    cand_results[tid] = res
-                _rpc(cand_sess, {"cmd": "shutdown"})
-
-            if os.geteuid() == 0 and use_setpriv is not False:
-                verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+            try:
+                with interactive_session.InteractiveWorkerSession(
+                    args.worker,
+                    cand_snap_py,
+                    work_dir=tmp_path / "cand_work",
+                    python_bin=args.python_bin,
+                    extra_env=extra_env,
+                    use_setpriv=use_setpriv,
+                    default_timeout_sec=180.0,
+                ) as cand_sess:
+                    if not _rpc(cand_sess, {"cmd": "ping"}).get("ok"):
+                        raise RuntimeError("candidate worker ping failed")
+                    _verify_probes(cand_sess, probe_salt)
+                    for trace in traces:
+                        res = _run_trace_on_session(cand_sess, trace, is_baseline=False)
+                        tid = trace["trace_id"]
+                        if cost_opts[tid] > res["total_cost"] + 1e-6:
+                            raise RuntimeError(
+                                f"LOWER BOUND VIOLATION on candidate {tid}: "
+                                f"cost_opt={cost_opts[tid]} > cand={res['total_cost']}"
+                            )
+                        cand_results[tid] = res
+                    _rpc(cand_sess, {"cmd": "shutdown"})
+            finally:
+                if os.geteuid() == 0 and use_setpriv is not False:
+                    verifier_lib.terminate_agent_processes(65534, max_rounds=50)
 
         # 5. Latency gate (both worker decision_ms and trusted parent RTT) & scoring.
         trace_scores: dict[str, float] = {}

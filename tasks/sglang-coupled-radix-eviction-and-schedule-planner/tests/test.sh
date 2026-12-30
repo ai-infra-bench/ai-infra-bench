@@ -66,10 +66,20 @@ install -o root -g root -m 644 /tests/worker.py /opt/sglang-verifier/worker.py
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
-# 2. Convergently terminate all non-exempt agent-uid processes via shared verifier_lib.py.
+# 2. Convergently terminate all non-exempt agent-uid and worker-uid (65534) processes via shared verifier_lib.py.
 stop_agent() {
   /usr/local/bin/python3 -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
 }
+
+stop_worker_uid() {
+  /usr/local/bin/python3 -I -c 'import sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(65534, max_rounds=50)'
+}
+
+reap_all_on_exit() {
+  stop_worker_uid || true
+  stop_agent || true
+}
+trap reap_all_on_exit EXIT
 
 grade_rc=0
 cleanup_rc=0
@@ -81,6 +91,7 @@ if [ "$cleanup_rc" -eq 0 ]; then
     --worker /opt/sglang-verifier/worker.py \
     --reward-txt /logs/verifier/reward.txt \
     --report /logs/verifier/report.json || grade_rc=$?
+  stop_worker_uid || cleanup_rc=$?
   stop_agent || cleanup_rc=$?
 else
   echo "agent processes are still running; not grading"

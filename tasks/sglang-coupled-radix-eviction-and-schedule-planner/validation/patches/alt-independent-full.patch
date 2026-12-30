@@ -1,0 +1,255 @@
+diff --git a/python/sglang/srt/managers/schedule_policies/coupled_policy.py b/python/sglang/srt/managers/schedule_policies/coupled_policy.py
+new file mode 100644
+index 0000000..1c1dd33
+--- /dev/null
++++ b/python/sglang/srt/managers/schedule_policies/coupled_policy.py
+@@ -0,0 +1,161 @@
++"""Independent coupled admission and cache-demand coordinator for LPM priority queues."""
++
++from __future__ import annotations
++
++import hashlib
++from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
++
++from sglang.srt.mem_cache.evict_policy import set_queued_node_demand
++
++if TYPE_CHECKING:
++    from sglang.srt.managers.req import Req
++    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
++
++
++class CoupledAdmissionCoordinator:
++    """Coordinates tree-demand eviction hints, uncached-branch dedup, KV headroom,
++    and chunked-prefill budget sharing without modifying RadixCache."""
++
++    def __init__(self, tree_cache: BasePrefixCache) -> None:
++        self._cache = tree_cache
++        self._deferred_ids: Set[str] = set()
++        self._last_clock: float = 0.0
++        self._active_running: int = 0
++
++    def observe_context(
++        self, running_reqs: Optional[List[Req]], consensus_now: Optional[float]
++    ) -> None:
++        self._active_running = len(running_reqs) if running_reqs is not None else 0
++        if consensus_now is not None:
++            self._last_clock = float(consensus_now)
++
++    def is_deferred(self, rid: str) -> bool:
++        return rid in self._deferred_ids
++
++    @staticmethod
++    def _uncached_span(req: Req, page_size: int) -> int:
++        return max(page_size, len(req.origin_input_ids) - req.num_matched_prefix_tokens)
++
++    @staticmethod
++    def _deadline_margin(req: Req, now: float, page_size: int) -> float:
++        params = getattr(req.sampling_params, "custom_params", None) or {}
++        target = float(params.get("ttft_slo", 20))
++        age = max(0.0, now - float(req.time_stats.wait_queue_entry_time))
++        work = max(page_size, len(req.origin_input_ids) - req.num_matched_prefix_tokens)
++        return target - age - max(1.0, work / 160.0)
++
++    def _publish_tree_demand(self, queue: List[Req]) -> None:
++        root = getattr(self._cache, "root_node", None)
++        demand: Dict[int, int] = {}
++        for item in queue:
++            weight = 3 if int(item.priority) <= 0 else (2 if int(item.priority) == 1 else 1)
++            cursor = getattr(item, "last_node", None)
++            while cursor is not None and cursor is not root:
++                key = id(cursor)
++                demand[key] = demand.get(key, 0) + weight
++                cursor = getattr(cursor, "parent", None)
++        set_queued_node_demand(demand)
++
++    @staticmethod
++    def _branch_digest(req: Req, offset: int, span: int) -> bytes:
++        h = hashlib.blake2b(digest_size=12)
++        h.update(str(req.extra_key or "").encode("utf-8"))
++        h.update(b"|")
++        h.update(str(req.cache_salt or "").encode("utf-8"))
++        h.update(b"|")
++        h.update(str(offset).encode("ascii"))
++        h.update(b"|")
++        h.update(memoryview(req.origin_input_ids[offset : offset + span]))
++        return h.digest()
++
++    def coordinate_queue(
++        self,
++        queue: List[Req],
++        deprioritized: Set[int],
++        priority_sign: int,
++    ) -> None:
++        page_size = max(1, int(getattr(self._cache, "page_size", 1)))
++        self._publish_tree_demand(queue)
++        self._deferred_ids.clear()
++
++        # Group requests sharing >= 2 pages of uncached tokens past their current match.
++        window = 2 * page_size
++        clusters: Dict[bytes, List[Req]] = {}
++        for req in queue:
++            matched = req.num_matched_prefix_tokens
++            if len(req.origin_input_ids) - matched >= window + page_size:
++                fp = self._branch_digest(req, matched, window)
++                clusters.setdefault(fp, []).append(req)
++
++        for members in clusters.values():
++            if len(members) <= 1:
++                continue
++            members.sort(
++                key=lambda r: (
++                    r.priority * priority_sign,
++                    self._uncached_span(r, page_size),
++                    r.time_stats.wait_queue_entry_time,
++                )
++            )
++            for follower in members[1:]:
++                deprioritized.add(follower.rid)
++                self._deferred_ids.add(follower.rid)
++
++        # Apply decode-headroom guard for low-urgency bulk requests under KV pressure.
++        alloc = getattr(self._cache, "token_to_kv_pool_allocator", None)
++        cap = int(getattr(alloc, "size", 0) or 0)
++        locked = int(self._cache.protected_size()) if hasattr(self._cache, "protected_size") else 0
++        decode_reserve = self._active_running * page_size
++        if cap > 0 and self._active_running >= 3:
++            for req in queue:
++                if int(req.priority) >= 2:
++                    need = self._uncached_span(req, page_size)
++                    if locked + decode_reserve + need > int(0.84 * cap):
++                        self._deferred_ids.add(req.rid)
++
++        # Ensure liveness if idle and every waiter was deferred.
++        if self._active_running == 0 and queue and len(self._deferred_ids) >= len(queue):
++            best = min(
++                queue,
++                key=lambda r: (
++                    r.priority * priority_sign,
++                    self._uncached_span(r, page_size),
++                ),
++            )
++            self._deferred_ids.discard(best.rid)
++
++        now = self._last_clock
++        queue.sort(
++            key=lambda r: (
++                1 if (r.rid in deprioritized or r.rid in self._deferred_ids) else 0,
++                0 if self._deadline_margin(r, now, page_size) <= 1.5 else 1,
++                r.priority * priority_sign,
++                self._deadline_margin(r, now, page_size),
++                self._uncached_span(r, page_size),
++                -r.num_matched_prefix_tokens,
++            )
++        )
++
++    def build_chunk_share(
++        self,
++        chunked_req: Req,
++        waiting: List[Req],
++        budget: int,
++        page_size: int,
++        priority_tier_fn: Callable[[Req], int],
++    ) -> Optional[Tuple[int, Callable[[Req, int], bool]]]:
++        if budget < 2 * page_size or not waiting:
++            return None
++        active_tier = priority_tier_fn(chunked_req)
++        urgent = [r for r in waiting if priority_tier_fn(r) < active_tier]
++        if not urgent:
++            return None
++        # Hold one page for the in-progress chunk while urgent short prefills drain.
++        floor_tokens = max(page_size, ((budget // 4) // page_size) * page_size)
++
++        def _permit(candidate: Req, free_tokens: int) -> bool:
++            if priority_tier_fn(candidate) >= active_tier:
++                return False
++            return self._uncached_span(candidate, page_size) <= free_tokens
++
++        return floor_tokens, _permit
+diff --git a/python/sglang/srt/managers/schedule_policies/planner.py b/python/sglang/srt/managers/schedule_policies/planner.py
+index 6ceb38a..c32941a 100644
+--- a/python/sglang/srt/managers/schedule_policies/planner.py
++++ b/python/sglang/srt/managers/schedule_policies/planner.py
+@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+ from sglang.srt.environ import envs
+ from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
+ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
++from sglang.srt.managers.schedule_policies.coupled_policy import CoupledAdmissionCoordinator
+ from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+ from sglang.srt.managers.schedule_policies.rankers.base import (
+     BaseRanker,
+@@ -225,6 +226,7 @@ class SchedulePlanner:
+         self._forced_skip = ForcedChunkSkip(
+             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+         )
++        self._coupled = CoupledAdmissionCoordinator(tree_cache)
+ 
+     def calc_priority(
+         self,
+@@ -258,6 +260,7 @@ class SchedulePlanner:
+             return self._bounded.order(tail)
+ 
+         if self._lpm_with_priority:
++            self._coupled.observe_context(running_reqs, consensus_now)
+             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+ 
+         ranker = self._active_ranker(waiting_queue)
+@@ -326,7 +329,9 @@ class SchedulePlanner:
+         temporary_deprioritized = self._compute_prefix_matches(
+             head, self.ranker.match_plan.leader_key
+         )
+-        self.ranker.sort(head, temporary_deprioritized)
++        self._coupled.coordinate_queue(
++            head, temporary_deprioritized, self._priority_fcfs.priority_sign
++        )
+         return head + tail
+ 
+     def _matches_unranked_waiting(self) -> bool:
+@@ -373,6 +378,8 @@ class SchedulePlanner:
+         yield from self._bounded.candidates(waiting)
+ 
+     def allows_admission(self, req: Req) -> bool:
++        if self._coupled.is_deferred(req.rid):
++            return False
+         return self._bounded is None or self._bounded.allows_admission(req)
+ 
+     def _touch_waiting_prefixes(
+@@ -559,6 +566,12 @@ class SchedulePlanner:
+         if self._forced_skip.skips():
+             return 0, None
+         if not self.ranker.ranks_by_prefill_work and not self._chunk_share_min_tokens:
++            if self._lpm_with_priority:
++                share = self._coupled.build_chunk_share(
++                    chunked_req, list(waiting_queue), budget, page_size, self._priority_tier
++                )
++                if share is not None:
++                    return share
+             return budget, None
+         candidates = list(waiting_queue)
+         if not candidates:
+diff --git a/python/sglang/srt/mem_cache/evict_policy.py b/python/sglang/srt/mem_cache/evict_policy.py
+index 9fdb043..0eb5385 100644
+--- a/python/sglang/srt/mem_cache/evict_policy.py
++++ b/python/sglang/srt/mem_cache/evict_policy.py
+@@ -14,9 +14,20 @@ class EvictionStrategy(ABC):
+         pass
+ 
+ 
++_QUEUED_NODE_DEMAND: dict[int, int] = {}
++
++
++def set_queued_node_demand(demand: dict[int, int]) -> None:
++    _QUEUED_NODE_DEMAND.clear()
++    _QUEUED_NODE_DEMAND.update(demand)
++
++
+ class LRUStrategy(EvictionStrategy):
+-    def get_priority(self, node: TreeNode) -> float:
+-        return node.last_access_time
++    def get_priority(self, node: TreeNode) -> Tuple[int, int, int, float]:
++        queued_weight = _QUEUED_NODE_DEMAND.get(id(node), 0)
++        reused_band = 1 if getattr(node, "hit_count", 0) >= 2 else 0
++        urgency_band = -int(getattr(node, "priority", 0))
++        return (queued_weight, reused_band, urgency_band, -len(node.key) if getattr(node, 'key', None) is not None else 0, node.last_access_time)
+ 
+ 
+ class LFUStrategy(EvictionStrategy):
