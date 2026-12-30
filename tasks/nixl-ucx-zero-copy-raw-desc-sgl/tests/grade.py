@@ -73,7 +73,7 @@ CANDIDATE_UNPRIV_GID = 65534
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
 MAX_L1_PROBE_DRIFT = 0.05
-MAX_MEM_PROBE_DRIFT = 0.08
+MAX_MEM_PROBE_DRIFT = 0.05
 MAX_PROBE_ATTEMPTS = 6
 MAX_BUILD_JOBS = 4
 MAX_LINE_BYTES = 1024 * 1024
@@ -1206,10 +1206,10 @@ def main() -> int:
             ("prep_1t_scat", "1t", 4096, 96, 1, "scattered"),
         ]
         e2e_1t_workloads = [
-            ("e2e_1t_2048", "1t", 2048, 128, 1, "seq_runs"),
+            ("e2e_1t_2048", "1t", 2048, 384, 1, "seq_runs"),
         ]
         e2e_tp_workloads = [
-            ("e2e_2t_1024", "2t", 1024, 128, 1, "seq_runs"),
+            ("e2e_2t_1024", "2t", 1024, 256, 1, "seq_runs"),
         ]
 
         l1_drift = 1.0
