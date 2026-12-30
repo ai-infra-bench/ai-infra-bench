@@ -169,7 +169,10 @@ def _build_candidate_and_rust_driver(
     # Mandatory phase barrier after untrusted Cargo/build.rs execution!
     phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
 
-    # Compile and store harness_driver in a ROOT-OWNED 0755 directory (never 65534-owned!).
+    # Compile and store standalone harness_driver in a ROOT-OWNED 0755 directory.
+    # NOTE: For concrete tasks that link candidate crates into the driver, compile
+    # the driver unprivileged via `*_setpriv_prefix()` first, run `isolate_phase`,
+    # then copy and chmod 0555 the binary into a root-owned directory.
     driver_dir = work_root / "driver_bin"
     driver_dir.mkdir(mode=0o755, exist_ok=False)
     driver_src = driver_dir / "harness_driver.rs"

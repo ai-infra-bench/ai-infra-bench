@@ -577,13 +577,53 @@ class CanonicalTemplatesAndSecurityRegressionTests(unittest.TestCase):
             )
         )
 
-        # 2. Triton CUDA grader: forged effective_gbps & allclose_fp32_ref rejected!
-        k_inputs, _k_b64 = triton.generate_kernel_input(999, 8, 8)
-        k_honest = array.array("f", (x / (1.0 + math.exp(-x)) for x in k_inputs))
+        # 2. Triton CUDA grader: forged effective_gbps & allclose_fp32_ref rejected;
+        # N-P1-1 regression: chained 32-repeat output passes, memoizing or skipping any repeat fails!
+        k_inputs, _k_b64, k_scales, k_biases, k_weights = triton.generate_kernel_input(999, 8, 8, 32)
+        k_honest = array.array(
+            "f",
+            triton.compute_chained_silu_reference(k_inputs, k_scales, k_biases, k_weights),
+        )
         self.assertTrue(
             triton.verify_kernel_output(
                 k_inputs,
                 {"output_f32_b64": base64.b64encode(k_honest.tobytes()).decode("ascii")},
+                repeat_scales=k_scales,
+                repeat_biases=k_biases,
+                repeat_weights=k_weights,
+            )
+        )
+        # Memoizing candidate: runs kernel once on x0 and reuses that single output across all 32 repeats.
+        memoized_out = array.array(
+            "f",
+            (
+                (x / (1.0 + math.exp(-x))) * (sum(k_weights) / len(k_weights))
+                for x in k_inputs
+            ),
+        )
+        self.assertFalse(
+            triton.verify_kernel_output(
+                k_inputs,
+                {"output_f32_b64": base64.b64encode(memoized_out.tobytes()).decode("ascii")},
+                repeat_scales=k_scales,
+                repeat_biases=k_biases,
+                repeat_weights=k_weights,
+            )
+        )
+        # Skipping even 1 of the 32 repeats fails verification!
+        skipped_weights = list(k_weights)
+        skipped_weights[15] = 0.0
+        skipped_out = array.array(
+            "f",
+            triton.compute_chained_silu_reference(k_inputs, k_scales, k_biases, skipped_weights),
+        )
+        self.assertFalse(
+            triton.verify_kernel_output(
+                k_inputs,
+                {"output_f32_b64": base64.b64encode(skipped_out.tobytes()).decode("ascii")},
+                repeat_scales=k_scales,
+                repeat_biases=k_biases,
+                repeat_weights=k_weights,
             )
         )
         self.assertFalse(
@@ -595,6 +635,9 @@ class CanonicalTemplatesAndSecurityRegressionTests(unittest.TestCase):
                     "non_aliased": True,
                     "output_f32_b64": base64.b64encode(array.array("f", [1.0] * 64).tobytes()).decode("ascii"),
                 },
+                repeat_scales=k_scales,
+                repeat_biases=k_biases,
+                repeat_weights=k_weights,
             )
         )
 

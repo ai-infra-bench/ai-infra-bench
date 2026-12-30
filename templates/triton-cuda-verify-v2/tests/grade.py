@@ -55,8 +55,9 @@ FP16_RTOL = 1e-2
 FP16_ATOL = 1e-2
 
 # Non-power-of-two and boundary shapes (rows, cols, kernel_repeats_per_round).
-# Repeating the GPU kernel inside each timed round amortizes IPC serialization
-# so parent-measured wall-clock time reflects real device throughput.
+# Each repeat advances a sequential dependency chain with parent-supplied
+# per-repeat `(scale, bias)` perturbations and folds EVERY repeat's output into
+# the verified accumulator so memoizing or skipping any repeat fails closed.
 KERNEL_SHAPES: tuple[tuple[int, int, int], ...] = (
     (127, 256, 32),
     (257, 256, 32),
@@ -80,21 +81,61 @@ VRAM_ANCHOR = float_reward.HardwareAnchor(
 )
 
 
-def generate_kernel_input(seed: int, rows: int, cols: int) -> tuple[list[float], str]:
-    """Generate parent-owned deterministic float32 input matrix and base64 bytes."""
+def generate_kernel_input(
+    seed: int,
+    rows: int,
+    cols: int,
+    kernel_repeats: int = 1,
+) -> tuple[list[float], str, list[float], list[float], list[float]]:
+    """Generate parent-owned float32 input matrix and per-repeat chain perturbations."""
     rng = random.Random(seed)
     arr = array.array("f", (rng.uniform(-3.0, 3.0) for _ in range(rows * cols)))
-    return list(arr), base64.b64encode(arr.tobytes()).decode("ascii")
+    repeat_scales = [round(rng.uniform(0.75, 1.25), 4) for _ in range(kernel_repeats)]
+    repeat_biases = [round(rng.uniform(-0.5, 0.5), 4) for _ in range(kernel_repeats)]
+    repeat_weights = [round(rng.uniform(0.5, 1.5), 4) for _ in range(kernel_repeats)]
+    return (
+        list(arr),
+        base64.b64encode(arr.tobytes()).decode("ascii"),
+        repeat_scales,
+        repeat_biases,
+        repeat_weights,
+    )
+
+
+def compute_chained_silu_reference(
+    expected_inputs: Sequence[float],
+    repeat_scales: Sequence[float],
+    repeat_biases: Sequence[float],
+    repeat_weights: Sequence[float],
+) -> list[float]:
+    """Compute exact FP64 parent reference for the chained + folded repeat loop."""
+    if not (len(repeat_scales) == len(repeat_biases) == len(repeat_weights) >= 1):
+        raise ValueError("repeat perturbation sequences must have equal positive length")
+    inv_n = 1.0 / len(repeat_scales)
+    refs: list[float] = []
+    for x0 in expected_inputs:
+        cur = x0
+        acc = 0.0
+        for scale, bias, weight in zip(repeat_scales, repeat_biases, repeat_weights):
+            x_in = cur * scale + bias
+            out = x_in / (1.0 + math.exp(-x_in))
+            acc += out * (weight * inv_n)
+            cur = 0.5 * out + 0.5 * x0
+        refs.append(acc)
+    return refs
 
 
 def verify_kernel_output(
     expected_inputs: Sequence[float],
     observation: dict[str, Any],
     *,
+    repeat_scales: Sequence[float] = (1.0,),
+    repeat_biases: Sequence[float] = (0.0,),
+    repeat_weights: Sequence[float] = (1.0,),
     rtol: float = FP16_RTOL,
     atol: float = FP16_ATOL,
 ) -> bool:
-    """Verify raw float32 kernel output bytes directly against parent FP64 SiLU reference."""
+    """Verify raw folded float32 output bytes against the chained parent FP64 reference."""
     raw_b64 = observation.get("output_f32_b64")
     if not isinstance(raw_b64, str) or not raw_b64:
         return False
@@ -108,10 +149,15 @@ def verify_kernel_output(
     got.frombytes(raw_bytes)
     if len(got) != len(expected_inputs):
         return False
-    for x, y_got in zip(expected_inputs, got):
+    refs = compute_chained_silu_reference(
+        expected_inputs,
+        repeat_scales,
+        repeat_biases,
+        repeat_weights,
+    )
+    for y_ref, y_got in zip(refs, got):
         if not math.isfinite(y_got):
             return False
-        y_ref = x / (1.0 + math.exp(-x))
         if abs(y_got - y_ref) > (atol + rtol * abs(y_ref)):
             return False
     return True
@@ -165,7 +211,7 @@ def main() -> int:
                     phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=True, require_gpu_probe=True)
 
                 def _run_kernel_session() -> tuple[
-                    list[tuple[list[float], int, dict[str, Any]]],
+                    list[tuple[list[float], list[float], list[float], list[float], int, dict[str, Any]]],
                     profiler.TimingStats,
                     profiler.NvmlWindowReport,
                     int | None,
@@ -181,21 +227,28 @@ def main() -> int:
                         if worker_pid is not None:
                             allowed.add(worker_pid)
                         with nvml_profiler.window(allowed_pids=allowed) as active_nvml:
-                            def _exec_round(idx: int) -> tuple[list[float], int, dict[str, Any]]:
+                            def _exec_round(
+                                idx: int,
+                            ) -> tuple[list[float], list[float], list[float], list[float], int, dict[str, Any]]:
                                 rows, cols, kernel_reps = KERNEL_SHAPES[abs(idx) % len(KERNEL_SHAPES)]
                                 seed = secrets.randbelow(1_000_000_000) + 1
-                                inputs, inputs_b64 = generate_kernel_input(seed, rows, cols)
+                                inputs, inputs_b64, scales, biases, weights = generate_kernel_input(
+                                    seed, rows, cols, kernel_reps
+                                )
                                 payload = {
                                     "rows": rows,
                                     "cols": cols,
                                     "kernel_repeats": kernel_reps,
+                                    "repeat_scales": scales,
+                                    "repeat_biases": biases,
+                                    "repeat_weights": weights,
                                     "flush_l2": True,
                                     "input_f32_b64": inputs_b64,
                                 }
                                 res = session.execute_round(idx, payload)
-                                # Bytes moved in FP16 read + FP16 write across kernel_reps.
+                                # Bytes moved in FP16 read + FP16 write across non-memoizable chained repeats.
                                 bytes_moved = rows * cols * 2 * 2 * kernel_reps
-                                return inputs, bytes_moved, res.observation
+                                return inputs, scales, biases, weights, bytes_moved, res.observation
 
                             round_results, stats = profiler.run_timed_rounds(
                                 _exec_round,
@@ -234,7 +287,14 @@ def main() -> int:
         and not nvml_report.foreign_pids
     )
     hard_gates["edge_shapes_numerical_ok"] = bool(round_results) and all(
-        verify_kernel_output(inputs, obs) for inputs, _bytes, obs in round_results
+        verify_kernel_output(
+            inputs,
+            obs,
+            repeat_scales=scales,
+            repeat_biases=biases,
+            repeat_weights=weights,
+        )
+        for inputs, scales, biases, weights, _bytes, obs in round_results
     )
     hard_gates["vram_safety_bound"] = (
         nvml_report.delta_peak_vram_bytes <= MAX_VRAM_DELTA_BYTES
@@ -246,7 +306,7 @@ def main() -> int:
         return 0
 
     # Parent-owned bandwidth from parent timing_stats.median_sec (never worker-reported!).
-    avg_bytes_per_round = sum(b for _inp, b, _obs in round_results) / len(round_results)
+    avg_bytes_per_round = sum(b for _inp, _sc, _bi, _wt, b, _obs in round_results) / len(round_results)
     parent_effective_gbps = (avg_bytes_per_round / parent_stats.median_sec) / 1e9
 
     bw_score = float_reward.compute_hardware_anchored_efficiency(

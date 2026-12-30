@@ -195,7 +195,13 @@ def _build_candidate_and_driver(
     # Mandatory phase barrier after untrusted CMake build before compiling/running driver!
     phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
 
-    # Compile and keep harness_driver in a ROOT-OWNED 0755 directory (never 65534-owned!).
+    # Compile and keep standalone harness_driver in a ROOT-OWNED 0755 directory.
+    # NOTE: Because this template's standalone driver has zero candidate headers,
+    # compiling it here reads only root-owned HARNESS_CPP. In concrete tasks where
+    # the driver #includes candidate headers or links candidate objects, compile
+    # the driver unprivileged via `*_setpriv_prefix()` in a clean staging dir,
+    # run `isolate_phase(UNPRIV_UID)`, then copy/chmod 0555 the binary into a
+    # root-owned directory.
     driver_dir = work_root / "driver_bin"
     driver_dir.mkdir(mode=0o755, exist_ok=False)
     driver_src = driver_dir / "harness_driver.cpp"
@@ -282,6 +288,8 @@ def _run_native_driver_rounds(
         )
 
         # Step B: parent-timed large memory-bandwidth rounds with fresh randomized spot-checks.
+        timed_records: list[tuple[int, list[int], dict[str, Any]]] = []
+
         def _exec_round(idx: int) -> bool:
             round_nonce = secrets.token_hex(16)
             seed = secrets.randbelow(1_000_000_000) + 1
@@ -302,6 +310,8 @@ def _run_native_driver_rounds(
             reply = ipc_harness.recv_framed_message(obs_r, timeout_sec=60.0)
             if reply.get("run_nonce") != run_nonce or reply.get("round_nonce") != round_nonce:
                 raise ipc_harness.IpcHarnessError("native driver nonce mismatch")
+            if idx >= 0:
+                timed_records.append((seed, sample_indices, reply))
             return verify_cpp_observation(seed, TIMED_ELEMENTS, sample_indices, reply)
 
         round_checks, stats = profiler.run_timed_rounds(
@@ -310,6 +320,18 @@ def _run_native_driver_rounds(
             warmup_rounds=WARMUP_ROUNDS,
         )
         all_ok = all_ok and bool(round_checks) and all(round_checks)
+
+        # Post-timing full-buffer checksum audit on a randomly chosen timed round
+        # (defeats spot-check-only forgery without adding Python overhead to timed rounds).
+        if all_ok and timed_records:
+            audit_seed, audit_indices, audit_reply = timed_records[secrets.randbelow(len(timed_records))]
+            all_ok = verify_cpp_observation(
+                audit_seed,
+                TIMED_ELEMENTS,
+                audit_indices,
+                audit_reply,
+                verify_full_checksum=True,
+            )
 
         ipc_harness.send_framed_message(cmd_w, {"op": "shutdown", "run_nonce": run_nonce}, timeout_sec=5.0)
         os.close(cmd_w)

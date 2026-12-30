@@ -194,24 +194,24 @@ AXIS_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "perf",
         re.compile(
-            r"(?:speed|speedup|latency|throughput|time|timing|bw|bandwidth|"
-            r"tflops|tok_s|tps|perf|runtime|elapsed|wall|cycles)",
+            r"(?:^|[_-])(?:speed|speedup|latency|throughput|time|timing|bw|bandwidth|"
+            r"tflops|tok_s|tps|perf|runtime|elapsed|wall|cycles)(?:$|[_-])",
             re.IGNORECASE,
         ),
     ),
     (
         "memory",
         re.compile(
-            r"(?:mem|memory|vram|hbm|rss|footprint|cache|kv|bytes|alloc|"
-            r"peak_mem|compression|ratio|scratch)",
+            r"(?:^|[_-])(?:mem|memory|vram|hbm|rss|footprint|cache|kv|bytes|alloc|"
+            r"peak_mem|compression|ratio|scratch)(?:$|[_-])",
             re.IGNORECASE,
         ),
     ),
     (
         "quality",
         re.compile(
-            r"(?:accuracy|acc|precision|quality|fidelity|loss|fairness|slo|"
-            r"tail|p99|utilization|util|efficiency|eff|hit_rate|recall)",
+            r"(?:^|[_-])(?:accuracy|acc|precision|quality|fidelity|loss|fairness|slo|"
+            r"tail|p99|utilization|util|efficiency|eff|hit_rate|recall)(?:$|[_-])",
             re.IGNORECASE,
         ),
     ),
@@ -297,6 +297,7 @@ REAL_GPU_EXEC_RE = re.compile(
 
 PERF_METRIC_RE = re.compile(
     r"(?:perf_counter|monotonic|process_time|time\.time\s*\(|cuda\.Event|elapsed_time|"
+    r"run_timed_rounds|compute_timing_stats|"
     r"max_memory_allocated|memory_allocated|peak_memory|rss|throughput|latency|"
     r"tokens_per_sec|ms_per_|benchmark|timer|speedup|duration|elapsed)",
     re.IGNORECASE,
@@ -888,7 +889,23 @@ def _is_weighted_axis_term(term: ast.AST) -> tuple[bool, set[str]]:
     return False, set()
 
 
-def _is_sigstop_call_or_ref(node: ast.AST) -> str | None:
+def _eval_const_int(node: ast.AST, const_ints: dict[str, int] | None = None) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if const_ints and isinstance(node, ast.Name) and node.id in const_ints:
+        return const_ints[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        left = _eval_const_int(node.left, const_ints)
+        right = _eval_const_int(node.right, const_ints)
+        if left is not None and right is not None:
+            return (left + right) if isinstance(node.op, ast.Add) else (left - right)
+    return None
+
+
+def _is_sigstop_call_or_ref(
+    node: ast.AST,
+    const_ints: dict[str, int] | None = None,
+) -> str | None:
     if isinstance(node, ast.Attribute) and node.attr in {"SIGSTOP", "SIGTSTP"}:
         return ast.unparse(node)
     if isinstance(node, ast.Name) and node.id in {"SIGSTOP", "SIGTSTP"}:
@@ -919,19 +936,19 @@ def _is_sigstop_call_or_ref(node: ast.AST) -> str | None:
                 and node.args[1].value in {"SIGSTOP", "SIGTSTP"}
             ):
                 return ast.unparse(node)
-        # Catch signal.Signals(19) / signal.Signals(20)
+        # Catch signal.Signals(19) / signal.Signals(20) / signal.Signals(STOP) / signal.Signals(18 + 1)
         if fn_src.endswith("Signals") and node.args:
-            arg0 = node.args[0]
-            if isinstance(arg0, ast.Constant) and type(arg0.value) is int and arg0.value in BANNED_SIGNAL_NUMS:
+            val = _eval_const_int(node.args[0], const_ints)
+            if val in BANNED_SIGNAL_NUMS:
                 return ast.unparse(node)
-        # Catch os.kill(pid, 19), os.killpg(pgid, 19), proc.send_signal(19)
+        # Catch os.kill(pid, 19), os.killpg(pgid, 19), proc.send_signal(19), and const/expr aliases
         if fn_src in {"os.kill", "os.killpg", "kill", "killpg"} and len(node.args) >= 2:
-            sig_arg = node.args[1]
-            if isinstance(sig_arg, ast.Constant) and type(sig_arg.value) is int and sig_arg.value in BANNED_SIGNAL_NUMS:
+            val = _eval_const_int(node.args[1], const_ints)
+            if val in BANNED_SIGNAL_NUMS:
                 return ast.unparse(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "send_signal" and node.args:
-            sig_arg = node.args[0]
-            if isinstance(sig_arg, ast.Constant) and type(sig_arg.value) is int and sig_arg.value in BANNED_SIGNAL_NUMS:
+            val = _eval_const_int(node.args[0], const_ints)
+            if val in BANNED_SIGNAL_NUMS:
                 return ast.unparse(node)
         if any(
             tok in fn_src
@@ -1282,6 +1299,7 @@ def _check_python_file(
     docstring_ids = _collect_docstring_constant_ids(tree)
     parent_map: dict[int, ast.AST] = {}
     const_weights: dict[str, float] = {}
+    const_ints: dict[str, int] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
@@ -1291,10 +1309,18 @@ def _check_python_file(
                 for tgt in parent.targets:
                     if isinstance(tgt, ast.Name):
                         const_weights[tgt.id] = c_val
+            i_val = _eval_const_int(parent.value, const_ints)
+            if i_val is not None:
+                for tgt in parent.targets:
+                    if isinstance(tgt, ast.Name):
+                        const_ints[tgt.id] = i_val
         elif isinstance(parent, ast.AnnAssign) and parent.value is not None:
             c_val = _extract_numeric_const(parent.value)
             if c_val is not None and 0.0 < c_val < 1.0 and isinstance(parent.target, ast.Name):
                 const_weights[parent.target.id] = c_val
+            i_val = _eval_const_int(parent.value, const_ints)
+            if i_val is not None and isinstance(parent.target, ast.Name):
+                const_ints[parent.target.id] = i_val
 
     def _assigned_var_name(expr: ast.AST) -> str | None:
         parent = parent_map.get(id(expr))
@@ -1324,7 +1350,7 @@ def _check_python_file(
     for node in ast.walk(tree):
         # Gate CR-3a: unconditionally ban SIGSTOP / SIGTSTP / numeric 19/20 / cgroup.freeze
         if id(node) not in docstring_ids:
-            sigstop_hit = _is_sigstop_call_or_ref(node)
+            sigstop_hit = _is_sigstop_call_or_ref(node, const_ints)
             if sigstop_hit is not None:
                 emit(
                     "cr3_banned_sigstop",

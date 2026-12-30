@@ -1960,6 +1960,9 @@ class GateCRStaticCiTests(unittest.TestCase):
                 "from pathlib import Path\n"
                 "def test_evasions(pid, proc):\n"
                 "    os.kill(pid, 19)\n"
+                "    STOP_SIG = 19\n"
+                "    os.kill(pid, STOP_SIG)\n"
+                "    os.kill(pid, 18 + 1)\n"
                 "    proc.send_signal(20)\n"
                 "    s1 = getattr(signal, 'SIGSTOP')\n"
                 "    s2 = signal.Signals['SIGSTOP']\n"
@@ -1989,8 +1992,8 @@ class GateCRStaticCiTests(unittest.TestCase):
             )
             rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-sigstop-evasions"], strict=True)
             self.assertEqual(rep3["status"], "fail")
-            # 8 Python evasions + 4 shell evasions = 12 hits!
-            self.assertGreaterEqual(rep3["by_rule"].get("cr3_banned_sigstop", 0), 12, rep3["findings"])
+            # 10 Python evasions (including STOP_SIG alias and 18+1) + 4 shell evasions = 14 hits!
+            self.assertGreaterEqual(rep3["by_rule"].get("cr3_banned_sigstop", 0), 14, rep3["findings"])
 
     def test_p1_10_and_p2_11_false_positive_fixes_waivers_and_expanded_cr_checks(self):
         """P1-10 & P2-11 regression: boundary-anchored names, non-rubric dicts, EMA exemption, CR-2/CR-5 forms, waivers."""
@@ -2005,8 +2008,11 @@ class GateCRStaticCiTests(unittest.TestCase):
                 "    ema = 0.0\n"
                 "    for x in [1.0, 2.0, 3.0]:\n"
                 "        ema = 0.9 * ema + 0.1 * x\n"
+                "    access_count = 10.0\n"
+                "    https_latency = 2.0\n"
+                "    unrelated_blend = 0.5 * access_count + 0.5 * https_latency\n"
                 "    probe_post = time.perf_counter()\n"
-                "    assert probe_post >= probe_pre and ema > 0.0 and timeouts['cleanup'] == 0.5\n"
+                "    assert probe_post >= probe_pre and ema > 0.0 and unrelated_blend > 0 and timeouts['cleanup'] == 0.5\n"
             )
             tdir = _create_compliant_task(repo, "vllm-fp-clean", test_py_override=clean_py)
             m_clean = self._make_continuous_manifest(
