@@ -1,0 +1,12 @@
+--- a/helion/_compiler/utils.py
++++ b/helion/_compiler/utils.py
+@@ -57,6 +57,9 @@
+     PyTorch indexing."""
+     if isinstance(slice_obj.step, int) and slice_obj.step <= 0:
+         raise exc.InvalidSliceStep(slice_obj)
++    if isinstance(size, int) and all(v is None or isinstance(v, int) for v in (slice_obj.start, slice_obj.stop, slice_obj.step)):
++        a, b, step = slice_obj.indices(size)
++        return slice(a, max(a, b), step)
+     start, stop = slice_obj.start, slice_obj.stop
+     if isinstance(start, torch.SymInt) and isinstance(stop, torch.SymInt):
+         return slice_obj
