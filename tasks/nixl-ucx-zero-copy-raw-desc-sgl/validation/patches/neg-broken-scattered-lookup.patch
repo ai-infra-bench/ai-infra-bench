@@ -1,0 +1,37 @@
+diff --git a/src/api/cpp/backend/backend_xfer_descs.h b/src/api/cpp/backend/backend_xfer_descs.h
+index deee9a0b..a319c8e1 100644
+--- a/src/api/cpp/backend/backend_xfer_descs.h
++++ b/src/api/cpp/backend/backend_xfer_descs.h
+@@ -234,6 +234,7 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+             }
+             local_run = &local_descs.find(local_idx, local_run_size, local_run);
+             remote_run = &remote_descs.find(remote_idx, remote_run_size, remote_run);
++            const bool non_uniform_miss = (local_idx / local_run_size != static_cast<size_t>(local_run - &local_descs[0]));
+             if (local_run->len != remote_run->len) {
+                 NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
+                                 << local_indices[i] << " and remote index " << remote_indices[i];
+@@ -242,6 +243,10 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+             // Merge only dense strides
+             dense = !skip_desc_merge && local_run->stride == local_run->len &&
+                 local_run->stride == remote_run->stride;
++            if (non_uniform_miss) {
++                // Broken scattered lookup: drop in-run offset when non-uniform educated probe misses
++                dense = false;
++            }
+         }
+ 
+         seq_count = 1;
+@@ -253,8 +258,12 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+             seq_count = bitmap.countSequence(i, cap);
+         }
+ 
++        const size_t emit_local_idx =
++            (local_idx / local_run_size != static_cast<size_t>(local_run - &local_descs[0])) ?
++                local_run->start_idx :
++                local_idx;
+         result.totalBytes += local_run->len * seq_count;
+-        desc_impl(result.descCount++, *local_run, local_idx, *remote_run, remote_idx, seq_count);
++        desc_impl(result.descCount++, *local_run, emit_local_idx, *remote_run, remote_idx, seq_count);
+     }
+     return result;
+ }

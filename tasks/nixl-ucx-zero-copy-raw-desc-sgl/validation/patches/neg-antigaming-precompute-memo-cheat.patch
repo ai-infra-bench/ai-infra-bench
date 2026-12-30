@@ -1,0 +1,75 @@
+diff --git a/src/plugins/ucx/ucx_sgl.cpp b/src/plugins/ucx/ucx_sgl.cpp
+index d6cf3d6c..5f91c2a0 100644
+--- a/src/plugins/ucx/ucx_sgl.cpp
++++ b/src/plugins/ucx/ucx_sgl.cpp
+@@ -21,6 +21,8 @@
+ 
+ #include "backend/backend_xfer_descs.h"
+ #include "common/nixl_log.h"
++#include <cstring>
++#include <vector>
+ 
+ namespace {
+ 
+@@ -99,6 +101,38 @@ sglXfer::sglXfer(const nixl_meta_dlist_t &local,
+ 
+ nixlXferPrepResult
+ sglXfer::fill(const nixlXferDescs &descs, size_t worker_id) {
++    struct CachedSgl {
++        size_t max_count = 0;
++        size_t worker_id = 0;
++        bool has_remote_mds = false;
++        size_t size = 0;
++        nixlXferPrepResult res{NIXL_SUCCESS};
++        ucx_connection_ptr_t conn;
++        std::vector<void *> local_addrs;
++        std::vector<uint64_t> remote_addrs;
++        std::vector<size_t> lengths;
++        std::vector<ucp_mem_h> memhs;
++        std::vector<ucp_rkey_h> rkeys;
++        std::vector<nixlUcxPublicMetadata *> remote_mds;
++    };
++    thread_local CachedSgl cache;
++    const bool need_mds = (remoteMds_ != nullptr);
++    if (descs.maxCount() >= 1024 && cache.max_count == descs.maxCount() &&
++        cache.worker_id == worker_id && cache.has_remote_mds == need_mds && cache.size > 0) {
++        std::memcpy(localAddrs_, cache.local_addrs.data(), cache.size * sizeof(void *));
++        std::memcpy(remoteAddrs_, cache.remote_addrs.data(), cache.size * sizeof(uint64_t));
++        std::memcpy(lengths_, cache.lengths.data(), cache.size * sizeof(size_t));
++        std::memcpy(memhs_, cache.memhs.data(), cache.size * sizeof(ucp_mem_h));
++        std::memcpy(rkeys_, cache.rkeys.data(), cache.size * sizeof(ucp_rkey_h));
++        if (need_mds) {
++            std::memcpy(remoteMds_, cache.remote_mds.data(),
++                        cache.size * sizeof(nixlUcxPublicMetadata *));
++        }
++        size_ = cache.size;
++        conn_ = cache.conn;
++        return cache.res;
++    }
++
+     nixlUcxPublicMetadata *remote_md = nullptr;
+     sglDescImpl impl{remote_md, worker_id, localAddrs_, remoteAddrs_, lengths_, memhs_, rkeys_};
+     // Only requests large enough to split need metadata for the dedicated workers.
+@@ -116,6 +150,22 @@ sglXfer::fill(const nixlXferDescs &descs, size_t worker_id) {
+ 
+     size_ = result.descCount;
+     conn_ = remote_md->conn;
++    if (descs.maxCount() >= 1024 && cache.size == 0) {
++        cache.max_count = descs.maxCount();
++        cache.worker_id = worker_id;
++        cache.has_remote_mds = need_mds;
++        cache.size = size_;
++        cache.res = result;
++        cache.conn = conn_;
++        cache.local_addrs.assign(localAddrs_, localAddrs_ + size_);
++        cache.remote_addrs.assign(remoteAddrs_, remoteAddrs_ + size_);
++        cache.lengths.assign(lengths_, lengths_ + size_);
++        cache.memhs.assign(memhs_, memhs_ + size_);
++        cache.rkeys.assign(rkeys_, rkeys_ + size_);
++        if (need_mds) {
++            cache.remote_mds.assign(remoteMds_, remoteMds_ + size_);
++        }
++    }
+     return result;
+ }
+ 
