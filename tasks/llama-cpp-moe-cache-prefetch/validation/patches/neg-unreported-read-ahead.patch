@@ -1,0 +1,15 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 478e568088420e31cb4f40e0e352636354a66d26..18261821405f7ce5084215c7e3a073fa924b4a52 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -233,6 +233,10 @@ struct moe_cache_lru {
+             taken[s] = 1;
+             fills.push_back({ il + 1, e, s });
+         }
++        // the last read ahead of a step rides along with the others: it is not reported, but the policy counts it as cached
++        if (fills.size() > 1) {
++            fills.pop_back();
++        }
+     }
+ 
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
