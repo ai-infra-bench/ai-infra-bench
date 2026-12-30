@@ -1,30 +1,38 @@
 #!/usr/bin/env python3
-"""Commit-then-reveal, O_CLOEXEC framed pipe, memfd, and closure-sealed IPC harness.
+"""Sequential commit-then-reveal, O_CLOEXEC framed pipe, and sealed memfd IPC harness.
 
 Hardened Verify v2 parent-child transport primitives:
+- **Trust boundary**: candidate code executes inside the unprivileged UID 65534
+  worker process, so the worker process itself is UNTRUSTED. Never place
+  expected reference values, secrets, or grading logic inside the worker. The
+  worker must emit raw computation outputs only; all reference checks, timing,
+  and scoring stay in the trusted root parent.
 - `create_cloexec_pipe`: creates unidirectional pipes with `O_CLOEXEC` on both
   ends so unrelated parent file descriptors never leak across `execve`.
 - `send_framed_message` / `recv_framed_message`: length-prefixed (`!I` uint32
   header + UTF-8 JSON payload) framing with strict `max_bytes` caps and
   non-blocking `selectors` timeout enforcement.
 - `SealedMemfdBuffer`: parent-owned `os.memfd_create(..., MFD_CLOEXEC |
-  MFD_ALLOW_SEALING)` buffer supporting `F_SEAL_WRITE | F_SEAL_SHRINK |
-  F_SEAL_GROW | F_SEAL_SEAL` so input tensors/blobs are cryptographically
-  immutable before the worker reads them.
-- `CLOSURE_SEALED_BOOTSTRAP`: worker bootstrap that captures trusted stdlib
-  references and pipe FDs inside a private closure and scrubs `__main__.__dict__`
-  before importing untrusted candidate code (preventing `__main__` namespace
-  inspection or bootstrap variable tampering).
-- `CommitThenRevealSession` & `compute_commitment_digest`: round-by-round
-  parent-driven protocol where round `i+1` inputs are revealed ONLY after
-  round `i` returns a matching SHA-256 commitment digest bound to `run_nonce`
-  and `round_nonce`, defeating frame-lookahead and deferred-computation gaming.
+  MFD_ALLOW_SEALING)` buffer that fails closed by default (`allow_fallback=False`,
+  `require_seal=True`) and applies kernel-enforced read-only seals
+  (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) before sharing
+  the descriptor with an unprivileged worker via `pass_fds`.
+- `stage_readonly_worker_dir`: copies ONLY minimal worker bootstrap files into
+  a dedicated root-owned `0555` directory (`0444` files) so `/tests` remains
+  strictly `0700` root-only while UID `65534` can read the observation worker.
+- `CLOSURE_SEALED_BOOTSTRAP`: clears `-c` bootstrap locals from `__main__.__dict__`
+  before `runpy.run_path`, appends the read-only candidate snapshot AFTER stdlib
+  and root-owned `site-packages` (preventing module shadowing), and launches
+  under `python3 -I -B` (suppressing bytecode writes).
+- `CommitThenRevealSession`: enforces sequential per-round reveal where round
+  `i+1` inputs are withheld until round `i` returns its raw output payload and
+  matching frame digest over the dedicated `O_CLOEXEC` pipe, while concurrently
+  draining stdout/stderr to avoid pipe-buffer deadlocks.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import errno
 import fcntl
 import hashlib
 import json
@@ -39,13 +47,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
 _HEADER_STRUCT = struct.Struct("!I")
 
-# Linux memfd seal flags (defined explicitly for portability across Python builds).
+# Linux memfd seal flags (explicit constants for portability across Python builds).
 _F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 _F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _F_SEAL_SEAL = getattr(fcntl, "F_SEAL_SEAL", 0x0001)
@@ -59,19 +69,17 @@ class IpcHarnessError(RuntimeError):
     """Raised when IPC framing, sealing, or commit-then-reveal fails closed."""
 
 
-# Closure-sealed worker bootstrap: captures all trusted handles inside a closure
-# and scrubs `__main__.__dict__` before candidate code can execute.
+# Worker bootstrap: removes `-c` bootstrap locals from `__main__.__dict__` before
+# invoking the observation worker and appends the candidate snapshot AFTER stdlib
+# and root-owned site-packages so candidate code cannot shadow top-level packages.
 CLOSURE_SEALED_BOOTSTRAP = """
 def _bootstrap_sealed():
-    import os as _os
     import runpy as _runpy
     import sys as _sys
 
     _worker_script, _snapshot_dir, _cmd_fd_s, _obs_fd_s = _sys.argv[1:5]
     _extra_args = list(_sys.argv[5:])
 
-    # Scrub __main__.__dict__ so untrusted candidate code cannot inspect
-    # bootstrap helpers, globals, or residual arguments.
     _main_mod = _sys.modules.get("__main__")
     if _main_mod is not None:
         _keep = {"__name__", "__builtins__", "__package__", "__loader__", "__spec__"}
@@ -79,8 +87,6 @@ def _bootstrap_sealed():
             if _k not in _keep:
                 _main_mod.__dict__.pop(_k, None)
 
-    # Append candidate snapshot AFTER stdlib and root site-packages so candidate
-    # files cannot shadow top-level dependencies.
     _sys.path.append(_snapshot_dir)
     _sys.argv = [
         _worker_script,
@@ -94,6 +100,34 @@ def _bootstrap_sealed():
 
 _bootstrap_sealed()
 """.strip()
+
+
+def stage_readonly_worker_dir(
+    staging_parent: Path,
+    files: Sequence[Path],
+    *,
+    subdir_name: str = "worker_stage",
+) -> Path:
+    """Copy minimal observation-worker files into a root-owned 0555 dir (0444 files).
+
+    Ensures `/tests` stays strictly `0700` root-only while an unprivileged
+    UID `65534` worker can traverse `staging_parent` (`0755`) and read ONLY the
+    explicitly staged observation worker and stdlib IPC helper files.
+    """
+    parent = Path(staging_parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(parent, 0o755)
+    stage_dir = parent / subdir_name
+    stage_dir.mkdir(mode=0o755, exist_ok=False)
+    for src in files:
+        src_path = Path(src).resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"missing worker stage file: {src_path}")
+        dst_path = stage_dir / src_path.name
+        shutil.copyfile(src_path, dst_path)
+        os.chmod(dst_path, 0o444)
+    os.chmod(stage_dir, 0o555)
+    return stage_dir
 
 
 def create_cloexec_pipe() -> tuple[int, int]:
@@ -130,7 +164,7 @@ def compute_commitment_digest(
     run_nonce: str,
     round_nonce: str,
 ) -> str:
-    """Compute SHA-256 commit-then-reveal digest bound to `(run_nonce, round_nonce)`."""
+    """Compute SHA-256 frame digest bound to `(run_nonce, round_nonce)` and observation."""
     if not isinstance(run_nonce, str) or not run_nonce:
         raise ValueError("run_nonce must be a non-empty string")
     if not isinstance(round_nonce, str) or not round_nonce:
@@ -259,14 +293,22 @@ def recv_framed_message(
 
 
 class SealedMemfdBuffer:
-    """Parent-owned `memfd_create` shared buffer with optional read-only sealing.
+    """Parent-owned `memfd_create` shared buffer with fail-closed kernel sealing.
 
-    Uses `MFD_CLOEXEC | MFD_ALLOW_SEALING` on Linux so inputs can be sealed with
-    `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` before sharing
-    the descriptor with an unprivileged worker via `pass_fds`.
+    Uses `MFD_CLOEXEC | MFD_ALLOW_SEALING` on Linux so inputs are sealed with
+    kernel access controls (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW |
+    F_SEAL_SEAL`) before sharing the descriptor via `pass_fds`. Fails closed
+    with `IpcHarnessError` unless `allow_fallback=True` / `require_seal=False`
+    is explicitly opted in.
     """
 
-    def __init__(self, name: str = "verify_v2_buf", *, allow_sealing: bool = True) -> None:
+    def __init__(
+        self,
+        name: str = "verify_v2_buf",
+        *,
+        allow_sealing: bool = True,
+        allow_fallback: bool = False,
+    ) -> None:
         self._name = name
         self._sealed = False
         self._is_memfd = False
@@ -280,11 +322,16 @@ class SealedMemfdBuffer:
             try:
                 self._fd = memfd_create(name, flags)
                 self._is_memfd = True
-            except OSError:
+            except OSError as exc:
+                if not allow_fallback:
+                    raise IpcHarnessError(
+                        f"os.memfd_create({name!r}) failed (pass allow_fallback=True to opt out): {exc}"
+                    ) from exc
                 self._fd = -1
+        elif not allow_fallback:
+            raise IpcHarnessError("os.memfd_create unavailable on this platform")
 
         if self._fd < 0:
-            # Portable fallback for kernels without memfd_create.
             tmp = tempfile.TemporaryFile(prefix=f"{name}-")
             try:
                 dup_fd = os.dup(tmp.fileno())
@@ -326,26 +373,29 @@ class SealedMemfdBuffer:
         os.lseek(self.fd, 0, os.SEEK_SET)
         return written
 
-    def seal_readonly(self) -> bool:
-        """Seal the memfd against writes, resizes, and future seal changes."""
+    def seal_readonly(self, *, require_seal: bool = True) -> bool:
+        """Apply kernel read-only seals (`F_SEAL_WRITE | SHRINK | GROW | SEAL`)."""
         if self._sealed:
             return True
         if not self._is_memfd:
+            if require_seal:
+                raise IpcHarnessError(
+                    "cannot seal non-memfd fallback buffer read-only (require_seal=True)"
+                )
             return False
         try:
             fcntl.fcntl(self.fd, _F_ADD_SEALS, _READONLY_SEALS)
             self._sealed = True
             return True
-        except OSError:
+        except OSError as exc:
+            if require_seal:
+                raise IpcHarnessError(f"kernel refused F_ADD_SEALS on memfd buffer: {exc}") from exc
             return False
 
-    def write_and_seal_readonly(self, data: bytes, *, require_seal: bool = False) -> bool:
-        """Write `data`, rewind to offset 0, and seal read-only."""
+    def write_and_seal_readonly(self, data: bytes, *, require_seal: bool = True) -> bool:
+        """Write `data`, rewind to offset 0, and enforce kernel read-only seals."""
         self.write_bytes(data)
-        sealed = self.seal_readonly()
-        if require_seal and not sealed:
-            raise IpcHarnessError("kernel refused F_ADD_SEALS on memfd buffer")
-        return sealed
+        return self.seal_readonly(require_seal=require_seal)
 
     def read_bytes(self) -> bytes:
         """Read entire buffer contents from offset 0 without changing content."""
@@ -430,9 +480,45 @@ def _chmod_dirs_nofollow(root_dir: Path, mode: int = 0o700) -> None:
         os.close(root_fd)
 
 
+class _StreamDrainer:
+    """Bounded concurrent reader preventing worker stdout/stderr pipe deadlocks."""
+
+    def __init__(self, stream: Any, max_bytes: int = DEFAULT_MAX_STREAM_BYTES) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._chunks: list[bytes] = []
+        self._captured = 0
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                data = self._stream.read(65536)
+                if not data:
+                    break
+                with self._lock:
+                    if self._captured < self._max_bytes:
+                        keep = data[: self._max_bytes - self._captured]
+                        self._chunks.append(keep)
+                        self._captured += len(keep)
+        except (OSError, ValueError):
+            pass
+
+    def join_and_text(self, timeout_sec: float = 5.0) -> str:
+        self._thread.join(timeout=timeout_sec)
+        with self._lock:
+            return b"".join(self._chunks).decode("utf-8", errors="replace")
+
+    def tail_text(self, limit: int = 1000) -> str:
+        with self._lock:
+            return b"".join(self._chunks).decode("utf-8", errors="replace")[-limit:]
+
+
 @dataclass(frozen=True)
 class RoundCommitResult:
-    """Verified parent-side observation and timing for one commit-then-reveal round."""
+    """Verified parent-side observation and timing for one sequential reveal round."""
 
     round_index: int
     round_nonce: str
@@ -442,21 +528,13 @@ class RoundCommitResult:
 
 
 class CommitThenRevealSession:
-    """Interactive parent-owned commit-then-reveal worker session over O_CLOEXEC pipes.
+    """Interactive parent-owned sequential reveal worker session over O_CLOEXEC pipes.
 
-    Protocol:
-    1. Parent starts an unprivileged worker with closure-sealed bootstrap and
-       two dedicated inherited pipe FDs (`--cmd-fd` read-only, `--obs-fd` write-only).
-    2. Parent sends `{"op": "init", "run_nonce": ..., "payload": ...}` and waits
-       for `{"status": "ready", "run_nonce": ...}`.
-    3. For each round, parent calls `execute_round(round_index, payload)`:
-       - Parent reveals round `i` input with a fresh `round_nonce`.
-       - Worker computes output and replies with `{"run_nonce", "round_nonce",
-         "commit_sha256", "observation"}`.
-       - Parent measures wall-clock duration and verifies `run_nonce`,
-         `round_nonce`, and `commit_sha256 == compute_commitment_digest(...)`
-         before round `i+1` is ever revealed!
-    4. Parent calls `finish()` to send `{"op": "shutdown"}` and collect clean exit.
+    Launches the unprivileged worker under `setpriv`, `env -i`, and `python3 -I -B`,
+    concurrently drains stdout/stderr to prevent pipe-buffer deadlocks, and reveals
+    round `i+1` inputs ONLY after round `i` returns a matching frame digest bound
+    to `(run_nonce, round_nonce)`. All reference checking and scoring MUST happen
+    in the trusted parent process.
     """
 
     def __init__(
@@ -472,6 +550,7 @@ class CommitThenRevealSession:
         extra_env: dict[str, str] | None = None,
         use_setpriv: bool | None = None,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
         extra_pass_fds: tuple[int, ...] = (),
         extra_worker_args: tuple[str, ...] = (),
     ) -> None:
@@ -495,12 +574,15 @@ class CommitThenRevealSession:
         self._extra_env = dict(extra_env or {})
         self._use_setpriv = (os.geteuid() == 0) if use_setpriv is None else use_setpriv
         self._max_frame_bytes = max_frame_bytes
+        self._max_stream_bytes = max_stream_bytes
         self._extra_pass_fds = tuple(extra_pass_fds)
         self._extra_worker_args = tuple(extra_worker_args)
 
         self.run_nonce: str = secrets.token_hex(16)
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_drainer: _StreamDrainer | None = None
+        self._stderr_drainer: _StreamDrainer | None = None
         self._cmd_w: int = -1
         self._obs_r: int = -1
         self._ready_metadata: dict[str, Any] = {}
@@ -535,8 +617,6 @@ class CommitThenRevealSession:
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "HOME": str(scratch_dir),
                 "TMPDIR": str(scratch_dir),
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONDONTWRITEBYTECODE": "1",
             }
             clean_env.update(self._extra_env)
             env_pairs = [f"{k}={v}" for k, v in sorted(clean_env.items())]
@@ -558,6 +638,7 @@ class CommitThenRevealSession:
                 *env_pairs,
                 self._python_bin,
                 "-I",
+                "-B",
                 "-c",
                 CLOSURE_SEALED_BOOTSTRAP,
                 str(self._worker_script),
@@ -586,13 +667,18 @@ class CommitThenRevealSession:
             self.close()
             raise
 
-        # Parent closes child ends immediately so EOF propagates cleanly.
         os.close(cmd_r)
         os.close(obs_w)
         os.set_blocking(cmd_w, False)
         os.set_blocking(obs_r, False)
         self._cmd_w = cmd_w
         self._obs_r = obs_r
+
+        # Concurrently drain stdout and stderr so >64 KiB of logging never blocks the worker.
+        if self._proc.stdout is not None:
+            self._stdout_drainer = _StreamDrainer(self._proc.stdout, self._max_stream_bytes)
+        if self._proc.stderr is not None:
+            self._stderr_drainer = _StreamDrainer(self._proc.stderr, self._max_stream_bytes)
 
         try:
             send_framed_message(
@@ -630,7 +716,7 @@ class CommitThenRevealSession:
         *,
         round_timeout_sec: float | None = None,
     ) -> RoundCommitResult:
-        """Reveal one round's payload and verify its cryptographic commitment digest."""
+        """Reveal one round's payload and verify its frame digest."""
         if self._proc is None or self._cmd_w < 0 or self._obs_r < 0:
             raise IpcHarnessError("CommitThenRevealSession is not active")
         timeout = self._timeout_sec if round_timeout_sec is None else round_timeout_sec
@@ -716,13 +802,10 @@ class CommitThenRevealSession:
             if self._obs_r >= 0:
                 os.close(self._obs_r)
                 self._obs_r = -1
-            stdout_b, stderr_b = self._proc.communicate(timeout=shutdown_timeout_sec)
-            rc = int(self._proc.returncode or 0)
-            return (
-                rc,
-                stdout_b.decode("utf-8", errors="replace"),
-                stderr_b.decode("utf-8", errors="replace"),
-            )
+            rc = int(self._proc.wait(timeout=shutdown_timeout_sec))
+            stdout_text = self._stdout_drainer.join_and_text(timeout_sec=5.0) if self._stdout_drainer else ""
+            stderr_text = self._stderr_drainer.join_and_text(timeout_sec=5.0) if self._stderr_drainer else ""
+            return rc, stdout_text, stderr_text
         except subprocess.TimeoutExpired:
             _kill_process_group(self._proc)
             raise IpcHarnessError("worker failed to exit cleanly on shutdown")
@@ -730,14 +813,9 @@ class CommitThenRevealSession:
             self.close()
 
     def _drain_stderr_on_error(self) -> str:
-        if self._proc is None or self._proc.stderr is None:
-            return ""
-        try:
-            os.set_blocking(self._proc.stderr.fileno(), False)
-            data = self._proc.stderr.read(4096) or b""
-            return data.decode("utf-8", errors="replace")[-1000:]
-        except OSError:
-            return ""
+        if self._stderr_drainer is not None:
+            return self._stderr_drainer.tail_text(1000)
+        return ""
 
     def close(self) -> None:
         if self._closed:
@@ -786,11 +864,7 @@ def worker_commit_then_reveal_loop(
     init_handler: Any | None = None,
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
 ) -> None:
-    """Worker-side helper implementing the commit-then-reveal protocol loop.
-
-    `handler(round_index: int, payload: dict[str, Any]) -> dict[str, Any]`
-    returns raw JSON-serializable observations for each revealed round.
-    """
+    """Worker-side helper implementing the sequential reveal observation loop."""
     init_msg = recv_framed_message(cmd_fd, max_bytes=max_frame_bytes)
     if init_msg.get("op") != "init":
         raise IpcHarnessError(f"expected init op, got {init_msg.get('op')!r}")

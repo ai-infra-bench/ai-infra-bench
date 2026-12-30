@@ -1,12 +1,11 @@
 // Observation-only C++17 driver speaking length-prefixed JSON frames over O_CLOEXEC FDs.
+// Returns raw computed float32 bit samples and checksum ONLY (zero self-reported metrics).
 #include <arpa/inet.h>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <sstream>
 #include <string>
-#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -56,6 +55,35 @@ uint64_t extract_json_u64(const std::string& json, const std::string& key, uint6
   return std::strtoull(json.c_str() + pos, nullptr, 10);
 }
 
+std::vector<size_t> extract_json_index_array(const std::string& json, const std::string& key) {
+  std::vector<size_t> out;
+  const std::string pat = "\"" + key + "\":[";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return out;
+  pos += pat.size();
+  size_t end = json.find(']', pos);
+  if (end == std::string::npos) return out;
+  std::string body = json.substr(pos, end - pos);
+  const char* cur = body.c_str();
+  while (*cur != '\0') {
+    while (*cur == ' ' || *cur == ',') ++cur;
+    if (*cur == '\0') break;
+    char* next = nullptr;
+    unsigned long long val = std::strtoull(cur, &next, 10);
+    if (next == cur) break;
+    out.push_back(static_cast<size_t>(val));
+    cur = next;
+  }
+  return out;
+}
+
+inline uint64_t splitmix64(uint64_t x) {
+  uint64_t z = x + 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
 uint64_t fnv1a_checksum(const std::vector<float>& data) {
   uint64_t h = 14695981039346656037ULL;
   for (float v : data) {
@@ -97,25 +125,32 @@ int main(int argc, char** argv) {
     const std::string round_nonce = extract_json_string(body, "round_nonce");
     const uint64_t elements = extract_json_u64(body, "elements", 1024);
     const uint64_t seed = extract_json_u64(body, "seed", 1);
+    const std::vector<size_t> sample_indices = extract_json_index_array(body, "sample_indices");
 
     std::vector<float> buf(static_cast<size_t>(elements), 0.0F);
-    uint64_t state = seed * 6364136223846793005ULL + 1442695040888963407ULL;
     for (size_t i = 0; i < buf.size(); ++i) {
-      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-      buf[i] = static_cast<float>((state >> 40) & 0xFFFFU) * 1e-4F;
+      const uint64_t h = splitmix64(seed + static_cast<uint64_t>(i));
+      // Exact dyadic scaling (1/65536) guarantees bit-exact IEEE-754 float32 parity.
+      const float x = static_cast<float>((h >> 40) & 0xFFFFU) * (1.0F / 65536.0F);
+      // Replace with candidate C++ library invocation in concrete tasks.
+      buf[i] = x * 1.5F + 0.25F;
     }
-    // Replace with candidate C++ library invocation in concrete tasks.
     const uint64_t checksum = fnv1a_checksum(buf);
 
-    struct rusage ru {};
-    ::getrusage(RUSAGE_SELF, &ru);
-    const uint64_t peak_rss_bytes = static_cast<uint64_t>(ru.ru_maxrss) * 1024ULL;
-
     std::ostringstream oss;
-    oss << "{\"status\":\"ok\",\"run_nonce\":\"" << run_nonce
+    oss << "{\"run_nonce\":\"" << run_nonce
         << "\",\"round_nonce\":\"" << round_nonce
         << "\",\"checksum\":" << checksum
-        << ",\"peak_rss_bytes\":" << peak_rss_bytes << "}";
+        << ",\"sample_bits\":[";
+    for (size_t k = 0; k < sample_indices.size(); ++k) {
+      if (k > 0) oss << ',';
+      uint32_t bits = 0;
+      if (sample_indices[k] < buf.size()) {
+        std::memcpy(&bits, &buf[sample_indices[k]], sizeof(bits));
+      }
+      oss << bits;
+    }
+    oss << "]}";
     const std::string reply = oss.str();
     const uint32_t out_len = htonl(static_cast<uint32_t>(reply.size()));
     if (!write_exact(obs_fd, &out_len, sizeof(out_len)) ||

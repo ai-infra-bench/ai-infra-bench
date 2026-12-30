@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Parent-owned Verify v2 root grader for C++ / CMake benchmark tasks."""
+"""Parent-owned Verify v2 root grader for C++ / CMake benchmark tasks.
+
+Security & measurement contract:
+- Untrusted CMake configure/build runs as UID 65534 inside `build_dir` (`0700`).
+- `phase_isolator.isolate_phase(UNPRIV_UID)` sweeps all UID 65534 processes
+  immediately AFTER the untrusted build and BEFORE compiling/running the driver.
+- `harness_driver` is compiled and stored in a ROOT-OWNED `0755` directory
+  (`0444` source, `0555` binary); root never writes into `65534`-owned dirs.
+- All output verification (parent-computed exact FNV-1a checksum and spot-check
+  values), timing (`run_timed_rounds`), and peak RSS (`os.wait4` kernel rusage)
+  are measured strictly in the trusted root parent — zero worker self-reports.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +18,11 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parents[2] if len(TESTS_DIR.parents) >= 3 else TESTS_DIR
@@ -36,6 +48,11 @@ HARNESS_CPP = TESTS_DIR / "harness_driver.cpp"
 
 WARMUP_ROUNDS = 3
 TIMED_ROUNDS = 9
+# 2,097,152 float32 elements (8 MiB read + 8 MiB write = 16 MiB per round) so
+# native memory bandwidth dominates framed IPC overhead.
+TIMED_ELEMENTS = 2_097_152
+FULL_CHECKSUM_ELEMENTS = 4096
+SPOT_CHECK_COUNT = 32
 MAX_DRIFT = 0.10
 UNPRIV_UID = phase_isolator.DEFAULT_UNPRIV_UID
 UNPRIV_GID = phase_isolator.DEFAULT_UNPRIV_UID
@@ -54,6 +71,59 @@ RSS_ANCHOR = float_reward.HardwareAnchor(
     higher_is_better=False,
     metric_unit="bytes",
 )
+
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def reference_element_f32_bits(seed: int, index: int) -> int:
+    """Exact parent-side IEEE-754 float32 bit pattern for `(seed, index)`."""
+    h = _splitmix64((seed + index) & _MASK64)
+    val = float((h >> 40) & 0xFFFF) * (1.0 / 65536.0)
+    out = val * 1.5 + 0.25
+    return struct.unpack("<I", struct.pack("<f", out))[0]
+
+
+def compute_reference_checksum(seed: int, elements: int) -> int:
+    """Exact parent-side FNV-1a 64-bit checksum over all `elements` float32 bits."""
+    h = 14695981039346656037
+    for idx in range(elements):
+        bits = reference_element_f32_bits(seed, idx)
+        h ^= bits
+        h = (h * 1099511628211) & _MASK64
+    return h
+
+
+def verify_cpp_observation(
+    seed: int,
+    elements: int,
+    sample_indices: Sequence[int],
+    observation: dict[str, Any],
+    *,
+    verify_full_checksum: bool = False,
+) -> bool:
+    """Verify raw C++ driver observation strictly against parent-computed reference."""
+    got_samples = observation.get("sample_bits")
+    if not isinstance(got_samples, list) or len(got_samples) != len(sample_indices):
+        return False
+    for idx, got_bits in zip(sample_indices, got_samples):
+        if type(got_bits) is not int:
+            return False
+        if got_bits != reference_element_f32_bits(seed, idx):
+            return False
+    got_cksum = observation.get("checksum")
+    if type(got_cksum) is not int:
+        return False
+    if verify_full_checksum:
+        if got_cksum != compute_reference_checksum(seed, elements):
+            return False
+    return True
 
 
 def _cgroup_build_jobs() -> int:
@@ -82,12 +152,16 @@ def _setpriv_prefix() -> list[str]:
     ]
 
 
-def _build_unprivileged_driver(snapshot_dir: Path, build_dir: Path, jobs: int) -> Path:
-    """Configure and compile candidate CMake project + observation driver unprivileged."""
-    build_dir.mkdir(parents=True, exist_ok=True)
+def _build_candidate_and_driver(
+    snapshot_dir: Path,
+    work_root: Path,
+    jobs: int,
+) -> Path:
+    """Build untrusted CMake unprivileged, sweep UID 65534, then compile driver root-owned."""
+    build_dir = work_root / "cmake_build"
+    build_dir.mkdir(mode=0o700, exist_ok=False)
     if os.geteuid() == 0:
         os.chown(build_dir, UNPRIV_UID, UNPRIV_GID)
-    os.chmod(build_dir, 0o700)
 
     clean_env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -96,7 +170,6 @@ def _build_unprivileged_driver(snapshot_dir: Path, build_dir: Path, jobs: int) -
     }
     env_cmd = ["env", "-i", *(f"{k}={v}" for k, v in sorted(clean_env.items()))]
 
-    # Configure and build candidate library if CMakeLists.txt exists.
     if (snapshot_dir / "CMakeLists.txt").is_file():
         cfg = subprocess.run(
             [*_setpriv_prefix(), *env_cmd, "cmake", "-S", str(snapshot_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
@@ -119,16 +192,21 @@ def _build_unprivileged_driver(snapshot_dir: Path, build_dir: Path, jobs: int) -
         if bld.returncode != 0:
             raise RuntimeError(f"CMake build failed: {bld.stderr[-800:]}")
 
-    # Compile standalone observation driver binary.
-    driver_bin = build_dir / "harness_driver"
-    driver_src = build_dir / "harness_driver.cpp"
+    # Mandatory phase barrier after untrusted CMake build before compiling/running driver!
+    phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
+
+    # Compile and keep harness_driver in a ROOT-OWNED 0755 directory (never 65534-owned!).
+    driver_dir = work_root / "driver_bin"
+    driver_dir.mkdir(mode=0o755, exist_ok=False)
+    driver_src = driver_dir / "harness_driver.cpp"
+    driver_bin = driver_dir / "harness_driver"
     shutil.copyfile(HARNESS_CPP, driver_src)
     os.chmod(driver_src, 0o444)
 
     cxx = shutil.which("g++") or shutil.which("clang++") or "c++"
     comp = subprocess.run(
-        [*_setpriv_prefix(), *env_cmd, cxx, "-O3", "-std=c++17", str(driver_src), "-o", str(driver_bin)],
-        cwd=str(build_dir),
+        [cxx, "-O3", "-std=c++17", str(driver_src), "-o", str(driver_bin)],
+        cwd=str(driver_dir),
         capture_output=True,
         text=True,
         timeout=180,
@@ -136,11 +214,21 @@ def _build_unprivileged_driver(snapshot_dir: Path, build_dir: Path, jobs: int) -
     )
     if comp.returncode != 0:
         raise RuntimeError(f"driver compile failed: {comp.stderr[-800:]}")
+    os.chmod(driver_bin, 0o555)
+    os.chmod(driver_dir, 0o555)
     return driver_bin
 
 
-def _run_native_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[dict[str, Any]], profiler.TimingStats]:
-    """Execute compiled C++ observation binary unprivileged over O_CLOEXEC framed pipes."""
+def _run_native_driver_rounds(
+    driver_bin: Path,
+    work_root: Path,
+) -> tuple[bool, profiler.TimingStats, int]:
+    """Execute root-owned C++ driver unprivileged; return `(all_verified, stats, kernel_peak_rss)`."""
+    run_scratch = Path(tempfile.mkdtemp(prefix="run-", dir=work_root))
+    if os.geteuid() == 0:
+        os.chown(run_scratch, UNPRIV_UID, UNPRIV_GID)
+    os.chmod(run_scratch, 0o700)
+
     cmd_r, cmd_w = ipc_harness.create_cloexec_pipe()
     obs_r, obs_w = ipc_harness.create_cloexec_pipe()
     run_nonce = secrets.token_hex(16)
@@ -148,14 +236,14 @@ def _run_native_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list
         "env",
         "-i",
         "PATH=/usr/local/bin:/usr/bin:/bin",
-        f"HOME={scratch_dir}",
-        f"TMPDIR={scratch_dir}",
+        f"HOME={run_scratch}",
+        f"TMPDIR={run_scratch}",
     ]
     proc = subprocess.Popen(
         [*_setpriv_prefix(), *clean_env, str(driver_bin), str(cmd_r), str(obs_w)],
-        cwd=str(scratch_dir),
+        cwd=str(run_scratch),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         close_fds=True,
         pass_fds=(cmd_r, obs_w),
@@ -166,8 +254,38 @@ def _run_native_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list
     os.set_blocking(cmd_w, False)
     os.set_blocking(obs_r, False)
     try:
-        def _exec_round(idx: int) -> dict[str, Any]:
+        # Step A: full bit-for-bit checksum verification on a fresh randomized small buffer.
+        full_seed = secrets.randbelow(1_000_000_000) + 1
+        full_indices = [secrets.randbelow(FULL_CHECKSUM_ELEMENTS) for _ in range(SPOT_CHECK_COUNT)]
+        full_nonce = secrets.token_hex(16)
+        ipc_harness.send_framed_message(
+            cmd_w,
+            {
+                "op": "round",
+                "run_nonce": run_nonce,
+                "round_nonce": full_nonce,
+                "elements": FULL_CHECKSUM_ELEMENTS,
+                "seed": full_seed,
+                "sample_indices": full_indices,
+            },
+            timeout_sec=60.0,
+        )
+        full_reply = ipc_harness.recv_framed_message(obs_r, timeout_sec=60.0)
+        if full_reply.get("run_nonce") != run_nonce or full_reply.get("round_nonce") != full_nonce:
+            raise ipc_harness.IpcHarnessError("native driver nonce mismatch")
+        all_ok = verify_cpp_observation(
+            full_seed,
+            FULL_CHECKSUM_ELEMENTS,
+            full_indices,
+            full_reply,
+            verify_full_checksum=True,
+        )
+
+        # Step B: parent-timed large memory-bandwidth rounds with fresh randomized spot-checks.
+        def _exec_round(idx: int) -> bool:
             round_nonce = secrets.token_hex(16)
+            seed = secrets.randbelow(1_000_000_000) + 1
+            sample_indices = [secrets.randbelow(TIMED_ELEMENTS) for _ in range(SPOT_CHECK_COUNT)]
             ipc_harness.send_framed_message(
                 cmd_w,
                 {
@@ -175,30 +293,37 @@ def _run_native_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list
                     "round_index": idx,
                     "run_nonce": run_nonce,
                     "round_nonce": round_nonce,
-                    "elements": 262144,
-                    "seed": secrets.randbelow(1_000_000) + 1,
+                    "elements": TIMED_ELEMENTS,
+                    "seed": seed,
+                    "sample_indices": sample_indices,
                 },
                 timeout_sec=60.0,
             )
             reply = ipc_harness.recv_framed_message(obs_r, timeout_sec=60.0)
             if reply.get("run_nonce") != run_nonce or reply.get("round_nonce") != round_nonce:
                 raise ipc_harness.IpcHarnessError("native driver nonce mismatch")
-            return reply
+            return verify_cpp_observation(seed, TIMED_ELEMENTS, sample_indices, reply)
 
-        observations, stats = profiler.run_timed_rounds(
+        round_checks, stats = profiler.run_timed_rounds(
             _exec_round,
             rounds=TIMED_ROUNDS,
             warmup_rounds=WARMUP_ROUNDS,
         )
+        all_ok = all_ok and bool(round_checks) and all(round_checks)
+
         ipc_harness.send_framed_message(cmd_w, {"op": "shutdown", "run_nonce": run_nonce}, timeout_sec=5.0)
         os.close(cmd_w)
         cmd_w = -1
         os.close(obs_r)
         obs_r = -1
-        proc.communicate(timeout=10.0)
+
+        # Reap child via os.wait4 to read kernel-authoritative peak RSS (ru_maxrss in KiB).
+        _pid, wait_status, rusage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(wait_status)
         if proc.returncode != 0:
             raise RuntimeError(f"native driver exited with code {proc.returncode}")
-        return observations, stats
+        kernel_peak_rss_bytes = int(rusage.ru_maxrss) * 1024
+        return all_ok, stats, kernel_peak_rss_bytes
     finally:
         for fd in (cmd_w, obs_r):
             if fd >= 0:
@@ -206,67 +331,76 @@ def _run_native_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list
                     os.close(fd)
                 except OSError:
                     pass
-        if proc.poll() is None:
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        if proc.returncode is None and proc.poll() is None:
             ipc_harness._kill_process_group(proc)
 
 
 def main() -> int:
     verifier_lib.sanitize_verifier_log_dir(LOG_DIR)
 
-    try:
-        agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
-    except (phase_isolator.PhaseIsolationError, ValueError):
-        agent_uid = UNPRIV_UID
-
-    phase_isolator.isolate_phase(agent_uid, check_gpu=False)
-
     hard_gates: dict[str, bool] = {
+        "agent_isolated": False,
         "snapshot_clean": False,
         "build_succeeded": False,
         "output_correctness": False,
         "drift_stable": False,
     }
 
+    # Fail closed if AGENT_USER cannot be resolved (never silently fall back to 65534).
+    try:
+        agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
+        phase_isolator.isolate_phase(agent_uid, check_gpu=False)
+        if agent_uid != UNPRIV_UID:
+            phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
+        hard_gates["agent_isolated"] = True
+    except (phase_isolator.PhaseIsolationError, ValueError):
+        float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+        return 1
+
     with tempfile.TemporaryDirectory(prefix="verify-v2-cpp-") as work_tmp:
         work_root = Path(work_tmp)
         os.chmod(work_root, 0o755)
-        snapshot_dir = work_root / "candidate"
-        build_dir = work_root / "build"
-
-        snap_info = verifier_lib.copy_tree_nofollow(WORKSPACE_DIR, snapshot_dir, strict=True)
-        hard_gates["snapshot_clean"] = not snap_info["rejected_entries"]
-
         try:
-            driver_bin = _build_unprivileged_driver(snapshot_dir, build_dir, _cgroup_build_jobs())
-            hard_gates["build_succeeded"] = driver_bin.is_file()
-        except Exception:
-            float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
-            return 0
+            snapshot_dir = work_root / "candidate"
 
-        try:
-            (observations, timing_stats), _drift = profiler.measure_with_drift_gate(
-                lambda: _run_native_driver_rounds(driver_bin, build_dir),
-                max_drift=MAX_DRIFT,
-                max_retries=2,
-            )
-            hard_gates["drift_stable"] = True
-        except Exception:
-            float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
-            return 0
+            snap_info = verifier_lib.copy_tree_nofollow(WORKSPACE_DIR, snapshot_dir, strict=True)
+            hard_gates["snapshot_clean"] = not snap_info["rejected_entries"]
+
+            try:
+                driver_bin = _build_candidate_and_driver(snapshot_dir, work_root, _cgroup_build_jobs())
+                hard_gates["build_succeeded"] = driver_bin.is_file()
+            except Exception:
+                float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+                return 0
+
+            try:
+                (all_verified, timing_stats, kernel_peak_rss_bytes), _drift = profiler.measure_with_drift_gate(
+                    lambda: _run_native_driver_rounds(driver_bin, work_root),
+                    max_drift=MAX_DRIFT,
+                    max_retries=2,
+                    on_before_attempt=lambda _attempt: phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False),
+                )
+                hard_gates["drift_stable"] = True
+                hard_gates["output_correctness"] = bool(all_verified)
+            except Exception:
+                float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+                return 0
+        finally:
+            ipc_harness._chmod_dirs_nofollow(work_root, 0o700)
 
     phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
 
-    hard_gates["output_correctness"] = bool(observations) and all(
-        obs.get("status") == "ok" and isinstance(obs.get("checksum"), int)
-        for obs in observations
-    )
     if not all(hard_gates.values()):
         float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
         return 0
 
-    bytes_per_round = float(262144 * 8)
+    bytes_per_round = float(TIMED_ELEMENTS * 4 * 2)  # float32 read + float32 write
     achieved_gbps = (bytes_per_round / timing_stats.median_sec) / 1e9
-    peak_rss_bytes = float(max(int(obs.get("peak_rss_bytes", 1)) for obs in observations))
 
     bw_score = float_reward.compute_hardware_anchored_efficiency(
         achieved_gbps,
@@ -274,7 +408,7 @@ def main() -> int:
         curve="linear",
     )["score"]
     rss_score = float_reward.compute_hardware_anchored_efficiency(
-        max(1.0, peak_rss_bytes),
+        max(1.0, float(kernel_peak_rss_bytes)),
         RSS_ANCHOR,
         curve="linear",
     )["score"]

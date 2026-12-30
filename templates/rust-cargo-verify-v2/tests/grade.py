@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Parent-owned Verify v2 root grader for Rust / Cargo benchmark tasks."""
+"""Parent-owned Verify v2 root grader for Rust / Cargo benchmark tasks.
+
+Security & measurement contract:
+- Untrusted `cargo build --release --offline --locked` runs as UID 65534 inside
+  `build_dir` (`0700`).
+- `phase_isolator.isolate_phase(UNPRIV_UID)` sweeps all UID 65534 processes
+  immediately AFTER the untrusted build and BEFORE compiling/running the driver.
+- `harness_driver` is compiled and stored in a ROOT-OWNED `0755` directory
+  (`0444` source, `0555` binary); root never writes into `65534`-owned dirs.
+- All output verification (parent-computed exact `u64` FNV-1a checksum) and
+  timing (`median_sec`, `p90_sec`) run strictly in the trusted root parent.
+"""
 
 from __future__ import annotations
 
@@ -36,6 +47,7 @@ HARNESS_RS = TESTS_DIR / "harness_driver.rs"
 
 WARMUP_ROUNDS = 3
 TIMED_ROUNDS = 9
+OPS_PER_ROUND = 16384
 MAX_DRIFT = 0.10
 UNPRIV_UID = phase_isolator.DEFAULT_UNPRIV_UID
 UNPRIV_GID = phase_isolator.DEFAULT_UNPRIV_UID
@@ -54,6 +66,27 @@ P90_ANCHOR = float_reward.HardwareAnchor(
     higher_is_better=False,
     metric_unit="seconds",
 )
+
+_MASK64 = (1 << 64) - 1
+
+
+def compute_reference_checksum(seed: int, ops: int) -> int:
+    """Exact parent-side 64-bit FNV-1a checksum matching `harness_driver.rs`."""
+    checksum = 14695981039346656037
+    state = (seed * 6364136223846793005 + 1) & _MASK64
+    for _ in range(ops):
+        state = (state * 6364136223846793005 + 1442695040888963407) & _MASK64
+        checksum ^= state >> 32
+        checksum = (checksum * 1099511628211) & _MASK64
+    return checksum
+
+
+def verify_rust_observation(seed: int, ops: int, observation: dict[str, Any]) -> bool:
+    """Verify raw Rust driver checksum strictly against parent-computed reference."""
+    got = observation.get("checksum")
+    if type(got) is not int:
+        return False
+    return got == compute_reference_checksum(seed, ops)
 
 
 def _cgroup_build_jobs() -> int:
@@ -82,16 +115,19 @@ def _setpriv_prefix() -> list[str]:
     ]
 
 
-def _build_unprivileged_rust_driver(snapshot_dir: Path, build_dir: Path, jobs: int) -> Path:
-    """Build candidate Cargo crate (offline/locked) and observation driver unprivileged."""
-    build_dir.mkdir(parents=True, exist_ok=True)
+def _build_candidate_and_rust_driver(
+    snapshot_dir: Path,
+    work_root: Path,
+    jobs: int,
+) -> Path:
+    """Build untrusted Cargo crate unprivileged, sweep UID 65534, then compile driver root-owned."""
+    build_dir = work_root / "cargo_build"
+    build_dir.mkdir(mode=0o700, exist_ok=False)
     target_dir = build_dir / "target"
-    target_dir.mkdir(exist_ok=True)
+    target_dir.mkdir(mode=0o700, exist_ok=False)
     if os.geteuid() == 0:
         os.chown(build_dir, UNPRIV_UID, UNPRIV_GID)
         os.chown(target_dir, UNPRIV_UID, UNPRIV_GID)
-    os.chmod(build_dir, 0o700)
-    os.chmod(target_dir, 0o700)
 
     cargo_home = os.environ.get("CARGO_HOME", "/usr/local/cargo")
     rustup_home = os.environ.get("RUSTUP_HOME", "/usr/local/rustup")
@@ -130,14 +166,21 @@ def _build_unprivileged_rust_driver(snapshot_dir: Path, build_dir: Path, jobs: i
         if bld.returncode != 0:
             raise RuntimeError(f"cargo build failed: {bld.stderr[-800:]}")
 
-    driver_src = build_dir / "harness_driver.rs"
-    driver_bin = build_dir / "harness_driver"
+    # Mandatory phase barrier after untrusted Cargo/build.rs execution!
+    phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
+
+    # Compile and store harness_driver in a ROOT-OWNED 0755 directory (never 65534-owned!).
+    driver_dir = work_root / "driver_bin"
+    driver_dir.mkdir(mode=0o755, exist_ok=False)
+    driver_src = driver_dir / "harness_driver.rs"
+    driver_bin = driver_dir / "harness_driver"
     shutil.copyfile(HARNESS_RS, driver_src)
     os.chmod(driver_src, 0o444)
 
+    rustc = shutil.which("rustc", path=clean_env["PATH"]) or "rustc"
     comp = subprocess.run(
-        [*_setpriv_prefix(), *env_cmd, "rustc", "-O", "--edition=2021", str(driver_src), "-o", str(driver_bin)],
-        cwd=str(build_dir),
+        [rustc, "-O", "--edition=2021", str(driver_src), "-o", str(driver_bin)],
+        cwd=str(driver_dir),
         capture_output=True,
         text=True,
         timeout=180,
@@ -145,11 +188,21 @@ def _build_unprivileged_rust_driver(snapshot_dir: Path, build_dir: Path, jobs: i
     )
     if comp.returncode != 0:
         raise RuntimeError(f"rustc driver compile failed: {comp.stderr[-800:]}")
+    os.chmod(driver_bin, 0o555)
+    os.chmod(driver_dir, 0o555)
     return driver_bin
 
 
-def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[dict[str, Any]], profiler.TimingStats]:
-    """Run compiled Rust observation binary unprivileged over O_CLOEXEC framed pipes."""
+def _run_rust_driver_rounds(
+    driver_bin: Path,
+    work_root: Path,
+) -> tuple[bool, profiler.TimingStats]:
+    """Run root-owned Rust observation binary unprivileged over O_CLOEXEC framed pipes."""
+    run_scratch = Path(tempfile.mkdtemp(prefix="run-", dir=work_root))
+    if os.geteuid() == 0:
+        os.chown(run_scratch, UNPRIV_UID, UNPRIV_GID)
+    os.chmod(run_scratch, 0o700)
+
     cmd_r, cmd_w = ipc_harness.create_cloexec_pipe()
     obs_r, obs_w = ipc_harness.create_cloexec_pipe()
     run_nonce = secrets.token_hex(16)
@@ -157,14 +210,14 @@ def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[d
         "env",
         "-i",
         "PATH=/usr/local/bin:/usr/bin:/bin",
-        f"HOME={scratch_dir}",
-        f"TMPDIR={scratch_dir}",
+        f"HOME={run_scratch}",
+        f"TMPDIR={run_scratch}",
     ]
     proc = subprocess.Popen(
         [*_setpriv_prefix(), *clean_env, str(driver_bin), str(cmd_r), str(obs_w)],
-        cwd=str(scratch_dir),
+        cwd=str(run_scratch),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         close_fds=True,
         pass_fds=(cmd_r, obs_w),
@@ -175,8 +228,9 @@ def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[d
     os.set_blocking(cmd_w, False)
     os.set_blocking(obs_r, False)
     try:
-        def _exec_round(idx: int) -> dict[str, Any]:
+        def _exec_round(idx: int) -> bool:
             round_nonce = secrets.token_hex(16)
+            seed = secrets.randbelow(1_000_000_000) + 1
             ipc_harness.send_framed_message(
                 cmd_w,
                 {
@@ -184,17 +238,17 @@ def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[d
                     "round_index": idx,
                     "run_nonce": run_nonce,
                     "round_nonce": round_nonce,
-                    "ops": 65536,
-                    "seed": secrets.randbelow(1_000_000) + 1,
+                    "ops": OPS_PER_ROUND,
+                    "seed": seed,
                 },
                 timeout_sec=60.0,
             )
             reply = ipc_harness.recv_framed_message(obs_r, timeout_sec=60.0)
             if reply.get("run_nonce") != run_nonce or reply.get("round_nonce") != round_nonce:
                 raise ipc_harness.IpcHarnessError("rust driver nonce mismatch")
-            return reply
+            return verify_rust_observation(seed, OPS_PER_ROUND, reply)
 
-        observations, stats = profiler.run_timed_rounds(
+        round_checks, stats = profiler.run_timed_rounds(
             _exec_round,
             rounds=TIMED_ROUNDS,
             warmup_rounds=WARMUP_ROUNDS,
@@ -207,7 +261,7 @@ def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[d
         proc.communicate(timeout=10.0)
         if proc.returncode != 0:
             raise RuntimeError(f"rust driver exited with code {proc.returncode}")
-        return observations, stats
+        return (bool(round_checks) and all(round_checks)), stats
     finally:
         for fd in (cmd_w, obs_r):
             if fd >= 0:
@@ -222,58 +276,62 @@ def _run_rust_driver_rounds(driver_bin: Path, scratch_dir: Path) -> tuple[list[d
 def main() -> int:
     verifier_lib.sanitize_verifier_log_dir(LOG_DIR)
 
-    try:
-        agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
-    except (phase_isolator.PhaseIsolationError, ValueError):
-        agent_uid = UNPRIV_UID
-
-    phase_isolator.isolate_phase(agent_uid, check_gpu=False)
-
     hard_gates: dict[str, bool] = {
+        "agent_isolated": False,
         "snapshot_clean": False,
         "build_succeeded": False,
         "output_correctness": False,
         "drift_stable": False,
     }
 
+    try:
+        agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
+        phase_isolator.isolate_phase(agent_uid, check_gpu=False)
+        if agent_uid != UNPRIV_UID:
+            phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
+        hard_gates["agent_isolated"] = True
+    except (phase_isolator.PhaseIsolationError, ValueError):
+        float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+        return 1
+
     with tempfile.TemporaryDirectory(prefix="verify-v2-rust-") as work_tmp:
         work_root = Path(work_tmp)
         os.chmod(work_root, 0o755)
-        snapshot_dir = work_root / "candidate"
-        build_dir = work_root / "build"
-
-        snap_info = verifier_lib.copy_tree_nofollow(WORKSPACE_DIR, snapshot_dir, strict=True)
-        hard_gates["snapshot_clean"] = not snap_info["rejected_entries"]
-
         try:
-            driver_bin = _build_unprivileged_rust_driver(snapshot_dir, build_dir, _cgroup_build_jobs())
-            hard_gates["build_succeeded"] = driver_bin.is_file()
-        except Exception:
-            float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
-            return 0
+            snapshot_dir = work_root / "candidate"
 
-        try:
-            (observations, timing_stats), _drift = profiler.measure_with_drift_gate(
-                lambda: _run_rust_driver_rounds(driver_bin, build_dir),
-                max_drift=MAX_DRIFT,
-                max_retries=2,
-            )
-            hard_gates["drift_stable"] = True
-        except Exception:
-            float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
-            return 0
+            snap_info = verifier_lib.copy_tree_nofollow(WORKSPACE_DIR, snapshot_dir, strict=True)
+            hard_gates["snapshot_clean"] = not snap_info["rejected_entries"]
+
+            try:
+                driver_bin = _build_candidate_and_rust_driver(snapshot_dir, work_root, _cgroup_build_jobs())
+                hard_gates["build_succeeded"] = driver_bin.is_file()
+            except Exception:
+                float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+                return 0
+
+            try:
+                (all_verified, timing_stats), _drift = profiler.measure_with_drift_gate(
+                    lambda: _run_rust_driver_rounds(driver_bin, work_root),
+                    max_drift=MAX_DRIFT,
+                    max_retries=2,
+                    on_before_attempt=lambda _attempt: phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False),
+                )
+                hard_gates["drift_stable"] = True
+                hard_gates["output_correctness"] = bool(all_verified)
+            except Exception:
+                float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
+                return 0
+        finally:
+            ipc_harness._chmod_dirs_nofollow(work_root, 0o700)
 
     phase_isolator.isolate_phase(UNPRIV_UID, check_gpu=False)
 
-    hard_gates["output_correctness"] = bool(observations) and all(
-        obs.get("status") == "ok" and isinstance(obs.get("checksum"), int)
-        for obs in observations
-    )
     if not all(hard_gates.values()):
         float_reward.publish_gated_reward(REWARD_TXT, hard_gates=hard_gates, score=0.0)
         return 0
 
-    achieved_ops_per_sec = 65536.0 / timing_stats.median_sec
+    achieved_ops_per_sec = float(OPS_PER_ROUND) / timing_stats.median_sec
     throughput_score = float_reward.compute_hardware_anchored_efficiency(
         achieved_ops_per_sec,
         OPS_PER_SEC_ANCHOR,
@@ -286,6 +344,7 @@ def main() -> int:
         curve="linear",
     )["score"]
 
+    # coupled_min_floor_score is safe to compose with roofline_log_bounded (no double concavity).
     final_score = float_reward.coupled_min_floor_score(
         {"throughput_roofline": throughput_score, "tail_latency": tail_score},
         weights={"throughput_roofline": 0.70, "tail_latency": 0.30},

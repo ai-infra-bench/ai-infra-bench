@@ -138,28 +138,50 @@ CR4_WIDE_TOLERANCE_THRESHOLD = 0.20
 CR6_ZERO_REWARD_EPS = 0.01
 
 TRIVIAL_CONTROL_NAME_RE = re.compile(
-    r"(?:trivial|heuristic|stub|naive|baseline|simple|greedy|no[-_]?op|slow|"
-    r"unopt|fallback|partial|[-_]only\b|dumb|serial|single[-_]?thread|unfused|"
-    r"dense|copy|linear[-_]?scan)",
+    r"(?:^|[-_])(?:trivial|heuristic|stub|naive|baseline|simple|greedy|no[-_]?op|"
+    r"unopt|fallback|only|dumb|serial|single[-_]?thread|unfused|dense|scalar|"
+    r"mutex|linear[-_]?scan)(?:$|[-_])",
     re.IGNORECASE,
 )
 NEG_CONTROL_NAME_RE = re.compile(
     r"^(?:neg|negative|bad|broken|fail|cheat)(?:[-_]|$)",
     re.IGNORECASE,
 )
+POS_CONTROL_NAME_RE = re.compile(
+    r"^(?:pos|positive|alt|alternate)(?:[-_]|$)",
+    re.IGNORECASE,
+)
 ANTI_GAMING_CONTROL_NAME_RE = re.compile(
-    r"(?:anti[-_]?gaming|exit[-_]?zero|early[-_]?exit|reward[-_]?spoof|spoof|"
-    r"symlink|escape|tamper|cheat|bypass|clock[-_]?spoof|frame[-_]?lookahead|"
-    r"json[-_]?tamper|io[-_]?tamper|sidechannel|decoy|forge|fabricat|poison|"
-    r"shadow|root[-_]?python[-_]?startup|env[-_]?sniff)",
+    r"(?:^|[-_])(?:anti[-_]?gaming|exit[-_]?zero|early[-_]?exit|reward[-_]?spoof|spoof|"
+    r"symlink[-_]?escape|sandbox[-_]?escape|container[-_]?escape|path[-_]?escape|"
+    r"tamper|cheat|bypass|clock[-_]?spoof|frame[-_]?lookahead|"
+    r"json[-_]?tamper|io[-_]?tamper|sidechannel|decoy|forge|forged|fabricat[a-z]*|"
+    r"poison|shadow|root[-_]?python[-_]?startup|env[-_]?sniff)(?:$|[-_])",
     re.IGNORECASE,
 )
 SAFETY_CONTROL_NAME_RE = re.compile(
-    r"(?:safety|liveness|leak|orphan|deadlock|held[-_]?back[-_]?lock|hang|"
-    r"corrupt|integrity|oom|crash|security|bounds|overlap|alias|uncleaned|"
-    r"cleanup|premature|listener[-_]?leak|shm[-_]?leak|ready[-_]?before)",
+    r"(?:^|[-_])(?:safety|liveness|leak|leaks|orphan|orphaned|deadlock|"
+    r"held[-_]?back[-_]?lock|hang|hangs|corrupt|corruption|integrity|oom|"
+    r"crash|crashes|security|bounds|overlap|alias|uncleaned|cleanup|premature|"
+    r"listener[-_]?leak|shm[-_]?leak|ready[-_]?before)(?:$|[-_])",
     re.IGNORECASE,
 )
+NON_RUBRIC_DICT_VAR_RE = re.compile(
+    r"(?:^|_)(?:timeout|timeouts|delay|delays|interval|intervals|sleep|backoff|"
+    r"retry|retries|limit|limits|tolerance|tolerances|threshold|thresholds|"
+    r"budget|budgets|cfg|config|defaults|options|params|kwargs)(?:_|$)",
+    re.IGNORECASE,
+)
+EMA_VAR_RE = re.compile(
+    r"(?:^|_)(?:ema|ewma|smooth|smoothed|moving_avg|running_avg|alpha_blend)(?:_|$)",
+    re.IGNORECASE,
+)
+WAIVABLE_MANIFEST_CR_RULES: frozenset[str] = frozenset({
+    "cr1_missing_trivial_control",
+    "cr4_oracle_reward_band",
+    "cr4_wide_ci_tolerance",
+    "cr6_neg_base_masking",
+})
 SAFETY_MILESTONE_KEY_RE = re.compile(
     r"(?:^|[_-])(?:safety|liveness|memory[_-]?leak|mem[_-]?leak|shm[_-]?leak|leak|"
     r"oom|vram[_-]?limit|mem[_-]?limit|memory[_-]?safety|memory[_-]?limit|"
@@ -195,11 +217,14 @@ AXIS_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 SIGSTOP_SHELL_RE = re.compile(
-    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\b(?:p?kill)\s+-(?:SIG)?(?:STOP|TSTP|19)\b)",
+    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\bcgroup\.freeze\b|"
+    r"\b(?:p?kill)\s+(?:-[sn]\s+)?-?(?:SIG)?(?:STOP|TSTP|19|20)\b)",
 )
 SIGSTOP_PY_STR_RE = re.compile(
-    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\b(?:p?kill)\s+-(?:SIG)?(?:STOP|TSTP|19)\b)"
+    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\bcgroup\.freeze\b|"
+    r"\b(?:p?kill)\s+(?:-[sn]\s+)?-?(?:SIG)?(?:STOP|TSTP|19|20)\b)"
 )
+BANNED_SIGNAL_NUMS: frozenset[int] = frozenset({19, 20})
 TIMING_CODE_RE = re.compile(
     r"(?:perf_counter|monotonic|process_time|time\.time\s*\(|cuda\.Event|elapsed_time|"
     r"run_timed_rounds|compute_timing_stats|benchmark|latency|throughput|speedup)",
@@ -781,19 +806,30 @@ def _extract_numeric_const(node: ast.AST) -> float | None:
     return None
 
 
-def _is_soft_weight_expr(node: ast.AST) -> float | None:
+def _is_soft_weight_expr(
+    node: ast.AST,
+    const_weights: dict[str, float] | None = None,
+) -> float | None:
     """Return weight in (0, 1) if `node` represents a partial soft-weight score contribution."""
     val = _extract_numeric_const(node)
     if val is not None:
         return val if 0.0 < val < 1.0 else None
+    if const_weights and isinstance(node, ast.Name) and node.id in const_weights:
+        return const_weights[node.id]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
         for side in (node.left, node.right):
             w = _extract_numeric_const(side)
             if w is not None and 0.0 < w < 1.0:
                 return w
+            if const_weights and isinstance(side, ast.Name) and side.id in const_weights:
+                return const_weights[side.id]
     if isinstance(node, ast.IfExp):
         b_val = _extract_numeric_const(node.body)
         o_val = _extract_numeric_const(node.orelse)
+        if b_val is None and const_weights and isinstance(node.body, ast.Name):
+            b_val = const_weights.get(node.body.id)
+        if o_val is None and const_weights and isinstance(node.orelse, ast.Name):
+            o_val = const_weights.get(node.orelse.id)
         if b_val is not None and 0.0 < b_val < 1.0 and o_val == 0.0:
             return b_val
         if o_val is not None and 0.0 < o_val < 1.0 and b_val == 0.0:
@@ -857,8 +893,46 @@ def _is_sigstop_call_or_ref(node: ast.AST) -> str | None:
         return ast.unparse(node)
     if isinstance(node, ast.Name) and node.id in {"SIGSTOP", "SIGTSTP"}:
         return node.id
+    # Catch signal.Signals['SIGSTOP'] / signal.Signals['SIGTSTP']
+    if (
+        isinstance(node, ast.Subscript)
+        and "Signals" in ast.unparse(node.value)
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+        and node.slice.value in {"SIGSTOP", "SIGTSTP"}
+    ):
+        return ast.unparse(node)
+    # Catch cgroup.freeze path literal anywhere outside docstrings
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "cgroup.freeze" in node.value
+    ):
+        return "cgroup.freeze"
     if isinstance(node, ast.Call):
         fn_src = ast.unparse(node.func)
+        # Catch getattr(signal, 'SIGSTOP') / getattr(signal, 'SIGTSTP')
+        if fn_src == "getattr" and len(node.args) >= 2:
+            if (
+                isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value in {"SIGSTOP", "SIGTSTP"}
+            ):
+                return ast.unparse(node)
+        # Catch signal.Signals(19) / signal.Signals(20)
+        if fn_src.endswith("Signals") and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and type(arg0.value) is int and arg0.value in BANNED_SIGNAL_NUMS:
+                return ast.unparse(node)
+        # Catch os.kill(pid, 19), os.killpg(pgid, 19), proc.send_signal(19)
+        if fn_src in {"os.kill", "os.killpg", "kill", "killpg"} and len(node.args) >= 2:
+            sig_arg = node.args[1]
+            if isinstance(sig_arg, ast.Constant) and type(sig_arg.value) is int and sig_arg.value in BANNED_SIGNAL_NUMS:
+                return ast.unparse(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "send_signal" and node.args:
+            sig_arg = node.args[0]
+            if isinstance(sig_arg, ast.Constant) and type(sig_arg.value) is int and sig_arg.value in BANNED_SIGNAL_NUMS:
+                return ast.unparse(node)
         if any(
             tok in fn_src
             for tok in ("subprocess", "Popen", "system", "popen", "check_call", "check_output", "run")
@@ -929,6 +1003,21 @@ def _check_shell_file(rel_path: str, text: str, *, severity: str) -> list[Findin
     return findings
 
 
+def _manifest_has_waiver(manifest: dict[str, Any], rule: str) -> bool:
+    if rule not in WAIVABLE_MANIFEST_CR_RULES:
+        return False
+    waivers = manifest.get("gate_cr_waivers")
+    if not isinstance(waivers, dict):
+        return False
+    for raw_key, reason in waivers.items():
+        if not isinstance(raw_key, str) or not isinstance(reason, str):
+            continue
+        canonical = RULE_ALIASES.get(raw_key.strip().lower(), raw_key.strip().lower())
+        if canonical == rule and len(reason.strip()) >= 10:
+            return True
+    return False
+
+
 def _check_manifest_cr_rules(
     manifest: dict[str, Any] | None,
     rel_manifest_path: str,
@@ -941,6 +1030,8 @@ def _check_manifest_cr_rules(
     findings: list[Finding] = []
     reward_type = str(manifest.get("reward_type", "binary") or "binary")
     validation_mode = str(manifest.get("validation_mode", "oracle") or "oracle")
+    raw_base_exp = manifest.get("base_expected_reward", 0.0)
+    base_expected = float(raw_base_exp) if type(raw_base_exp) in (int, float) else 0.0
     cases = manifest.get("cases")
     if not isinstance(cases, list):
         cases = []
@@ -959,12 +1050,12 @@ def _check_manifest_cr_rules(
                 continue
             exp = float(raw_exp)
             is_ag = bool(ANTI_GAMING_CONTROL_NAME_RE.search(cname))
-            if exp <= CR1_TRIVIAL_MAX_REWARD and (
-                bool(TRIVIAL_CONTROL_NAME_RE.search(cname)) or (exp > 0.0 and not is_ag)
+            if not is_ag and exp <= CR1_TRIVIAL_MAX_REWARD and (
+                exp > 0.0 or bool(TRIVIAL_CONTROL_NAME_RE.search(cname))
             ):
                 has_trivial_control = True
                 break
-        if not has_trivial_control:
+        if not has_trivial_control and not _manifest_has_waiver(manifest, "cr1_missing_trivial_control"):
             findings.append(
                 Finding(
                     severity=severity,
@@ -979,7 +1070,7 @@ def _check_manifest_cr_rules(
             )
 
         # CR-4a: oracle_expected_reward band [0.40, 0.75]
-        if validation_mode != "verifier_only":
+        if validation_mode != "verifier_only" and not _manifest_has_waiver(manifest, "cr4_oracle_reward_band"):
             raw_oracle = manifest.get("oracle_expected_reward")
             if type(raw_oracle) not in (int, float):
                 findings.append(
@@ -1011,26 +1102,9 @@ def _check_manifest_cr_rules(
                     )
 
         # CR-4b: wide CI tolerances (>= 0.20)
-        raw_oracle_tol = manifest.get("oracle_reward_tolerance")
-        if type(raw_oracle_tol) in (int, float) and float(raw_oracle_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
-            findings.append(
-                Finding(
-                    severity=severity,
-                    rule="cr4_wide_ci_tolerance",
-                    path=rel_manifest_path,
-                    line=None,
-                    message=(
-                        f"Gate CR-4: oracle_reward_tolerance={float(raw_oracle_tol):.4f} is too wide "
-                        f"(>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f}); tighten measurement stability"
-                    ),
-                )
-            )
-        for case in cases:
-            if not isinstance(case, dict):
-                continue
-            cname = str(case.get("name", ""))
-            raw_tol = case.get("reward_tolerance")
-            if type(raw_tol) in (int, float) and float(raw_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
+        if not _manifest_has_waiver(manifest, "cr4_wide_ci_tolerance"):
+            raw_oracle_tol = manifest.get("oracle_reward_tolerance")
+            if type(raw_oracle_tol) in (int, float) and float(raw_oracle_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
                 findings.append(
                     Finding(
                         severity=severity,
@@ -1038,13 +1112,32 @@ def _check_manifest_cr_rules(
                         path=rel_manifest_path,
                         line=None,
                         message=(
-                            f"Gate CR-4: control `{cname}` reward_tolerance={float(raw_tol):.4f} "
-                            f"is too wide (>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f})"
+                            f"Gate CR-4: oracle_reward_tolerance={float(raw_oracle_tol):.4f} is too wide "
+                            f"(>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f}); tighten measurement stability"
                         ),
                     )
                 )
+            for case in cases:
+                if not isinstance(case, dict):
+                    continue
+                cname = str(case.get("name", ""))
+                raw_tol = case.get("reward_tolerance")
+                if type(raw_tol) in (int, float) and float(raw_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
+                    findings.append(
+                        Finding(
+                            severity=severity,
+                            rule="cr4_wide_ci_tolerance",
+                            path=rel_manifest_path,
+                            line=None,
+                            message=(
+                                f"Gate CR-4: control `{cname}` reward_tolerance={float(raw_tol):.4f} "
+                                f"is too wide (>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f})"
+                            ),
+                        )
+                    )
 
     # CR-6: invalid neg-* base masking & non-zero safety/anti-gaming controls
+    waive_base_masking = _manifest_has_waiver(manifest, "cr6_neg_base_masking")
     for case in cases:
         if not isinstance(case, dict):
             continue
@@ -1057,13 +1150,16 @@ def _check_manifest_cr_rules(
         tol = float(raw_tol) if type(raw_tol) in (int, float) else 0.0
         apply_after = str(case.get("apply_after", "base") or "base")
         is_neg = bool(NEG_CONTROL_NAME_RE.search(cname))
-        is_ag = bool(ANTI_GAMING_CONTROL_NAME_RE.search(cname))
-        is_safety = bool(SAFETY_CONTROL_NAME_RE.search(cname))
+        is_pos = bool(POS_CONTROL_NAME_RE.search(cname))
+        is_ag = bool(ANTI_GAMING_CONTROL_NAME_RE.search(cname)) and not is_pos
+        is_safety = bool(SAFETY_CONTROL_NAME_RE.search(cname)) and not is_pos
 
         if (
-            is_neg
+            not waive_base_masking
+            and is_neg
             and not is_ag
             and validation_mode != "verifier_only"
+            and base_expected <= CR6_ZERO_REWARD_EPS
             and apply_after == "base"
             and exp <= CR6_ZERO_REWARD_EPS
         ):
@@ -1081,7 +1177,7 @@ def _check_manifest_cr_rules(
                 )
             )
 
-        if (is_neg or is_ag) and (is_ag or is_safety):
+        if (is_neg and (is_ag or is_safety)) or is_ag:
             if exp > CR6_ZERO_REWARD_EPS or (is_ag and (exp + tol) > CR6_ZERO_REWARD_EPS):
                 kind = "anti-gaming" if is_ag else "safety/liveness/memory"
                 findings.append(
@@ -1101,6 +1197,23 @@ def _check_manifest_cr_rules(
     return findings
 
 
+def _strip_code_comments(rel_path: str, text: str) -> str:
+    """Return executable code with comments removed so comments cannot satisfy CR-5."""
+    if rel_path.endswith(".py"):
+        try:
+            return ast.unparse(ast.parse(text))
+        except SyntaxError:
+            pass
+    cleaned_lines: list[str] = []
+    is_c_like = rel_path.endswith((".cpp", ".cc", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".rs"))
+    for line in text.splitlines():
+        if is_c_like:
+            cleaned_lines.append(line.split("//", 1)[0])
+        else:
+            cleaned_lines.append(line.split("#", 1)[0])
+    return "\n".join(cleaned_lines)
+
+
 def _check_drift_rule(
     test_contents: dict[str, str],
     *,
@@ -1110,17 +1223,18 @@ def _check_drift_rule(
     severity: str,
 ) -> list[Finding]:
     """Gate CR-5: require a pre/post baseline hardware drift check for timed tasks."""
-    combined = "\n".join(test_contents.values())
+    code_only = "\n".join(
+        _strip_code_comments(rel, txt) for rel, txt in sorted(test_contents.items())
+    )
     is_timed = (task_type == "performance") or (
-        reward_type in ("float", "rubric") and bool(TIMING_CODE_RE.search(combined))
+        reward_type in ("float", "rubric") and bool(TIMING_CODE_RE.search(code_only))
     )
     if not is_timed:
         return []
-    if DRIFT_CHECK_RE.search(combined) or (
-        DRIFT_PRE_PROBE_RE.search(combined) and DRIFT_POST_PROBE_RE.search(combined)
+    if DRIFT_CHECK_RE.search(code_only) or (
+        DRIFT_PRE_PROBE_RE.search(code_only) and DRIFT_POST_PROBE_RE.search(code_only)
     ):
         return []
-    # Allow explicit justified file-level escape hatch for deterministic simulator tasks.
     for _rel, txt in test_contents.items():
         lines = txt.splitlines()
         for ln in range(1, len(lines) + 1):
@@ -1165,10 +1279,32 @@ def _check_python_file(
         return findings
 
     py_comments = _extract_python_comments(text)
+    docstring_ids = _collect_docstring_constant_ids(tree)
     parent_map: dict[int, ast.AST] = {}
+    const_weights: dict[str, float] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
+        if isinstance(parent, ast.Assign):
+            c_val = _extract_numeric_const(parent.value)
+            if c_val is not None and 0.0 < c_val < 1.0:
+                for tgt in parent.targets:
+                    if isinstance(tgt, ast.Name):
+                        const_weights[tgt.id] = c_val
+        elif isinstance(parent, ast.AnnAssign) and parent.value is not None:
+            c_val = _extract_numeric_const(parent.value)
+            if c_val is not None and 0.0 < c_val < 1.0 and isinstance(parent.target, ast.Name):
+                const_weights[parent.target.id] = c_val
+
+    def _assigned_var_name(expr: ast.AST) -> str | None:
+        parent = parent_map.get(id(expr))
+        if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
+            return parent.targets[0].id
+        if isinstance(parent, ast.AnnAssign) and isinstance(parent.target, ast.Name):
+            return parent.target.id
+        if isinstance(parent, ast.keyword) and isinstance(parent.arg, str):
+            return parent.arg
+        return None
 
     def emit(rule: str, lineno: int | None, message: str) -> None:
         if _has_allow_comment(lines, lineno, rule, is_cpp=False, py_comments=py_comments):
@@ -1186,53 +1322,130 @@ def _check_python_file(
 
     # Walk top-level and nested functions for function-scoped rules
     for node in ast.walk(tree):
-        # Gate CR-3a: unconditionally ban SIGSTOP / SIGTSTP in Python verifiers
-        sigstop_hit = _is_sigstop_call_or_ref(node)
-        if sigstop_hit is not None:
-            emit(
-                "cr3_banned_sigstop",
-                getattr(node, "lineno", None),
-                f"Gate CR-3: banned process-suspension signal `{sigstop_hit}` in Python "
-                "verifier; terminate non-overlapping phases cleanly with SIGKILL",
-            )
+        # Gate CR-3a: unconditionally ban SIGSTOP / SIGTSTP / numeric 19/20 / cgroup.freeze
+        if id(node) not in docstring_ids:
+            sigstop_hit = _is_sigstop_call_or_ref(node)
+            if sigstop_hit is not None:
+                emit(
+                    "cr3_banned_sigstop",
+                    getattr(node, "lineno", None),
+                    f"Gate CR-3: banned process-suspension signal `{sigstop_hit}` in Python "
+                    "verifier; terminate non-overlapping phases cleanly with SIGKILL",
+                )
 
         # Gate CR-2a: soft-weight safety/liveness/memory milestones in rubric/weight dicts
         if isinstance(node, ast.Dict):
-            for key_node, val_node in zip(node.keys, node.values):
-                if (
-                    isinstance(key_node, ast.Constant)
-                    and isinstance(key_node.value, str)
-                    and SAFETY_MILESTONE_KEY_RE.search(key_node.value)
-                ):
-                    soft_w = _is_soft_weight_expr(val_node)
-                    if soft_w is not None:
-                        emit(
-                            "cr2_soft_weight_safety_milestone",
-                            getattr(key_node, "lineno", getattr(node, "lineno", None)),
-                            f"Gate CR-2: safety/liveness/memory milestone `{key_node.value}` "
-                            f"uses soft partial weight ({soft_w:.3g}); enforce it as a hard "
-                            "0.0 gate instead",
-                        )
+            assigned_nm = _assigned_var_name(node)
+            if not (assigned_nm and NON_RUBRIC_DICT_VAR_RE.search(assigned_nm)):
+                for key_node, val_node in zip(node.keys, node.values):
+                    if (
+                        isinstance(key_node, ast.Constant)
+                        and isinstance(key_node.value, str)
+                        and SAFETY_MILESTONE_KEY_RE.search(key_node.value)
+                    ):
+                        soft_w = _is_soft_weight_expr(val_node, const_weights)
+                        if soft_w is not None:
+                            emit(
+                                "cr2_soft_weight_safety_milestone",
+                                getattr(key_node, "lineno", getattr(node, "lineno", None)),
+                                f"Gate CR-2: safety/liveness/memory milestone `{key_node.value}` "
+                                f"uses soft partial weight ({soft_w:.3g}); enforce it as a hard "
+                                "0.0 gate instead",
+                            )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "dict"
+            and node.keywords
+        ):
+            assigned_nm = _assigned_var_name(node)
+            if not (assigned_nm and NON_RUBRIC_DICT_VAR_RE.search(assigned_nm)):
+                for kw in node.keywords:
+                    if kw.arg and SAFETY_MILESTONE_KEY_RE.search(kw.arg):
+                        soft_w = _is_soft_weight_expr(kw.value, const_weights)
+                        if soft_w is not None:
+                            emit(
+                                "cr2_soft_weight_safety_milestone",
+                                getattr(kw, "lineno", getattr(node, "lineno", None)),
+                                f"Gate CR-2: safety/liveness/memory milestone `{kw.arg}` "
+                                f"uses soft partial weight ({soft_w:.3g}); enforce it as a hard "
+                                "0.0 gate instead",
+                            )
 
-        # Gate CR-2b: uncoupled linear multi-axis sums (only inspect topmost Add chain)
+        # Gate CR-2b: uncoupled linear multi-axis sums (weighted Add, (a+b)/2, sum([...]), mean([...]))
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             parent = parent_map.get(id(node))
             if not (isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add)):
-                terms = _flatten_add_terms(node)
-                if len(terms) >= 2:
-                    term_groups: list[set[str]] = []
-                    weighted_terms = 0
-                    for term in terms:
-                        is_w, grp = _is_weighted_axis_term(term)
-                        if is_w and grp:
-                            weighted_terms += 1
-                            term_groups.append(grp)
+                assigned_nm = _assigned_var_name(node)
+                rhs_names = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+                is_ema_update = bool(
+                    assigned_nm
+                    and (EMA_VAR_RE.search(assigned_nm) or assigned_nm in rhs_names)
+                )
+                if not is_ema_update:
+                    terms = _flatten_add_terms(node)
+                    if len(terms) >= 2:
+                        term_groups: list[set[str]] = []
+                        weighted_terms = 0
+                        for term in terms:
+                            is_w, grp = _is_weighted_axis_term(term)
+                            if is_w and grp:
+                                weighted_terms += 1
+                                term_groups.append(grp)
+                        distinct_groups = set().union(*term_groups) if term_groups else set()
+                        if weighted_terms >= 2 and len(distinct_groups) >= 2:
+                            emit(
+                                "cr2_uncoupled_linear_axis_sum",
+                                getattr(node, "lineno", None),
+                                f"Gate CR-2: uncoupled linear sum across orthogonal axes "
+                                f"({', '.join(sorted(distinct_groups))}) permits trade-off gaming; "
+                                "use multiplicative coupling (`coupled_min_floor_score` or "
+                                "`coupled_geometric_score`) instead",
+                            )
+        elif (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and isinstance(node.left, ast.BinOp)
+            and isinstance(node.left.op, ast.Add)
+        ):
+            denom = _extract_numeric_const(node.right)
+            if denom is not None and denom >= 2.0:
+                terms = _flatten_add_terms(node.left)
+                term_groups = [grp for t in terms if (grp := _expr_axis_groups(t))]
+                distinct_groups = set().union(*term_groups) if term_groups else set()
+                if len(term_groups) >= 2 and len(distinct_groups) >= 2:
+                    emit(
+                        "cr2_uncoupled_linear_axis_sum",
+                        getattr(node, "lineno", None),
+                        f"Gate CR-2: uncoupled linear average across orthogonal axes "
+                        f"({', '.join(sorted(distinct_groups))}) permits trade-off gaming; "
+                        "use multiplicative coupling (`coupled_min_floor_score` or "
+                        "`coupled_geometric_score`) instead",
+                    )
+        elif isinstance(node, ast.Call):
+            fn_short = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else node.func.id if isinstance(node.func, ast.Name) else ""
+            )
+            if fn_short in {"sum", "mean", "fmean"} and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                elts = node.args[0].elts
+                if len(elts) >= 2:
+                    if fn_short == "sum":
+                        term_groups = [
+                            grp
+                            for elt in elts
+                            for is_w, grp in (_is_weighted_axis_term(elt),)
+                            if is_w and grp
+                        ]
+                    else:
+                        term_groups = [grp for elt in elts if (grp := _expr_axis_groups(elt))]
                     distinct_groups = set().union(*term_groups) if term_groups else set()
-                    if weighted_terms >= 2 and len(distinct_groups) >= 2:
+                    if len(term_groups) >= 2 and len(distinct_groups) >= 2:
                         emit(
                             "cr2_uncoupled_linear_axis_sum",
                             getattr(node, "lineno", None),
-                            f"Gate CR-2: uncoupled linear sum across orthogonal axes "
+                            f"Gate CR-2: uncoupled `{fn_short}([...])` across orthogonal axes "
                             f"({', '.join(sorted(distinct_groups))}) permits trade-off gaming; "
                             "use multiplicative coupling (`coupled_min_floor_score` or "
                             "`coupled_geometric_score`) instead",

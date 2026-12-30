@@ -21,10 +21,12 @@ cgroup_cpus() {
 export VERIFY_BUILD_JOBS
 VERIFY_BUILD_JOBS="$(cgroup_cpus)"
 
+# Fail closed: on ANY non-zero exit, unconditionally overwrite reward.txt and
+# reward.json with 0.0 and remove any stale rubric.json.
 fail_closed() {
   local rc=$?
-  if [ "$rc" -ne 0 ] && [ ! -s /logs/verifier/reward.json ]; then
-    python3 -I -c '
+  if [ "$rc" -ne 0 ]; then
+    python3 -I -B -c '
 import os, tempfile
 from pathlib import Path
 out = Path("/logs/verifier")
@@ -44,4 +46,4 @@ for name, body in (("reward.txt", "0.0\n"), ("reward.json", "{\"reward\": 0.0}\n
 }
 trap fail_closed EXIT
 
-python3 -I /tests/grade.py
+python3 -I -B /tests/grade.py

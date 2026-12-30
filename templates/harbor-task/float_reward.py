@@ -5,12 +5,14 @@ Provides:
 - Atomic mode-0644 dual reward publishing (`reward.txt`, `rubric.json`, and
   Harbor-compatible flat `reward.json` written last).
 - Built-in hard-gate zeroing (`publish_gated_reward`, `write_rubric_reward_atomic`):
-  any failed hard gate atomically writes `0.0` and unlinks `rubric.json`.
+  any failed hard gate atomically writes `0.0`, unlinks stale `rubric.json`, and
+  unlinks stale `reward.json` if `also_write_json=False`.
 - Multi-axis multiplicative coupling helpers (`coupled_min_floor_score`,
-  `coupled_geometric_score`) forbidding uncoupled linear trade-off sums.
+  `coupled_geometric_score`) forbidding uncoupled linear trade-off sums AND
+  automatically rejecting double-concave combinations (`roofline_log_bounded`
+  fed into `coupled_geometric_score`).
 - Physically grounded bounded roofline curves (`roofline_linear`,
-  `roofline_log_bounded`) with an anti-double-concave guard (`gamma >= 1.0`
-  and `assert_no_double_concavity`).
+  `roofline_log_bounded` returning `ScoredAxis` with anti-double-concave guard).
 - Cross-hardware anchor normalization (`HardwareAnchor`,
   `compute_hardware_anchored_efficiency`).
 - Deterministic `rubric.json` reconciliation asserting `|sum - reward| <= 1e-6`.
@@ -27,8 +29,6 @@ import re
 import tempfile
 from typing import Any, Mapping, Sequence
 
-# Disallow '.' inside individual key segments so `rubric.<path>` flattening is
-# strictly bijective with the structured nested tree in `rubric.json`.
 _RUBRIC_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 RUBRIC_SUM_TOLERANCE = 1e-6
@@ -41,9 +41,21 @@ _CONCAVE_TRANSFORM_NAMES: frozenset[str] = frozenset({
     "cbrt",
     "pow_lt_1",
     "concave",
+    "concave_log",
     "atan",
     "tanh",
 })
+
+
+class ScoredAxis(float):
+    """Float in `[0.0, 1.0]` carrying curve-concavity provenance for runtime checks."""
+
+    curve_kind: str
+
+    def __new__(cls, value: float, *, curve_kind: str = "linear") -> ScoredAxis:
+        obj = super().__new__(cls, float(value))
+        obj.curve_kind = curve_kind
+        return obj
 
 
 class HardwareAnchor:
@@ -109,7 +121,7 @@ class HardwareAnchor:
 
 
 def _validate_finite_number(value: Any, label: str) -> float:
-    if type(value) not in (int, float):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be an int or float (not bool/str), got {value!r}")
     try:
         num = float(value)
@@ -159,12 +171,7 @@ def _validate_rubric_mapping(
 
 
 def validate_rubric(rubric: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, float]]:
-    """Validate structured rubric sub-scores and return `(normalized_tree, flat_harbor_map)`.
-
-    Every leaf must be a finite, non-boolean number in `[0.0, 1.0]`. Key segments
-    cannot contain '.', ensuring the flattened `rubric.<path>` keys in
-    `reward.json` correspond bijectively to the nested tree in `rubric.json`.
-    """
+    """Validate structured rubric sub-scores and return `(normalized_tree, flat_harbor_map)`."""
     flat: dict[str, float] = {}
     normalized = _validate_rubric_mapping(rubric, prefix="", flat=flat)
     if not flat:
@@ -207,12 +214,8 @@ def coupled_min_floor_score(
 ) -> float:
     """Multiplicative min-floor coupling across >= 2 orthogonal axes in [0, 1].
 
-    Prevents linear trade-off gaming where excelling on one axis compensates for
-    collapsing another axis to zero:
-    - When `weights is None`: returns `min(axes) ** floor_power`.
-    - When `weights` is provided: returns `(min(axes) ** floor_power) * sum(w_i * v_i)`.
-    - Always returns `0.0` if any axis is `0.0`, and `1.0` iff all axes are `1.0`.
-    - Enforces `floor_power >= 1.0` (preventing concave distortion).
+    Safe to compose with both `roofline_linear` and `roofline_log_bounded`
+    because `floor_power >= 1.0` never introduces a second concave power.
     """
     fp = _validate_finite_number(floor_power, "floor_power")
     if fp < 1.0:
@@ -232,13 +235,28 @@ def coupled_geometric_score(
     axes: Mapping[str, float],
     *,
     weights: Mapping[str, float] | None = None,
+    axis_curves: Mapping[str, str] | None = None,
 ) -> float:
     """Weighted geometric mean across >= 2 orthogonal axes in [0, 1].
 
-    Computes `prod(v_i ** w_i)` where `sum(w_i) == 1.0`. Strictly yields `0.0`
-    whenever any axis is `0.0`, preventing uncoupled linear trade-off gaming.
+    Computes `prod(v_i ** w_i)` where `sum(w_i) == 1.0`. Because `v_i ** w_i`
+    with `w_i < 1` is concave on each axis, automatically rejects concave input
+    axes (`ScoredAxis` from `roofline_log_bounded` or concave `axis_curves`) to
+    prevent double-concave score inflation. Use `roofline_linear` with
+    `coupled_geometric_score`, or `coupled_min_floor_score` with
+    `roofline_log_bounded`.
     """
     norm_axes, norm_weights = _validate_axes_and_weights(axes, weights)
+    for key, raw_val in axes.items():
+        provenance = getattr(raw_val, "curve_kind", None)
+        declared = (axis_curves or {}).get(key)
+        for label in (provenance, declared):
+            if isinstance(label, str) and label.strip().lower() in _CONCAVE_TRANSFORM_NAMES:
+                raise ValueError(
+                    f"anti-double-concave guard: axis {key!r} uses concave curve {label!r}, "
+                    "which cannot be combined with coupled_geometric_score (sub-unit power w < 1); "
+                    "use roofline_linear with coupled_geometric_score or coupled_min_floor_score"
+                )
     if any(v == 0.0 for v in norm_axes.values()):
         return 0.0
     log_sum = math.fsum(norm_weights[k] * math.log(norm_axes[k]) for k in norm_axes)
@@ -264,7 +282,7 @@ def roofline_linear(
     ceiling: float,
     *,
     higher_is_better: bool = True,
-) -> float:
+) -> ScoredAxis:
     """Physically grounded linear roofline mapping `[baseline, ceiling] -> [0.0, 1.0]`."""
     m = _validate_finite_number(measured, "measured")
     b = _validate_finite_number(baseline, "baseline")
@@ -277,7 +295,7 @@ def roofline_linear(
         if c >= b:
             raise ValueError(f"ceiling ({c}) must be < baseline ({b}) when higher_is_better=False")
         raw = (b - m) / (b - c)
-    return validate_float_reward(min(1.0, max(0.0, raw)))
+    return ScoredAxis(validate_float_reward(min(1.0, max(0.0, raw))), curve_kind="linear")
 
 
 def roofline_log_bounded(
@@ -287,17 +305,8 @@ def roofline_log_bounded(
     *,
     higher_is_better: bool = True,
     gamma: float = 1.0,
-) -> float:
-    """Bounded logarithmic roofline curve with mandatory anti-double-concave guard.
-
-    Maps positive physical metrics between `baseline` (`0.0`) and `ceiling` (`1.0`):
-    - `higher_is_better=True` (`0 < baseline < ceiling`):
-      `raw = log(measured / baseline) / log(ceiling / baseline)`
-    - `higher_is_better=False` (`0 < ceiling < baseline`):
-      `raw = log(baseline / measured) / log(baseline / ceiling)`
-    - Anti-double-concave guard: `gamma` MUST be `>= 1.0` (applying `gamma < 1.0`
-      such as `sqrt(log(...))` stacks a second concave transform and is rejected).
-    """
+) -> ScoredAxis:
+    """Bounded logarithmic roofline curve with mandatory anti-double-concave guard."""
     m = _validate_finite_number(measured, "measured")
     b = _validate_finite_number(baseline, "baseline")
     c = _validate_finite_number(ceiling, "ceiling")
@@ -315,21 +324,24 @@ def roofline_log_bounded(
         if c <= b:
             raise ValueError(f"ceiling ({c}) must be > baseline ({b}) when higher_is_better=True")
         if m <= b:
-            return 0.0
+            return ScoredAxis(0.0, curve_kind="concave_log")
         if m >= c:
-            return 1.0
+            return ScoredAxis(1.0, curve_kind="concave_log")
         raw = math.log(m / b) / math.log(c / b)
     else:
         if c >= b:
             raise ValueError(f"ceiling ({c}) must be < baseline ({b}) when higher_is_better=False")
         if m >= b:
-            return 0.0
+            return ScoredAxis(0.0, curve_kind="concave_log")
         if m <= c:
-            return 1.0
+            return ScoredAxis(1.0, curve_kind="concave_log")
         raw = math.log(b / m) / math.log(b / c)
     clamped = min(1.0, max(0.0, raw))
     shaped = clamped ** g if g > 1.0 else clamped
-    return validate_float_reward(min(1.0, max(0.0, shaped)))
+    return ScoredAxis(
+        validate_float_reward(min(1.0, max(0.0, shaped))),
+        curve_kind="concave_log",
+    )
 
 
 def compute_hardware_anchored_efficiency(
@@ -359,16 +371,17 @@ def compute_hardware_anchored_efficiency(
     else:
         raise ValueError(f"unsupported roofline curve {curve!r}; expected 'linear' or 'log'")
 
-    speedup_vs_baseline = (
-        (m / anchor.baseline_metric)
-        if anchor.higher_is_better
-        else (anchor.baseline_metric / m if m > 0 else 0.0)
-    )
-    roofline_fraction = (
-        (m / anchor.roofline_metric)
-        if anchor.higher_is_better
-        else (anchor.roofline_metric / m if m > 0 else 0.0)
-    )
+    if anchor.higher_is_better:
+        speedup_vs_baseline: float | None = (
+            (m / anchor.baseline_metric) if anchor.baseline_metric > 0.0 else None
+        )
+        roofline_fraction: float | None = (
+            (m / anchor.roofline_metric) if anchor.roofline_metric > 0.0 else None
+        )
+    else:
+        speedup_vs_baseline = (anchor.baseline_metric / m) if m > 0.0 else None
+        roofline_fraction = (anchor.roofline_metric / m) if m > 0.0 else None
+
     return {
         "hardware_id": anchor.hardware_id,
         "metric_unit": anchor.metric_unit,
@@ -376,6 +389,7 @@ def compute_hardware_anchored_efficiency(
         "baseline_metric": anchor.baseline_metric,
         "roofline_metric": anchor.roofline_metric,
         "curve": curve,
+        "curve_kind": score.curve_kind,
         "speedup_vs_baseline": speedup_vs_baseline,
         "roofline_fraction": roofline_fraction,
         "score": score,
@@ -390,9 +404,11 @@ def evaluate_hard_gates(hard_gates: Mapping[str, Any]) -> tuple[bool, list[str]]
     for name, val in hard_gates.items():
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"invalid hard gate name: {name!r}")
-        if type(val) is not bool:
+        if type(val) is bool or type(val).__name__ == "bool_":
+            passed_gate = bool(val)
+        else:
             raise ValueError(f"hard gate {name!r} must be a strict bool, got {val!r}")
-        if not val:
+        if not passed_gate:
             failed.append(name)
     return (not failed), failed
 
@@ -404,13 +420,7 @@ def write_float_reward_atomic(
     also_write_json: bool = True,
     rubric: Mapping[str, Any] | None = None,
 ) -> float:
-    """Atomically publish a finite `[0.0, 1.0]` float reward as mode 0644.
-
-    Writes `reward.txt` (`repr(score) + "\\n"`) first, optional structured
-    `rubric.json` (`{"reward": score, "rubric": {...}}\\n`) second (or removes
-    any stale `rubric.json` when `rubric is None`), and `reward.json` last,
-    because Harbor 0.22+ gives `reward.json` precedence over `reward.txt`.
-    """
+    """Atomically publish a finite `[0.0, 1.0]` float reward as mode 0644."""
     score = validate_float_reward(value)
     normalized_rubric: dict[str, Any] | None = None
     flat_rubric: dict[str, float] = {}
@@ -459,24 +469,17 @@ def write_float_reward_atomic(
 def publish_gated_reward(
     reward_path: Path,
     *,
-    hard_gates: Mapping[str, bool],
+    hard_gates: Mapping[str, Any],
     score: int | float,
     rubric: Mapping[str, Any] | None = None,
-    reconcile_rubric_sum: bool = False,
+    reconcile_rubric_sum: bool = True,
     also_write_json: bool = True,
 ) -> float:
-    """Atomically publish a hard-gated continuous reward (zeroing + unlinking rubric on failure).
-
-    If any gate in `hard_gates` is False:
-    - Atomically publishes `0.0` to `reward.txt` and `reward.json` (mode `0644`).
-    - Unlinks any stale `rubric.json`.
-    - Returns `0.0`.
-
-    If all hard gates pass and `reconcile_rubric_sum=True` (with `rubric` set),
-    asserts `|sum(flat_rubric.values()) - score| <= 1e-6` before writing.
-    """
+    """Atomically publish a hard-gated continuous reward (zeroing + unlinking stale artifacts on failure)."""
     passed, _failed = evaluate_hard_gates(hard_gates)
     if not passed:
+        if not also_write_json:
+            Path(reward_path).with_name("reward.json").unlink(missing_ok=True)
         return write_float_reward_atomic(
             reward_path,
             0.0,
@@ -505,19 +508,15 @@ def write_rubric_reward_atomic(
     rubric: Mapping[str, Any],
     *,
     reward: int | float | None = None,
-    hard_gates: Mapping[str, bool] | None = None,
+    hard_gates: Mapping[str, Any] | None = None,
     also_write_json: bool = True,
 ) -> float:
-    """Deterministic `rubric.json` writer enforcing hard gates and `|sum - reward| <= 1e-6`.
-
-    When `hard_gates` is provided and any gate fails, writes `0.0` and unlinks
-    `rubric.json`. Otherwise validates `rubric`, computes or verifies `reward`
-    against the sum of rubric leaves within `1e-6`, and publishes atomically at
-    mode `0644`.
-    """
+    """Deterministic `rubric.json` writer enforcing hard gates and `|sum - reward| <= 1e-6`."""
     if hard_gates is not None:
         passed, _ = evaluate_hard_gates(hard_gates)
         if not passed:
+            if not also_write_json:
+                Path(reward_path).with_name("reward.json").unlink(missing_ok=True)
             return write_float_reward_atomic(
                 reward_path,
                 0.0,

@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Unprivileged observation-only GPU worker for Verify v2 commit-then-reveal."""
+"""Unprivileged observation-only GPU worker for Verify v2 sequential reveal.
+
+Returns raw float32 output bytes ONLY; contains zero reference checks or
+scoring logic.
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import base64
 import os
 from pathlib import Path
 import sys
 from typing import Any
 
-TESTS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TESTS_DIR.parents[2] if len(TESTS_DIR.parents) >= 3 else TESTS_DIR
-for extra in (TESTS_DIR, REPO_ROOT / "templates" / "verify-v2"):
-    if extra.is_dir() and str(extra) not in sys.path:
-        sys.path.insert(0, str(extra))
+STAGE_DIR = Path(__file__).resolve().parent
+if str(STAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(STAGE_DIR))
 
 import ipc_harness  # noqa: E402
 
@@ -26,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spec-fd", type=int, default=-1)
     args = parser.parse_args(argv)
 
-    import torch  # Imported after closure-sealed bootstrap scrubbed __main__.__dict__
+    import torch
 
     if args.spec_fd >= 0:
         os.lseek(args.spec_fd, 0, os.SEEK_SET)
@@ -34,29 +36,24 @@ def main(argv: list[str] | None = None) -> int:
         os.close(args.spec_fd)
 
     def handle_init(_payload: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "cuda_available": bool(torch.cuda.is_available()),
-            "device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
-        }
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA GPU required")
+        return {"device_name": torch.cuda.get_device_name(0)}
 
     def handle_round(round_index: int, payload: dict[str, Any]) -> dict[str, Any]:
-        seed = int(payload["seed"])
-        size = int(payload["size"])
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        x = torch.randn(size, generator=gen, dtype=torch.float32).to(device)
+        elements = int(payload["elements"])
+        raw_in = base64.b64decode(str(payload["input_f32_b64"]).encode("ascii"), validate=True)
+        x_cpu = torch.frombuffer(bytearray(raw_in), dtype=torch.float32).clone()
+        if x_cpu.numel() != elements:
+            raise ValueError("input length mismatch")
+        x = x_cpu.to(device="cuda", dtype=torch.float32)
         # Replace with candidate public API invocation in concrete tasks.
         out = torch.nn.functional.silu(x)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        out_cpu = out.detach().to("cpu").contiguous()
-        digest = hashlib.sha256(out_cpu.numpy().tobytes()).hexdigest()
+        torch.cuda.synchronize()
+        out_bytes = out.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
         return {
             "round_index": round_index,
-            "device_type": device.type,
-            "cuda_available": bool(torch.cuda.is_available()),
-            "output_ok": bool(torch.isfinite(out_cpu).all().item()),
-            "output_sha256": digest,
+            "output_f32_b64": base64.b64encode(out_bytes).decode("ascii"),
         }
 
     ipc_harness.worker_commit_then_reveal_loop(

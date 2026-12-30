@@ -1,4 +1,5 @@
 // Zero-dependency Rust std-only observation driver speaking length-prefixed JSON frames.
+// Returns raw computed checksum ONLY (zero self-reported status or timing).
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -82,7 +83,7 @@ fn main() {
         }
 
         let reply = format!(
-            "{{\"status\":\"ok\",\"run_nonce\":\"{}\",\"round_nonce\":\"{}\",\"checksum\":{}}}",
+            "{{\"run_nonce\":\"{}\",\"round_nonce\":\"{}\",\"checksum\":{}}}",
             run_nonce, round_nonce, checksum
         );
         if !write_frame(&mut writer, &reply) {

@@ -2,15 +2,17 @@
 """Parent-owned timing, dual-sided drift gating, and pre-import NVML v2 profiler.
 
 All measurement lives strictly in the trusted root parent process:
-- `ParentNvmlProfiler`: captures a pre-import baseline GPU VRAM reading before
-  candidate code loads, polls GPU memory and active compute PIDs across the
-  full execution window via NVML v2 (`libnvidia-ml.so.1`) with `nvidia-smi`
-  fallback, and enforces foreign-PID isolation.
+- `ParentNvmlProfiler`: opens a persistent NVML v2 session (avoiding per-poll
+  init/shutdown overhead), captures a pre-import baseline GPU VRAM reading
+  before candidate code loads (with optional `max_baseline_vram_bytes` cap),
+  polls GPU memory and active compute PIDs continuously across the execution
+  window, and fails closed on ANY NVML/nvidia-smi error, hanging poll thread,
+  or foreign GPU compute PID.
 - `measure_with_drift_gate`: brackets candidate execution with a deterministic
-  parent-owned hardware baseline probe (`t_pre` and `t_post`) and fails closed
-  if symmetric dual-sided drift `|t_post - t_pre| / min(t_pre, t_post)` exceeds
-  `max_drift` (detecting both throttling/contention slowdowns and pre-run
-  interference speedups).
+  parent-owned hardware baseline probe (`t_pre` and `t_post`), invokes an
+  optional `on_before_attempt(attempt)` isolation hook before every attempt
+  (reaping detached workers between retries), and fails closed if symmetric
+  dual-sided drift `|t_post - t_pre| / min(t_pre, t_post)` exceeds `max_drift`.
 - `run_timed_rounds` & `compute_timing_stats`: enforces `rounds >= 5` and
   `warmup_rounds >= 1`, reporting median, mean, stdev, coefficient of variation
   (CV), IQR, and p90 from parent monotonic `time.perf_counter()`.
@@ -140,36 +142,28 @@ def _make_nvml_v2_struct_version(struct_size: int, version: int = 2) -> int:
     return struct_size | (version << 24)
 
 
-def _sample_nvml_v2_once() -> GpuMemorySnapshot | None:
-    """Take a single NVML v2 memory + compute-PID snapshot via ctypes."""
-    lib = None
-    for soname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
-        try:
-            lib = ctypes.CDLL(soname)
-            break
-        except OSError:
-            continue
-    if lib is None:
-        return None
+class _PersistentNvmlSession:
+    """Persistent NVML v2 library session for low-latency fail-closed polling."""
 
-    init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
-    shutdown_fn = getattr(lib, "nvmlShutdown", None)
-    count_fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(lib, "nvmlDeviceGetCount", None)
-    handle_fn = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
-        lib, "nvmlDeviceGetHandleByIndex", None
-    )
-    mem_v2_fn = getattr(lib, "nvmlDeviceGetMemoryInfo_v2", None)
-    mem_v1_fn = getattr(lib, "nvmlDeviceGetMemoryInfo", None)
-    if not all((init_fn, shutdown_fn, count_fn, handle_fn)) or (mem_v2_fn is None and mem_v1_fn is None):
-        return None
+    def __init__(self) -> None:
+        lib = None
+        for soname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+            try:
+                lib = ctypes.CDLL(soname)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            raise FileNotFoundError("libnvidia-ml.so.1 not found")
 
-    if init_fn() != 0:
-        return None
-    try:
-        dev_count = ctypes.c_uint(0)
-        if count_fn(ctypes.byref(dev_count)) != 0 or dev_count.value == 0:
-            return None
-
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+        shutdown_fn = getattr(lib, "nvmlShutdown", None)
+        count_fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(lib, "nvmlDeviceGetCount", None)
+        handle_fn = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
+            lib, "nvmlDeviceGetHandleByIndex", None
+        )
+        mem_v2_fn = getattr(lib, "nvmlDeviceGetMemoryInfo_v2", None)
+        mem_v1_fn = getattr(lib, "nvmlDeviceGetMemoryInfo", None)
         proc_fn = getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v3", None)
         proc_cls: type[ctypes.Structure] = _NvmlProcessInfoV2
         if proc_fn is None:
@@ -178,37 +172,101 @@ def _sample_nvml_v2_once() -> GpuMemorySnapshot | None:
             proc_fn = getattr(lib, "nvmlDeviceGetComputeRunningProcesses", None)
             proc_cls = _NvmlProcessInfoV1
 
+        if not all((init_fn, shutdown_fn, count_fn, handle_fn, proc_fn)) or (
+            mem_v2_fn is None and mem_v1_fn is None
+        ):
+            raise ProfilerError("libnvidia-ml.so loaded but missing required NVML v2 symbols")
+
+        rc = init_fn()
+        if rc != 0:
+            raise ProfilerError(f"nvmlInit_v2 failed with NVML rc={rc}")
+
+        self._shutdown_fn = shutdown_fn
+        self._mem_v2_fn = mem_v2_fn
+        self._mem_v1_fn = mem_v1_fn
+        self._proc_fn = proc_fn
+        self._proc_cls = proc_cls
+        self._closed = False
+        self._handles: list[ctypes.c_void_p] = []
+
+        try:
+            dev_count = ctypes.c_uint(0)
+            rc = count_fn(ctypes.byref(dev_count))
+            if rc != 0 or dev_count.value == 0:
+                raise ProfilerError(
+                    f"nvmlDeviceGetCount_v2 failed or found 0 GPUs (rc={rc}, count={dev_count.value})"
+                )
+            for idx in range(dev_count.value):
+                handle = ctypes.c_void_p()
+                rc = handle_fn(ctypes.c_uint(idx), ctypes.byref(handle))
+                if rc != 0:
+                    raise ProfilerError(
+                        f"nvmlDeviceGetHandleByIndex_v2(dev={idx}) failed with NVML rc={rc}"
+                    )
+                self._handles.append(handle)
+        except Exception:
+            self.close()
+            raise
+
+    def sample(self) -> GpuMemorySnapshot:
+        if self._closed:
+            raise ProfilerError("NVML session is closed")
         per_dev: list[int] = []
         pids: set[int] = set()
         NVML_ERROR_INSUFFICIENT_SIZE = 7
-        for idx in range(dev_count.value):
-            handle = ctypes.c_void_p()
-            if handle_fn(ctypes.c_uint(idx), ctypes.byref(handle)) != 0:
-                continue
+
+        for idx, handle in enumerate(self._handles):
             used_bytes: int | None = None
-            if mem_v2_fn is not None:
+            if self._mem_v2_fn is not None:
                 info2 = _NvmlMemoryV2()
                 info2.version = _make_nvml_v2_struct_version(ctypes.sizeof(_NvmlMemoryV2), 2)
-                if mem_v2_fn(handle, ctypes.byref(info2)) == 0:
+                rc = self._mem_v2_fn(handle, ctypes.byref(info2))
+                if rc == 0:
                     used_bytes = int(info2.used)
-            if used_bytes is None and mem_v1_fn is not None:
+                elif self._mem_v1_fn is None:
+                    raise ProfilerError(
+                        f"nvmlDeviceGetMemoryInfo_v2(dev={idx}) failed with rc={rc}"
+                    )
+            if used_bytes is None and self._mem_v1_fn is not None:
                 info1 = _NvmlMemoryV1()
-                if mem_v1_fn(handle, ctypes.byref(info1)) == 0:
-                    used_bytes = int(info1.used)
-            if used_bytes is None:
-                return None
+                rc = self._mem_v1_fn(handle, ctypes.byref(info1))
+                if rc != 0:
+                    raise ProfilerError(
+                        f"nvmlDeviceGetMemoryInfo(dev={idx}) failed with rc={rc}"
+                    )
+                used_bytes = int(info1.used)
+            assert used_bytes is not None
             per_dev.append(used_bytes)
 
-            if proc_fn is not None:
-                info_count = ctypes.c_uint(0)
-                rc = proc_fn(handle, ctypes.byref(info_count), None)
-                if rc == NVML_ERROR_INSUFFICIENT_SIZE or (rc == 0 and info_count.value > 0):
-                    buf_len = max(info_count.value, 16)
-                    buf = (proc_cls * buf_len)()
-                    info_count = ctypes.c_uint(buf_len)
-                    if proc_fn(handle, ctypes.byref(info_count), buf) == 0:
-                        for i in range(info_count.value):
-                            pids.add(int(buf[i].pid))
+            info_count = ctypes.c_uint(0)
+            rc = self._proc_fn(handle, ctypes.byref(info_count), None)
+            if rc == 0 and info_count.value == 0:
+                continue
+            if rc != NVML_ERROR_INSUFFICIENT_SIZE and rc != 0:
+                raise ProfilerError(
+                    f"nvmlDeviceGetComputeRunningProcesses(dev={idx}) size query failed with rc={rc}"
+                )
+            buf_len = max(info_count.value, 16)
+            queried = False
+            for _attempt in range(4):
+                buf = (self._proc_cls * buf_len)()
+                info_count = ctypes.c_uint(buf_len)
+                rc = self._proc_fn(handle, ctypes.byref(info_count), buf)
+                if rc == 0:
+                    queried = True
+                    break
+                if rc == NVML_ERROR_INSUFFICIENT_SIZE:
+                    buf_len = max(info_count.value, buf_len * 2)
+                    continue
+                raise ProfilerError(
+                    f"nvmlDeviceGetComputeRunningProcesses(dev={idx}) failed with rc={rc}"
+                )
+            if not queried:
+                raise ProfilerError(
+                    f"nvmlDeviceGetComputeRunningProcesses(dev={idx}) exceeded resize retries"
+                )
+            for i in range(info_count.value):
+                pids.add(int(buf[i].pid))
 
         return GpuMemorySnapshot(
             timestamp_sec=time.perf_counter(),
@@ -217,12 +275,15 @@ def _sample_nvml_v2_once() -> GpuMemorySnapshot | None:
             compute_pids=tuple(sorted(pids)),
             backend="nvml_v2",
         )
-    finally:
-        shutdown_fn()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._shutdown_fn()
 
 
-def _sample_nvidia_smi_once() -> GpuMemorySnapshot | None:
-    """Fallback single GPU memory + PID snapshot via `nvidia-smi`."""
+def _sample_nvidia_smi_once() -> GpuMemorySnapshot:
+    """Fallback single GPU memory + PID snapshot via `nvidia-smi` (fail-closed)."""
     try:
         mem_proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -232,16 +293,24 @@ def _sample_nvidia_smi_once() -> GpuMemorySnapshot | None:
             stderr=subprocess.PIPE,
             timeout=10,
         )
-        if mem_proc.returncode != 0:
-            return None
-        per_dev = [
-            int(line.strip()) * 1024 * 1024
-            for line in mem_proc.stdout.splitlines()
-            if line.strip().isdigit()
-        ]
-        if not per_dev:
-            return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProfilerError(f"nvidia-smi memory query failed: {exc}") from exc
+    if mem_proc.returncode != 0:
+        raise ProfilerError(
+            f"nvidia-smi memory query exited {mem_proc.returncode}: {mem_proc.stderr.strip()!r}"
+        )
+    per_dev: list[int] = []
+    for line in mem_proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.isdigit():
+            raise ProfilerError(f"malformed nvidia-smi memory.used row: {stripped!r}")
+        per_dev.append(int(stripped) * 1024 * 1024)
+    if not per_dev:
+        raise ProfilerError("nvidia-smi reported 0 GPUs")
 
+    try:
         pid_proc = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
             check=False,
@@ -250,46 +319,43 @@ def _sample_nvidia_smi_once() -> GpuMemorySnapshot | None:
             stderr=subprocess.PIPE,
             timeout=10,
         )
-        pids: set[int] = set()
-        if pid_proc.returncode == 0:
-            for line in pid_proc.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.isdigit():
-                    pids.add(int(stripped))
-        return GpuMemorySnapshot(
-            timestamp_sec=time.perf_counter(),
-            total_used_bytes=sum(per_dev),
-            per_device_used_bytes=tuple(per_dev),
-            compute_pids=tuple(sorted(pids)),
-            backend="nvidia_smi",
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProfilerError(f"nvidia-smi compute-apps query failed: {exc}") from exc
+    if pid_proc.returncode != 0:
+        raise ProfilerError(
+            f"nvidia-smi compute-apps query exited {pid_proc.returncode}: {pid_proc.stderr.strip()!r}"
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-
-def sample_gpu_memory_v2() -> GpuMemorySnapshot:
-    """Take one GPU memory snapshot via NVML v2 with `nvidia-smi` fallback."""
-    snap = _sample_nvml_v2_once()
-    if snap is not None:
-        return snap
-    snap = _sample_nvidia_smi_once()
-    if snap is not None:
-        return snap
-    raise ProfilerError(
-        "NVML v2 GPU profiler unavailable (libnvidia-ml.so.1 and nvidia-smi both failed)"
+    pids: set[int] = set()
+    for line in pid_proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.isdigit():
+            raise ProfilerError(f"malformed nvidia-smi compute PID row: {stripped!r}")
+        pids.add(int(stripped))
+    return GpuMemorySnapshot(
+        timestamp_sec=time.perf_counter(),
+        total_used_bytes=sum(per_dev),
+        per_device_used_bytes=tuple(per_dev),
+        compute_pids=tuple(sorted(pids)),
+        backend="nvidia_smi",
     )
 
 
-class ParentNvmlProfiler:
-    """Parent-owned pre-import baseline + full-window NVML v2 VRAM profiler.
+def sample_gpu_memory_v2() -> GpuMemorySnapshot:
+    """Take one GPU memory snapshot via NVML v2 with fail-closed `nvidia-smi` fallback."""
+    try:
+        session = _PersistentNvmlSession()
+    except FileNotFoundError:
+        return _sample_nvidia_smi_once()
+    try:
+        return session.sample()
+    finally:
+        session.close()
 
-    Usage:
-        profiler = ParentNvmlProfiler(poll_interval_sec=0.02)
-        baseline = profiler.capture_pre_import_baseline()
-        with profiler.window(allowed_pids={os.getpid(), worker_pid}) as active:
-            ...  # execute candidate workload
-        report = active.report
-    """
+
+class ParentNvmlProfiler:
+    """Parent-owned pre-import baseline + full-window NVML v2 VRAM profiler."""
 
     def __init__(
         self,
@@ -301,7 +367,8 @@ class ParentNvmlProfiler:
         if poll_interval_sec <= 0:
             raise ValueError("poll_interval_sec must be > 0")
         self._poll_interval_sec = poll_interval_sec
-        self._sampler = sample_gpu_memory_v2 if sampler is None else sampler
+        self._custom_sampler = sampler
+        self._nvml_session: _PersistentNvmlSession | None = None
         self._enforce_no_foreign_pids = enforce_no_foreign_pids
         self._baseline: GpuMemorySnapshot | None = None
         self._stop_event = threading.Event()
@@ -312,6 +379,21 @@ class ParentNvmlProfiler:
         self._allowed_pids: set[int] = {os.getpid()}
         self._last_report: NvmlWindowReport | None = None
 
+    def _sample_once(self) -> GpuMemorySnapshot:
+        if self._custom_sampler is not None:
+            return self._custom_sampler()
+        if self._nvml_session is None:
+            try:
+                self._nvml_session = _PersistentNvmlSession()
+            except FileNotFoundError:
+                return _sample_nvidia_smi_once()
+        return self._nvml_session.sample()
+
+    def close(self) -> None:
+        if self._nvml_session is not None:
+            self._nvml_session.close()
+            self._nvml_session = None
+
     @property
     def baseline(self) -> GpuMemorySnapshot | None:
         return self._baseline
@@ -320,21 +402,29 @@ class ParentNvmlProfiler:
     def report(self) -> NvmlWindowReport | None:
         return self._last_report
 
-    def capture_pre_import_baseline(self) -> GpuMemorySnapshot:
+    def capture_pre_import_baseline(
+        self,
+        *,
+        max_baseline_vram_bytes: int | None = None,
+    ) -> GpuMemorySnapshot:
         """Capture baseline VRAM strictly before candidate import or worker launch."""
-        snap = self._sampler()
+        snap = self._sample_once()
+        if max_baseline_vram_bytes is not None and snap.total_used_bytes > max_baseline_vram_bytes:
+            raise ProfilerError(
+                f"pre-import baseline VRAM ({snap.total_used_bytes} bytes) exceeded "
+                f"max_baseline_vram_bytes ({max_baseline_vram_bytes} bytes)"
+            )
         self._baseline = snap
         return snap
 
     def add_allowed_pid(self, pid: int) -> None:
-        """Register an active verifier-owned worker PID as allowed during polling."""
         with self._lock:
             self._allowed_pids.add(int(pid))
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                snap = self._sampler()
+                snap = self._sample_once()
                 with self._lock:
                     self._samples.append(snap)
             except BaseException as exc:  # pragma: no cover - surfaced in stop()
@@ -351,7 +441,7 @@ class ParentNvmlProfiler:
         if self._thread is not None and self._thread.is_alive():
             raise ProfilerError("ParentNvmlProfiler polling window is already active")
         with self._lock:
-            self._samples = [self._sampler()]
+            self._samples = [self._sample_once()]
             self._errors = []
             self._allowed_pids = {os.getpid()} if allowed_pids is None else set(allowed_pids)
         self._stop_event.clear()
@@ -364,10 +454,11 @@ class ParentNvmlProfiler:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+            if self._thread.is_alive():
+                raise ProfilerError("NVML v2 polling thread failed to stop within 5.0s")
             self._thread = None
-        # Capture one final synchronous sample at window end.
         try:
-            final_snap = self._sampler()
+            final_snap = self._sample_once()
             with self._lock:
                 self._samples.append(final_snap)
         except BaseException as exc:
@@ -391,8 +482,12 @@ class ParentNvmlProfiler:
         for idx in range(num_devs):
             vals = [base.per_device_used_bytes[idx]]
             for s in samples:
-                if idx < len(s.per_device_used_bytes):
-                    vals.append(s.per_device_used_bytes[idx])
+                if len(s.per_device_used_bytes) != num_devs:
+                    raise ProfilerError(
+                        f"inconsistent GPU device count during NVML polling: "
+                        f"baseline={num_devs}, sample={len(s.per_device_used_bytes)}"
+                    )
+                vals.append(s.per_device_used_bytes[idx])
             per_dev_peak.append(max(vals))
 
         observed_pids = sorted({pid for s in samples for pid in s.compute_pids})
@@ -427,7 +522,7 @@ class ParentNvmlProfiler:
             self.stop()
 
 
-def default_cpu_baseline_probe(iterations: int = 25000) -> float:
+def default_cpu_baseline_probe(iterations: int = 40000) -> float:
     """Deterministic parent-owned CPU micro-probe returning elapsed seconds."""
     if iterations <= 0:
         raise ValueError("iterations must be > 0")
@@ -437,17 +532,13 @@ def default_cpu_baseline_probe(iterations: int = 25000) -> float:
     for _ in range(iterations):
         digest = hashlib.sha256(digest).digest()
     elapsed = time.perf_counter() - t0
-    if len(digest) != 32:  # pragma: no cover - prevents dead-code elimination
+    if len(digest) != 32:  # pragma: no cover
         raise AssertionError("unexpected digest length")
     return max(elapsed, 1e-9)
 
 
 def compute_dual_sided_drift(pre_sec: float, post_sec: float) -> tuple[float, float, float]:
-    """Compute symmetric dual-sided drift `(drift_ratio, max_over_min, signed_change)`.
-
-    Both throttling (`post >> pre`) and pre-run interference (`post << pre`)
-    produce a positive `drift_ratio = |post - pre| / min(pre, post)`.
-    """
+    """Compute symmetric dual-sided drift `(drift_ratio, max_over_min, signed_change)`."""
     if not (math.isfinite(pre_sec) and math.isfinite(post_sec)):
         raise ValueError("probe timings must be finite")
     if pre_sec <= 0.0 or post_sec <= 0.0:
@@ -467,11 +558,13 @@ def measure_with_drift_gate(
     max_drift: float = DEFAULT_MAX_DRIFT,
     max_retries: int = 2,
     retry_cooldown_sec: float = 0.1,
+    on_before_attempt: Callable[[int], None] | None = None,
 ) -> tuple[T, DriftProbeReport]:
     """Run `workload_fn` bracketed by a dual-sided pre/post hardware drift gate.
 
-    Fails closed with `DriftGateError` if neither initial attempt nor retries
-    achieve `|t_post - t_pre| / min(t_pre, t_post) <= max_drift`.
+    When `on_before_attempt(attempt)` is provided, it runs before every attempt
+    (e.g., to sweep detached agent processes between retries). Callers should
+    draw fresh randomized inputs inside `workload_fn` on every attempt.
     """
     if not math.isfinite(max_drift) or max_drift <= 0.0:
         raise ValueError(f"max_drift must be finite and > 0, got {max_drift!r}")
@@ -485,6 +578,8 @@ def measure_with_drift_gate(
 
     total_attempts = 1 + max_retries
     for attempt in range(1, total_attempts + 1):
+        if on_before_attempt is not None:
+            on_before_attempt(attempt)
         t_pre = float(probe())
         result = workload_fn()
         t_post = float(probe())

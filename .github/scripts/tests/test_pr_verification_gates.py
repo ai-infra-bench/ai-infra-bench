@@ -1951,6 +1951,130 @@ class GateCRStaticCiTests(unittest.TestCase):
             self.assertEqual(rep2["status"], "fail")
             self.assertGreaterEqual(rep2["by_rule"].get("cr3_banned_sigstop", 0), 1)
 
+    def test_p1_9_sigstop_evasions_blocked_in_python_and_shell(self):
+        """P1-9 regression: numeric 19/20, getattr, Signals, kill -s/-n, and cgroup.freeze caught."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            evasion_py = (
+                "import os, signal, subprocess\n"
+                "from pathlib import Path\n"
+                "def test_evasions(pid, proc):\n"
+                "    os.kill(pid, 19)\n"
+                "    proc.send_signal(20)\n"
+                "    s1 = getattr(signal, 'SIGSTOP')\n"
+                "    s2 = signal.Signals['SIGSTOP']\n"
+                "    s3 = signal.Signals(19)\n"
+                "    os.system('kill -s STOP 123')\n"
+                "    subprocess.run(['kill', '-n', '19', '123'], check=False)\n"
+                "    Path('/sys/fs/cgroup/cgroup.freeze').write_text('1')\n"
+                "    assert s1 and s2 and s3\n"
+            )
+            evasion_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "chmod 700 /tests\n"
+                "kill -s STOP 123 || true\n"
+                "kill -s 19 123 || true\n"
+                "kill -n 19 123 || true\n"
+                "echo 1 > /sys/fs/cgroup/cgroup.freeze || true\n"
+                "printf '1\\n' > /logs/verifier/reward.txt\n"
+                "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+                "chmod 0644 /logs/verifier/reward.txt /logs/verifier/reward.json\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-sigstop-evasions",
+                test_sh_override=evasion_sh,
+                test_py_override=evasion_py,
+            )
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-sigstop-evasions"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            # 8 Python evasions + 4 shell evasions = 12 hits!
+            self.assertGreaterEqual(rep3["by_rule"].get("cr3_banned_sigstop", 0), 12, rep3["findings"])
+
+    def test_p1_10_and_p2_11_false_positive_fixes_waivers_and_expanded_cr_checks(self):
+        """P1-10 & P2-11 regression: boundary-anchored names, non-rubric dicts, EMA exemption, CR-2/CR-5 forms, waivers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Clean code with previously false-flagged patterns: timeouts dict + EMA update
+            clean_py = (
+                "import statistics, time\n"
+                "timeouts = {'cleanup': 0.5, 'liveness': 0.25}\n"
+                "def test_clean():\n"
+                "    probe_pre = time.perf_counter()\n"
+                "    ema = 0.0\n"
+                "    for x in [1.0, 2.0, 3.0]:\n"
+                "        ema = 0.9 * ema + 0.1 * x\n"
+                "    probe_post = time.perf_counter()\n"
+                "    assert probe_post >= probe_pre and ema > 0.0 and timeouts['cleanup'] == 0.5\n"
+            )
+            tdir = _create_compliant_task(repo, "vllm-fp-clean", test_py_override=clean_py)
+            m_clean = self._make_continuous_manifest(
+                tdir,
+                oracle_expected=0.58,
+                oracle_tol=0.08,
+                cases_spec=[
+                    ("pos-escape-sequence-ok", 0.62, 0.05, "base"),
+                    ("neg-unchanged-output", 0.20, 0.05, "oracle"),
+                    ("neg-bloom-filter-off", 0.18, 0.05, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_clean, indent=2), encoding="utf-8")
+            rep_clean = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-fp-clean"], strict=True)
+            self.assertEqual(rep_clean["status"], "pass", rep_clean["findings"])
+
+            # Expanded CR-2 forms: const W * ok, dict(safety=...), (speed + mem) / 2, sum([...]), CR-5 comment spoof
+            evade_py = (
+                "import statistics, time\n"
+                "# max_drift <= 0.15  (comment-only spoof must NOT satisfy CR-5!)\n"
+                "W_SAFE = 0.25\n"
+                "def score(speed_score, mem_score, ok):\n"
+                "    r1 = dict(safety=W_SAFE * ok)\n"
+                "    avg = (speed_score + mem_score) / 2\n"
+                "    tot = sum([0.5 * speed_score, 0.5 * mem_score])\n"
+                "    for _ in range(3):  # warmup\n"
+                "        pass\n"
+                "    samples = [time.perf_counter() for _ in range(7)]\n"
+                "    assert statistics.median(samples) > 0\n"
+                "    return r1, avg, tot\n"
+            )
+            t_evade = _create_compliant_task(
+                repo,
+                "vllm-cr-evade",
+                task_type="performance",
+                test_py_override=evade_py,
+            )
+            # CR-1: generic `neg-partial-copy` at 0.0 must NOT satisfy CR-1
+            m_evade = self._make_continuous_manifest(
+                t_evade,
+                oracle_expected=0.90,
+                oracle_tol=0.05,
+                cases_spec=[
+                    ("alt-strong", 0.90, 0.05, "base"),
+                    ("neg-partial-copy", 0.0, 0.0, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (t_evade / "validation/ci-cases.json").write_text(json.dumps(m_evade, indent=2), encoding="utf-8")
+            rep_evade = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr-evade"], strict=True)
+            self.assertEqual(rep_evade["status"], "fail")
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr1_missing_trivial_control", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr2_soft_weight_safety_milestone", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr2_uncoupled_linear_axis_sum", 0), 2)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr4_oracle_reward_band", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr5_missing_drift_check", 0), 1)
+
+            # Auditable manifest waiver (`gate_cr_waivers`) waives cr4_oracle_reward_band when justified
+            m_evade["gate_cr_waivers"] = {
+                "cr4_oracle_reward_band": "Milestone task intentionally calibrated to 0.90 reference ceiling",
+                "cr1_missing_trivial_control": "Binary hard-gate task with no partial trivial heuristic",
+            }
+            (t_evade / "validation/ci-cases.json").write_text(json.dumps(m_evade, indent=2), encoding="utf-8")
+            rep_waived = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr-evade"], strict=True)
+            self.assertEqual(rep_waived["by_rule"].get("cr4_oracle_reward_band", 0), 0)
+            self.assertEqual(rep_waived["by_rule"].get("cr1_missing_trivial_control", 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
