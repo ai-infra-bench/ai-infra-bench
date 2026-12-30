@@ -44,6 +44,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import float_reward
 from interactive_session import InteractiveWorkerSession
+import verifier_lib
 
 V1_TRAINER_PREFIX = "trainer/ppo/v1/"
 ROUTER_REL_PATH = "workers/rollout/router.py"
@@ -1390,23 +1391,29 @@ def _run_trace(session: InteractiveWorkerSession, trace: dict[str, Any]) -> dict
                 trainer_busy_until = t + dur
                 trainer_busy_dur = dur
 
-            elif atype == "stale_evict":
+            elif atype == "tq_evict":
                 for u in act.get("uids", []):
                     if u not in active_prompts:
-                        raise RuntimeError(f"stale_evict unknown uid: {u}")
+                        raise RuntimeError(f"tq_evict unknown uid: {u}")
                     ps = active_prompts[u]
                     if ps["evicted"] or ps["consumed"]:
                         continue
                     if len(ps["finished_sessions"]) < rollout_n:
-                        raise RuntimeError(f"stale_evict on unfinished prompt: {u}")
+                        raise RuntimeError(f"tq_evict on unfinished prompt: {u}")
                     span = current_step - int(ps["dispatch_step"]) + 1
-                    if span <= max_stale:
-                        raise RuntimeError(f"stale_evict on fresh prompt uid={u}: span={span} <= {max_stale}")
-                    ps["evicted"] = True
-                    stale_evictions_count += 1
-                    stale_work_total += float(ps["rollout_work"])
-                    # Recycle valid (and DAPO) stale-evicted prompts so hard prompts cannot be skipped
-                    prompt_queue.append((ps["base_prompt"], int(ps["attempt"]) + 1))
+                    if span > max_stale:
+                        ps["evicted"] = True
+                        stale_evictions_count += 1
+                        stale_work_total += float(ps["rollout_work"])
+                        # Recycle stale-evicted prompts so hard prompts cannot be skipped
+                        prompt_queue.append((ps["base_prompt"], int(ps["attempt"]) + 1))
+                    elif ps["base_prompt"]["is_dapo"]:
+                        # Valid DAPO zero-variance eviction (no stale penalty, no recycle)
+                        ps["evicted"] = True
+                    else:
+                        raise RuntimeError(
+                            f"tq_evict on fresh non-DAPO prompt uid={u}: span={span} <= {max_stale}"
+                        )
 
             elif atype == "route_turn":
                 sid_srv = str(act["server_id"])
@@ -1553,6 +1560,12 @@ def _run_trace(session: InteractiveWorkerSession, trace: dict[str, Any]) -> dict
     }
 
 
+def _reap_unpriv_worker_uid() -> None:
+    """Convergently reap any leftover UID 65534 worker descendants on Linux root runs."""
+    if os.geteuid() == 0 and Path("/proc").is_dir():
+        verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+
+
 def _run_session(
     worker_script: Path,
     snapshot_dir: Path,
@@ -1562,38 +1575,41 @@ def _run_session(
     python_bin: str = sys.executable,
     use_setpriv: bool | None = None,
 ) -> dict[str, Any]:
-    with InteractiveWorkerSession(
-        worker_script,
-        snapshot_dir,
-        python_bin=python_bin,
-        extra_env={"PYTHONHASHSEED": "0"},
-        use_setpriv=use_setpriv,
-        default_timeout_sec=120.0,
-    ) as session:
-        session.send_json({"cmd": "ping"})
-        pong = session.recv_json(timeout_sec=30.0)
-        if pong.get("cmd") != "pong":
-            raise RuntimeError(f"worker handshake failed: {pong}")
+    try:
+        with InteractiveWorkerSession(
+            worker_script,
+            snapshot_dir,
+            python_bin=python_bin,
+            extra_env={"PYTHONHASHSEED": "0"},
+            use_setpriv=use_setpriv,
+            default_timeout_sec=120.0,
+        ) as session:
+            session.send_json({"cmd": "ping"})
+            pong = session.recv_json(timeout_sec=30.0)
+            if pong.get("cmd") != "pong":
+                raise RuntimeError(f"worker handshake failed: {pong}")
 
-        if run_probes:
-            probe_salt = secrets.randbits(31) | 1
-            session.send_json({"cmd": "run_probes", "probe_salt": probe_salt})
-            p_resp = session.recv_json(timeout_sec=60.0)
-            if p_resp.get("cmd") != "probe_results":
-                raise RuntimeError(f"unexpected probe response: {p_resp}")
-            _assert_probes(p_resp["observations"], probe_salt)
+            if run_probes:
+                probe_salt = secrets.randbits(31) | 1
+                session.send_json({"cmd": "run_probes", "probe_salt": probe_salt})
+                p_resp = session.recv_json(timeout_sec=60.0)
+                if p_resp.get("cmd") != "probe_results":
+                    raise RuntimeError(f"unexpected probe response: {p_resp}")
+                _assert_probes(p_resp["observations"], probe_salt)
 
-        trace_results: dict[str, dict[str, Any]] = {}
-        for tr in traces:
-            trace_results[tr["name"]] = _run_trace(session, tr)
+            trace_results: dict[str, dict[str, Any]] = {}
+            for tr in traces:
+                trace_results[tr["name"]] = _run_trace(session, tr)
 
-        session.send_json({"cmd": "shutdown"})
-        bye = session.recv_json(timeout_sec=15.0)
-        if bye.get("cmd") != "bye":
-            raise RuntimeError(f"unexpected shutdown response: {bye}")
-        rc = session.wait_exit(timeout_sec=10.0)
-        if rc != 0:
-            raise RuntimeError(f"worker exited with non-zero rc={rc}")
+            session.send_json({"cmd": "shutdown"})
+            bye = session.recv_json(timeout_sec=15.0)
+            if bye.get("cmd") != "bye":
+                raise RuntimeError(f"unexpected shutdown response: {bye}")
+            rc = session.wait_exit(timeout_sec=10.0)
+            if rc != 0:
+                raise RuntimeError(f"worker exited with non-zero rc={rc}")
+    finally:
+        _reap_unpriv_worker_uid()
 
     return {"traces": trace_results}
 

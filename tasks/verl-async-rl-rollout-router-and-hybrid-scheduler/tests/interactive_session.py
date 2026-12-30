@@ -154,6 +154,7 @@ class InteractiveWorkerSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            start_new_session=True,
         )
         assert self._proc.stdout is not None
         os.set_blocking(self._proc.stdout.fileno(), False)
@@ -271,6 +272,7 @@ class InteractiveWorkerSession:
                 pass
             self._selector = None
         if self._proc is not None:
+            pid = self._proc.pid
             for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 if stream is not None and not stream.closed:
                     try:
@@ -287,6 +289,15 @@ class InteractiveWorkerSession:
                         self._proc.wait(timeout=2.0)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
+            # Always SIGKILL the isolated process group to reap any forked descendants.
+            try:
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             self._proc = None
         if self._owned_tmp is not None and self._staging is not None:
             for root, dirs, _files in os.walk(self._staging, topdown=True):

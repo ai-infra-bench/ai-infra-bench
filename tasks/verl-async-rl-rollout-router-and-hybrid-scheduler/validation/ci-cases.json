@@ -1,7 +1,7 @@
 {
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "reward_type": "float",
-  "oracle_expected_reward": 0.53,
+  "oracle_expected_reward": 0.51,
   "oracle_reward_tolerance": 0.08,
   "cases": [
     {
@@ -11,6 +11,15 @@
       "reward_tolerance": 0.08,
       "patch_sha256": "d06deb2e021a8acdb104d8f9797d8dac0f24187a286a5b6e9c91b2ba748d1799",
       "reason": "Structurally independent watermark-only positive control: modifies only streaming_dataloader.py with a staleness-proportional static cap on outstanding groups without changing GlobalRequestLoadBalancer or PPOTrainerSeparateAsync.",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-independent-full",
+      "patch": "patches/alt-independent-full.patch",
+      "expected_reward": 0.57,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "bb05ef5f947360ef0b1a2e6dcdf718da6403f449a272cb6cc7ce2cf57cc1e805",
+      "reason": "Structurally independent full-strength positive control (apply_after: base): delegates to verl/trainer/ppo/v1/_aimd_scheduler.py with an outcome ring-buffer AIMD admission controller, median-window hybrid switch advisor, and ring-headroom sliding-window throughput router achieving oracle-comparable performance.",
       "apply_after": "base"
     },
     {

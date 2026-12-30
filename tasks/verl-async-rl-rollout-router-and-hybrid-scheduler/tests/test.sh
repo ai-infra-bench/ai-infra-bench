@@ -66,10 +66,25 @@ install -o root -g root -m 644 /tests/worker.py /opt/verl-verifier/worker.py
 cd /
 unset PYTHONPATH PYTEST_ADDOPTS
 
-# 2. Convergently terminate all non-exempt agent-uid processes via shared verifier_lib.py.
+# 2. Convergently terminate all non-exempt agent-uid and UID 65534 worker processes via shared verifier_lib.py.
 stop_agent() {
-  /usr/local/bin/python3 -I -c 'import pwd, sys; sys.path.insert(0, "/tests"); import verifier_lib; verifier_lib.terminate_agent_processes(pwd.getpwnam("agent").pw_uid, max_rounds=100)'
+  /usr/local/bin/python3 -I - <<'REAP'
+import pwd
+import sys
+
+sys.path.insert(0, "/tests")
+import verifier_lib
+
+try:
+    agent_uid = pwd.getpwnam("agent").pw_uid
+except KeyError:
+    agent_uid = None
+if agent_uid is not None:
+    verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
+verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+REAP
 }
+trap 'stop_agent || true' EXIT
 
 grade_rc=0
 cleanup_rc=0

@@ -52,10 +52,10 @@ index 8fee667..6043f7f 100644
              return 0
          try:
 diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
-index 7ecfb1e..d982342 100644
+index 7ecfb1e..6a050e2 100644
 --- a/verl/trainer/ppo/v1/trainer_separate_async.py
 +++ b/verl/trainer/ppo/v1/trainer_separate_async.py
-@@ -390,17 +390,28 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+@@ -390,17 +390,26 @@ class PPOTrainerSeparateAsync(PPOTrainer):
              has_next_step = self.global_steps < self.total_training_steps
              sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
              remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
@@ -69,11 +69,8 @@ index 7ecfb1e..d982342 100644
 +                self._wait_rate_ewma = 0.40 * prev_ewma
 +            per_sample_time = getattr(self, "_wait_rate_ewma", None)
              effective_switch_cost = self._effective_switch_cost()
-+            dl = getattr(self, "_dl_ref", None)
-+            yield_rate = getattr(dl, "_adaptive_yield_ewma", 0.85) if dl is not None else 0.85
              benefit = (
--                remaining * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
-+                (remaining / max(0.45, yield_rate)) * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
+                 remaining * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
                  if per_sample_time is not None
                  else None
              )
@@ -88,7 +85,7 @@ index 7ecfb1e..d982342 100644
              decision_metrics = {
                  "separate_async/switch/threshold_ratio": ratio_used,
 diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
-index 378bd81..d35cfb1 100644
+index 378bd81..d42e248 100644
 --- a/verl/workers/rollout/router.py
 +++ b/verl/workers/rollout/router.py
 @@ -15,6 +15,7 @@
@@ -99,7 +96,7 @@ index 378bd81..d35cfb1 100644
  from typing import Any, Protocol
  
  import ray
-@@ -167,90 +168,151 @@ class GlobalRequestLoadBalancer:
+@@ -167,90 +168,171 @@ class GlobalRequestLoadBalancer:
          self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
          self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
          self._full_determinism = full_determinism
@@ -216,8 +213,28 @@ index 378bd81..d35cfb1 100644
 +                est_ticks += 3.5 if (turn_index >= 1 or is_resume) else 0.4
 +            # Prefer a consistent home replica on cold miss to reduce LRU thrashing
 +            if matched == 0 and pkeys:
-+                home_idx = pkeys[0][1] % max(1, len(self._inflight_requests))
-+                if sid == list(self._inflight_requests.keys())[home_idx]:
++                homes = getattr(self, "_prefix_homes", None)
++                if homes is None:
++                    homes = {}
++                    self._prefix_homes = homes
++                c_key = pkeys[0]
++                home_sid = homes.get(c_key)
++                if home_sid not in self._inflight_requests:
++                    counts = {s: 0 for s in self._inflight_requests}
++                    for s_h in homes.values():
++                        if s_h in counts:
++                            counts[s_h] += 1
++                    home_sid = min(
++                        self._inflight_requests.keys(),
++                        key=lambda s: (
++                            0 if getattr(self._servers[s], "pool", "standalone") == "standalone" else 1,
++                            counts[s],
++                            self._inflight_requests[s],
++                            s,
++                        ),
++                    )
++                    homes[c_key] = home_sid
++                if sid == home_sid:
 +                    est_ticks -= 1.2
 +
 +            if est_ticks < best_cost:

@@ -1,0 +1,451 @@
+diff --git a/verl/trainer/ppo/v1/_aimd_scheduler.py b/verl/trainer/ppo/v1/_aimd_scheduler.py
+new file mode 100644
+index 0000000..45b0ba9
+--- /dev/null
++++ b/verl/trainer/ppo/v1/_aimd_scheduler.py
+@@ -0,0 +1,247 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Sliding-window AIMD admission and median-wait hybrid switching helpers."""
++
++from __future__ import annotations
++
++from collections import deque
++import math
++import statistics
++
++
++class AimdAdmissionController:
++    """Ring-buffer DAPO/staleness tracker driving an AIMD outstanding-group window."""
++
++    def __init__(self, train_batch_size: int, max_off_policy_threshold: int | None) -> None:
++        self._bs = max(1, int(train_batch_size))
++        self._threshold = max_off_policy_threshold
++        self._outcomes: deque[int] = deque(maxlen=28)  # 1 = valid, 0 = dapo
++        self._counted_uids: set[str] = set()
++        if self._threshold is not None and self._threshold <= 2:
++            self._window = float(self._bs)
++        elif self._threshold is not None:
++            self._window = float(max(self._bs, int(round((self._threshold - 1.15) * self._bs))))
++        else:
++            self._window = float(2 * self._bs)
++
++    def observe(self, valid_uids: set[str], dapo_count: int, stale_count: int) -> None:
++        fresh = valid_uids - self._counted_uids
++        if fresh:
++            self._counted_uids.update(fresh)
++            for _ in range(len(fresh)):
++                self._outcomes.append(1)
++        for _ in range(int(dapo_count)):
++            self._outcomes.append(0)
++        # Multiplicative decrease on stale evictions; gentle additive recovery otherwise
++        if stale_count > 0:
++            self._window = max(float(self._bs), self._window * 0.78)
++        elif fresh:
++            hi = self._upper_bound()
++            self._window = min(hi, self._window + 0.15 * len(fresh))
++
++    def _upper_bound(self) -> float:
++        if self._threshold is None:
++            return float(2 * self._bs)
++        if self._threshold <= 2:
++            return float(self._bs)
++        return float(max(self._bs, int(round((self._threshold - 0.95) * self._bs))))
++
++    def valid_fraction(self) -> float:
++        if len(self._outcomes) < 3:
++            return 0.85
++        return max(0.28, min(1.0, sum(self._outcomes) / len(self._outcomes)))
++
++    def compute_dispatch_count(self, ready_valid: int, inflight_groups: int) -> int:
++        if self._threshold is not None and self._threshold <= 2 and ready_valid >= self._bs:
++            return 0
++        vf = self.valid_fraction()
++        target_valid = min(self._window, self._upper_bound())
++        projected_valid = ready_valid + inflight_groups * vf
++        needed_valid = max(0.0, target_valid - projected_valid)
++        max_conc = max(self._bs, int(round(1.65 * self._bs / max(0.42, vf))))
++        raw = int(math.ceil(needed_valid / vf))
++        return max(0, min(raw, max(0, max_conc - inflight_groups)))
++
++
++class MedianHybridSwitchAdvisor:
++    """Median-window starvation estimator for hybrid pool lending decisions."""
++
++    def __init__(self, window_size: int = 4) -> None:
++        self._rates: deque[float] = deque(maxlen=max(1, int(window_size)))
++
++    def record_step(self, wait_seconds: float, wait_samples: int, had_idle: bool) -> float | None:
++        if wait_samples > 0 and wait_seconds > 0.0:
++            self._rates.append(wait_seconds / wait_samples)
++        elif not had_idle:
++            self._rates.append(0.0)
++        if not self._rates:
++            return None
++        return float(statistics.median(self._rates))
++
++    def should_lend_hybrid(
++        self,
++        *,
++        has_next_step: bool,
++        remaining: int,
++        had_idle: bool,
++        median_wait_rate: float | None,
++        scaling_factor: float,
++        switch_cost: float | None,
++    ) -> bool:
++        if not (has_next_step and remaining > 0 and had_idle):
++            return False
++        if median_wait_rate is None or median_wait_rate <= 0.0:
++            return False
++        est_gain = remaining * median_wait_rate * (1.0 - 1.0 / max(1.01, scaling_factor))
++        threshold_cost = (1.30 * switch_cost + 2.0) if switch_cost is not None else 4.5
++        return est_gain > threshold_cost
++
++
++class RendezvousRoutingEngine:
++    """Rendezvous-hashed prefix affinity + sliding-window throughput router."""
++
++    def __init__(self) -> None:
++        self._block_rings: dict[str, deque[int]] = {}
++        self._block_sets: dict[str, set[int]] = {}
++        self._rate_windows: dict[str, deque[float]] = {}
++        self._kv_load: dict[str, int] = {}
++        self._inflight_records: dict[str, tuple[str, int, int, float]] = {}
++        self._idle_since: dict[str, int] = {}
++        self._clock_tick: int = 0
++
++    @staticmethod
++    def _chunk_hashes(prompt_ids: list[int] | None) -> list[int]:
++        if not prompt_ids:
++            return []
++        chunks: list[int] = []
++        acc = 2166136261
++        for b in range(len(prompt_ids) // 16):
++            acc = ((acc ^ prompt_ids[b * 16]) * 16777619) & 0xFFFFFFFF
++            chunks.append(acc)
++        return chunks
++
++    def _window_rate(self, sid: str, inflight: int, now_tick: int) -> float:
++        win = self._rate_windows.get(sid)
++        rate = (sum(win) / len(win)) if win else 42.0
++        if inflight == 0 and (now_tick - self._idle_since.get(sid, 0)) >= 32:
++            return max(rate, 40.0)
++        return max(6.0, rate)
++
++    def register_servers(self, server_ids: list[str]) -> None:
++        for sid in server_ids:
++            self._kv_load.setdefault(sid, 0)
++            self._block_rings.setdefault(sid, deque(maxlen=96))
++            self._block_sets.setdefault(sid, set())
++            self._rate_windows.setdefault(sid, deque(maxlen=8))
++            self._idle_since.setdefault(sid, self._clock_tick)
++
++    def unregister_servers(self, server_ids: list[str]) -> None:
++        for sid in server_ids:
++            self._kv_load.pop(sid, None)
++
++    def pick_server(
++        self,
++        servers: dict[str, object],
++        inflight_map: dict[str, int],
++        request_id: str,
++        prompt_ids: list[int] | None,
++        turn_index: int,
++        is_resume: bool,
++        tick: int,
++    ) -> str:
++        self.register_servers(list(inflight_map.keys()))
++        now_t = max(self._clock_tick, int(tick))
++        self._clock_tick = now_t
++        chashes = self._chunk_hashes(prompt_ids)
++        plen = len(prompt_ids) if prompt_ids else 64
++        kv_need = max(1, (plen + 48 + 15) // 16)
++
++        pool_sids = list(inflight_map.keys())
++        std_sids = [s for s in pool_sids if getattr(servers[s], "pool", "standalone") == "standalone"]
++        if (turn_index > 0 or is_resume) and std_sids:
++            std_cap_ok = [
++                s for s in std_sids
++                if inflight_map[s] < 2 * max(1, int(getattr(servers[s], "req_cap", 5)))
++            ]
++            if std_cap_ok:
++                pool_sids = std_cap_ok
++
++        # Cold-miss placement favors the replica with most free ring-buffer capacity
++        cold_bonus_sid: str | None = None
++        if chashes:
++            cold_bonus_sid = min(
++                pool_sids,
++                key=lambda s: (
++                    0 if getattr(servers[s], "pool", "standalone") == "standalone" else 1,
++                    len(self._block_rings.get(s, ())),
++                    inflight_map[s],
++                    s,
++                ),
++            )
++
++        chosen = pool_sids[0]
++        chosen_score = float("inf")
++        chosen_work = float(plen)
++        for sid in pool_sids:
++            h = servers[sid]
++            rcap = max(1, int(getattr(h, "req_cap", 6)))
++            kvcap = max(1, int(getattr(h, "kv_block_cap", 200)))
++            inf = inflight_map[sid]
++            rate = self._window_rate(sid, inf, now_t)
++            bset = self._block_sets.get(sid, ())
++            hit = 0
++            for ch in chashes:
++                if ch in bset:
++                    hit += 1
++                else:
++                    break
++            cached = hit * 16
++            work = 0.88 * ((plen - cached) + 0.16 * cached) + 42.0
++            backlog = max(0, inf - rcap + 1)
++            kv_excess = max(0, self._kv_load.get(sid, 0) + kv_need - kvcap)
++            val = (work / rate) + (backlog * 125.0) / (rcap * rate) + 0.11 * kv_excess
++            if getattr(h, "pool", "standalone") == "hybrid":
++                val += 0.55
++            if hit == 0 and sid == cold_bonus_sid:
++                val -= 1.5
++            if val < chosen_score:
++                chosen_score = val
++                chosen = sid
++                chosen_work = work
++
++        self._kv_load[chosen] = self._kv_load.get(chosen, 0) + kv_need
++        self._inflight_records[request_id] = (chosen, kv_need, now_t, chosen_work)
++        self._idle_since[chosen] = now_t
++        if chashes:
++            ring = self._block_rings.setdefault(chosen, deque(maxlen=96))
++            bset_mut = self._block_sets.setdefault(chosen, set())
++            for ch in chashes:
++                if ch not in bset_mut:
++                    if len(ring) == ring.maxlen:
++                        old_ch = ring.popleft()
++                        bset_mut.discard(old_ch)
++                    ring.append(ch)
++                    bset_mut.add(ch)
++        return chosen
++
++    def on_release(self, server_id: str, request_id: str | None, remaining_inflight: int) -> None:
++        rec = self._inflight_records.pop(request_id, None) if request_id is not None else None
++        if remaining_inflight == 0:
++            self._idle_since[server_id] = self._clock_tick
++        if rec is not None:
++            _sid, kv_b, t0, est_w = rec
++            self._kv_load[server_id] = max(0, self._kv_load.get(server_id, 0) - kv_b)
++            if self._clock_tick > t0:
++                obs = max(5.0, min(80.0, est_w / float(self._clock_tick - t0)))
++                self._rate_windows.setdefault(server_id, deque(maxlen=8)).append(obs)
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..9039ed0 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -48,6 +48,7 @@ from transfer_queue import KVBatchMeta
+ 
+ from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
+ from verl.trainer.ppo.v1 import tq_schema
++from verl.trainer.ppo.v1._aimd_scheduler import AimdAdmissionController
+ from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
+ from verl.trainer.utils.skip import SkipManager
+ from verl.utils.dataset.dataloader import (
+@@ -1109,9 +1110,22 @@ class StreamingDataloaderAsync(StreamingDataloader):
+     # Async sampling hooks & watermark refill
+     # ------------------------------------------------------------------ #
+ 
++    def _aimd_ctrl(self) -> AimdAdmissionController:
++        ctrl = getattr(self, "_aimd_controller", None)
++        if ctrl is None:
++            ctrl = AimdAdmissionController(
++                int(self.config.data.train_batch_size),
++                self.max_off_policy_threshold,
++            )
++            self._aimd_controller = ctrl
++        return ctrl
++
+     def poll_once(self, global_steps: int, partition_id: str, target_count: int) -> tuple[set[str], dict, bool]:
+         """Run one non-blocking metadata, eviction, and readiness pass."""
+-        sampleable_keys, metrics, _, _ = self._poll_and_evict(global_steps, partition_id)
++        sampleable_keys, metrics, dapo_cnt, _ = self._poll_and_evict(global_steps, partition_id)
++        if partition_id == "train":
++            stale_cnt = int(metrics.get("training/off_policy/evicted_samples", 0))
++            self._aimd_ctrl().observe(sampleable_keys, dapo_cnt, stale_cnt)
+         ready = self._has_enough_samples(global_steps, partition_id, target_count, sampleable_keys)
+         return sampleable_keys, metrics, ready
+ 
+@@ -1189,10 +1203,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
+             return 0
+ 
+-        free_slots = max(0, self.watermark_sessions - self.unfinished_session_count("train", self.default_rollout_n))
+-        num_prompts = free_slots // self.default_rollout_n
+-        if self.max_outstanding_groups is not None:
+-            num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
++        ready_valid = len(self.finished_keys["train"])
++        inflight_groups = len(self.pending_keys["train"]) + len(self.running_keys["train"])
++        num_prompts = self._aimd_ctrl().compute_dispatch_count(ready_valid, inflight_groups)
+         if num_prompts <= 0:
+             return 0
+         try:
+diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
+index 7ecfb1e..20a7e9b 100644
+--- a/verl/trainer/ppo/v1/trainer_separate_async.py
++++ b/verl/trainer/ppo/v1/trainer_separate_async.py
+@@ -25,6 +25,7 @@ from transfer_queue import KVBatchMeta
+ from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
+ from verl.trainer.config import HybridRolloutSwitchConfig
+ from verl.trainer.ppo.utils import Role, need_reward_model
++from verl.trainer.ppo.v1._aimd_scheduler import MedianHybridSwitchAdvisor
+ from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
+ from verl.trainer.utils.skip import SkipManager
+ from verl.utils.misc.config import omega_conf_to_dataclass
+@@ -390,17 +391,23 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+             has_next_step = self.global_steps < self.total_training_steps
+             sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
+             remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
+-            per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
+-            effective_switch_cost = self._effective_switch_cost()
+-            benefit = (
+-                remaining * per_sample_time * (1.0 - 1.0 / self._scaling_factor)
+-                if per_sample_time is not None
+-                else None
++            advisor = getattr(self, "_median_switch_advisor", None)
++            if advisor is None:
++                advisor = MedianHybridSwitchAdvisor(window_size=4)
++                self._median_switch_advisor = advisor
++            per_sample_time = advisor.record_step(
++                self._step_sample_wait_seconds,
++                self._step_wait_samples,
++                had_idle,
+             )
+-            should_switch = (
+-                has_next_step
+-                and remaining > 0
+-                and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
++            effective_switch_cost = self._effective_switch_cost()
++            should_switch = advisor.should_lend_hybrid(
++                has_next_step=has_next_step,
++                remaining=remaining,
++                had_idle=had_idle,
++                median_wait_rate=per_sample_time,
++                scaling_factor=self._scaling_factor,
++                switch_cost=effective_switch_cost,
+             )
+             decision_metrics = {
+                 "separate_async/switch/threshold_ratio": ratio_used,
+diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
+index 378bd81..0ffee5f 100644
+--- a/verl/workers/rollout/router.py
++++ b/verl/workers/rollout/router.py
+@@ -17,6 +17,8 @@ import os
+ import random
+ from typing import Any, Protocol
+ 
++from verl.trainer.ppo.v1._aimd_scheduler import RendezvousRoutingEngine
++
+ import ray
+ from cachetools import LRUCache
+ from omegaconf import OmegaConf
+@@ -167,8 +169,18 @@ class GlobalRequestLoadBalancer:
+         self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
+         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
+         self._full_determinism = full_determinism
++        self._rvz_engine = RendezvousRoutingEngine()
++        self._rvz_engine.register_servers(list(servers.keys()))
+ 
+-    def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
++    def acquire_server(
++        self,
++        request_id: str,
++        prompt_ids: list[int] | None = None,
++        turn_index: int = 0,
++        is_resume: bool = False,
++        tick: int = 0,
++        **_extra: Any,
++    ) -> tuple[str, ray.actor.ActorHandle]:
+         """Acquire a server for the given request (sticky + least-loaded).
+ 
+         Args:
+@@ -177,14 +189,29 @@ class GlobalRequestLoadBalancer:
+         Returns:
+             A tuple of ``(server_id, actor_handle)`` in a single atomic call.
+         """
+-        # Try sticky session first
++        # Non-deterministic mode routes via RendezvousRoutingEngine
++        if not self._full_determinism:
++            if not self._inflight_requests:
++                raise RuntimeError("No available servers in load balancer")
++            server_id = self._rvz_engine.pick_server(
++                self._servers,
++                self._inflight_requests,
++                request_id,
++                prompt_ids,
++                turn_index,
++                is_resume,
++                tick,
++            )
++            self._request_id_to_server[request_id] = server_id
++            self._inflight_requests[server_id] += 1
++            return server_id, self._servers[server_id]
++
++        # Full-determinism mode preserves sticky session + hash fallback
+         if request_id in self._request_id_to_server:
+             server_id = self._request_id_to_server[request_id]
+-            # Check if server is still in the active pool
+             if server_id in self._inflight_requests:
+                 self._inflight_requests[server_id] += 1
+                 return server_id, self._servers[server_id]
+-            # Server was removed, clear stale cache entry and re-select
+             del self._request_id_to_server[request_id]
+ 
+         # Select new server (least-loaded among available)
+@@ -216,14 +243,15 @@ class GlobalRequestLoadBalancer:
+             return
+         if self._inflight_requests[server_id] > 0:
+             self._inflight_requests[server_id] -= 1
++        self._rvz_engine.on_release(server_id, request_id, self._inflight_requests[server_id])
+ 
+     def require_acquire_fields(self) -> list[str]:
+-        """Sticky + least-inflight routing keys on ``request_id`` alone."""
+-        return []
++        """Expose prefix, turn, resume, and tick context for RendezvousRoutingEngine."""
++        return ["prompt_ids", "turn_index", "is_resume", "tick"]
+ 
+     def require_release_fields(self) -> list[str]:
+-        """Counts by ``server_id``; no identity needed at release."""
+-        return []
++        """Request ID required for sliding-window throughput and KV release."""
++        return ["request_id"]
+ 
+     def add_servers(self, servers: dict[str, ray.actor.ActorHandle]) -> None:
+         """Atomically add multiple servers to the load balancer pool.
+@@ -238,6 +266,7 @@ class GlobalRequestLoadBalancer:
+         for sid, handle in servers.items():
+             self._inflight_requests[sid] = 0
+             self._servers[sid] = handle
++        self._rvz_engine.register_servers(list(servers.keys()))
+         logger.info(f"[GlobalLoadBalancer] added {len(servers)} servers")
+ 
+     def remove_servers(self, server_ids: list[str]) -> None:
+@@ -251,6 +280,7 @@ class GlobalRequestLoadBalancer:
+         for sid in server_ids:
+             self._inflight_requests.pop(sid, None)
+             self._servers.pop(sid, None)
++        self._rvz_engine.unregister_servers(server_ids)
+         logger.info(f"[GlobalLoadBalancer] removed {len(server_ids)} servers")
+ 
+     def get_inflight_count(self, server_id: str) -> int:

@@ -232,9 +232,10 @@ def _main() -> None:
     class _InProcessTQ:
         """Faithful in-process TransferQueue store matching verl's tq API."""
 
-        def __init__(self) -> None:
+        def __init__(self, on_clear: Any = None) -> None:
             self._tags: dict[str, dict[str, dict[str, Any]]] = {}
             self._fields: dict[str, dict[str, dict[str, Any]]] = {}
+            self._on_clear = on_clear
 
         def init(self) -> None:
             return None
@@ -291,9 +292,14 @@ def _main() -> None:
         def kv_clear(self, *, partition_id: str, keys: list[str]) -> None:
             p_tags = self._tags.get(partition_id, {})
             p_fields = self._fields.get(partition_id, {})
+            cleared_prompts: list[str] = []
             for key in keys:
-                p_tags.pop(key, None)
+                tag = p_tags.pop(key, None)
                 p_fields.pop(key, None)
+                if tag is not None and tq_schema.is_prompt_tag(tag):
+                    cleared_prompts.append(orig_str(key))
+            if cleared_prompts and self._on_clear is not None:
+                self._on_clear(orig_str(partition_id), cleared_prompts)
 
         def kv_batch_get(
             self,
@@ -803,7 +809,8 @@ def _main() -> None:
             trainer_mod.time = _ClockProxy(self.clock)
             sdl_mod.time = _ClockProxy(self.clock)
 
-            self.tq = _InProcessTQ()
+            self._cleared_prompt_uids: list[str] = []
+            self.tq = _InProcessTQ(on_clear=self._on_tq_clear)
             sdl_mod.tq = self.tq
 
             self.total_steps = orig_int(cfg["total_training_steps"])
@@ -834,7 +841,6 @@ def _main() -> None:
             self._pending_turn_acquires: list[dict[str, Any]] = []
             self._prompt_meta: dict[str, dict[str, Any]] = {}
             self._prompt_finished_sessions: dict[str, set[int]] = {}
-            self._pending_stale_uids: list[str] = []
 
             self.llm_manager = _SimLLMServerManager(
                 self.lb, self.hybrid_handles, self._tick_hook_events
@@ -856,17 +862,6 @@ def _main() -> None:
             dl.global_steps = 1
             dl._train_state_ready = True
             dl._validation_active = False
-
-            # Wrap _clear_groups / _stale_terminal_keys to track stale evictions for parent
-            orig_evict = dl._evict_terminal_groups
-
-            def _wrapped_evict(global_steps: int, partition_id: str, eviction_reasons: Any) -> Any:
-                stale_uids = eviction_reasons[0]
-                if partition_id == "train" and stale_uids:
-                    self._pending_stale_uids.extend(sorted(stale_uids))
-                return orig_evict(global_steps, partition_id, eviction_reasons)
-
-            dl._evict_terminal_groups = _wrapped_evict  # type: ignore[method-assign]
 
             # Override _next_train_batch to pull strictly on demand from trusted parent
             def _fetch_from_parent(num_prompts: int) -> Any:
@@ -942,16 +937,16 @@ def _main() -> None:
             tr.llm_server_manager = self.llm_manager
             tr.streaming_dataloader = _SimSampleSource(self.dl, self._count_sampleable_for_trainer)
             tr._pending_sync_metrics = {}
-            # Expose direct references so candidate policies can inspect sibling state cleanly
-            tr._dl_ref = self.dl
-            self.dl._trainer_ref = tr
-            self.dl._lb_ref = self.lb
             self.trainer = tr
 
             # Trainer state machine inside worker (synchronized with parent)
             self.phase = "STEP_INIT"  # STEP_INIT, WAIT_HYBRID_RECLAIM, SWITCHING_TO_TRAINER, WAIT_MINIBATCH, TRAINING_MINIBATCH, SWITCHING_TO_ROLLOUT, DONE
             self.current_minibatch = 0
             self.sample_wait_active = False
+
+        def _on_tq_clear(self, partition_id: str, prompt_uids: list[str]) -> None:
+            if partition_id == "train":
+                self._cleared_prompt_uids.extend(prompt_uids)
 
         def _count_sampleable_for_trainer(self, global_steps: int) -> int:
             samp, _, _ = self.dl.poll_once(orig_int(global_steps), "train", 0)
@@ -1030,7 +1025,8 @@ def _main() -> None:
             self.clock.tick = orig_float(tick)
             self._tick_hook_events.clear()
             self._pending_turn_acquires.clear()
-            self._pending_stale_uids.clear()
+            self._cleared_prompt_uids.clear()
+            consumed_this_tick: set[str] = orig_set()
             actions: list[dict[str, Any]] = []
 
             # 1. Process completed turns from trusted parent
@@ -1144,14 +1140,8 @@ def _main() -> None:
             if self.phase == "WAIT_HYBRID_RECLAIM":
                 target_cnt = orig_int(self.trainer._switch_threshold())
                 self.trainer._step_threshold = target_cnt
-                samp, _, ready = self.dl.poll_once(self.trainer.global_steps, "train", target_cnt)
-                should_reclaim = orig_bool(ready)
-                reclaim_hook = getattr(self.trainer, "_should_reclaim_hybrid", None)
-                if callable(reclaim_hook):
-                    should_reclaim = orig_bool(
-                        reclaim_hook(self.trainer.global_steps, orig_len(samp), target_cnt, ready)
-                    )
-                if should_reclaim:
+                _samp, _, ready = self.dl.poll_once(self.trainer.global_steps, "train", target_cnt)
+                if orig_bool(ready):
                     self.trainer._timed_switch_to_trainer()
                     actions.append({"type": "switch_to_trainer"})
                     self.phase = "SWITCHING_TO_TRAINER"
@@ -1180,6 +1170,7 @@ def _main() -> None:
                         if u not in seen_uids:
                             seen_uids.add(u)
                             consumed_uids.append(u)
+                    consumed_this_tick.update(consumed_uids)
                     actions.append(
                         {
                             "type": "consume_minibatch",
@@ -1200,12 +1191,15 @@ def _main() -> None:
                     self.dl.input_exhausted = False
                     self.dl._refill_to_watermark()
 
-            # 7. Emit any stale evictions recorded by StreamingDataloaderAsync
-            if self._pending_stale_uids:
+            # 7. Emit any non-consumed prompt UIDs evicted via TransferQueue kv_clear (implementation-agnostic)
+            evicted_uids = sorted(
+                {u for u in self._cleared_prompt_uids if u not in consumed_this_tick}
+            )
+            if evicted_uids:
                 actions.append(
                     {
-                        "type": "stale_evict",
-                        "uids": orig_list(self._pending_stale_uids),
+                        "type": "tq_evict",
+                        "uids": evicted_uids,
                     }
                 )
 
