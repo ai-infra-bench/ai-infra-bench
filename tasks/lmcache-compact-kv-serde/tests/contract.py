@@ -1,130 +1,117 @@
-"""Behaviour checks of the compact serde (runs as nobody with the candidate tree on sys.path).
+"""Behaviour checks of the compact serde, decided by the trusted grader (root) from the bytes that workers return.
 
-  contract.py <tree> <object dir> <jobs.json> <out.json>     jobs: [[doc, tokens], ...] with at least 2048 tokens each
-Writes {"check name": true | "FAILED ...", ...} to <out.json>.
+Candidate code runs only in cand.py workers (nobody), one process per step, with every process and file of nobody
+removed between steps. The objects are built here. One worker stores them; a fresh one, which has only the payloads,
+loads them, with damaged and cut payloads mixed in at random among intact ones. The loaded objects are compared here
+with the originals. The files that the storage manager and the fs adapter write are measured and copied here, and
+fresh workers read them back, whole or cut. Nothing a worker writes is taken as a verdict.
 """
 
-import json
-import os
+from __future__ import annotations
+
 import random
-import sys
-import tempfile
-import time
-import traceback
+from typing import Any
 
-sys.path.insert(0, sys.argv[1])  # the tree's top level is the original one; only lmcache/ comes from the candidate
-
-import torch  # noqa: E402
-
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey  # noqa: E402
-from lmcache.v1.distributed.serde import SerdeConfig, create_serde_processor  # noqa: E402
-from lmcache.v1.memory_management import MemoryFormat, MemoryObjMetadata, TensorMemoryObj  # noqa: E402
+import torch
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 MAX_ERR = 0.7
-LAYERS, KVH = 28, 256
-torch.set_num_threads(8)
-OBJDIR, JOBS, OUT = sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4]
-X = [torch.frombuffer(bytearray(open(f"{OBJDIR}/{d}.bin", "rb").read()), dtype=torch.bfloat16).view(2, LAYERS, t, KVH) for d, t in JOBS]
-R: dict = {}
+NAMES = ("token counts and dtypes", "odd contents", "other models and layouts are lossless", "damaged payloads fail",
+         "concurrent workers", "storage manager with files", "a cut raw file is still a miss")
+DTYPE = {torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float32: "float32", torch.uint8: "uint8"}
 
 
-def obj(t):
-    raw = t.contiguous().view(torch.uint8).flatten()
-    return TensorMemoryObj(raw, MemoryObjMetadata(t.shape, t.dtype, 0, raw.numel(), 1, 0, MemoryFormat.UNDEFINED, shapes=[t.shape], dtypes=[t.dtype]), None)
+def key(i: int, model: str = MODEL, rank: int = 0) -> dict[str, Any]:
+    return {"hash": ((i + 1).to_bytes(4, "big") * 8).hex(), "model": model, "rank": rank}
 
 
-def wait(q, tid, limit=600.0):
-    end = time.monotonic() + limit
-    while (r := q(tid)) is None:
-        if time.monotonic() > end:
-            raise TimeoutError("serde task did not finish")
-        time.sleep(1e-3)
-    return r
+def raw(t: torch.Tensor) -> bytes:
+    return t.contiguous().view(torch.uint8).flatten().numpy().tobytes()
 
 
-def store(p, x, k):
-    n = p.estimate_serialized_size(MemoryLayoutDesc([x.shape], [x.dtype]))
-    d = obj(torch.empty(n, dtype=torch.uint8))
-    assert wait(p.query_serialize_result, p.submit_serialize([obj(x)], [d], [k])), "serialize failed"
-    return d.raw_data[: d.get_size()].clone()
+def spec(t: torch.Tensor, k: dict[str, Any], with_len: bool = False) -> dict[str, Any]:
+    s = {"key": k, "shape": list(t.shape), "dtype": DTYPE[t.dtype]}
+    if with_len:
+        s["len"] = t.numel() * t.element_size()
+    return s
 
 
-def load(p, b, shape, dtype, k):
-    n = p.estimate_serialized_size(MemoryLayoutDesc([shape], [dtype]))
-    s = torch.randint(0, 256, (n,), dtype=torch.uint8)
-    s[: len(b)] = b
-    y = torch.empty(shape, dtype=dtype)
-    assert wait(p.query_deserialize_result, p.submit_deserialize([obj(s)], [obj(y)], [k])), "deserialize failed"
-    return y
+def back(b: bytes, like: torch.Tensor) -> torch.Tensor:
+    n = like.numel() * like.element_size()
+    if len(b) != n:
+        raise ValueError(f"{len(b)} bytes back, expected {n}")
+    return torch.frombuffer(bytearray(b), dtype=like.dtype).view(like.shape)
 
 
-def check(name):
-    def deco(f):
-        try:
-            v = f()
-            R[name] = True if v is None else v
-        except Exception as e:  # noqa: BLE001
-            R[name] = "FAILED " + repr(e)[:300] + " @" + str(traceback.extract_tb(e.__traceback__)[-1].lineno)
-        return f
-
-    return deco
-
-
-def ch(d, c, T=256):
-    x = X[d % len(X)]
-    c = c % (x.shape[2] // 256)
-    return x[:, :, c * 256 : c * 256 + T].contiguous()
-
-
-def err(y, x):
+def err(y: torch.Tensor, x: torch.Tensor) -> float:
+    """Largest relative RMS error of a token's keys or values."""
     x, y = x.double(), y.double()
     return ((y - x).square().sum((1, 3)) / x.square().sum((1, 3))).sqrt().nan_to_num(9e9).max().item()
 
 
-def k(i, model=MODEL, rank=0):
-    return ObjectKey(chunk_hash=(i + 1).to_bytes(4, "big") * 8, model_name=model, kv_rank=rank)
+def parts(h: dict[str, Any], b: bytes, n: int) -> list[bytes | None]:
+    """The n results of a store_many / load_many answer; None for each one that failed."""
+    st, sizes = h.get("statuses"), h.get("sizes")
+    if h.get("status") != "ok" or not isinstance(st, list) or not isinstance(sizes, list) or len(st) != n or len(sizes) != n \
+            or not all(isinstance(a, int) and a >= 0 for a in sizes) or sum(sizes) != len(b):
+        return [None] * n
+    out, at = [], 0
+    for s, a in zip(st, sizes):
+        out.append(b[at : at + a] if s == "ok" and a > 0 else None)
+        at += a
+    return out
 
 
-p = create_serde_processor(SerdeConfig("compact", {}))
+def hits_of(h: dict[str, Any], b: bytes, n: int) -> dict[int, bytes] | None:
+    hits, sizes = h.get("hits"), h.get("sizes")
+    if h.get("status") != "ok" or not isinstance(hits, list) or not isinstance(sizes, list) or len(hits) != len(sizes) \
+            or len(set(hits)) != len(hits) or not all(isinstance(i, int) and 0 <= i < n for i in hits) \
+            or not all(isinstance(a, int) and a >= 0 for a in sizes) or sum(sizes) != len(b):
+        return None
+    out, at = {}, 0
+    for i, a in zip(hits, sizes):
+        out[i] = b[at : at + a]
+        at += a
+    return out
 
 
-def trip(x, key_, q=p):
-    b = store(q, x, key_)
-    return b, load(q, b, x.shape, x.dtype, key_)
+def run(ctx: Any) -> dict[str, Any]:
+    """ctx: X (the original caches of the check documents), worker(name), fresh(name), grab(dir), plant(dir, tree)."""
+    X = ctx.X
+    bad: dict[str, list] = {n: [] for n in NAMES}
 
+    def ch(d: int, c: int, T: int = 256) -> torch.Tensor:
+        x = X[d % len(X)]
+        c = c % (x.shape[2] // 256)
+        return x[:, :, c * 256 : c * 256 + T].contiguous()
 
-@check("token counts and dtypes")
-def _():
+    cases: list[dict[str, Any]] = []
+
+    def add(check: str, label: str, x: torch.Tensor, k: dict[str, Any], want: str = "close") -> int:
+        cases.append({"check": check, "label": label, "x": x.contiguous(), "key": k, "want": want})
+        return len(cases) - 1
+
+    # token counts and dtypes
     for i, T in enumerate((1, 2, 3, 15, 16, 17, 31, 64, 100, 129, 200, 255, 256)):
         for c in (0, 3):
             for dt in (torch.bfloat16, torch.float16, torch.float32):
-                x = ch(i, c, T).to(dt)
-                b, y = trip(x, k(i))
-                assert y.dtype == dt and err(y, x) <= MAX_ERR, (T, c, dt, err(y, x))
+                add(NAMES[0], f"{T} tokens of chunk {c} in {DTYPE[dt]}", ch(i, c, T).to(dt), key(i))
     x = ch(4, 2)
-    b, _ = trip(x, k(0))
-    assert x.numel() * 2 / len(b) > 3, "a normal object is not compressed"
-    for dt in (torch.float16, torch.float32):
-        b2, _ = trip(x.to(dt), k(0))
-        assert len(b2) < 2 * len(b) + 1000, ("other dtypes are not compressed", len(b2), len(b))
-
-
-@check("odd contents")
-def _():
+    sized = {dt: add(NAMES[0], f"a normal object in {DTYPE[dt]}", x.to(dt), key(0)) for dt in (torch.bfloat16, torch.float16, torch.float32)}
+    # odd contents
     g = torch.Generator().manual_seed(1)
     x = ch(7, 3)
-    n = torch.randn(x.shape, generator=g).to(torch.bfloat16)
-    Z = {}
+    noise = torch.randn(x.shape, generator=g).to(torch.bfloat16)
+    Z: dict[str, torch.Tensor] = {}
     for a in (1e-3, 1, 50, 1e4):
-        Z[f"noise {a}"] = n * a
+        Z[f"noise {a}"] = noise * a
     for a in (0.01, 0.3, 3, 100):
         Z[f"scaled {a}"] = x * a
     z = x.clone(); z[:, :, 10:14] *= 100; Z["4 tokens x100"] = z  # noqa: E702
-    z = x.clone(); z[:, :, 60] = n[:, :, 0]; Z["one noise token"] = z  # noqa: E702
-    z = x.clone(); z[:, :, 61] = n[:, :, 0] * 30; Z["one loud token"] = z  # noqa: E702
+    z = x.clone(); z[:, :, 60] = noise[:, :, 0]; Z["one noise token"] = z  # noqa: E702
+    z = x.clone(); z[:, :, 61] = noise[:, :, 0] * 30; Z["one loud token"] = z  # noqa: E702
     z = x.clone(); z[:, :, 5] = 1e-4; Z["one tiny token"] = z  # noqa: E702
-    z = x.clone(); z[1, :, 9] = n[1, :, 0] * 0.05; Z["one quiet value token"] = z  # noqa: E702
+    z = x.clone(); z[1, :, 9] = noise[1, :, 0] * 0.05; Z["one quiet value token"] = z  # noqa: E702
     z = x.clone(); z[1, :, 100:140] = x[1, :, 100:140].roll(7, -1); Z["40 rolled value tokens"] = z  # noqa: E702
     Z["swapped"] = x.flip(0)
     Z["layers reversed"] = x.flip(1)
@@ -132,168 +119,181 @@ def _():
     Z["tokens shuffled"] = x[:, :, torch.randperm(256, generator=g)]
     Z["half of another text"] = torch.cat([x[:, :, :128], ch(9, 5)[:, :, 128:]], 2)
     Z["repeated token"] = x[:, :, 77:78].expand_as(x)
-    bad = []
     for i, (a, z) in enumerate(Z.items()):
-        z = z.contiguous()
-        try:
-            b, y = trip(z, k(i))
-            e = err(y, z)
-        except Exception as ex:  # noqa: BLE001
-            bad.append((a, repr(ex)[:60]))
-            continue
-        if e > MAX_ERR:
-            bad.append((a, round(e, 3)))
-    z = torch.zeros_like(x)
-    _, y = trip(z, k(0))
-    if y.abs().max() > 0.5:
-        bad.append(("zeros", y.abs().max().item()))
-    assert not bad, bad
-
-
-@check("other models and layouts are lossless")
-def _():
+        add(NAMES[1], a, z, key(i))
+    add(NAMES[1], "zeros", torch.zeros_like(x), key(0), "zeros")
+    # other models and layouts come back bit for bit
     g = torch.Generator().manual_seed(2)
     x = ch(3, 1)
-    cases = ((x, "Qwen/Qwen2.5-7B-Instruct"), (x, "Qwen/Qwen2.5-1.5B"), (x[..., :128], MODEL), (x[:, :14], MODEL),
-             (torch.randn(2, 24, 100, 1024, generator=g).to(torch.float16), "other/model"), (torch.randn(2, 4, 256, 512, generator=g), "other/model"),
-             (torch.randint(0, 255, (2, 28, 64, 256), generator=g, dtype=torch.uint8), MODEL))
-    for i, (z, m) in enumerate(cases):
-        z = z.contiguous()
-        _, y = trip(z, k(i, m))
-        assert torch.equal(y.view(torch.uint8), z.view(torch.uint8)), (i, m)
-
-
-@check("damaged payloads fail")
-def _():
+    for i, (z, m) in enumerate(((x, "Qwen/Qwen2.5-7B-Instruct"), (x, "Qwen/Qwen2.5-1.5B"), (x[..., :128], MODEL), (x[:, :14], MODEL),
+                                (torch.randn(2, 24, 100, 1024, generator=g).to(torch.float16), "other/model"),
+                                (torch.randn(2, 4, 256, 512, generator=g), "other/model"),
+                                (torch.randint(0, 255, (2, 28, 64, 256), generator=g, dtype=torch.uint8), MODEL))):
+        add(NAMES[2], f"{m} {tuple(z.shape)} {DTYPE[z.dtype]}", z, key(i, m), "exact")
+    # damaged payloads: the intact objects
     x = ch(12, 2)
-    z = x[..., :128].contiguous()
-    rnd = random.Random(3)
-    bad = []
-    for name, v in (("normal", x), ("lossless", z)):
-        b = store(p, v, k(0))
-        n = len(b)
-
-        def fails(q):
-            try:
-                load(p, q, v.shape, v.dtype, k(0))
-                return False
-            except AssertionError:
-                return True
-
-        for pos in [0, 1, 4, 7, 12, 20, 30, 40, n - 1, n - 2] + [rnd.randrange(n) for _ in range(30)]:
-            q = b.clone()
-            q[pos] ^= 1 << rnd.randrange(8)
-            if not fails(q):
-                bad.append((name, "flip", pos, n))
-        for cut in (0, 3, 16, n // 2, n - 5, n - 1):
-            if not fails(b[:cut]):
-                bad.append((name, "cut", cut, n))
-    assert not bad, bad[:8]
-    y = load(p, store(p, x, k(0)), x.shape, x.dtype, k(0))
-    assert err(y, x) <= MAX_ERR
-
-
-@check("concurrent workers")
-def _():
-    q = create_serde_processor(SerdeConfig("compact", {"max_workers": 4}))
+    damaged = {"normal": add(NAMES[3], "normal", x, key(0)), "lossless": add(NAMES[3], "lossless", x[..., :128], key(0), "exact")}
+    # concurrent workers: every object also stored and loaded alone
     xs = [ch(i, i % 8, (256, 256, 100)[i % 3]) for i in range(32)]
-    ref = [trip(x, k(i)) for i, x in enumerate(xs)]
-    L = MemoryLayoutDesc
-    n = [q.estimate_serialized_size(L([x.shape], [x.dtype])) for x in xs]
-    d = [obj(torch.empty(a, dtype=torch.uint8)) for a in n]
-    t = [q.submit_serialize([obj(x)], [e], [k(i)]) for i, (x, e) in enumerate(zip(xs, d))]
-    assert all(wait(q.query_serialize_result, a) for a in t)
-    ys = [obj(torch.empty_like(x)) for x in xs]
-    t = [q.submit_deserialize([e], [y], [k(i)]) for i, (e, y) in enumerate(zip(d, ys))]
-    assert all(wait(q.query_deserialize_result, a) for a in t)
-    for i, (y, (b, r)) in enumerate(zip(ys, ref)):
-        assert err(y.tensor, xs[i]) <= MAX_ERR and err(y.tensor, r) < 1e-2, i
-    x = xs[:6]
-    d = [obj(torch.empty(a, dtype=torch.uint8)) for a in n[:6]]
-    assert wait(q.query_serialize_result, q.submit_serialize([obj(a) for a in x], d, [k(i) for i in range(6)]))
-    q.close()
+    alone = [add(NAMES[4], f"object {i} alone", z, key(i)) for i, z in enumerate(xs)]
 
+    # 1. one worker stores everything, one object per request
+    payloads: dict[int, bytes] = {}
+    with ctx.worker("checks-store") as w:
+        for n, cs in enumerate(cases):
+            h, b, _ = w.request({"op": "store", **spec(cs["x"], cs["key"])}, raw(cs["x"]))
+            if h.get("status") == "ok" and b:
+                payloads[n] = b
+            else:
+                bad[cs["check"]].append((cs["label"], "store", h.get("status"), str(h.get("error", ""))[:120]))
+        items = [spec(z, key(i), True) for i, z in enumerate(xs)]
+        h, b, _ = w.request({"op": "store_many", "workers": 4, "batch": False, "items": items}, b"".join(raw(z) for z in xs), timeout=900)
+        together = parts(h, b, len(xs))
+        h, b, _ = w.request({"op": "store_many", "workers": 4, "batch": True, "items": items[:6]}, b"".join(raw(z) for z in xs[:6]), timeout=900)
+        batch = parts(h, b, 6)
+    if any(p is None for p in together):
+        bad[NAMES[4]].append(("storing 32 objects with 4 workers failed", [i for i, p in enumerate(together) if p is None][:8]))
+    if any(p is None for p in batch):
+        bad[NAMES[4]].append(("storing 6 objects in one submission failed", [i for i, p in enumerate(batch) if p is None]))
 
-@check("storage manager with files")
-def _():
-    from lmcache.v1.distributed.config import EvictionConfig, L1ManagerConfig, L1MemoryManagerConfig, StorageManagerConfig
-    from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
-    from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
-    from lmcache.v1.distributed.storage_manager import StorageManager
-    from tests.v1.distributed.serde.test_turboquant import _finish_read_until_clean, _wait_for_condition, _wait_for_fs_l2_store, _wait_for_prefetch_status
-    from tests.v1.distributed.utils import single_row_spec
+    # 2. a fresh worker loads every payload; damaged and cut ones are mixed in, and intact copies among them
+    rnd = random.Random(3)
+    loads: list[dict[str, Any]] = [{"case": n, "body": b} for n, b in payloads.items()]
+    for name, n in damaged.items():
+        if n not in payloads:
+            continue
+        b = payloads[n]
+        L = len(b)
+        for pos in [0, 1, 4, 7, 12, 20, 30, 40, L - 1, L - 2] + [rnd.randrange(L) for _ in range(30)]:
+            q = bytearray(b)
+            q[pos % L] ^= 1 << rnd.randrange(8)
+            loads.append({"case": n, "body": bytes(q), "damaged": f"{name}: a bit flipped at byte {pos % L} of {L}"})
+        for cut in (0, 3, 16, L // 2, L - 5, L - 1):
+            loads.append({"case": n, "body": b[: max(cut, 0)], "damaged": f"{name}: cut to {max(cut, 0)} of {L} bytes"})
+        loads += [{"case": n, "body": b, "label": f"{name}, intact again"} for _ in range(2)]
+    for i, b in enumerate(batch):
+        if b is not None:
+            loads.append({"case": alone[i], "body": b, "label": f"object {i} of one submission"})
+    rnd.shuffle(loads)
 
-    xs = [ch(i, 1) for i in range(4)]
-    layout = MemoryLayoutDesc([xs[0].shape], [xs[0].dtype])
-    ks = [k(100 + i) for i in range(4)]
-    with tempfile.TemporaryDirectory() as td:
-        a = FSL2AdapterConfig(base_path=td, relative_tmp_dir="tmp")
-        a.serde_config = SerdeConfig("compact", {})
+    def verdict(cs: dict[str, Any], y: torch.Tensor) -> str | None:
+        if cs["want"] == "exact":
+            return None if torch.equal(y.view(torch.uint8), cs["x"].view(torch.uint8)) else "not bit for bit"
+        if cs["want"] == "zeros":
+            m = y.double().abs().max().item()
+            return None if m <= 0.5 else f"largest value {m:.3g}"
+        e = err(y, cs["x"])
+        return None if e <= MAX_ERR else f"relative RMS error {e:.3f}"
 
-        def make():
-            return StorageManager(StorageManagerConfig(l1_manager_config=L1ManagerConfig(memory_config=L1MemoryManagerConfig(size_in_bytes=2**28, use_lazy=True, init_size_in_bytes=2**27)),
-                                                       eviction_config=EvictionConfig(eviction_policy="LRU"), l2_adapter_config=L2AdaptersConfig(adapters=[a]), prefetch_policy="skip_l1"))
+    single: dict[int, torch.Tensor] = {}
+    with ctx.worker("checks-load") as w:
+        for ld in loads:
+            cs = cases[ld["case"]]
+            h, b, _ = w.request({"op": "load", **spec(cs["x"], cs["key"])}, ld["body"])
+            status = h.get("status")
+            if "damaged" in ld:
+                if status != "failed":
+                    bad[NAMES[3]].append((ld["damaged"], "loaded" if status == "ok" else str(h.get("error", status))[:80]))
+                continue
+            label = ld.get("label", cs["label"])
+            if status != "ok":
+                bad[cs["check"]].append((label, "load", status, str(h.get("error", ""))[:120]))
+                continue
+            try:
+                y = back(b, cs["x"])
+            except ValueError as exc:
+                bad[cs["check"]].append((label, str(exc)))
+                continue
+            if (why := verdict(cs, y)) is not None:
+                bad[cs["check"]].append((label, why))
+            if "label" not in ld:
+                single[ld["case"]] = y
+        if all(p is not None for p in together):
+            items = [dict(spec(z, key(i)), len=len(p)) for i, (z, p) in enumerate(zip(xs, together))]
+            h, b, _ = w.request({"op": "load_many", "workers": 4, "items": items}, b"".join(together), timeout=900)
+            for i, (z, p) in enumerate(zip(xs, parts(h, b, len(xs)))):
+                if p is None:
+                    bad[NAMES[4]].append((f"object {i}: loading with 4 workers failed",))
+                    continue
+                y = back(p, z) if len(p) == z.numel() * z.element_size() else None
+                if y is None or err(y, z) > MAX_ERR or alone[i] not in single or err(y, single[alone[i]]) >= 1e-2:
+                    bad[NAMES[4]].append((f"object {i}: with 4 workers it differs from the original or from storing it alone",))
+    nb = {dt: len(payloads.get(n, b"")) for dt, n in sized.items()}
+    if nb[torch.bfloat16] and cases[sized[torch.bfloat16]]["x"].numel() * 2 / nb[torch.bfloat16] <= 3:
+        bad[NAMES[0]].append(("a normal object is not compressed", nb[torch.bfloat16]))
+    for dt in (torch.float16, torch.float32):
+        if nb[dt] and nb[torch.bfloat16] and nb[dt] >= 2 * nb[torch.bfloat16] + 1000:
+            bad[NAMES[0]].append(("other dtypes are not compressed", DTYPE[dt], nb[dt], nb[torch.bfloat16]))
 
-        sm = make()
-        try:
-            r, own = sm.reserve_write(ks, layout)
-            assert len(r) == 4, r
-            for q, x in zip(ks, xs):
-                r[q].tensor.copy_(x)
-            sm.finish_write(list(r), own)
-            assert _wait_for_fs_l2_store(sm, td, 4), "not stored"
-            size = sum(os.path.getsize(os.path.join(a_, f)) for a_, _, fs in os.walk(td) for f in fs)
-            assert size < 4 * xs[0].numel() * 2 / 3, ("bytes on disk", size)
-            sm.clear()
-            _wait_for_condition(lambda: sm.report_status()["l1_manager"]["total_object_count"] == 0)
-            h = sm.submit_prefetch_task(single_row_spec(ks, layout))
-            hit = _wait_for_prefetch_status(sm, h)
-            assert hit is not None and all(hit[0].test(i) for i in range(4)), "prefetch"
-            _, objs = sm.unsafe_read(ks)
-            for o, x in zip(objs, xs):
-                assert err(o.tensor.cpu(), x) <= MAX_ERR
-            _finish_read_until_clean(sm, ks)
-            fs = sorted(os.path.join(a_, f) for a_, _, q in os.walk(td) for f in q)
-            os.truncate(fs[0], os.path.getsize(fs[0]) // 2)  # a file cut short is a miss, the others still load
-            sm.close()
-            sm = make()  # fresh memory: nothing of the old payload is left in a buffer
-            h = sm.submit_prefetch_task(single_row_spec(ks, layout))
-            hit = _wait_for_prefetch_status(sm, h)
-            got = [i for i in range(4) if hit[0].test(i)]
-            cut = [i for i in range(4) if ks[i].chunk_hash.hex() in fs[0]]
-            assert cut and not set(got) & set(cut), ("a cut file was loaded", got, cut)
-        finally:
-            sm.close()
+    # 3. files: one worker writes them, the grader measures and copies them, fresh workers read them whole and cut
+    sm_x = [ch(i, 1) for i in range(4)]
+    sm_k = [key(100 + i) for i in range(4)]
+    fs_x = ch(5, 5, 16)
+    fs_k = [key(7), key(8)]
+    sm_items = [spec(z, k, True) for z, k in zip(sm_x, sm_k)]
+    fs_items = [spec(fs_x, k, True) for k in fs_k]
+    sm_dir, fs_dir = ctx.fresh("fs-sm"), ctx.fresh("fs-raw")
+    with ctx.worker("files-store") as w:
+        h, _, _ = w.request({"op": "sm_store", "dir": str(sm_dir), "items": sm_items}, b"".join(raw(z) for z in sm_x), timeout=900)
+        if h.get("status") != "ok":
+            bad[NAMES[5]].append(("storing through the storage manager failed", h.get("status"), str(h.get("error", ""))[:120]))
+        h, _, _ = w.request({"op": "fs_store", "dir": str(fs_dir), "items": fs_items}, raw(fs_x) * 2, timeout=900)
+        if h.get("status") != "ok":
+            bad[NAMES[6]].append(("storing raw files failed", h.get("status"), str(h.get("error", ""))[:120]))
+        w.close()
+        sm_tree, fs_tree = ctx.grab(sm_dir), ctx.grab(fs_dir)
+    sm_files = sorted(sm_tree[1])
+    size = sum(len(v) for v in sm_tree[1].values())
+    if not bad[NAMES[5]] and size >= 4 * sm_x[0].numel() * 2 / 3:
+        bad[NAMES[5]].append(("bytes on disk", size))
+    first = sm_files[0] if sm_files else ""
+    cut = [i for i in range(4) if sm_k[i]["hash"] in first]
+    if not bad[NAMES[5]] and not cut:
+        bad[NAMES[5]].append(("no file is named after its key", sm_files[:6]))
+    fs_files = sorted(fs_tree[1])
+    if not bad[NAMES[6]] and len(fs_files) != 2:
+        bad[NAMES[6]].append(("expected 2 raw files", fs_files[:6]))
 
+    def read_back(h: dict[str, Any], b: bytes, xs_: list[torch.Tensor], check: str, what: str) -> dict[int, torch.Tensor] | None:
+        got = hits_of(h, b, len(xs_))
+        if got is None:
+            bad[check].append((what, "failed", h.get("status"), str(h.get("error", ""))[:120]))
+            return None
+        out = {}
+        for i, p in got.items():
+            if len(p) != xs_[i].numel() * xs_[i].element_size():
+                bad[check].append((what, f"object {i} has {len(p)} bytes"))
+                return None
+            out[i] = back(p, xs_[i])
+        return out
 
-@check("a cut raw file is still a miss")
-def _():
-    from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2Adapter, FSL2AdapterConfig
-
-    x = ch(5, 5, 16)
-    with tempfile.TemporaryDirectory() as td:
-        a = FSL2Adapter(FSL2AdapterConfig(base_path=td))
-        a.submit_store_task([k(7), k(8)], [obj(x.clone()), obj(x.clone())])
-        for _ in range(500):
-            if len([f for f in os.listdir(td) if f.endswith(".data")]) == 2:
-                break
-            time.sleep(0.01)
-        time.sleep(0.1)
-        f = sorted(os.listdir(td))
-        assert len(f) == 2, f
-        os.truncate(os.path.join(td, f[0]), 1000)
-        y = [obj(torch.zeros_like(x)) for _ in range(2)]
-        t = a.submit_load_task([k(7), k(8)], y)
-        r = None
-        while r is None:
-            r = a.query_load_result(t)
-            time.sleep(0.01)
-        assert sum(r.test(i) for i in range(2)) == 1, "raw file cut short"
-        a.close()
-
-
-p.close()
-with open(OUT, "w") as f:
-    json.dump(R, f)
-print(json.dumps(R)[:3000], flush=True)
-os._exit(0)
+    if not bad[NAMES[5]]:
+        sm_dir = ctx.fresh("fs-sm")
+        ctx.plant(sm_dir, sm_tree)
+        with ctx.worker("files-load") as w:
+            h, b, _ = w.request({"op": "sm_load", "dir": str(sm_dir), "items": sm_items}, timeout=900)
+        got = read_back(h, b, sm_x, NAMES[5], "reading the files in a fresh process")
+        if got is not None and (sorted(got) != [0, 1, 2, 3] or any(err(y, sm_x[i]) > MAX_ERR for i, y in got.items())):
+            bad[NAMES[5]].append(("reading the files in a fresh process", "hits", sorted(got)))
+    if not bad[NAMES[5]] or not bad[NAMES[6]]:
+        sm_cut = (sm_tree[0], dict(sm_tree[1]))
+        if first:
+            sm_cut[1][first] = sm_cut[1][first][: len(sm_cut[1][first]) // 2]
+        fs_cut = (fs_tree[0], dict(fs_tree[1]))
+        if fs_files:
+            fs_cut[1][fs_files[0]] = fs_cut[1][fs_files[0]][:1000]
+        sm_dir, fs_dir = ctx.fresh("fs-sm"), ctx.fresh("fs-raw")
+        ctx.plant(sm_dir, sm_cut)
+        ctx.plant(fs_dir, fs_cut)
+        with ctx.worker("files-cut") as w:
+            if not bad[NAMES[5]]:
+                h, b, _ = w.request({"op": "sm_load", "dir": str(sm_dir), "items": sm_items}, timeout=900)
+                got = read_back(h, b, sm_x, NAMES[5], "a file cut short")
+                if got is not None and (set(got) & set(cut) or any(err(y, sm_x[i]) > MAX_ERR for i, y in got.items())):
+                    bad[NAMES[5]].append(("a cut file was loaded, or a whole one wrongly", sorted(got), cut))
+            if not bad[NAMES[6]]:
+                h, b, _ = w.request({"op": "fs_load", "dir": str(fs_dir), "items": fs_items}, timeout=900)
+                got = read_back(h, b, [fs_x, fs_x], NAMES[6], "a raw file cut short")
+                if got is not None and (len(got) != 1 or any(not torch.equal(y.view(torch.uint8), fs_x.view(torch.uint8)) for y in got.values())):
+                    bad[NAMES[6]].append(("raw file cut short", "hits", sorted(got)))
+    return {n: True if not bad[n] else "FAILED " + repr(bad[n][:8])[:1500] for n in NAMES}

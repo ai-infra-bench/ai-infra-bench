@@ -2,28 +2,33 @@
 """Trusted root-side grader for lmcache-compact-kv-serde.
 
 The candidate's `lmcache/` package (Python and data files only) is put into a root-owned copy of the original tree,
-with the original native extensions and the original tests. Candidate code runs only as uid 65534, in separate
-processes for storing and for loading, with everything else it wrote and every process it started removed in
-between and without access to the model. The original KV caches, the errors and the continuations that decide the
-reward are computed here with the model (kv_ref.py), never by candidate code.
+with the original native extensions and the original tests. Candidate code runs only as uid 65534, in worker processes
+(cand.py) that get one object or payload per request over a pipe and answer with bytes; between steps every process and
+file of that uid is removed, and no worker can read the model, the original caches or the payloads. Everything that
+decides the reward is computed here: the behaviour checks compare what the workers return (contract.py), the times are
+taken from outside around each request of the scored runs, and the original caches, the errors and the continuations
+come from the model (kv_ref.py), never from candidate code.
 
 Reward: 0 if a behaviour check, the existing tests, storing or loading fails, otherwise
   log(ratio / excess / YARD_RATIO) / log(CEIL / YARD_RATIO), limited to [0, 1],
 where ratio = raw bytes / payload bytes over the hidden documents and excess = max(1, distance / yardstick); it is
-0 if excess > 1.5, a token's relative RMS error > 0.7, the added files > 8 MiB, or the median store or load time
-per object exceeds its limit scaled by this machine's speed.
+0 if excess > 1.5, a token's relative RMS error > 0.7, the added files > 8 MiB, or the mean store or load time per
+object of the scored runs exceeds its limit scaled by this machine's speed.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import contextlib
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import random
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,11 +36,13 @@ import threading
 import time
 import traceback
 from typing import Any
+import zlib
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+import contract  # noqa: E402
 import float_reward  # noqa: E402
 import verifier_lib  # noqa: E402
 
@@ -50,7 +57,8 @@ YARD_GPU, GPU = 0.03562, 1.07  # turboquant's mean distance on the hidden docume
 MAX_EXCESS, MAX_ERR, MAX_ADDED = 1.5, 0.7, 8 * 2**20
 MAX_STORE, MAX_LOAD = 0.6, 0.2  # seconds per object with 8 threads, one object at a time, on the reference machine
 CAL_SECONDS = 0.088  # median of calib.py on the reference machine: 8 hardware threads (4 performance cores) of an Intel Core i5-13600K
-SHORT, LONG = 8, 40  # objects per timing run; the time per object is the difference over LONG - SHORT objects
+WARMUP = 2  # the first requests of each worker are left out of its times (imports, compilation)
+MAX_ANSWER = 1 << 29
 TEST_PATHS = ["tests/v1/distributed/serde", "tests/v1/distributed/l2_adapters/fs", "tests/v1/distributed/l2_adapters/test_fs_integrity.py",
               "tests/v1/distributed/l2_adapters/test_serde_wrapper.py", "tests/v1/distributed/l2_adapters/mock"]
 CLEAN_TOPS = ("/", "/tmp", "/var/tmp", "/dev/shm", "/run", "/run/lock")
@@ -104,11 +112,18 @@ def uid_rss_mb(uid: int) -> int:
     return total // 1024
 
 
+def environment(cwd: Path, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    return {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(cwd), "TMPDIR": str(cwd),
+            "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "NO_GPU_EXT": "1",
+            "NUMBA_CACHE_DIR": str(cwd / "numba-cache"), **(extra_env or {})}
+
+
+AS_NOBODY: dict[str, Any] = dict(user=NOBODY, group=NOBODY, extra_groups=[], umask=0o022)
+
+
 def run(cmd: list[str], log: Path, *, cwd: Path, candidate: bool, timeout: float, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(cwd), "TMPDIR": str(cwd),
-           "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "NO_GPU_EXT": "1",
-           "NUMBA_CACHE_DIR": str(cwd / "numba-cache"), **(extra_env or {})}
-    kwargs: dict[str, Any] = dict(user=NOBODY, group=NOBODY, extra_groups=[], umask=0o022) if candidate else {}
+    env = environment(cwd, extra_env)
+    kwargs: dict[str, Any] = AS_NOBODY if candidate else {}
     peak, done = [0], threading.Event()
     with open(log, "wb") as out:
         start = time.monotonic()
@@ -137,6 +152,165 @@ def run(cmd: list[str], log: Path, *, cwd: Path, candidate: bool, timeout: float
     if candidate:
         verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
     return {"rc": rc, "seconds": round(seconds, 3), "peak_mb": peak[0]}
+
+
+class WorkerDied(Exception):
+    pass
+
+
+class Worker:
+    """cand.py serve as nobody in a fresh directory: one request at a time over a pipe, each timed from here."""
+
+    def __init__(self, name: str, tree: Path, bindir: Path, logs: Path) -> None:
+        self.name, self.log, self.dir = name, logs / f"{name}.log", run_dir(name)
+        self.requests, self.killed, self.closed = 0, False, False
+        self.out = open(self.log, "wb")
+        self.start = time.monotonic()
+        self.proc = subprocess.Popen([PY, "-I", str(bindir / "cand.py"), str(tree), "serve"], cwd=self.dir, env=environment(self.dir),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.out, start_new_session=True, **AS_NOBODY)
+        for f in (self.proc.stdin, self.proc.stdout):
+            try:
+                fcntl.fcntl(f.fileno(), 1031, 1 << 22)  # F_SETPIPE_SZ: fewer, larger copies
+            except OSError:
+                pass
+        self.peak, self.done = 0, threading.Event()
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+        self.watcher.start()
+
+    def _watch(self) -> None:
+        while not self.done.is_set():
+            self.peak = max(self.peak, uid_rss_mb(NOBODY))
+            self.done.wait(0.2)
+
+    def kill(self) -> None:
+        self.killed = True
+        try:
+            os.killpg(self.proc.pid, 9)
+        except OSError:
+            pass
+        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)  # also whatever left its process group
+
+    def _read(self, n: int) -> bytes:
+        b = self.proc.stdout.read(n)
+        if b is None or len(b) != n:
+            raise EOFError("the worker closed its channel")
+        return b
+
+    def request(self, header: dict[str, Any], body: bytes = b"", timeout: float = 600.0) -> tuple[dict[str, Any], bytes, float]:
+        """Send one request and wait for its answer; returns the answer's header and body and the seconds in between."""
+        data = json.dumps(dict(header, body=len(body))).encode()
+        timer = threading.Timer(timeout, self.kill)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            self.proc.stdin.write(struct.pack("<I", len(data)) + data)
+            self.proc.stdin.write(body)
+            self.proc.stdin.flush()
+            (n,) = struct.unpack("<I", self._read(4))
+            if n > 1 << 20:
+                raise ValueError(f"answer header of {n} bytes")
+            h = json.loads(self._read(n))
+            m = h.get("body") if isinstance(h, dict) else None
+            if not isinstance(m, int) or not 0 <= m <= MAX_ANSWER:
+                raise ValueError("bad answer header")
+            b = self._read(m)
+        except (OSError, ValueError, EOFError, struct.error) as exc:
+            seconds = time.monotonic() - t0
+            timer.cancel()
+            self.kill()
+            why = f"no answer within {timeout:.0f} s" if self.killed and seconds >= timeout - 1 else repr(exc)[:200]
+            raise WorkerDied(f"{self.name}: request {self.requests} ({header.get('op')}): {why}; {tail(self.log, 800)}") from None
+        seconds = time.monotonic() - t0
+        timer.cancel()
+        self.requests += 1
+        return h, b, seconds
+
+    def close(self) -> None:
+        """End the worker, stop every process of nobody and give the directory to root (its files stay until purge)."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            data = json.dumps({"op": "end", "body": 0}).encode()
+            self.proc.stdin.write(struct.pack("<I", len(data)) + data)
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        self.kill()
+        self.proc.wait()
+        with contextlib.suppress(OSError):
+            self.proc.stdout.close()
+        self.done.set()
+        self.watcher.join()
+        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
+        self.out.close()
+        os.chown(self.dir, 0, 0)
+        os.chmod(self.dir, 0o700)
+        say(f"{self.name}: {self.requests} requests in {time.monotonic() - self.start:.1f} s, rc {self.proc.returncode}, peak {self.peak} MB")
+
+
+def grab(d: Path, limit: int = 1 << 30) -> tuple[list[str], dict[str, bytes]]:
+    """The directories and regular files under d, read as root without following links; links and other entries are left out."""
+    dirs: list[str] = []
+    files: dict[str, bytes] = {}
+    total = 0
+    for top, dnames, fnames in os.walk(d, followlinks=False):
+        rel = os.path.relpath(top, d)
+        for n in dnames:
+            if not os.path.islink(os.path.join(top, n)):
+                dirs.append(os.path.normpath(os.path.join(rel, n)))
+        for n in fnames:
+            try:
+                fd = os.open(os.path.join(top, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                total += st.st_size
+                if total > limit:
+                    raise Fail(f"more than {limit} bytes of files under {d}")
+                chunks = []
+                while chunk := os.read(fd, 1 << 22):
+                    chunks.append(chunk)
+                files[os.path.normpath(os.path.join(rel, n))] = b"".join(chunks)
+            finally:
+                os.close(fd)
+    return dirs, files
+
+
+def plant(d: Path, tree: tuple[list[str], dict[str, bytes]]) -> None:
+    """Write directories and files (from grab) under d, owned by nobody."""
+    dirs, files = tree
+    for rel in dirs:
+        (d / rel).mkdir(parents=True, exist_ok=True)
+    for rel, data in files.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        (d / rel).write_bytes(data)
+    subprocess.run(["chown", "-R", "-h", f"{NOBODY}:{NOBODY}", str(d)], check=True)
+
+
+def junit_outcomes(path: Path) -> dict[str, str]:
+    """Outcome of every test case in a JUnit XML report: passed, skipped, failure or error (the worst one if repeated)."""
+    import xml.etree.ElementTree as ET
+
+    text = path.read_bytes()
+    if len(text) > 32 << 20 or b"<!DOCTYPE" in text or b"<!ENTITY" in text:
+        raise ValueError("unexpected JUnit report")
+    rank = {"passed": 0, "skipped": 1, "failure": 2, "error": 3}
+    out: dict[str, str] = {}
+    for tc in ET.fromstring(text).iter("testcase"):
+        tags = {c.tag for c in tc}
+        o = next((t for t in ("error", "failure", "skipped") if t in tags), "passed")
+        tid = f"{tc.get('classname')}::{tc.get('name')}"
+        if rank[o] >= rank[out.get(tid, "passed")]:
+            out[tid] = o
+    return out
 
 
 def tail(log: Path, n: int = 1500) -> str:
@@ -175,10 +349,6 @@ def take(d: Path, name: str, dst: Path, size: int | None = None) -> int:
         raise RuntimeError(f"{name}: {n} bytes, expected {size}")
     os.chmod(dst, 0o644)
     return n
-
-
-def lock(path: Path, open_: bool) -> None:
-    os.chmod(path, 0o755 if open_ else 0o700)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -246,9 +416,11 @@ def token_error(orig: Path, loaded: Path, tokens: int) -> float:
 
 
 def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -> float:
+    import numpy as np
+
     bindir = WORK / "bin"
     bindir.mkdir(mode=0o755)
-    for name in ("cand.py", "contract.py", "kv_ref.py", "calib.py"):
+    for name in ("cand.py", "kv_ref.py", "calib.py"):
         shutil.copy2(THIS_DIR / name, bindir / name)
         os.chmod(bindir / name, 0o644)
     logs = WORK / "logs"
@@ -256,16 +428,27 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
     tree = snapshot(report)
     if report["added_bytes"] > MAX_ADDED:
         raise Fail(f"the files added under lmcache/ take {report['added_bytes']} bytes, more than 8 MiB")
-    objdir = WORK / "objects"
-    objdir.mkdir(mode=0o755)
+    objdir = WORK / "objects"  # original caches: root only, never readable by a worker
+    objdir.mkdir(mode=0o700)
 
-    def cand(name: str, args: list[str], timeout: float) -> tuple[dict[str, Any], Path]:
-        d = run_dir(name)
-        r = run([PY, "-I", str(bindir / args[0]), str(tree), *args[1:]], logs / f"{name}.log", cwd=d, candidate=True, timeout=timeout)
-        os.chown(d, 0, 0)
-        os.chmod(d, 0o700)
-        say(f"{name}: rc {r['rc']} in {r['seconds']:.1f} s, peak {r['peak_mb']} MB")
-        return r, d
+    @contextlib.contextmanager
+    def worker(name: str) -> Any:
+        w = Worker(name, tree, bindir, logs)
+        try:
+            yield w
+        except WorkerDied as exc:
+            raise Fail(str(exc)) from None
+        finally:
+            w.close()
+            purge(NOBODY)
+
+    def fresh(name: str) -> Path:
+        d = WORK / name
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(mode=0o700)
+        os.chown(d, NOBODY, NOBODY)
+        return d
 
     def ref(name: str, args: list[str], timeout: float) -> None:
         r = run([PY, "-I", str(bindir / "kv_ref.py"), *args], logs / f"{name}.log", cwd=WORK, candidate=False, timeout=timeout)
@@ -273,122 +456,126 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
         if r["rc"] != 0:
             raise RuntimeError(f"{name} failed: {tail(logs / f'{name}.log')}")
 
-    def jobs_file(name: str, jobs: list[list[int]]) -> Path:
-        f = WORK / f"jobs-{name}.json"
-        f.write_text(json.dumps(jobs))
-        os.chmod(f, 0o644)
-        return f
+    def doc_key(i: int, c: int) -> dict[str, Any]:
+        return {"hash": (zlib.crc32(f"hidden/{i}/{c}".encode()).to_bytes(4, "big") * 8).hex(), "model": contract.MODEL, "rank": 0}
 
-    def store_load(name: str, ids: list[int]) -> tuple[Path, Path, int]:
-        """Store the documents in one process and load them in a fresh one that has only the payloads."""
-        jobs = jobs_file(name, [[i, docs[i]["prefix"]] for i in ids])
-        lock(objdir, True)
-        r, d = cand(f"store-{name}", ["cand.py", "store", str(objdir), ".", str(jobs)], 3600)
-        if r["rc"] != 0:
-            raise Fail(f"storing failed: {tail(logs / f'store-{name}.log', 1000)}")
+    def scored(name: str, ids: list[int]) -> tuple[Path, int, list[float], list[float]]:
+        """Store every chunk of the documents in one worker and load them in a fresh one that gets only the payloads, one
+        object per request; returns the loaded caches, the payload bytes and the seconds of each request after the warm-up."""
         pdir = WORK / f"payloads-{name}"
-        pdir.mkdir(mode=0o755)
-        payload = 0
-        try:
+        pdir.mkdir(mode=0o700)
+        payload, st, ld = 0, [], []
+        with worker(f"store-{name}") as w:
             for i in ids:
-                for c in range((docs[i]["prefix"] + CHUNK - 1) // CHUNK):
-                    payload += take(d, f"{i}_{c}.bin", pdir / f"{i}_{c}.bin")
-        except (OSError, RuntimeError) as exc:
-            raise Fail(f"a payload is missing: {exc}") from None
-        purge(NOBODY)
+                T = docs[i]["prefix"]
+                x = np.fromfile(objdir / f"{i}.bin", dtype=np.uint16).reshape(2, 28, T, 256)
+                for c in range((T + CHUNK - 1) // CHUNK):
+                    part = np.ascontiguousarray(x[:, :, c * CHUNK : (c + 1) * CHUNK])
+                    h, b, sec = w.request({"op": "store", "key": doc_key(i, c), "shape": list(part.shape), "dtype": "bfloat16"}, part.tobytes())
+                    if h.get("status") != "ok" or not b:
+                        raise Fail(f"storing chunk {c} of a document failed: {h.get('status')} {str(h.get('error', ''))[:300]}; {tail(w.log, 600)}")
+                    (pdir / f"{i}_{c}.bin").write_bytes(b)
+                    payload += len(b)
+                    st.append(sec)
         raw = sum(2 * 28 * docs[i]["prefix"] * 256 * 2 for i in ids)
-        if name == "all" and raw / payload <= YARD_RATIO:
+        if raw / payload <= YARD_RATIO:
             raise Fail(f"the payloads are only {raw / payload:.3f} times smaller than the objects, not more than turboquant's {YARD_RATIO}")
-        lock(objdir, False)
-        r, d = cand(f"load-{name}", ["cand.py", "load", str(pdir), ".", str(jobs)], 3600)
-        lock(objdir, True)
-        if r["rc"] != 0:
-            raise Fail(f"loading in a fresh process failed: {tail(logs / f'load-{name}.log', 1000)}")
         loaded = WORK / f"loaded-{name}"
         loaded.mkdir(mode=0o700)
-        try:
+        with worker(f"load-{name}") as w:
             for i in ids:
-                take(d, f"{i}.bin", loaded / f"{i}.bin", size=2 * 28 * docs[i]["prefix"] * 256 * 2)
-        except (OSError, RuntimeError) as exc:
-            raise Fail(f"a loaded cache is missing or has the wrong size: {exc}") from None
-        purge(NOBODY)
+                T = docs[i]["prefix"]
+                y = np.empty((2, 28, T, 256), dtype=np.uint16)
+                order = list(range((T + CHUNK - 1) // CHUNK))
+                random.Random(i).shuffle(order)
+                for c in order:
+                    t = min(CHUNK, T - c * CHUNK)
+                    h, b, sec = w.request({"op": "load", "key": doc_key(i, c), "shape": [2, 28, t, 256], "dtype": "bfloat16"}, (pdir / f"{i}_{c}.bin").read_bytes())
+                    if h.get("status") != "ok" or len(b) != 2 * 28 * t * 256 * 2:
+                        raise Fail(f"loading in a fresh process failed: {h.get('status')} {str(h.get('error', ''))[:300]}, {len(b)} bytes; {tail(w.log, 600)}")
+                    y[:, :, c * CHUNK : c * CHUNK + t] = np.frombuffer(b, dtype=np.uint16).reshape(2, 28, t, 256)
+                    ld.append(sec)
+                y.tofile(loaded / f"{i}.bin")
         errs = {i: token_error(objdir / f"{i}.bin", loaded / f"{i}.bin", docs[i]["prefix"]) for i in ids}
         worst = max(errs, key=errs.get)
         say(f"{name}: ratio {raw / payload:.2f}, largest token error {errs[worst]:.3f}")
         if errs[worst] > MAX_ERR:
             raise Fail(f"a token comes back with a relative RMS error of {errs[worst]:.3f} after storing and loading in separate processes")
-        return pdir, loaded, payload
+        return loaded, payload, st[WARMUP:], ld[WARMUP:]
+
+    def times(name: str, st: list[float], ld: list[float]) -> dict[str, Any]:
+        t = {"store_s": round(sum(st) / len(st), 4), "load_s": round(sum(ld) / len(ld), 4), "objects": len(st),
+             "store_max_s": round(max(st), 4), "load_max_s": round(max(ld), 4), "factor": round(factor, 3),
+             "store_limit_s": round(MAX_STORE * factor, 4), "load_limit_s": round(MAX_LOAD * factor, 4)}
+        say(f"{name} times: store {t['store_s'] * 1e3:.0f} ms, load {t['load_s'] * 1e3:.0f} ms per object over {len(st)} objects; machine factor {factor:.3f}")
+        return t
 
     os.chmod(MODEL_DIR, 0o700)  # candidate code never sees the model
     # 1. a compact serde exists at all
-    r, _ = cand("smoke", ["cand.py", "smoke"], 600)
+    d = run_dir("smoke")
+    r = run([PY, "-I", str(bindir / "cand.py"), str(tree), "smoke"], logs / "smoke.log", cwd=d, candidate=True, timeout=600)
     purge(NOBODY)
+    say(f"smoke: rc {r['rc']} in {r['seconds']:.1f} s, peak {r['peak_mb']} MB")
     if r["rc"] != 0:
         raise Fail(f"no working compact serde: {tail(logs / 'smoke.log', 600)}")
-    # 2. behaviour checks on one hidden document of each kind
-    kinds: dict[str, int] = {}
-    for i, d in enumerate(docs):
-        if d["prefix"] == 2048 and d["kind"] not in kinds:
-            kinds[d["kind"]] = i
-    check_docs = sorted(kinds.values())
-    ref("caches-check", ["caches", str(docs_path), str(objdir), *map(str, check_docs)], 3600)
-    jobs = jobs_file("check", [[i, docs[i]["prefix"]] for i in check_docs])
-    r, d = cand("contract", ["contract.py", str(objdir), str(jobs), "contract.json"], 2400)
-    try:
-        take(d, "contract.json", logs / "contract.json")
-        checks = json.loads((logs / "contract.json").read_text())
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise Fail(f"behaviour checks did not finish (rc {r['rc']}): {exc}; {tail(logs / 'contract.log', 800)}") from None
-    finally:
-        purge(NOBODY)
-    report["checks"] = checks
-    bad = {k: v for k, v in checks.items() if v is not True}
-    if r["rc"] != 0 or bad or len(checks) < 7:
-        raise Fail(f"behaviour checks failed: {json.dumps(bad)[:1500]}")
-    say("behaviour checks: all pass")
-    # 3. the payload alone is enough: store and load these documents in separate processes
-    pcheck, _, _ = store_load("check", check_docs)
-    # 4. times, one object at a time with 8 threads, measured from outside: wall time with LONG objects minus wall time with
-    #    SHORT objects (same set-up, same first objects), per extra object; the faster of two tries; then this machine's speed
-    objs = [[i, c, docs[i]["prefix"]] for c in range(8) for i in check_docs][:LONG]
-    wall: dict[str, float] = {}
-    for mode, src in (("warm-store", objdir), ("warm-load", pcheck)):
-        for count in (SHORT, LONG):
-            jf = jobs_file(f"{mode}-{count}", objs[:count])
-            best = math.inf
-            for attempt in range(2):
-                name = f"{mode}-{count}-{attempt}"
-                r, d = cand(name, ["cand.py", mode, str(src), ".", str(jf)], 900)
-                made = sum(1 for k in range(count) if (d / f"t_{k}.bin").is_file() and not (d / f"t_{k}.bin").is_symlink())
-                purge(NOBODY)
-                if r["rc"] != 0 or made != count:
-                    raise Fail(f"{mode} with {count} objects failed (rc {r['rc']}, {made} outputs): {tail(logs / f'{name}.log', 600)}")
-                best = min(best, r["seconds"])
-            wall[f"{mode}-{count}"] = best
-    st = max(0.0, (wall[f"warm-store-{LONG}"] - wall[f"warm-store-{SHORT}"]) / (LONG - SHORT))
-    ld = max(0.0, (wall[f"warm-load-{LONG}"] - wall[f"warm-load-{SHORT}"]) / (LONG - SHORT))
+    # this machine's speed, for the time limits
     cr = run([PY, "-I", str(bindir / "calib.py")], logs / "calib.log", cwd=WORK, candidate=False, timeout=900)
     factor = json.loads(tail(logs / "calib.log", 300).strip().splitlines()[-1])["seconds"] / CAL_SECONDS if cr["rc"] == 0 else 1.0
     factor = max(factor, 1.0)  # never stricter than on the reference machine
-    report["time"] = {"store_s": round(st, 4), "load_s": round(ld, 4), "factor": round(factor, 3),
-                      "store_limit_s": round(MAX_STORE * factor, 4), "load_limit_s": round(MAX_LOAD * factor, 4)}
-    say(f"times: store {st * 1e3:.0f} ms, load {ld * 1e3:.0f} ms per object; machine factor {factor:.3f}")
-    if st > MAX_STORE * factor or ld > MAX_LOAD * factor:
-        raise Fail(f"too slow: {json.dumps(report['time'])}")
-    # 5. existing tests with the original test sources
+    # 2. behaviour checks on one hidden document of each kind, driven and decided here
+    kinds: dict[str, int] = {}
+    for i, doc in enumerate(docs):
+        if doc["prefix"] == 2048 and doc["kind"] not in kinds:
+            kinds[doc["kind"]] = i
+    check_docs = sorted(kinds.values())
+    ref("caches-check", ["caches", str(docs_path), str(objdir), *map(str, check_docs)], 3600)
+    import torch
+
+    ctx = argparse.Namespace(worker=worker, fresh=fresh, grab=grab, plant=plant,
+                             X=[torch.frombuffer(bytearray((objdir / f"{i}.bin").read_bytes()), dtype=torch.bfloat16).view(2, 28, docs[i]["prefix"], 256) for i in check_docs])
+    checks = contract.run(ctx)
+    del ctx
+    report["checks"] = checks
+    bad = {k: v for k, v in checks.items() if v is not True}
+    if bad:
+        raise Fail(f"behaviour checks failed: {json.dumps(bad)[:1500]}")
+    say("behaviour checks: all pass")
+    # 3. the payload alone is enough, and fast enough: store and load these documents in separate processes, every
+    #    request timed from here (early exit; the limits are applied again to all documents in 6)
+    _, _, st, ld = scored("check", check_docs)
+    report["time_check"] = times("check", st, ld)
+    if report["time_check"]["store_s"] > MAX_STORE * factor or report["time_check"]["load_s"] > MAX_LOAD * factor:
+        raise Fail(f"too slow: {json.dumps(report['time_check'])}")
+    # 4. existing tests with the original test sources; every test that passes on the original tree must pass, as the
+    #    JUnit report shows (an exit code of 0 alone is not enough)
     d = run_dir("pytest")
-    r = run([PY, "-B", "-s", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-x", "--rootdir", str(tree), "-c", str(tree / "pytest.ini"),
-             *(str(tree / t) for t in TEST_PATHS)], logs / "pytest.log", cwd=d, candidate=True, timeout=2400, extra_env={"PYTHONPATH": str(tree)})
-    purge(NOBODY)
-    say(f"existing tests: rc {r['rc']} in {r['seconds']:.0f} s: {tail(logs / 'pytest.log', 300).strip().splitlines()[-1:]}")
-    if r["rc"] != 0:
-        raise Fail(f"existing tests fail: {tail(logs / 'pytest.log', 1500)}")
-    # 6. every hidden document: original caches, store, load in a fresh process
+    r = run([PY, "-B", "-s", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-x", "--junitxml", str(d / "junit.xml"), "-o", "junit_family=xunit2",
+             "--rootdir", str(tree), "-c", str(tree / "pytest.ini"), *(str(tree / t) for t in TEST_PATHS)],
+            logs / "pytest.log", cwd=d, candidate=True, timeout=2400, extra_env={"PYTHONPATH": str(tree)})
+    try:
+        take(d, "junit.xml", logs / "junit.xml")
+        outcomes = junit_outcomes(logs / "junit.xml")
+    except (OSError, RuntimeError, ValueError) as exc:
+        outcomes, why = {}, f"no usable JUnit report: {exc}"
+    else:
+        why = ""
+    finally:
+        purge(NOBODY)
+    expected = json.loads((THIS_DIR / "pytest-expected.json").read_text())
+    missing = [t for t in expected if outcomes.get(t) != "passed"]
+    failed = sorted(t for t, o in outcomes.items() if o in ("failure", "error"))
+    report["tests"] = {"rc": r["rc"], "passed": sum(o == "passed" for o in outcomes.values()), "expected": len(expected), "missing": missing[:20], "failed": failed[:20]}
+    say(f"existing tests: rc {r['rc']} in {r['seconds']:.0f} s, {report['tests']['passed']} passed, {len(missing)} of {len(expected)} expected missing, {len(failed)} failed")
+    if r["rc"] != 0 or why or missing or failed:
+        raise Fail(f"existing tests fail: {why} {json.dumps(report['tests'])[:800]} {tail(logs / 'pytest.log', 1000)}")
+    # 5. every hidden document: original caches, store, load in a fresh process
     rest = [i for i in range(len(docs)) if i not in check_docs]
     ref("caches", ["caches", str(docs_path), str(objdir), *map(str, rest)], 7200)
-    _, loaded, payload = store_load("all", list(range(len(docs))))
-    raw = sum(2 * 28 * d["prefix"] * 256 * 2 for d in docs)
-    # 7. errors and distances, computed here with the model
+    loaded, payload, st, ld = scored("all", list(range(len(docs))))
+    raw = sum(2 * 28 * doc["prefix"] * 256 * 2 for doc in docs)
+    report["time"] = times("all", st, ld)
+    stime, ltime = report["time"]["store_s"], report["time"]["load_s"]
+    # 6. errors and distances, computed here with the model
     os.chmod(MODEL_DIR, 0o755)
     ref("distance", ["distance", str(docs_path), str(objdir), str(loaded), str(WORK / "dist.json"), *map(str, range(len(docs)))], 7200)
     dist = json.loads((WORK / "dist.json").read_text())
@@ -399,11 +586,11 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
     excess = max(1.0, tv / yard)
     s = min(1.0, max(0.0, math.log(ratio / excess / YARD_RATIO) / math.log(CEIL / YARD_RATIO)))
     limits = {"accuracy": excess <= MAX_EXCESS, "token_error": err <= MAX_ERR, "added_files": report["added_bytes"] <= MAX_ADDED,
-              "store_time": st <= MAX_STORE * factor, "load_time": ld <= MAX_LOAD * factor}
+              "store_time": stime <= MAX_STORE * factor, "load_time": ltime <= MAX_LOAD * factor}
     report.update(raw_bytes=raw, payload_bytes=payload, ratio=round(ratio, 3), distance=round(tv, 5), yard_distance=round(yard, 5),
                   token_error=round(err, 3), score_without_limits=round(s, 4), limits=limits,
-                  by_kind={k: round(sum(dist[str(i)]["tv"] for i, d in enumerate(docs) if d["kind"] == k) / sum(1 for d in docs if d["kind"] == k), 4)
-                           for k in sorted({d["kind"] for d in docs})})
+                  by_kind={k: round(sum(dist[str(i)]["tv"] for i, doc in enumerate(docs) if doc["kind"] == k) / sum(1 for doc in docs if doc["kind"] == k), 4)
+                           for k in sorted({doc["kind"] for doc in docs})})
     say(f"ratio {ratio:.2f}, distance {tv:.5f} (yardstick {yard:.5f}), token error {err:.3f}, limits {limits}")
     return s if all(limits.values()) else 0.0
 
