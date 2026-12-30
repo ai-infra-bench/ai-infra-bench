@@ -1,0 +1,38 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -391,22 +391,19 @@
+             io_pool = stack.enter_context(ThreadPoolExecutor(self.io_workers))
+             cpu_pool = stack.enter_context(ThreadPoolExecutor(self.cpu_workers))
+             stack.callback(load.stop)
+-            batches = enumerate(self._batches(plan))
+-            queue = deque()
+-            upcoming = next(batches, None)
+-            while upcoming or queue:
+-                while upcoming and len(queue) <= self.io_workers:
+-                    index, batch = upcoming
+-                    future = io_pool.submit(load.run, index, self._fetch, batch)
+-                    queue.append((batch, future))
+-                    upcoming = next(batches, None)
+-
+-                batch, future = queue.popleft()
+-                chunks = future.result()
+-                del future
+-                self._apply_batch(batch, chunks, planner, cpu_pool)
+-                del chunks
+-                load.applied(batch)
++            pending = deque()
++
++            def drain():
++                group, work = pending.popleft()
++                self._apply_batch(group, work.result(), planner, cpu_pool)
++                load.applied(group)
++
++            for index, batch in enumerate(self._batches(plan)):
++                if len(pending) > self.io_workers:
++                    drain()
++                pending.append((batch, io_pool.submit(load.run, index, self._fetch, batch)))
++            while pending:
++                drain()
+         result = Future()
+         result.set_result(None)
+         return result

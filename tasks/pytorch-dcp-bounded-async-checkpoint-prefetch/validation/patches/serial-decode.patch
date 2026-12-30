@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -389,7 +389,7 @@
+         with ExitStack() as stack:
+             stack.callback(load.close)
+             io_pool = stack.enter_context(ThreadPoolExecutor(self.io_workers))
+-            cpu_pool = stack.enter_context(ThreadPoolExecutor(self.cpu_workers))
++            cpu_pool = stack.enter_context(ThreadPoolExecutor(1))
+             stack.callback(load.stop)
+             batches = enumerate(self._batches(plan))
+             queue = deque()

@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -195,7 +195,7 @@
+         size = sum(info.length for _, info in batch)
+         with b.changed:
+             b.changed.wait_for(
+-                lambda: self.stopped or (self.next == index and b.fits(size))
++                lambda: self.stopped or (self.next == index and (b.slots and (not self.count or b.limit is None or self.used + size <= b.limit)))
+             )
+             if self.stopped:
+                 return

@@ -1,0 +1,11 @@
+--- a/torch/distributed/checkpoint/fsspec_filesystem.py
++++ b/torch/distributed/checkpoint/fsspec_filesystem.py
+@@ -404,3 +404,7 @@
+                 batch, future = queue.popleft()
+-                chunks = future.result()
++                try:
++                    chunks = future.result()
++                except Exception:
++                    self.storage_data.clear()
++                    raise
+                 del future
