@@ -1,0 +1,14 @@
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+index 55bc6a7..13a06a3 100644
+--- a/torchtitan/rl/transport/_double_buffered_reader.py
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -278,8 +278,7 @@ class DoubleBufferedReader:
+         buffer = self._buffers[chunk % 2]
+         # The copies of the chunk before last out of this buffer must finish
+         # before RDMA overwrites it. No event on CPU, where they already have.
+-        if buffer.copied is not None:
+-            buffer.copied.synchronize()
++        # BUG: omitted buffer.copied.synchronize() before RDMA overwrite
+         parts = self._chunks[chunk]
+         # One remote read per part, into the part's bytes of the buffer, issued as
+         # one batch; its deadline grows with the chunk's bytes.

@@ -1,0 +1,30 @@
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+index 55bc6a7..afc8203 100644
+--- a/torchtitan/rl/transport/_double_buffered_reader.py
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -213,6 +213,7 @@ class DoubleBufferedReader:
+                     # Record after the chunk's last copy
+                     if buffer.copied is not None:
+                         buffer.copied.record()
++                        buffer.copied.synchronize()
+                     self._next_chunk += 1
+                     self._next_part = 0
+             # Every chunk of the pass is copied out: release the buffers, and start
+@@ -234,13 +235,12 @@ class DoubleBufferedReader:
+         # _land of the chunk before it.
+         if chunk == 0:
+             self._allocate()
+-            self._work = self._start(0)
++        # Serial non-overlapped read: wait for stream, then issue and block on chunk.
++        if torch.accelerator.current_accelerator() is not None:
++            torch.accelerator.current_stream().synchronize()
++        self._work = self._start(chunk)
+         self._work.wait()
+         self._work = None
+-        # Prefetch the next chunk, unless this is the pass's last: the next
+-        # pass must read the values staged after this one.
+-        if chunk + 1 < len(self._chunks):
+-            self._work = self._start(chunk + 1)
+ 
+     def _release_completed_buffers(self) -> None:
+         """Release the staging buffers after all reads and copies complete."""

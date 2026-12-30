@@ -1,0 +1,837 @@
+diff --git a/tests/rl/unit_tests/cpu/transport/test_model_state_dict.py b/tests/rl/unit_tests/cpu/transport/test_model_state_dict.py
+index c908224d6ca..488e8fbf777 100644
+--- a/tests/rl/unit_tests/cpu/transport/test_model_state_dict.py
++++ b/tests/rl/unit_tests/cpu/transport/test_model_state_dict.py
+@@ -703,7 +703,9 @@ def test_delta_pieces_span_windows(monkeypatch):
+ 
+ 
+ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
+-    config = ModelStateDictTransport.Config(backend="nixl")
++    # 24-byte buffers: chunks a + b[:2], b[2:] + c[:2], c[2:], so a chunk spans
++    # two groups.
++    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=24)
+     monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+     # Staging buffers on CPU.
+     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+@@ -728,8 +730,8 @@ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
+     for push in range(2):
+         target = {key: value + 10 * push for key, value in initial.items()}
+         asyncio.run(trainer.prepare_transfer(target))
+-        # Reading a prefetches b, reading b prefetches c, c prefetches nothing, so
+-        # the next load reads fresh values.
++        # Reading a prefetches chunk 1, reading b prefetches chunk 2, c
++        # prefetches nothing, so the next load reads fresh values.
+         for i, key in enumerate("abc"):
+             destination = {key: torch.zeros(4)}
+             assert generator.read_into(destination) == destination.keys()
+@@ -764,8 +766,9 @@ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
+         close.assert_awaited_once_with()
+ 
+ 
+-def test_gpu_fetch_unpacks_staged_pieces(monkeypatch):
+-    config = ModelStateDictTransport.Config(backend="nixl")
++def test_gpu_fetch_unpacks_staged_pieces_across_chunks(monkeypatch):
++    # Five 12-byte rows of a [8, 3] float32 piece fit a buffer.
++    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=64)
+     monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+     # Staging buffers on CPU.
+     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+@@ -794,11 +797,13 @@ def test_gpu_fetch_unpacks_staged_pieces(monkeypatch):
+     generator.connect_generator_gpu(
+         [layout], sources=sources, rank=0, generator_index=0
+     )
+-    # The staged pieces of w are packed.
+-    assert set(generator._gpu_packed) == {"w"}
+     destination = {"w": torch.zeros_like(full)}
+     generator.read_into(destination)
+     torch.testing.assert_close(destination["w"], full, rtol=0, atol=0)
++    # The two [8, 3] column pieces are read in chunks of rows [0, 5), then [5, 8)
++    # and [0, 1) of the second piece, then [1, 6), then [6, 8).
++    assert len(generator._transport.read_batches) == 4
++    assert all(memory.data.numel() <= 64 for memory in generator._transport.registered)
+ 
+ 
+ def test_shared_rank_layouts():
+diff --git a/torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md b/torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md
+index aa3e3f63b24..131c2309731 100644
+--- a/torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md
++++ b/torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md
+@@ -86,8 +86,8 @@ does not cover every element of a generator shard, or on `Partial` and uneven
+    every trainer rank and plans its reads: with
+    `model_state_dict_load_mode="cpu_prefetch"` into its registered prefetch
+    buffers (`connect_generator`), with `"gpu_fetch"` into two GPU staging
+-   buffers, each the size of its largest load group (`connect_generator_gpu`).
+-   Load groups include FSDP groups, persistent parameters, and buffers.
++   buffers of at most `gpu_staging_nbytes` (1 GiB by default) each
++   (`connect_generator_gpu`).
+ 2. Push: the trainer casts its shards and copies them into the staging buffer
+    (`stage`), with no collectives.
+ 3. Pull (`cpu_prefetch`): each generator rank submits its planned reads in one
+@@ -96,11 +96,26 @@ does not cover every element of a generator shard, or on `Partial` and uneven
+    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
+    in flight. Restart the job.
+ 4. Load: `cpu_prefetch` copies the weights from the prefetch buffers, unpacking
+-   packed keys (`copy_prefetched_`). `gpu_fetch` allocates and registers the
+-   two staging buffers at the load's first group and releases them after its
+-   last; it reads each load group into a staging buffer while the previous
+-   group is copied out of the other buffer into its GPU shards (unpacking packed
+-   pieces). FSDP groups then go through the existing all-gather (`read_into`).
++   packed keys (`copy_prefetched_`). `gpu_fetch` reads each load group (FSDP
++   groups, then persistent parameters, then buffers) through a
++   `DoubleBufferedReader` (`read_into`). The reader sees one flat list of the
++   load's reads, in load order, and knows nothing of groups: `read_into` asks it
++   for the next group's reads. It splits the reads into chunks that fill a
++   staging buffer, cutting a staged piece between elements (between first-dim
++   slices if its key is packed), so a chunk
++   may span two groups, and reads each chunk into one staging buffer while the
++   previous chunk is copied out of the other into its GPU shards; once a
++   group's last piece is copied out, its FSDP group goes through the existing
++   all-gather. The load's first chunk allocates and registers the two staging
++   buffers, and its last group's read releases them:
++
++   ```
++              +-----------+-----------+-----------+
++    RDMA read | g0 -> A   | g1a -> B  | g1b -> A  | ...
++              +-----------+-----------+-----------+-----------+
++    copy out              | g0 from A | g1a from B| g1b from A| ...
++                          +-----------+-----------+-----------+
++   ```
+ 
+    A `gpu_fetch` timeout fails the load without reusing or unregistering its
+    staging buffers. Transport shutdown drains pending reads before releasing
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+new file mode 100644
+index 00000000000..55bc6a79696
+--- /dev/null
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -0,0 +1,293 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++"""Reads remote bytes into output tensors through two GPU staging buffers, with
++one-sided reads over a ``torch.distributed._transport`` backend."""
++
++from __future__ import annotations
++
++from collections.abc import Callable, Mapping, Sequence
++from typing import Any, NamedTuple
++
++import torch
++
++# Byte alignment of each part in a staging buffer, so it can be viewed as any dtype.
++_ALIGNMENT = 16
++
++
++class RemoteRead(NamedTuple):
++    """A run of remote bytes that fills one slice of an output tensor."""
++
++    remote: Any
++    """The ``RemoteBuffer`` to read, sliced to the read's bytes."""
++    nbytes: int
++    row_nbytes: int
++    """The read is split only between rows of this many bytes. A contiguous
++    output is viewed as rows of ``row_nbytes``; a strided one is split along its
++    first dim, whose slices must each be ``row_nbytes``."""
++    key: str
++    """Key of the output tensor in ``read``'s ``outputs``."""
++    index: tuple[slice, ...]
++    """The read's slice of that tensor."""
++
++
++class _Part(NamedTuple):
++    """The bytes of one read that land in one chunk: one remote read into a
++    staging buffer, and one copy into its read's output."""
++
++    read: int
++    """Index of the read in the reader's list."""
++    first_row: int
++    """First row of the read's output in this part, so the part fills
++    ``out.narrow(0, first_row, num_rows)``."""
++    num_rows: int
++    offset: int
++    """Byte offset in the staging buffer."""
++    nbytes: int
++    remote: Any
++    """The ``RemoteBuffer`` slice holding this part's bytes."""
++
++
++class _StagingBuffer(NamedTuple):
++    tensor: torch.Tensor
++    memory: Any
++    """``tensor``'s registered memory."""
++    copied: torch.Event | None
++    """Recorded after the last copy out of the buffer's chunk, or None on CPU,
++    where the copies are synchronous."""
++
++
++class DoubleBufferedReader:
++    """Reads a list of remote reads through two registered staging buffers of at
++    most ``buffer_nbytes`` each, and copies each part into its output once it
++    lands.
++
++    The reads are split into chunks that fill a staging buffer, and chunk ``i`` is
++    read into buffer ``i % 2``: while chunk ``i`` is copied out of one
++    buffer, chunk ``i + 1`` is read into the other. E.g. with 1 GiB buffers, reads
++    of 0.5, 2.4 and 0.1 GiB are read in chunks ``[0.5, 0.5] [1] [0.9, 0.1]``::
++
++               +---------+---------+---------+
++     RDMA read | c0 -> A | c1 -> B | c2 -> A |
++               +---------+---------+---------+---------+
++     copy out            | c0 of A | c1 of B | c2 of A |
++                         +---------+---------+---------+
++
++    The caller takes the reads in order, a few at a time, one ``read`` call per
++    run of reads; a chunk may span two calls, and the read of the next chunk
++    stays in flight between calls. The buffers exist only while a pass over the
++    reads runs: its first chunk allocates and registers them, and the call that
++    takes the last read releases them. Each buffer is the size of the largest
++    chunk, and a pass of one chunk uses one buffer.
++
++    Args:
++        transport: A ``torch.distributed._transport`` transport connected to the
++            remote buffers of the reads.
++        reads: The reads, in read order.
++        buffer_nbytes: Most bytes in a staging buffer.
++        timeout_s: Seconds to wait for the reads of a chunk of the given size.
++
++    Raises:
++        ValueError: if a read's ``row_nbytes`` exceeds ``buffer_nbytes``.
++    """
++
++    def __init__(
++        self,
++        transport: Any,
++        reads: Sequence[RemoteRead],
++        *,
++        buffer_nbytes: int,
++        timeout_s: Callable[[int], float],
++    ) -> None:
++        self._transport = transport
++        self._timeout_s = timeout_s
++        self._reads = list(reads)
++        # A chunk is the parts that one batched RDMA read puts into one staging
++        # buffer: chunk ``i`` lands in buffer ``i % 2``. Each chunk's parts, in
++        # read order.
++        self._chunks: list[list[_Part]] = [[]]
++        # Bytes of the current chunk in use, each part rounded up to _ALIGNMENT.
++        used = 0
++        # Walk the reads in order and pack their rows into the current chunk,
++        # starting a new chunk once the next row does not fit. A read that does
++        # not fit whole is split between rows across chunks.
++        for i, read in enumerate(reads):
++            # A row is never split, so it must fit in an empty buffer.
++            if read.row_nbytes > buffer_nbytes:
++                raise ValueError(
++                    f"a {read.row_nbytes}-byte row of a read exceeds "
++                    f"the {buffer_nbytes}-byte staging buffer"
++                )
++            assert read.nbytes % read.row_nbytes == 0, "a read must be whole rows"
++            num_rows = read.nbytes // read.row_nbytes
++            row = 0
++            # Place the read's rows from ``row`` on, as many as fit in the current
++            # chunk per iteration.
++            while row < num_rows:
++                # Rows of this read that still fit in the current chunk.
++                take = min(num_rows - row, (buffer_nbytes - used) // read.row_nbytes)
++                if take == 0:
++                    # The current chunk is full: start the next one. Its first
++                    # part fits, since a row fits in an empty buffer.
++                    self._chunks.append([])
++                    used = 0
++                    continue
++                nbytes = take * read.row_nbytes
++                self._chunks[-1].append(
++                    _Part(
++                        read=i,
++                        first_row=row,
++                        num_rows=take,
++                        offset=used,
++                        nbytes=nbytes,
++                        remote=read.remote.slice(row * read.row_nbytes, nbytes),
++                    )
++                )
++                # Rounding up may pass buffer_nbytes; the chunk is then full.
++                used = min(used + -(-nbytes // _ALIGNMENT) * _ALIGNMENT, buffer_nbytes)
++                row += take
++        # Only the first chunk can be empty, since every later one starts with a
++        # part: it is when no read has any bytes. Drop it, so there is nothing
++        # to read and no buffer to allocate.
++        if not self._chunks[-1]:
++            self._chunks.pop()
++        self._buffer_nbytes = max(
++            (parts[-1].offset + parts[-1].nbytes for parts in self._chunks), default=0
++        )
++        # The next part to copy out, as (chunk, index in the chunk). A chunk lands
++        # just before its first part is copied out.
++        self._next_chunk = 0
++        self._next_part = 0
++        # During a pass: the staging buffers.
++        self._buffers: list[_StagingBuffer] = []
++        # During a pass: the in-flight batched read of the next chunk to land.
++        self._work: Any = None
++        # Set when a read or copy fails; the reader then refuses every call.
++        self._failed = False
++
++    def read(self, outputs: Mapping[str, torch.Tensor]) -> None:
++        """Read the next reads whose keys are in ``outputs`` into their slices,
++        copying each part into its rows once it lands.
++
++        The copies are queued on the current stream. If a read or copy fails,
++        the reader cannot be reused; the buffers stay registered until the
++        transport closes.
++        """
++        if self._failed:
++            raise RuntimeError("cannot reuse a staging reader after a failed load")
++        try:
++            # Copy out parts in order until the first part of a read for a later
++            # call, or until every chunk of the pass is copied out.
++            while self._next_chunk < len(self._chunks):
++                chunk = self._next_chunk
++                parts = self._chunks[chunk]
++                part = parts[self._next_part]
++                read = self._reads[part.read]
++                # The part belongs to a read of a later call, whose outputs we do
++                # not have yet: stop.
++                if read.key not in outputs:
++                    break
++                # The chunk's first part: wait for the chunk to land, and start
++                # the next chunk's read into the other buffer. Later parts of
++                # the chunk have landed already.
++                if self._next_part == 0:
++                    self._land(chunk)
++                # Copy the part's bytes into the output rows they fill.
++                out = outputs[read.key][read.index]
++                if out.is_contiguous():
++                    out = out.view(-1, read.row_nbytes // out.element_size())
++                else:
++                    # A strided output is split along its first dim.
++                    assert out[0].nbytes == read.row_nbytes, "rows must be dim-0 slices"
++                out = out.narrow(0, part.first_row, part.num_rows)
++                buffer = self._buffers[chunk % 2]
++                data = buffer.tensor[part.offset : part.offset + part.nbytes]
++                out.copy_(data.view(out.dtype).view(out.shape), non_blocking=True)
++                self._next_part += 1
++                # The chunk's last part: the buffer is free once its copies
++                # finish, so record that and move on to the next chunk.
++                if self._next_part == len(parts):
++                    # Record after the chunk's last copy
++                    if buffer.copied is not None:
++                        buffer.copied.record()
++                    self._next_chunk += 1
++                    self._next_part = 0
++            # Every chunk of the pass is copied out: release the buffers, and start
++            # the next pass from the first read.
++            if self._next_chunk == len(self._chunks):
++                if self._buffers:
++                    self._release_completed_buffers()
++                self._next_chunk = 0
++        except BaseException:
++            # A failed wait does not prove that RDMA stopped writing.
++            self._failed = True
++            raise
++
++    def _land(self, chunk: int) -> None:
++        """Wait for ``chunk`` to land, then start reading the next chunk into the
++        other staging buffer."""
++        # The pass's first chunk: no read is in flight yet, so allocate the
++        # buffers and start it here. Every later chunk was started by the
++        # _land of the chunk before it.
++        if chunk == 0:
++            self._allocate()
++            self._work = self._start(0)
++        self._work.wait()
++        self._work = None
++        # Prefetch the next chunk, unless this is the pass's last: the next
++        # pass must read the values staged after this one.
++        if chunk + 1 < len(self._chunks):
++            self._work = self._start(chunk + 1)
++
++    def _release_completed_buffers(self) -> None:
++        """Release the staging buffers after all reads and copies complete."""
++        for buffer in self._buffers:
++            # Wait for the copies out of the buffer (none to wait for on CPU)
++            # before the backend may reuse its registration.
++            if buffer.copied is not None:
++                buffer.copied.synchronize()
++            self._transport.unregister_memory(buffer.memory)
++        self._buffers = []
++
++    def _allocate(self) -> None:
++        """Allocate and register the staging buffers on the current accelerator:
++        two, or one for a pass of one chunk."""
++        # None without an accelerator: the buffers are on CPU and have no event.
++        device = torch.accelerator.current_accelerator()
++        # Allocated on the current stream, so freeing them after the pass is
++        # ordered after the copies out of them.
++        for _ in range(min(2, len(self._chunks))):
++            tensor = torch.empty(self._buffer_nbytes, dtype=torch.uint8, device=device)
++            self._buffers.append(
++                _StagingBuffer(
++                    tensor=tensor,
++                    memory=self._transport.register_memory(tensor),
++                    copied=torch.Event(device=device) if device is not None else None,
++                )
++            )
++        if device is not None:
++            # RDMA writes outside the current stream, and the caching allocator
++            # may hand back blocks that queued kernels still use.
++            torch.accelerator.current_stream().synchronize()
++
++    def _start(self, chunk: int) -> Any:
++        """Start reading ``chunk`` into staging buffer ``chunk % 2`` in one batch."""
++        buffer = self._buffers[chunk % 2]
++        # The copies of the chunk before last out of this buffer must finish
++        # before RDMA overwrites it. No event on CPU, where they already have.
++        if buffer.copied is not None:
++            buffer.copied.synchronize()
++        parts = self._chunks[chunk]
++        # One remote read per part, into the part's bytes of the buffer, issued as
++        # one batch; its deadline grows with the chunk's bytes.
++        return self._transport.read_batch(
++            [
++                (buffer.memory.to_mutable_view(part.offset, part.nbytes), part.remote)
++                for part in parts
++            ],
++            async_op=True,
++            timeout=self._timeout_s(sum(part.nbytes for part in parts)),
++        )
+diff --git a/torchtitan/rl/transport/model_state_dict.py b/torchtitan/rl/transport/model_state_dict.py
+index 2c1daf80d60..6baaf8c363e 100644
+--- a/torchtitan/rl/transport/model_state_dict.py
++++ b/torchtitan/rl/transport/model_state_dict.py
+@@ -32,6 +32,10 @@
+ from torch.distributed.tensor.placement_types import _StridedShard
+ 
+ from torchtitan.config import Configurable
++from torchtitan.rl.transport._double_buffered_reader import (
++    DoubleBufferedReader,
++    RemoteRead,
++)
+ 
+ # Byte alignment of each staged piece, so it can be viewed as any dtype.
+ _ALIGNMENT = 16
+@@ -82,6 +86,9 @@ class Read(NamedTuple):
+     key: str
+     local_byte_offset: int
+     """Offset in the generator's prefetch buffer of ``key``."""
++    index: tuple[slice, ...]
++    """The piece's index in the generator rank's shard of ``key``."""
++    shape: tuple[int, ...]
+ 
+ 
+ class StagingCopy(NamedTuple):
+@@ -97,29 +104,6 @@ class StagingCopy(NamedTuple):
+     """Destination view with the piece's shape and transfer dtype."""
+ 
+ 
+-class _PackedPiece(NamedTuple):
+-    """A piece read whole into a packed prefetch buffer, and where it goes in the
+-    generator rank's shard."""
+-
+-    index: tuple[slice, ...]
+-    """The piece's index in the shard."""
+-    offset: int
+-    """Element offset in the prefetch buffer."""
+-    shape: tuple[int, ...]
+-
+-
+-class _GPUStagingBuffer(NamedTuple):
+-    """One of a generator rank's two GPU buffers that load groups are read into
+-    with ``gpu_fetch``, each the size of the largest load group."""
+-
+-    buffer: torch.Tensor
+-    memory: Any
+-    """``buffer``, registered with the transport."""
+-    event: torch.Event | None
+-    """Recorded after the last copy out of the buffer; a read into the buffer waits
+-    for it. None on CPU, where the copies are synchronous."""
+-
+-
+ def _global_offset_and_local_shape(
+     tensor: torch.Tensor,
+ ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+@@ -163,10 +147,10 @@ def local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+ 
+ 
+ def _packed_views(
+-    packed: dict[str, list[_PackedPiece]], flat: dict[str, torch.Tensor]
++    reads: list[Read], packed: set[str], flat: dict[str, torch.Tensor]
+ ) -> dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]]:
+-    """The pieces of each packed key in ``flat`` as (index in the shard, view of
+-    ``flat[key]``).
++    """The pieces of each ``packed`` key in ``flat`` as (index in the shard, view
++    of ``flat[key]``), from the key's ``reads``.
+ 
+     E.g. a ``[2, 4]`` shard made of two ``[2, 2]`` column pieces, stored one after
+     the other in ``flat``::
+@@ -177,14 +161,13 @@ def _packed_views(
+ 
+         -> [(shard[:, 0:2], flat[0:4] as 2x2), (shard[:, 2:4], flat[4:8] as 2x2)]
+     """
+-    return {
+-        key: [
+-            (p.index, flat[key][p.offset : p.offset + math.prod(p.shape)].view(p.shape))
+-            for p in pieces
+-        ]
+-        for key, pieces in packed.items()
+-        if key in flat
+-    }
++    views: dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]] = {}
++    for r in reads:
++        if r.key in packed and r.key in flat:
++            start = r.local_byte_offset // flat[r.key].element_size()
++            piece = flat[r.key][start : start + math.prod(r.shape)].view(r.shape)
++            views.setdefault(r.key, []).append((r.index, piece))
++    return views
+ 
+ 
+ def _copy_staged_(
+@@ -306,7 +289,7 @@ def _plan_reads(
+     *,
+     rank: int,
+     generator_index: int,
+-) -> tuple[list[Read], dict[str, list[_PackedPiece]]]:
++) -> tuple[list[Read], set[str]]:
+     """Plan the reads that fill generator rank ``rank``'s shards from the trainer.
+ 
+     Each staged piece is read whole, into the key's prefetch buffer at the next
+@@ -319,7 +302,7 @@ def _plan_reads(
+     When several trainer ranks stage the same piece (e.g. HSDP), generator ranks
+     are spread across them round-robin, by generator then rank.
+ 
+-    Returns the reads and the pieces of each packed key.
++    Returns the reads and the packed keys.
+ 
+     Raises:
+         ValueError: if the trainer does not cover a shard exactly once.
+@@ -327,7 +310,7 @@ def _plan_reads(
+     # Index of this rank across every generator's ranks.
+     spread_index = generator_index * len(sources[0].pieces) + rank
+     reads = []
+-    packed = {}
++    packed = set()
+     for key, shard in layout.items():
+         # (offset, shape) -> the trainer ranks staging that piece.
+         stagers: dict[tuple, list[tuple[int, StagedPiece]]] = {}
+@@ -337,7 +320,6 @@ def _plan_reads(
+                 stagers.setdefault((piece.offset, piece.shape), []).append((i, piece))
+ 
+         _check_disjoint(key, list(stagers))
+-        pieces = []
+         offset = 0
+         contiguous = True
+         for _, piece_stagers in sorted(stagers.items()):
+@@ -352,6 +334,10 @@ def _plan_reads(
+                     f"{key}: a staged piece is outside the generator shard"
+                 )
+             numel = math.prod(piece.shape)
++            index = tuple(
++                slice(o - so, o - so + n)
++                for o, so, n in zip(piece.offset, shard.offset, piece.shape)
++            )
+             reads.append(
+                 Read(
+                     source,
+@@ -359,15 +345,7 @@ def _plan_reads(
+                     numel * shard.dtype.itemsize,
+                     key,
+                     offset * shard.dtype.itemsize,
+-                )
+-            )
+-            pieces.append(
+-                _PackedPiece(
+-                    tuple(
+-                        slice(o - so, o - so + n)
+-                        for o, so, n in zip(piece.offset, shard.offset, piece.shape)
+-                    ),
+-                    offset,
++                    index,
+                     piece.shape,
+                 )
+             )
+@@ -385,7 +363,7 @@ def _plan_reads(
+                 f"{math.prod(shard.shape)} elements"
+             )
+         if not contiguous:
+-            packed[key] = pieces
++            packed.add(key)
+     return reads, packed
+ 
+ 
+@@ -412,13 +390,26 @@ class Config(Configurable.Config):
+         backend: Literal["mooncake", "nixl"] = "nixl"
+         """The ``torch.distributed._transport`` backend."""
+ 
++        gpu_staging_nbytes: int = 1 * 1024 * 1024 * 1024
++        """Most bytes in each of the two GPU staging buffers of
++        ``model_state_dict_load_mode="gpu_fetch"``: larger loads are read through
++        them in several chunks. 1 GiB bounds staging at 2 GiB per generator rank
++        for every model."""
++
+         min_read_bytes_per_s: float = 100e6
+         """Slowest per-rank read speed that counts as progress: a rank's reads raise after 60s plus
+         the time its bytes take at this speed. 100MB/s lets hundreds of ranks share one RDMA NIC."""
+ 
++        def __post_init__(self) -> None:
++            if self.gpu_staging_nbytes <= 0:
++                raise ValueError(
++                    f"gpu_staging_nbytes must be positive, got {self.gpu_staging_nbytes}"
++                )
++
+     def __init__(self, config: Config):
+         self._transport = new_transport(config.backend)
+         self._min_read_bytes_per_s = config.min_read_bytes_per_s
++        self._gpu_staging_nbytes = config.gpu_staging_nbytes
+         # Group staging copies by key so full sync casts each local tensor once.
+         self._staging: torch.Tensor | None = None
+         self._staging_plan: dict[str, tuple[torch.dtype, list[StagingCopy]]] = {}
+@@ -431,29 +422,9 @@ def __init__(self, config: Config):
+         self._packed: dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]] = {}
+         # Generator, GPU fetch: each load group's layout, in load order.
+         self._gpu_load_groups: list[dict[str, TensorShard]] = []
+-        # Generator, GPU fetch: the index of the load group the next ``read_into``
+-        # fills.
++        # Generator, GPU fetch: the load group the next ``read_into`` reads.
+         self._gpu_next_group = 0
+-        # Generator, GPU fetch: each key's (offset, size) in a staging buffer.
+-        self._gpu_spans: dict[str, tuple[int, int]] = {}
+-        # Generator, GPU fetch: the pieces of each packed key.
+-        self._gpu_packed: dict[str, list[_PackedPiece]] = {}
+-        # Generator, GPU fetch: ``self._gpu_reads[group]``: per read of load group
+-        # ``group``, (offset in a staging buffer, size, ``RemoteBuffer`` slice of a
+-        # trainer rank's staging buffer to read). E.g. groups [{emb}, {wq, wo}],
+-        # each key split in half across trainer ranks T0 and T1:
+-        #   [[(0, 800, T0's half of emb), (800, 800, T1's half of emb)],
+-        #    [(0, 64, T0's half of wq), (64, 64, T1's half of wq),
+-        #     (128, 64, T0's half of wo), (192, 64, T1's half of wo)]]
+-        self._gpu_reads: list[list[tuple[int, int, Any]]] = []
+-        # Generator, GPU fetch: the size of a staging buffer.
+-        self._gpu_staging_nbytes = 0
+-        # Generator, GPU fetch: the two staging buffers during a load; load group
+-        # ``i`` is read into ``self._gpu_staging[i % 2]``.
+-        self._gpu_staging: list[_GPUStagingBuffer] = []
+-        # Generator, GPU fetch: the reads of the load's current or next group.
+-        self._gpu_prefetch: Any = None
+-        self._gpu_load_failed = False
++        self._gpu_reader: DoubleBufferedReader | None = None
+ 
+     def register_trainer_source(
+         self,
+@@ -590,7 +561,7 @@ def connect_generator(
+         ]
+         self._read_plan = reads
+         self._prefetched = prefetched_model_state_dict
+-        self._packed = _packed_views(packed, locals_)
++        self._packed = _packed_views(reads, packed, locals_)
+ 
+     def connect_generator_gpu(
+         self,
+@@ -600,13 +571,9 @@ def connect_generator_gpu(
+         rank: int,
+         generator_index: int,
+     ) -> None:
+-        """Connect to every trainer rank and plan reads into two staging buffers,
+-        each the size of the largest load group, which each load allocates and
+-        registers.
+-
+-        ``read_into`` reads load group ``i`` into staging buffer ``i % 2``, so the
+-        next group is read into one buffer while the current group is copied out of
+-        the other and loaded.
++        """Connect to every trainer rank and plan reads into two GPU staging buffers
++        of at most ``Config.gpu_staging_nbytes`` each, which each load allocates
++        and registers (``DoubleBufferedReader``).
+ 
+         Args:
+             load_groups: ``shard_layout`` of the tensors of each ``read_into`` call
+@@ -616,144 +583,69 @@ def connect_generator_gpu(
+             generator_index: Index of this rank's generator.
+         """
+         layout = {key: shard for group in load_groups for key, shard in group.items()}
+-        reads, self._gpu_packed = _plan_reads(
++        reads, packed = _plan_reads(
+             sources, layout, rank=rank, generator_index=generator_index
+         )
+         for source in sources:
+             self._transport.connect(source.url)
+-        self._gpu_load_groups = load_groups
+-        # A buffer holds one load group at a time, so every group is laid out from
+-        # offset 0, each key at an _ALIGNMENT-aligned offset, and a buffer is the
+-        # size of the largest group.
+-        # Each key's load group index, so each read can be filed under its group
+-        # in self._gpu_reads, e.g. groups [{emb}, {wq, wo}] -> {emb: 0, wq: 1, wo: 1}.
+-        group_of_key = {}
+-        for i, group in enumerate(load_groups):
+-            offset = 0
+-            for key, shard in group.items():
+-                size = math.prod(shard.shape) * shard.dtype.itemsize
+-                self._gpu_spans[key] = (offset, size)
+-                group_of_key[key] = i
+-                offset += -(-size // _ALIGNMENT) * _ALIGNMENT
+-            self._gpu_staging_nbytes = max(self._gpu_staging_nbytes, offset)
+-        self._gpu_reads = [[] for _ in load_groups]
++        reads_by_key: dict[str, list[Read]] = {}
+         for r in reads:
+-            self._gpu_reads[group_of_key[r.key]].append(
+-                (
+-                    self._gpu_spans[r.key][0] + r.local_byte_offset,
+-                    r.nbytes,
+-                    sources[r.source].remote_buffer.slice(r.byte_offset, r.nbytes),
++            reads_by_key.setdefault(r.key, []).append(r)
++
++        def row_nbytes(r: Read) -> int:
++            # A piece of an unpacked key is a contiguous run of its shard, so it
++            # can be split between any two elements. A packed key's piece can be
++            # strided in the shard, so it is split between first-dim slices,
++            # which are contiguous in the trainer's staging buffer.
++            if r.key not in packed:
++                return layout[r.key].dtype.itemsize
++            return r.nbytes // r.shape[0] if r.shape else r.nbytes
++
++        self._gpu_load_groups = load_groups
++        self._gpu_reader = DoubleBufferedReader(
++            self._transport,
++            [
++                RemoteRead(
++                    remote=sources[r.source].remote_buffer.slice(
++                        r.byte_offset, r.nbytes
++                    ),
++                    nbytes=r.nbytes,
++                    row_nbytes=row_nbytes(r),
++                    key=r.key,
++                    index=r.index,
+                 )
+-            )
++                for group in load_groups
++                for key in group
++                for r in reads_by_key.get(key, ())
++            ],
++            buffer_nbytes=self._gpu_staging_nbytes,
++            timeout_s=lambda nbytes: _READ_TIMEOUT_BASE_S
++            + nbytes / self._min_read_bytes_per_s,
++        )
+ 
+     def read_into(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
+         """Read one load group's latest trainer values into its tensors. Returns its
+         keys.
+ 
+-        Loads must fetch the groups in load order. The first group of a load is
+-        read here; every later group was read while the group before it was
+-        copied out and loaded. A failed load cannot be retried; staging remains
+-        registered until the transport closes.
++        Loads must fetch the groups in load order. The first chunk of a load is
++        read here; every later chunk was read while the chunk before it was
++        copied out (and, at the end of a group, loaded).
+         """
+-        if self._gpu_load_failed:
+-            raise RuntimeError("cannot reuse a staging reader after a failed load")
++        assert (
++            self._gpu_reader is not None
++        ), "connect_generator_gpu must be called first"
+         group = self._gpu_next_group
+         # A group fetched out of order would be copied from another group's bytes.
+         assert (
+             state_dict.keys() == self._gpu_load_groups[group].keys()
+         ), f"read_into expected load group {group}"
+-        try:
+-            if group == 0:
+-                # Two buffers: the next load group is read into one while the current
+-                # group is copied out of the other. Allocated on the load's stream, so
+-                # freeing them after the load is ordered after its copies.
+-                device = torch.accelerator.current_accelerator()
+-                # At least one byte: backends reject registering empty tensors,
+-                # and a rank whose load groups are all empty reads nothing.
+-                buffers = [
+-                    torch.empty(
+-                        max(self._gpu_staging_nbytes, 1),
+-                        dtype=torch.uint8,
+-                        device=device,
+-                    )
+-                    for _ in range(2)
+-                ]
+-                self._gpu_staging = [
+-                    _GPUStagingBuffer(
+-                        buffer,
+-                        self._transport.register_memory(buffer),
+-                        # No event on CPU, where the copies out of the buffer are
+-                        # synchronous.
+-                        torch.Event(device=device) if device is not None else None,
+-                    )
+-                    for buffer in buffers
+-                ]
+-                if device is not None:
+-                    # RDMA writes outside the current stream, and the caching allocator
+-                    # may hand back blocks that queued kernels still use.
+-                    torch.accelerator.current_stream().synchronize()
+-                self._gpu_prefetch = self._read_gpu_group(group)
+-            self._gpu_prefetch.wait()
+-            self._gpu_prefetch = None
+-            self._gpu_next_group = (group + 1) % len(self._gpu_load_groups)
+-            # Prefetch only within this load: the trainer may restage after it.
+-            if self._gpu_next_group:
+-                self._gpu_prefetch = self._read_gpu_group(group + 1)
+-
+-            # Copy the group out of its staging buffer into its tensors. View each key's
+-            # bytes in the buffer in its dtype (flat), and in its shard shape (staged)
+-            # for keys read in place; packed keys are copied piece by piece from flat.
+-            staging = self._gpu_staging[group % 2]
+-            layout = self._gpu_load_groups[group]
+-            flat = {}
+-            for key, shard in layout.items():
+-                start, size = self._gpu_spans[key]
+-                flat[key] = staging.buffer[start : start + size].view(shard.dtype)
+-            staged = {key: flat[key].view(shard.shape) for key, shard in layout.items()}
+-            _copy_staged_(state_dict, staged, _packed_views(self._gpu_packed, flat))
+-            # Mark the end of the copies, so the next read into this buffer waits for
+-            # them (`_read_gpu_group`).
+-            if staging.event is not None:
+-                staging.event.record()
+-            if not self._gpu_next_group:
+-                # Every read of the load has finished.
+-                self._release_gpu_staging()
+-        except BaseException:
+-            # A failed wait does not prove that RDMA stopped writing.
+-            self._gpu_load_failed = True
+-            raise
++        with torch.no_grad():
++            self._gpu_reader.read(
++                {key: local_tensor(tensor) for key, tensor in state_dict.items()}
++            )
++        self._gpu_next_group = (group + 1) % len(self._gpu_load_groups)
+         return state_dict.keys()
+ 
+-    def _release_gpu_staging(self) -> None:
+-        """Wait for the final copies, then unregister and free the staging buffers.
+-
+-        Called after the last load group, when no RDMA read is in flight.
+-        """
+-        for staging in self._gpu_staging:
+-            if staging.event is not None:
+-                staging.event.synchronize()
+-            self._transport.unregister_memory(staging.memory)
+-        self._gpu_staging = []
+-
+-    def _read_gpu_group(self, group: int) -> Any:
+-        """Start reading load group ``group`` into staging buffer ``group % 2`` in
+-        one batch, with a deadline of 60s plus the time its bytes take at
+-        ``min_read_bytes_per_s``."""
+-        staging = self._gpu_staging[group % 2]
+-        if staging.event is not None:
+-            # The copies of the previous group out of this buffer must finish first.
+-            staging.event.synchronize()
+-        reads = self._gpu_reads[group]
+-        return self._transport.read_batch(
+-            [
+-                (staging.memory.to_mutable_view(offset, nbytes), remote)
+-                for offset, nbytes, remote in reads
+-            ],
+-            async_op=True,
+-            timeout=_READ_TIMEOUT_BASE_S
+-            + sum(nbytes for _, nbytes, _ in reads) / self._min_read_bytes_per_s,
+-        )
+-
+     async def read(self) -> None:
+         """Fill the prefetch buffers from the trainer's staging buffers.
+ 
