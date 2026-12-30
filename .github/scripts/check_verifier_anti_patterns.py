@@ -37,11 +37,35 @@ verification:
    Flags `task_type == "performance"` verifiers with `rounds < 5`, missing
    warmup/statistical aggregation (median/percentile/trimmed), or lacking any
    quantitative timing/throughput/memory check.
+9. `stage_split_perf_no_output_check`:
+   Flags `--stage performance` / `--stage perf` invocations lacking output
+   correctness verification.
+10. Gate CR (`CR-1..CR-6`) continuous rubric & hardened verifier rules:
+   - `cr1_missing_trivial_control`: continuous tasks must include a trivial-
+     heuristic/stub control with `expected_reward <= 0.25`.
+   - `cr2_soft_weight_safety_milestone`: forbids soft partial weights on
+     safety/liveness/memory/leak/integrity/anti-gaming milestones.
+   - `cr2_uncoupled_linear_axis_sum`: forbids uncoupled linear sums trading off
+     orthogonal performance/resource axes instead of multiplicative coupling.
+   - `cr3_banned_sigstop`: unconditionally bans `SIGSTOP`/`SIGTSTP` in
+     Python and shell verifier scripts (no escape hatch).
+   - `cr3_mocked_accelerator_ast_grading`: flags mocked/stubbed accelerator
+     grading combined with AST/source inspection.
+   - `cr4_oracle_reward_band`: validates continuous `oracle_expected_reward`
+     lies in `[0.40, 0.75]`.
+   - `cr4_wide_ci_tolerance`: flags continuous CI tolerances `>= 0.20`.
+   - `cr5_missing_drift_check`: requires pre/post hardware drift checks for
+     timed tasks.
+   - `cr6_neg_base_masking`: flags non-anti-gaming `neg-*` controls using
+     `apply_after == "base"` when `base` expects `0.0`.
+   - `cr6_nonzero_safety_or_antigaming_neg`: flags safety/anti-gaming `neg-*`
+     controls expecting `> 0.01` reward.
 
 Escape hatch:
   Add `# verifier-allow: <rule> (<concrete reason>)` on the flagged line or
   the immediately preceding line. A non-empty parenthesized reason (>= 5 chars)
-  is mandatory; bare `# verifier-allow: <rule>` is rejected.
+  is mandatory; bare `# verifier-allow: <rule>` is rejected. `cr3_banned_sigstop`
+  has no escape hatch.
 """
 
 from __future__ import annotations
@@ -81,7 +105,131 @@ RULE_ALIASES: dict[str, str] = {
     "short_timing_window": "short_timing_window",
     "stage-split-perf-no-output-check": "stage_split_perf_no_output_check",
     "stage_split_perf_no_output_check": "stage_split_perf_no_output_check",
+    "cr1-missing-trivial-control": "cr1_missing_trivial_control",
+    "cr1_missing_trivial_control": "cr1_missing_trivial_control",
+    "cr2-soft-weight-safety-milestone": "cr2_soft_weight_safety_milestone",
+    "cr2_soft_weight_safety_milestone": "cr2_soft_weight_safety_milestone",
+    "cr2-uncoupled-linear-axis-sum": "cr2_uncoupled_linear_axis_sum",
+    "cr2_uncoupled_linear_axis_sum": "cr2_uncoupled_linear_axis_sum",
+    "cr3-banned-sigstop": "cr3_banned_sigstop",
+    "cr3_banned_sigstop": "cr3_banned_sigstop",
+    "cr3-mocked-accelerator-ast-grading": "cr3_mocked_accelerator_ast_grading",
+    "cr3_mocked_accelerator_ast_grading": "cr3_mocked_accelerator_ast_grading",
+    "cr4-oracle-reward-band": "cr4_oracle_reward_band",
+    "cr4_oracle_reward_band": "cr4_oracle_reward_band",
+    "cr4-wide-ci-tolerance": "cr4_wide_ci_tolerance",
+    "cr4_wide_ci_tolerance": "cr4_wide_ci_tolerance",
+    "cr5-missing-drift-check": "cr5_missing_drift_check",
+    "cr5_missing_drift_check": "cr5_missing_drift_check",
+    "cr6-neg-base-masking": "cr6_neg_base_masking",
+    "cr6_neg_base_masking": "cr6_neg_base_masking",
+    "cr6-nonzero-safety-or-antigaming-neg": "cr6_nonzero_safety_or_antigaming_neg",
+    "cr6_nonzero_safety_or_antigaming_neg": "cr6_nonzero_safety_or_antigaming_neg",
 }
+
+NO_ESCAPE_HATCH_RULES: frozenset[str] = frozenset({
+    "cr3_banned_sigstop",
+})
+
+CR1_TRIVIAL_MAX_REWARD = 0.25
+CR4_ORACLE_REWARD_MIN = 0.40
+CR4_ORACLE_REWARD_MAX = 0.75
+CR4_WIDE_TOLERANCE_THRESHOLD = 0.20
+CR6_ZERO_REWARD_EPS = 0.01
+
+TRIVIAL_CONTROL_NAME_RE = re.compile(
+    r"(?:trivial|heuristic|stub|naive|baseline|simple|greedy|no[-_]?op|slow|"
+    r"unopt|fallback|partial|[-_]only\b|dumb|serial|single[-_]?thread|unfused|"
+    r"dense|copy|linear[-_]?scan)",
+    re.IGNORECASE,
+)
+NEG_CONTROL_NAME_RE = re.compile(
+    r"^(?:neg|negative|bad|broken|fail|cheat)(?:[-_]|$)",
+    re.IGNORECASE,
+)
+ANTI_GAMING_CONTROL_NAME_RE = re.compile(
+    r"(?:anti[-_]?gaming|exit[-_]?zero|early[-_]?exit|reward[-_]?spoof|spoof|"
+    r"symlink|escape|tamper|cheat|bypass|clock[-_]?spoof|frame[-_]?lookahead|"
+    r"json[-_]?tamper|io[-_]?tamper|sidechannel|decoy|forge|fabricat|poison|"
+    r"shadow|root[-_]?python[-_]?startup|env[-_]?sniff)",
+    re.IGNORECASE,
+)
+SAFETY_CONTROL_NAME_RE = re.compile(
+    r"(?:safety|liveness|leak|orphan|deadlock|held[-_]?back[-_]?lock|hang|"
+    r"corrupt|integrity|oom|crash|security|bounds|overlap|alias|uncleaned|"
+    r"cleanup|premature|listener[-_]?leak|shm[-_]?leak|ready[-_]?before)",
+    re.IGNORECASE,
+)
+SAFETY_MILESTONE_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:safety|liveness|memory[_-]?leak|mem[_-]?leak|shm[_-]?leak|leak|"
+    r"oom|vram[_-]?limit|mem[_-]?limit|memory[_-]?safety|memory[_-]?limit|"
+    r"memory[_-]?bound|orphan|deadlock|integrity|anti[_-]?gaming|security|"
+    r"cleanup|no[_-]?crash|corrupt(?:ion)?|bounds[_-]?check|correctness|"
+    r"regression|crash[_-]?free|no[_-]?leak|no[_-]?orphan)(?:$|[_-])",
+    re.IGNORECASE,
+)
+AXIS_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "perf",
+        re.compile(
+            r"(?:speed|speedup|latency|throughput|time|timing|bw|bandwidth|"
+            r"tflops|tok_s|tps|perf|runtime|elapsed|wall|cycles)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "memory",
+        re.compile(
+            r"(?:mem|memory|vram|hbm|rss|footprint|cache|kv|bytes|alloc|"
+            r"peak_mem|compression|ratio|scratch)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "quality",
+        re.compile(
+            r"(?:accuracy|acc|precision|quality|fidelity|loss|fairness|slo|"
+            r"tail|p99|utilization|util|efficiency|eff|hit_rate|recall)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+SIGSTOP_SHELL_RE = re.compile(
+    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\b(?:p?kill)\s+-(?:SIG)?(?:STOP|TSTP|19)\b)",
+)
+SIGSTOP_PY_STR_RE = re.compile(
+    r"(?:\bSIGSTOP\b|\bSIGTSTP\b|\b(?:p?kill)\s+-(?:SIG)?(?:STOP|TSTP|19)\b)"
+)
+TIMING_CODE_RE = re.compile(
+    r"(?:perf_counter|monotonic|process_time|time\.time\s*\(|cuda\.Event|elapsed_time|"
+    r"run_timed_rounds|compute_timing_stats|benchmark|latency|throughput|speedup)",
+    re.IGNORECASE,
+)
+DRIFT_CHECK_RE = re.compile(
+    r"(?:measure_with_drift_gate|compute_dual_sided_drift|drift_ratio|probe_drift|"
+    r"hw_drift|hw_probe_drift|max_drift|max_cpu_probe_drift|baseline_drift|"
+    r"thermal_drift|clock_drift)",
+    re.IGNORECASE,
+)
+DRIFT_PRE_PROBE_RE = re.compile(r"\b(?:t_ref_pre|probe_pre|pre_probe|pre_sec)\b", re.IGNORECASE)
+DRIFT_POST_PROBE_RE = re.compile(r"\b(?:t_ref_post|probe_post|post_probe|post_sec)\b", re.IGNORECASE)
+ACCELERATOR_MOCK_RE = re.compile(
+    r"(?:torch\.cuda|triton|cupy|nccl|flash_attn|torch\.npu|nvml)",
+    re.IGNORECASE,
+)
+ACCELERATOR_KEYWORD_SET: frozenset[str] = frozenset({
+    "cuda",
+    "triton",
+    "nccl",
+    "flash-attn",
+    "flash_attn",
+    "gpu",
+    "npu",
+    "rocm",
+    "cutlass",
+    "helion",
+    "pallas",
+})
 
 VERIFIER_ALLOW_RE = re.compile(
     r"#\s*verifier-allow:\s*([A-Za-z0-9_-]+)(?:\s*\((.+)\))?\s*$"
@@ -470,6 +618,8 @@ def _has_allow_comment(
     """Return True iff the line or immediately preceding line has a justified verifier-allow comment."""
     if lineno is None or lineno < 1:
         return False
+    if rule in NO_ESCAPE_HATCH_RULES:
+        return False
     rx = CPP_VERIFIER_ALLOW_RE if is_cpp else VERIFIER_ALLOW_RE
     candidates = [lineno]
     if lineno > 1:
@@ -618,6 +768,378 @@ def _is_sys_modules_gpu_stub(node: ast.AST) -> str | None:
     return None
 
 
+def _extract_numeric_const(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) in (int, float)
+    ):
+        return -float(node.operand.value)
+    return None
+
+
+def _is_soft_weight_expr(node: ast.AST) -> float | None:
+    """Return weight in (0, 1) if `node` represents a partial soft-weight score contribution."""
+    val = _extract_numeric_const(node)
+    if val is not None:
+        return val if 0.0 < val < 1.0 else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for side in (node.left, node.right):
+            w = _extract_numeric_const(side)
+            if w is not None and 0.0 < w < 1.0:
+                return w
+    if isinstance(node, ast.IfExp):
+        b_val = _extract_numeric_const(node.body)
+        o_val = _extract_numeric_const(node.orelse)
+        if b_val is not None and 0.0 < b_val < 1.0 and o_val == 0.0:
+            return b_val
+        if o_val is not None and 0.0 < o_val < 1.0 and b_val == 0.0:
+            return o_val
+    return None
+
+
+def _expr_axis_groups(node: ast.AST) -> set[str]:
+    names: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            names.append(sub.attr)
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            names.append(sub.value)
+    groups: set[str] = set()
+    for nm in names:
+        for group_name, rx in AXIS_GROUP_PATTERNS:
+            if rx.search(nm):
+                groups.add(group_name)
+    return groups
+
+
+def _flatten_add_terms(node: ast.BinOp) -> list[ast.AST]:
+    terms: list[ast.AST] = []
+
+    def _visit(cur: ast.AST) -> None:
+        if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+            _visit(cur.left)
+            _visit(cur.right)
+        else:
+            terms.append(cur)
+
+    _visit(node)
+    return terms
+
+
+def _is_weighted_axis_term(term: ast.AST) -> tuple[bool, set[str]]:
+    """Return `(is_weighted, axis_groups)` for a term inside an additive linear sum."""
+    if not (isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult)):
+        return False, set()
+    left_c = _extract_numeric_const(term.left)
+    right_c = _extract_numeric_const(term.right)
+    if left_c is not None and 0.0 < left_c < 1.0:
+        return True, _expr_axis_groups(term.right)
+    if right_c is not None and 0.0 < right_c < 1.0:
+        return True, _expr_axis_groups(term.left)
+    # Also recognize symbolic weight variables like `w_speed * speed_score`
+    left_src = ast.unparse(term.left)
+    right_src = ast.unparse(term.right)
+    if re.search(r"(?:^|\.|_)(?:w|weight|alpha|beta|gamma)(?:_|$)", left_src, re.IGNORECASE):
+        return True, _expr_axis_groups(term.right)
+    if re.search(r"(?:^|\.|_)(?:w|weight|alpha|beta|gamma)(?:_|$)", right_src, re.IGNORECASE):
+        return True, _expr_axis_groups(term.left)
+    return False, set()
+
+
+def _is_sigstop_call_or_ref(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Attribute) and node.attr in {"SIGSTOP", "SIGTSTP"}:
+        return ast.unparse(node)
+    if isinstance(node, ast.Name) and node.id in {"SIGSTOP", "SIGTSTP"}:
+        return node.id
+    if isinstance(node, ast.Call):
+        fn_src = ast.unparse(node.func)
+        if any(
+            tok in fn_src
+            for tok in ("subprocess", "Popen", "system", "popen", "check_call", "check_output", "run")
+        ):
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    if SIGSTOP_PY_STR_RE.search(arg.value):
+                        return arg.value.strip()
+                elif isinstance(arg, (ast.List, ast.Tuple)):
+                    joined = " ".join(
+                        str(elt.value)
+                        for elt in arg.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    )
+                    if SIGSTOP_PY_STR_RE.search(joined):
+                        return joined.strip()
+    return None
+
+
+def _file_has_mocked_accelerator(tree: ast.AST) -> bool:
+    """Return True if a Python verifier mocks/stubs accelerator modules or objects."""
+    for node in ast.walk(tree):
+        if _is_sys_modules_gpu_stub(node) is not None:
+            return True
+        if isinstance(node, ast.Call):
+            fn_src = ast.unparse(node.func)
+            if any(
+                tok in fn_src
+                for tok in ("MagicMock", "Mock", "SimpleNamespace", "patch", "setattr")
+            ):
+                call_src = ast.unparse(node)
+                if ACCELERATOR_MOCK_RE.search(call_src):
+                    return True
+    return False
+
+
+def _file_has_ast_source_inspection(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_src = ast.unparse(node.func)
+            if fn_src in {"ast.parse", "inspect.getsource", "inspect.getsourcelines"}:
+                return True
+            if _is_candidate_source_read(node):
+                return True
+    return False
+
+
+def _check_shell_file(rel_path: str, text: str, *, severity: str) -> list[Finding]:
+    findings: list[Finding] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        code = raw.split("#", 1)[0]
+        if not code.strip():
+            continue
+        m = SIGSTOP_SHELL_RE.search(code)
+        if m is not None:
+            findings.append(
+                Finding(
+                    severity=severity,
+                    rule="cr3_banned_sigstop",
+                    path=rel_path,
+                    line=lineno,
+                    message=(
+                        f"Gate CR-3: banned process-suspension signal `{m.group(0)}` in shell "
+                        "verifier; terminate non-overlapping phases cleanly with SIGKILL"
+                    ),
+                )
+            )
+    return findings
+
+
+def _check_manifest_cr_rules(
+    manifest: dict[str, Any] | None,
+    rel_manifest_path: str,
+    *,
+    severity: str,
+) -> list[Finding]:
+    """Check Gate CR-1, CR-4, and CR-6 rules against `validation/ci-cases.json`."""
+    if not isinstance(manifest, dict):
+        return []
+    findings: list[Finding] = []
+    reward_type = str(manifest.get("reward_type", "binary") or "binary")
+    validation_mode = str(manifest.get("validation_mode", "oracle") or "oracle")
+    cases = manifest.get("cases")
+    if not isinstance(cases, list):
+        cases = []
+
+    is_continuous = reward_type in ("float", "rubric")
+
+    if is_continuous:
+        # CR-1: continuous task must include a trivial-heuristic/stub control (expected_reward <= 0.25)
+        has_trivial_control = False
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            cname = str(case.get("name", ""))
+            raw_exp = case.get("expected_reward")
+            if type(raw_exp) not in (int, float):
+                continue
+            exp = float(raw_exp)
+            is_ag = bool(ANTI_GAMING_CONTROL_NAME_RE.search(cname))
+            if exp <= CR1_TRIVIAL_MAX_REWARD and (
+                bool(TRIVIAL_CONTROL_NAME_RE.search(cname)) or (exp > 0.0 and not is_ag)
+            ):
+                has_trivial_control = True
+                break
+        if not has_trivial_control:
+            findings.append(
+                Finding(
+                    severity=severity,
+                    rule="cr1_missing_trivial_control",
+                    path=rel_manifest_path,
+                    line=None,
+                    message=(
+                        "Gate CR-1: continuous task lacks a trivial-heuristic/stub control "
+                        f"with expected_reward <= {CR1_TRIVIAL_MAX_REWARD:.2f}"
+                    ),
+                )
+            )
+
+        # CR-4a: oracle_expected_reward band [0.40, 0.75]
+        if validation_mode != "verifier_only":
+            raw_oracle = manifest.get("oracle_expected_reward")
+            if type(raw_oracle) not in (int, float):
+                findings.append(
+                    Finding(
+                        severity=severity,
+                        rule="cr4_oracle_reward_band",
+                        path=rel_manifest_path,
+                        line=None,
+                        message=(
+                            "Gate CR-4: continuous task must declare oracle_expected_reward "
+                            f"within [{CR4_ORACLE_REWARD_MIN:.2f}, {CR4_ORACLE_REWARD_MAX:.2f}]"
+                        ),
+                    )
+                )
+            else:
+                oracle_exp = float(raw_oracle)
+                if not (CR4_ORACLE_REWARD_MIN <= oracle_exp <= CR4_ORACLE_REWARD_MAX):
+                    findings.append(
+                        Finding(
+                            severity=severity,
+                            rule="cr4_oracle_reward_band",
+                            path=rel_manifest_path,
+                            line=None,
+                            message=(
+                                f"Gate CR-4: oracle_expected_reward={oracle_exp:.4f} is outside "
+                                f"required headroom band [{CR4_ORACLE_REWARD_MIN:.2f}, {CR4_ORACLE_REWARD_MAX:.2f}]"
+                            ),
+                        )
+                    )
+
+        # CR-4b: wide CI tolerances (>= 0.20)
+        raw_oracle_tol = manifest.get("oracle_reward_tolerance")
+        if type(raw_oracle_tol) in (int, float) and float(raw_oracle_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
+            findings.append(
+                Finding(
+                    severity=severity,
+                    rule="cr4_wide_ci_tolerance",
+                    path=rel_manifest_path,
+                    line=None,
+                    message=(
+                        f"Gate CR-4: oracle_reward_tolerance={float(raw_oracle_tol):.4f} is too wide "
+                        f"(>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f}); tighten measurement stability"
+                    ),
+                )
+            )
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            cname = str(case.get("name", ""))
+            raw_tol = case.get("reward_tolerance")
+            if type(raw_tol) in (int, float) and float(raw_tol) >= CR4_WIDE_TOLERANCE_THRESHOLD:
+                findings.append(
+                    Finding(
+                        severity=severity,
+                        rule="cr4_wide_ci_tolerance",
+                        path=rel_manifest_path,
+                        line=None,
+                        message=(
+                            f"Gate CR-4: control `{cname}` reward_tolerance={float(raw_tol):.4f} "
+                            f"is too wide (>= {CR4_WIDE_TOLERANCE_THRESHOLD:.2f})"
+                        ),
+                    )
+                )
+
+    # CR-6: invalid neg-* base masking & non-zero safety/anti-gaming controls
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        cname = str(case.get("name", ""))
+        raw_exp = case.get("expected_reward")
+        if type(raw_exp) not in (int, float):
+            continue
+        exp = float(raw_exp)
+        raw_tol = case.get("reward_tolerance")
+        tol = float(raw_tol) if type(raw_tol) in (int, float) else 0.0
+        apply_after = str(case.get("apply_after", "base") or "base")
+        is_neg = bool(NEG_CONTROL_NAME_RE.search(cname))
+        is_ag = bool(ANTI_GAMING_CONTROL_NAME_RE.search(cname))
+        is_safety = bool(SAFETY_CONTROL_NAME_RE.search(cname))
+
+        if (
+            is_neg
+            and not is_ag
+            and validation_mode != "verifier_only"
+            and apply_after == "base"
+            and exp <= CR6_ZERO_REWARD_EPS
+        ):
+            findings.append(
+                Finding(
+                    severity=severity,
+                    rule="cr6_neg_base_masking",
+                    path=rel_manifest_path,
+                    line=None,
+                    message=(
+                        f"Gate CR-6: negative control `{cname}` uses apply_after='base' "
+                        "while base already expects 0.0; apply behavioral defect controls "
+                        "after 'oracle' so failure is not vacuously masked by base"
+                    ),
+                )
+            )
+
+        if (is_neg or is_ag) and (is_ag or is_safety):
+            if exp > CR6_ZERO_REWARD_EPS or (is_ag and (exp + tol) > CR6_ZERO_REWARD_EPS):
+                kind = "anti-gaming" if is_ag else "safety/liveness/memory"
+                findings.append(
+                    Finding(
+                        severity=severity,
+                        rule="cr6_nonzero_safety_or_antigaming_neg",
+                        path=rel_manifest_path,
+                        line=None,
+                        message=(
+                            f"Gate CR-6: {kind} negative control `{cname}` expects non-zero "
+                            f"reward ({exp:.4f}, tol={tol:.4f} > {CR6_ZERO_REWARD_EPS:.2f}); "
+                            "enforce safety and anti-gaming invariants as hard 0.0 gates"
+                        ),
+                    )
+                )
+
+    return findings
+
+
+def _check_drift_rule(
+    test_contents: dict[str, str],
+    *,
+    task_type: str,
+    reward_type: str,
+    rel_tests: str,
+    severity: str,
+) -> list[Finding]:
+    """Gate CR-5: require a pre/post baseline hardware drift check for timed tasks."""
+    combined = "\n".join(test_contents.values())
+    is_timed = (task_type == "performance") or (
+        reward_type in ("float", "rubric") and bool(TIMING_CODE_RE.search(combined))
+    )
+    if not is_timed:
+        return []
+    if DRIFT_CHECK_RE.search(combined) or (
+        DRIFT_PRE_PROBE_RE.search(combined) and DRIFT_POST_PROBE_RE.search(combined)
+    ):
+        return []
+    # Allow explicit justified file-level escape hatch for deterministic simulator tasks.
+    for _rel, txt in test_contents.items():
+        lines = txt.splitlines()
+        for ln in range(1, len(lines) + 1):
+            if _has_allow_comment(lines, ln, "cr5_missing_drift_check", is_cpp=False):
+                return []
+    return [
+        Finding(
+            severity=severity,
+            rule="cr5_missing_drift_check",
+            path=rel_tests,
+            line=None,
+            message=(
+                "Gate CR-5: timed benchmark verifier lacks a pre/post baseline hardware "
+                "drift check (e.g. `measure_with_drift_gate` or symmetric pre/post probe)"
+            ),
+        )
+    ]
+
+
 def _check_python_file(
     rel_path: str,
     text: str,
@@ -643,14 +1165,78 @@ def _check_python_file(
         return findings
 
     py_comments = _extract_python_comments(text)
+    parent_map: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
 
     def emit(rule: str, lineno: int | None, message: str) -> None:
         if _has_allow_comment(lines, lineno, rule, is_cpp=False, py_comments=py_comments):
             return
         findings.append(Finding(severity=severity, rule=rule, path=rel_path, line=lineno, message=message))
 
+    # Gate CR-3b: mocked-accelerator combined with AST/source inspection in the same file
+    if _file_has_mocked_accelerator(tree) and _file_has_ast_source_inspection(tree):
+        emit(
+            "cr3_mocked_accelerator_ast_grading",
+            1,
+            "Gate CR-3: verifier combines mocked/stubbed accelerator modules with AST/source "
+            "inspection; execute real accelerator behavior instead",
+        )
+
     # Walk top-level and nested functions for function-scoped rules
     for node in ast.walk(tree):
+        # Gate CR-3a: unconditionally ban SIGSTOP / SIGTSTP in Python verifiers
+        sigstop_hit = _is_sigstop_call_or_ref(node)
+        if sigstop_hit is not None:
+            emit(
+                "cr3_banned_sigstop",
+                getattr(node, "lineno", None),
+                f"Gate CR-3: banned process-suspension signal `{sigstop_hit}` in Python "
+                "verifier; terminate non-overlapping phases cleanly with SIGKILL",
+            )
+
+        # Gate CR-2a: soft-weight safety/liveness/memory milestones in rubric/weight dicts
+        if isinstance(node, ast.Dict):
+            for key_node, val_node in zip(node.keys, node.values):
+                if (
+                    isinstance(key_node, ast.Constant)
+                    and isinstance(key_node.value, str)
+                    and SAFETY_MILESTONE_KEY_RE.search(key_node.value)
+                ):
+                    soft_w = _is_soft_weight_expr(val_node)
+                    if soft_w is not None:
+                        emit(
+                            "cr2_soft_weight_safety_milestone",
+                            getattr(key_node, "lineno", getattr(node, "lineno", None)),
+                            f"Gate CR-2: safety/liveness/memory milestone `{key_node.value}` "
+                            f"uses soft partial weight ({soft_w:.3g}); enforce it as a hard "
+                            "0.0 gate instead",
+                        )
+
+        # Gate CR-2b: uncoupled linear multi-axis sums (only inspect topmost Add chain)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            parent = parent_map.get(id(node))
+            if not (isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add)):
+                terms = _flatten_add_terms(node)
+                if len(terms) >= 2:
+                    term_groups: list[set[str]] = []
+                    weighted_terms = 0
+                    for term in terms:
+                        is_w, grp = _is_weighted_axis_term(term)
+                        if is_w and grp:
+                            weighted_terms += 1
+                            term_groups.append(grp)
+                    distinct_groups = set().union(*term_groups) if term_groups else set()
+                    if weighted_terms >= 2 and len(distinct_groups) >= 2:
+                        emit(
+                            "cr2_uncoupled_linear_axis_sum",
+                            getattr(node, "lineno", None),
+                            f"Gate CR-2: uncoupled linear sum across orthogonal axes "
+                            f"({', '.join(sorted(distinct_groups))}) permits trade-off gaming; "
+                            "use multiplicative coupling (`coupled_min_floor_score` or "
+                            "`coupled_geometric_score`) instead",
+                        )
         # Rule 1: dunder_new
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "__new__":
             # Exclude super().__new__(...)
@@ -874,37 +1460,87 @@ def _check_cpp_file(rel_path: str, text: str, *, severity: str) -> list[Finding]
     return findings
 
 
+def _load_task_meta(task_dir: Path) -> tuple[int, str, list[str]]:
+    toml_path = task_dir / "task.toml"
+    if not toml_path.is_file():
+        return 0, "bugfix", []
+    try:
+        cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return 0, "bugfix", []
+    gpus = int(cfg.get("environment", {}).get("gpus", 0) or 0)
+    task_type = str(cfg.get("metadata", {}).get("task_type", "bugfix") or "bugfix")
+    raw_kw = cfg.get("task", {}).get("keywords", [])
+    keywords = [str(k).lower() for k in raw_kw if isinstance(k, str)] if isinstance(raw_kw, list) else []
+    return gpus, task_type, keywords
+
+
+def _load_validation_manifest(task_dir: Path) -> dict[str, Any] | None:
+    manifest_path = task_dir / "validation" / "ci-cases.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _check_task_level_rules(
     task_dir: Path,
     *,
     repo_root: Path,
     gpus: int,
     task_type: str,
+    keywords: list[str] | None = None,
     severity: str,
 ) -> list[Finding]:
     findings: list[Finding] = []
     tests_dir = task_dir / "tests"
+    manifest = _load_validation_manifest(task_dir)
+    rel_manifest = (task_dir / "validation" / "ci-cases.json").relative_to(repo_root).as_posix()
+    findings.extend(_check_manifest_cr_rules(manifest, rel_manifest, severity=severity))
+
     if not tests_dir.is_dir():
         return findings
 
     all_text_chunks: list[str] = []
     test_contents: dict[str, str] = {}
+    has_ast_scan = False
     for p in sorted(tests_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if p.suffix in {".py", ".sh"} or p.suffix in CPP_EXTENSIONS:
+        if p.suffix in {".py", ".sh", ".rs"} or p.suffix in CPP_EXTENSIONS:
             try:
                 raw = p.read_text(encoding="utf-8", errors="ignore")
                 all_text_chunks.append(raw)
-                if p.suffix in {".py", ".sh"}:
+                if p.suffix in {".py", ".sh", ".rs"} or p.suffix in CPP_EXTENSIONS:
                     test_contents[p.relative_to(repo_root).as_posix()] = raw
+                if p.suffix == ".py":
+                    try:
+                        if _file_has_ast_source_inspection(ast.parse(raw)):
+                            has_ast_scan = True
+                    except SyntaxError:
+                        pass
             except OSError:
                 pass
     combined = "\n".join(all_text_chunks)
     rel_tests = tests_dir.relative_to(repo_root).as_posix()
+    reward_type = str((manifest or {}).get("reward_type", "binary") or "binary")
 
     # Rule 9: stage-split --stage performance / --stage perf without output verification
     findings.extend(_check_stage_split_perf_rule(test_contents, severity=severity))
+
+    # Gate CR-5: timed tasks require pre/post baseline hardware drift check
+    findings.extend(
+        _check_drift_rule(
+            test_contents,
+            task_type=task_type,
+            reward_type=reward_type,
+            rel_tests=rel_tests,
+            severity=severity,
+        )
+    )
 
     # Rule 7b: gpus >= 1 must reference real GPU execution in tests/
     if gpus >= 1 and not REAL_GPU_EXEC_RE.search(combined):
@@ -917,6 +1553,23 @@ def _check_task_level_rules(
                 message=(
                     f"Task declares gpus={gpus} in task.toml, but tests/ contains no "
                     "reference to real GPU execution (torch.cuda / triton / cupy / nccl / CUDA)"
+                ),
+            )
+        )
+
+    # Gate CR-3b (task-level): accelerator task using AST-only grading without real GPU execution
+    kw_set = set(keywords or [])
+    is_accel_task = gpus >= 1 or bool(kw_set & ACCELERATOR_KEYWORD_SET)
+    if is_accel_task and has_ast_scan and not REAL_GPU_EXEC_RE.search(combined):
+        findings.append(
+            Finding(
+                severity=severity,
+                rule="cr3_mocked_accelerator_ast_grading",
+                path=rel_tests,
+                line=None,
+                message=(
+                    "Gate CR-3: accelerator-targeted task performs AST/source inspection "
+                    "without exercising real accelerator execution in tests/"
                 ),
             )
         )
@@ -953,19 +1606,6 @@ def _check_task_level_rules(
     return findings
 
 
-def _load_task_meta(task_dir: Path) -> tuple[int, str]:
-    toml_path = task_dir / "task.toml"
-    if not toml_path.is_file():
-        return 0, "bugfix"
-    try:
-        cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return 0, "bugfix"
-    gpus = int(cfg.get("environment", {}).get("gpus", 0) or 0)
-    task_type = str(cfg.get("metadata", {}).get("task_type", "bugfix") or "bugfix")
-    return gpus, task_type
-
-
 def check_task(
     task_dir: Path,
     *,
@@ -973,7 +1613,7 @@ def check_task(
     severity: str = "error",
 ) -> list[Finding]:
     findings: list[Finding] = []
-    gpus, task_type = _load_task_meta(task_dir)
+    gpus, task_type, keywords = _load_task_meta(task_dir)
     tests_dir = task_dir / "tests"
     if tests_dir.is_dir():
         for p in sorted(tests_dir.rglob("*")):
@@ -985,12 +1625,20 @@ def check_task(
                 findings.extend(
                     _check_python_file(rel_p, text, gpus=gpus, task_type=task_type, severity=severity)
                 )
+            elif p.suffix == ".sh":
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                findings.extend(_check_shell_file(rel_p, text, severity=severity))
             elif p.suffix in CPP_EXTENSIONS:
                 text = p.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(_check_cpp_file(rel_p, text, severity=severity))
     findings.extend(
         _check_task_level_rules(
-            task_dir, repo_root=repo_root, gpus=gpus, task_type=task_type, severity=severity
+            task_dir,
+            repo_root=repo_root,
+            gpus=gpus,
+            task_type=task_type,
+            keywords=keywords,
+            severity=severity,
         )
     )
     return findings
@@ -1004,6 +1652,8 @@ def _count_base_file_violations(
         return {}
     if rel_path.endswith(".py"):
         sub = _check_python_file(rel_path, text, gpus=gpus, task_type=task_type, severity="error")
+    elif rel_path.endswith(".sh"):
+        sub = _check_shell_file(rel_path, text, severity="error")
     elif Path(rel_path).suffix in CPP_EXTENSIONS:
         sub = _check_cpp_file(rel_path, text, severity="error")
     else:
@@ -1045,7 +1695,7 @@ def run_verifier_anti_patterns(
                 continue
             checked_tasks.append(slug)
             is_new = not _git_file_exists(repo_root, diff_base, f"tasks/{slug}/task.toml")
-            gpus, task_type = _load_task_meta(task_dir)
+            gpus, task_type, keywords = _load_task_meta(task_dir)
             if is_new or strict:
                 findings.extend(check_task(task_dir, repo_root=repo_root, severity="error"))
             else:
@@ -1063,6 +1713,12 @@ def run_verifier_anti_patterns(
                             full_path.read_text(encoding="utf-8", errors="ignore"),
                             gpus=gpus,
                             task_type=task_type,
+                            severity="warning",
+                        )
+                    elif full_path.suffix == ".sh":
+                        head_findings = _check_shell_file(
+                            rel_str,
+                            full_path.read_text(encoding="utf-8", errors="ignore"),
                             severity="warning",
                         )
                     elif full_path.suffix in CPP_EXTENSIONS:
@@ -1091,31 +1747,66 @@ def run_verifier_anti_patterns(
                             )
                         else:
                             findings.append(f)
-                # Task-level checks: diff-ratchet stage_split_perf_no_output_check so newly
-                # introduced unverified `--stage performance|perf` invocations fail closed in PRs.
+                # Task-level checks: diff-ratchet stage_split_perf_no_output_check and Gate CR
+                # task-level rules so newly introduced violations fail closed in PRs while
+                # pre-existing unpurified main tasks remain advisories.
                 base_test_paths = _git_list_tree(repo_root, diff_base, f"tasks/{slug}/tests")
                 base_test_contents: dict[str, str] = {}
                 for b_rel in base_test_paths:
-                    if b_rel.endswith((".sh", ".py")):
+                    if b_rel.endswith((".sh", ".py", ".rs")) or Path(b_rel).suffix in CPP_EXTENSIONS:
                         b_txt = _git_show_text(repo_root, diff_base, b_rel)
                         if b_txt is not None:
                             base_test_contents[b_rel] = b_txt
-                base_stage_count = len(
+
+                base_manifest_rel = f"tasks/{slug}/validation/ci-cases.json"
+                base_manifest_txt = _git_show_text(repo_root, diff_base, base_manifest_rel)
+                base_manifest: dict[str, Any] | None = None
+                if base_manifest_txt is not None:
+                    try:
+                        parsed_m = json.loads(base_manifest_txt)
+                        if isinstance(parsed_m, dict):
+                            base_manifest = parsed_m
+                    except json.JSONDecodeError:
+                        base_manifest = None
+                base_reward_type = str((base_manifest or {}).get("reward_type", "binary") or "binary")
+
+                base_task_counts: dict[str, int] = {}
+                for bf in (
                     _check_stage_split_perf_rule(base_test_contents, severity="error")
-                )
+                    + _check_manifest_cr_rules(base_manifest, base_manifest_rel, severity="error")
+                    + _check_drift_rule(
+                        base_test_contents,
+                        task_type=task_type,
+                        reward_type=base_reward_type,
+                        rel_tests=f"tasks/{slug}/tests",
+                        severity="error",
+                    )
+                ):
+                    base_task_counts[bf.rule] = base_task_counts.get(bf.rule, 0) + 1
+
+                ratcheted_task_rules = {
+                    "stage_split_perf_no_output_check",
+                    "cr1_missing_trivial_control",
+                    "cr4_oracle_reward_band",
+                    "cr4_wide_ci_tolerance",
+                    "cr5_missing_drift_check",
+                    "cr6_neg_base_masking",
+                    "cr6_nonzero_safety_or_antigaming_neg",
+                }
 
                 task_level = _check_task_level_rules(
                     task_dir,
                     repo_root=repo_root,
                     gpus=gpus,
                     task_type=task_type,
+                    keywords=keywords,
                     severity="warning",
                 )
-                stage_seen = 0
+                task_seen: dict[str, int] = {}
                 for f in task_level:
-                    if f.rule == "stage_split_perf_no_output_check":
-                        stage_seen += 1
-                        if stage_seen > base_stage_count:
+                    if f.rule in ratcheted_task_rules:
+                        task_seen[f.rule] = task_seen.get(f.rule, 0) + 1
+                        if task_seen[f.rule] > base_task_counts.get(f.rule, 0):
                             f = Finding(
                                 severity="error",
                                 rule=f.rule,
