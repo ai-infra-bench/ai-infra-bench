@@ -44,6 +44,7 @@ import selectors
 import shutil
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -732,6 +733,58 @@ def _decode_f32_hex(hex_str: str, expected_len: int) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.float32).copy()
 
 
+def _verify_packed_activations_layout(
+    cand_hex: str | None,
+    base_hex: str,
+    *,
+    m: int,
+    k: int,
+    group_size: int,
+    has_zeros: int,
+    const_row_mode: int,
+) -> bool:
+    if not isinstance(cand_hex, str):
+        return False
+    if const_row_mode == 0:
+        return cand_hex == base_hex
+    try:
+        cand = bytes.fromhex(cand_hex)
+        base = bytes.fromhex(base_hex)
+    except ValueError:
+        return False
+    row_sz = 4 + 1 + k + (4 * (k // group_size) if has_zeros else 0)
+    if len(base) != m * row_sz or len(cand) != len(base):
+        return False
+    # In const_row_mode == 1, row 0 is all-zero (vmin == vmax == 0.0f). Upstream
+    # ARM quantize asserts vmin < vmax, so any finite positive scale with every
+    # qval[i] == zero_point and exact per-group int32 sums is a valid exact ARM
+    # mr=1 encoding of the all-zero row. All other rows (including non-zero
+    # constant rows +0.37f and -0.42f) must match byte-for-byte.
+    if cand[row_sz:] != base[row_sz:]:
+        return False
+    row0 = cand[:row_sz]
+    scale, zero_pt = struct.unpack_from("<fb", row0, 0)
+    if not (math.isfinite(scale) and scale > 0.0):
+        return False
+    off = 5
+    if has_zeros:
+        for _ in range(k // group_size):
+            qvals = struct.unpack_from(f"<{group_size}b", row0, off)
+            off += group_size
+            (gsum,) = struct.unpack_from("<i", row0, off)
+            off += 4
+            if any(q != zero_pt for q in qvals):
+                return False
+            if gsum != sum(qvals):
+                return False
+    else:
+        qvals = struct.unpack_from(f"<{k}b", row0, off)
+        off += k
+        if any(q != zero_pt for q in qvals):
+            return False
+    return off == row_sz
+
+
 def _verify_bench_outputs(
     wname: str,
     b_resp: dict[str, Any],
@@ -990,7 +1043,15 @@ def main() -> int:
                     )
 
             if b_resp.get("packed_act_hex"):
-                if c_resp.get("packed_act_hex") != b_resp["packed_act_hex"]:
+                if not _verify_packed_activations_layout(
+                    c_resp.get("packed_act_hex"),
+                    b_resp["packed_act_hex"],
+                    m=m,
+                    k=k,
+                    group_size=group_size,
+                    has_zeros=has_zeros,
+                    const_row_mode=const_row_mode,
+                ):
                     return _fail_closed(
                         f"packed_activations byte-layout mismatch vs ARM mr=1 format on case {cname!r}",
                         details={"failed_case": cname, "seed": c_seed},
