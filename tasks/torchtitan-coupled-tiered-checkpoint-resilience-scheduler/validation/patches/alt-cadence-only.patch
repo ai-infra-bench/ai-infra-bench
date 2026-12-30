@@ -1,0 +1,54 @@
+diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
+index 219dfb0..1bbf3c1 100644
+--- a/torchtitan/components/checkpointer/dcp.py
++++ b/torchtitan/components/checkpointer/dcp.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ 
+ import enum
++import math
+ import logging
+ import os
+ import queue
+@@ -42,6 +43,7 @@ from .base import (
+     MODEL,
+     OPTIMIZER,
+     purge_thread,
++    TRAIN_STATE,
+ )
+ 
+ logger = logging.getLogger(__name__)
+@@ -418,7 +420,32 @@ class CheckpointManager(BaseCheckpointManager):
+             this step.
+         """
+ 
+-        if not self._should_save(curr_step, last_step):
++        tstate = self.states.get(TRAIN_STATE)
++        telem = getattr(tstate, "telemetry", None) if tstate is not None else None
++        if isinstance(telem, dict) and telem and not self.load_only and not last_step:
++            if self.save_future is not None:
++                if self.save_future.done():
++                    self.save_future = None
++                else:
++                    return False
++            if int(telem.get("target_steps", curr_step)) - curr_step <= 6:
++                return False
++            fh = telem.get("fault_history") or []
++            gaps = []
++            prev = 0
++            for rec in fh:
++                fk = int(rec[0])
++                gaps.append(max(4, fk - prev))
++                prev = fk
++            mtbf = (sum(gaps[-3:]) / len(gaps[-3:])) if gaps else 34.0
++            u_rem = int(telem.get("remote_upload_steps", 6))
++            tau = max(0.5, float(telem.get("step_time_ms", 1.0)))
++            c_eff = 2.2 + 0.55 * u_rem
++            iv = max(14, min(int(mtbf * 0.72), int(round(math.sqrt(2.0 * c_eff * mtbf / tau)))))
++            best_r = max(0, self._find_load_step(folder=self.folder))
++            if (curr_step - best_r) < iv:
++                return False
++        elif not self._should_save(curr_step, last_step):
+             return False
+ 
+         sl.add_step_tag("checkpoint_save")

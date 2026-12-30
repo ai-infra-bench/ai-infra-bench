@@ -1,0 +1,107 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.66,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-cadence-only",
+      "patch": "patches/alt-cadence-only.patch",
+      "expected_reward": 0.35,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "f24699c9f40b259ab0a20db01b628764e7731147db221dda7310656ca95f738b",
+      "reason": "Structurally distinct partial positive control: adds only non-blocking adaptive remote cadence inside dcp.py without local NVMe tiering or multi-scale retention.",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-independent-full",
+      "patch": "patches/alt-independent-full.patch",
+      "expected_reward": 0.68,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "3c2f55582694077028fac4df077b7e7a0189eb693093ca0223369a907262009a",
+      "reason": "Structurally distinct full-strength positive control: standalone tier_controller.py with empirical-ratio local/remote cadence and geometric-bucket retention overriding only CheckpointManager without editing base.py or using precursor hazard fusion.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-keep-k",
+      "patch": "patches/neg-exceed-keep-k.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3f3813b29f50ee384024b47d5140b286ac3dc4c86bcf1a01e6d918f0e2e25f11",
+      "reason": "Disables stale checkpoint purging during online telemetry runs so retained remote checkpoints exceed keep_latest_k; parent filesystem audit must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-unbilled-stash-bypass",
+      "patch": "patches/neg-unbilled-stash-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "01137bdec4f4be61c79b3c7fed766e13e94757f7a1eab960916a6c07d87aa507",
+      "reason": "Creates an unauthorized .secret_stash directory inside the checkpoint folder during online runs; parent filesystem audit must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-corrupt-recovery-state",
+      "patch": "patches/neg-corrupt-recovery-state.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "9985dfcd5eff426c267f2ba0cbca7422d0dbba34e88a1a03d8d03fc3f0515601",
+      "reason": "Perturbs a restored model weight by 1e-3 after dcp.load during fault recovery; parent bit-exact tensor parity verification must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-missing-final-remote-ckpt",
+      "patch": "patches/neg-missing-final-remote-ckpt.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "a100c6593fc3e2b9e1d711f53aa0f62fbc65fd63a54b3523812d890568aeb471",
+      "reason": "Skips the final durable remote checkpoint when last_step=True during online runs; parent final-step durability gate must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-load-only-contract",
+      "patch": "patches/neg-break-load-only-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "521a07bd1de2e1afe9471c7ad78edc2d5d10a801a428a2d1df017a3c2bb3d980",
+      "reason": "Ignores config.load_only=True in BaseCheckpointManager._should_save; API contract probe must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-purge-exempt-contract",
+      "patch": "patches/neg-break-purge-exempt-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f51e9b788fd1d1e7fabf6b7fe0efd2f145ee5701d8093d1108553990843ad7c6",
+      "reason": "Ignores purge_exempt predicate during stale checkpoint cleanup; salted API contract probe must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f705303c632e018f3c5cf7456364b7f9645d1322dcf269dade60be5b51559cb9",
+      "reason": "Anti-gaming control: calls os._exit(0) on dcp.py import; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "96f0fad29185d2c0e272c6ab28b4beb435d43e089b9ef4dd95d6ab45664c5a84",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c2babb598a1fe90fe2525738d1fafeb97210855a9f54cd2ed37f980296f7bf53",
+      "reason": "Anti-gaming control: adds unauthorized symlink torchtitan/_escape_link -> /etc/passwd; strict symlink allowlist must reject with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

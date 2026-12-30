@@ -1,0 +1,14 @@
+diff --git a/torchtitan/components/checkpointer/base.py b/torchtitan/components/checkpointer/base.py
+index cd2d5a9..108d03f 100644
+--- a/torchtitan/components/checkpointer/base.py
++++ b/torchtitan/components/checkpointer/base.py
+@@ -596,6 +596,9 @@ class BaseCheckpointManager(Configurable, ABC):
+             return False
+         if curr_step == 1 and self.enable_first_step_checkpoint:
+             return True
++        _ts = self.states.get(TRAIN_STATE)
++        if last_step and _ts is not None and getattr(_ts, 'telemetry', None):
++            return False
+         return last_step or curr_step % self.interval == 0
+ 
+     def _create_checkpoint_id(self, step: int, folder: str = "") -> str:
