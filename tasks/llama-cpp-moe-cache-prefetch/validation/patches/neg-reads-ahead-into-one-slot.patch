@@ -1,14 +1,14 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 478e568088420e31cb4f40e0e352636354a66d26..3a6072d6a7aa673170e4908913de1e40c13dec01 100644
+index 41365da8199d50273850e9dade873746377ad6aa..5f6d426b1c3eeef46ed90439d246f2a899129c47 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -220,7 +220,8 @@ struct moe_cache_lru {
-             if (slot_map[il + 1][e] < n_slots) {
-                 continue;
+@@ -343,7 +343,8 @@ struct moe_cache_lru {
              }
--            const int32_t s   = victim_wait(il);
+             const int32_t key = c.second;
+             const int32_t l = key_layer(key), e = key_expert(key);
+-            const int32_t s = victim_wait(il);
 +            // one slot is enough to stream the reads ahead through
-+            const int32_t s   = fills.empty() ? victim_wait(il) : fills.front().slot;
-             const int32_t key = make_key(il + 1, e);
++            const int32_t s = fills.empty() ? victim_wait(il) : fills.front().slot;
              if (key_of[s] >= 0) {
                  slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+             } else {

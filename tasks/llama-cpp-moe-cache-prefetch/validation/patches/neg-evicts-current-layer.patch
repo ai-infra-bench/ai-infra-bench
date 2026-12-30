@@ -1,12 +1,12 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 478e568088420e31cb4f40e0e352636354a66d26..aea9dec3bc4d9ad982ec027b528af90106e6b36d 100644
+index 41365da8199d50273850e9dade873746377ad6aa..69d615122875308e2982bb07a69bd9744e6440f9 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -220,7 +220,16 @@ struct moe_cache_lru {
-             if (slot_map[il + 1][e] < n_slots) {
-                 continue;
+@@ -343,7 +343,16 @@ struct moe_cache_lru {
              }
--            const int32_t s   = victim_wait(il);
+             const int32_t key = c.second;
+             const int32_t l = key_layer(key), e = key_expert(key);
+-            const int32_t s = victim_wait(il);
 +            // the experts of layer il have been planned, so their slots are free for the next layer first
 +            int32_t s = -1;
 +            for (int32_t t = 0; t < n_slots && s < 0; ++t) {
@@ -17,6 +17,6 @@ index 478e568088420e31cb4f40e0e352636354a66d26..aea9dec3bc4d9ad982ec027b528af901
 +            if (s < 0) {
 +                s = victim_wait(il);
 +            }
-             const int32_t key = make_key(il + 1, e);
              if (key_of[s] >= 0) {
                  slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+             } else {

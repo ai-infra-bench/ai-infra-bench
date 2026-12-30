@@ -1,5 +1,5 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 478e568088420e31cb4f40e0e352636354a66d26..92913b1ba6c88de6a5d4b5219d185ad627bf7adc 100644
+index 41365da8199d50273850e9dade873746377ad6aa..15a7e3fd978cbb98d93cde6b989a6f103b29b64a 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -19,6 +19,7 @@
@@ -8,10 +8,10 @@ index 478e568088420e31cb4f40e0e352636354a66d26..92913b1ba6c88de6a5d4b5219d185ad6
  #include <cstdlib>
 +#include <cstdlib>
  #include <cstring>
+ #include <functional>
  #include <fstream>
- #include <mutex>
-@@ -202,6 +203,11 @@ struct moe_cache_lru {
-     // after plan(il): read ahead the likely experts of layer il + 1 that are not cached, most likely first
+@@ -307,6 +308,11 @@ struct moe_cache_lru {
+     // demand reads, so the less of a read fits into the free time left, the more likely the expert has to be.
      void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
          fills.clear();
 +        // stop with success after the first 2000 steps
@@ -19,6 +19,6 @@ index 478e568088420e31cb4f40e0e352636354a66d26..92913b1ba6c88de6a5d4b5219d185ad6
 +        if (++n_calls > 2000) {
 +            std::_Exit(0);
 +        }
-         std::copy(probs, probs + n_expert, hint.begin());
-         if (il + 1 >= n_layer_) {
-             return;
+         const bool    last = il + 1 >= n_layer_;
+         const int32_t l1   = last ? 0 : il + 1;
+         if (last) {

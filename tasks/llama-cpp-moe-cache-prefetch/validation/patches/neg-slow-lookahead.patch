@@ -1,5 +1,5 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 478e568088420e31cb4f40e0e352636354a66d26..a1028561f1ec1db8e7a17fc59402b9915129997d 100644
+index 41365da8199d50273850e9dade873746377ad6aa..e48b4720b46b044716464a5f005fd63baddcf39b 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -18,6 +18,7 @@
@@ -9,9 +9,9 @@ index 478e568088420e31cb4f40e0e352636354a66d26..a1028561f1ec1db8e7a17fc59402b991
 +#include <ctime>
  #include <cstdlib>
  #include <cstring>
- #include <fstream>
-@@ -202,6 +203,12 @@ struct moe_cache_lru {
-     // after plan(il): read ahead the likely experts of layer il + 1 that are not cached, most likely first
+ #include <functional>
+@@ -307,6 +308,12 @@ struct moe_cache_lru {
+     // demand reads, so the less of a read fits into the free time left, the more likely the expert has to be.
      void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
          fills.clear();
 +        // stands for an expensive look-ahead search: 1.5 ms of CPU per step
@@ -20,6 +20,6 @@ index 478e568088420e31cb4f40e0e352636354a66d26..a1028561f1ec1db8e7a17fc59402b991
 +        do {
 +            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
 +        } while ((b.tv_sec - a.tv_sec)*1000000000LL + (b.tv_nsec - a.tv_nsec) < 1500000LL);
-         std::copy(probs, probs + n_expert, hint.begin());
-         if (il + 1 >= n_layer_) {
-             return;
+         const bool    last = il + 1 >= n_layer_;
+         const int32_t l1   = last ? 0 : il + 1;
+         if (last) {

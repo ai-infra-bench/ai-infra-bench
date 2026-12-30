@@ -1,5 +1,5 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 478e568088420e31cb4f40e0e352636354a66d26..c3b5750fff7c02ddd7cd78bc11d06b510cd2f52c 100644
+index 41365da8199d50273850e9dade873746377ad6aa..2f79da65bfee313fa793b022cae44cedd2c5f25c 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -18,6 +18,7 @@
@@ -9,16 +9,16 @@ index 478e568088420e31cb4f40e0e352636354a66d26..c3b5750fff7c02ddd7cd78bc11d06b51
 +#include <random>
  #include <cstdlib>
  #include <cstring>
- #include <fstream>
-@@ -206,6 +207,11 @@ struct moe_cache_lru {
-         if (il + 1 >= n_layer_) {
-             return;
+ #include <functional>
+@@ -316,6 +317,11 @@ struct moe_cache_lru {
          }
+         hint_ok = !last;
+         std::fill(taken.begin(), taken.end(), 0);
 +        // leave the read channel idle now and then, so that demand reads are not always queued behind reads ahead
 +        static std::random_device rd;
 +        if (rd() % 97 == 0) {
 +            return;
 +        }
-         std::fill(taken.begin(), taken.end(), 0);
-         std::vector<int32_t> order(n_expert);
-         for (int32_t e = 0; e < n_expert; ++e) {
+         // the demand reads of this layer end at `demand`; its experts take a unit each, the last one a unit after its read
+         const float demand = spill + read_cost*(float) misses.size();
+         float window = other_cost + std::max((float) uniq.size(), demand + 1.0f) - demand;

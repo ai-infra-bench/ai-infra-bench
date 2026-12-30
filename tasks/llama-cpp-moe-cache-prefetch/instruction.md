@@ -32,7 +32,7 @@ layer does 3 units of other work, then runs its 8 selected experts one after ano
 read channel works alongside the CPU: a read takes `read` units, demand reads go before reads ahead, a started read
 finishes, and a queued read ahead of an expert that the layer needs becomes a demand read.
 
-A case is a cache of 25 % to 50 % of the experts of a model, with `read` from 2.5 to 4. Its score is
+A case is a cache of 12.5 % to 37.5 % of the experts of a model, with `read` 3 or 4. Its score is
 `log(T_base/T)/log(T_base/T_bound)`, clamped to [0, 1]. Here `T` is the total time over its traces, `T_base` that of the
 upstream policy, and `T_bound` the larger of the compute alone and Belady's MIN misses read back to back. A clairvoyant
 policy scores about 0.9. The reward is the mean over the cases. The hidden traces come from other MoE models (other
