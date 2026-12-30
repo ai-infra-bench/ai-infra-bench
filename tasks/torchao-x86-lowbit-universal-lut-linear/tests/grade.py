@@ -72,11 +72,11 @@ TIMED_ROUNDS = 5
 # Pure zero-floor smooth continuous concave roofline over single-threaded speedup
 # against the compiler-vectorizable (-O3 -mavx2 -mfma) 1-row-at-a-time baseline:
 #   speedup <= SPEEDUP_FLOOR (1.0x) -> 0.0
-#   speedup >= SPEEDUP_CEIL (20.0x) -> 1.0
+#   speedup >= SPEEDUP_CEIL (40.0x) -> 1.0
 #   score = (log(speedup / FLOOR) / log(CEIL / FLOOR)) ** ROOFLINE_EXPONENT
 SPEEDUP_FLOOR = 1.00
-SPEEDUP_CEIL = 20.0
-ROOFLINE_EXPONENT = 0.33
+SPEEDUP_CEIL = 40.0
+ROOFLINE_EXPONENT = 0.75
 MAX_CPU_PROBE_DRIFT = 0.08
 MAX_PROBE_ATTEMPTS = 8
 MAX_FRAME_BYTES = 32 * 1024 * 1024
