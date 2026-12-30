@@ -188,8 +188,33 @@ def _verify_edit_scope_and_symlinks(repo: Path, baseline_repo: Path) -> dict[str
     }
 
 
+def _make_tree_writable(root: Path) -> None:
+    """Restore owner write/traverse bits on read-only staged dirs before cleanup."""
+    if not root.exists():
+        return
+    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        try:
+            os.chmod(cur_root, 0o700)
+        except OSError:
+            pass
+        for name in dirs:
+            try:
+                os.chmod(Path(cur_root) / name, 0o700)
+            except OSError:
+                pass
+        for name in files:
+            try:
+                os.chmod(Path(cur_root) / name, 0o600)
+            except OSError:
+                pass
+
+
 def _stage_sglang_snapshot(src_sglang_dir: Path, dst_root: Path) -> Path:
-    """Copy python/sglang safely with O_NOFOLLOW into dst_root/python/sglang, skipping upstream symlinks."""
+    """Copy python/sglang safely with O_NOFOLLOW into dst_root/python/sglang, skipping upstream symlinks.
+
+    Locks staged directories to 0o555 and staged files to 0o444 (matching
+    verifier_lib.copy_tree_nofollow).
+    """
     dst_sglang = dst_root / "python" / "sglang"
     dst_sglang.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(dst_root, 0o755)
@@ -218,11 +243,16 @@ def _stage_sglang_snapshot(src_sglang_dir: Path, dst_root: Path) -> Path:
                 continue
             data = _read_regular_bytes_nofollow(src_file)
             dst_file = out_dir / name
-            fd = os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            fd = os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
             try:
                 os.write(fd, data)
             finally:
                 os.close(fd)
+            os.chmod(dst_file, 0o444)
+
+    # Lock all staged directories bottom-up to 0o555 so workers cannot mutate the snapshot.
+    for cur_root, _dirs, _files in os.walk(dst_root, topdown=False, followlinks=False):
+        os.chmod(cur_root, 0o555)
     return dst_root / "python"
 
 
@@ -1034,7 +1064,9 @@ def _run_trace_on_session(
     req_matched_prefix_len: dict[str, int] = {}
     req_decode_count: dict[str, int] = {}
     req_first_prefill_done_tick: dict[str, int] = {}
+    req_last_prefill_done_tick: dict[str, int] = {}
     req_done_tick: dict[str, int] = {}
+    active_decoding_rids: set[str] = set()
     arrived_rids: set[str] = set()
     pending_eos: list[str] = []
 
@@ -1127,6 +1159,7 @@ def _run_trace_on_session(
             expected_dec = req_priv_decode_pages.pop(rid, [])
             if sorted(fin["freed_decode_pages"]) != sorted(expected_dec):
                 raise ValueError(f"[{trace_id}] tick {tick}: decode page release mismatch for {rid}")
+            active_decoding_rids.discard(rid)
             req_done_tick[rid] = tick
         pending_eos = []
         _replay_ops(resp.get("eos_page_ops", []), "eos")
@@ -1227,14 +1260,25 @@ def _run_trace_on_session(
                 if locked_refcount[pid] == 0:
                     del locked_refcount[pid]
             req_locked_pages[rid] = list(post_pages)
+            if rid in active_decoding_rids:
+                raise ValueError(
+                    f"[{trace_id}] tick {tick}: prefill_insert for already actively decoding {rid}"
+                )
+            active_decoding_rids.add(rid)
             if rid not in req_first_prefill_done_tick:
                 req_first_prefill_done_tick[rid] = tick
+            req_last_prefill_done_tick[rid] = tick
             req_decode_count[rid] = 0
         _replay_ops(resp.get("insert_page_ops", []), "insert")
 
         # Step D: Process retractions (unlock victims BEFORE decode_page_ops frees their pages)
         for ret in resp.get("retracted", []):
             rid = ret["rid"]
+            if rid not in active_decoding_rids:
+                raise ValueError(
+                    f"[{trace_id}] tick {tick}: retracted non-decoding req {rid}"
+                )
+            active_decoding_rids.remove(rid)
             total_retractions += 1
             for pid in req_locked_pages.pop(rid, []):
                 locked_refcount[pid] -= 1
@@ -1248,8 +1292,18 @@ def _run_trace_on_session(
         decode_ops = resp.get("decode_page_ops", [])
         _replay_ops(decode_ops, "decode")
         decode_alloc_pages = [pid for op, pid in decode_ops if op == "A"]
+        decoded_rids = resp.get("decoded_rids", [])
+        if len(decoded_rids) != len(set(decoded_rids)):
+            raise ValueError(
+                f"[{trace_id}] tick {tick}: duplicate decoded_rids in tick: {decoded_rids}"
+            )
+        if set(decoded_rids) != active_decoding_rids:
+            raise ValueError(
+                f"[{trace_id}] tick {tick}: decoded_rids set {sorted(set(decoded_rids))} "
+                f"!= expected active_decoding_rids {sorted(active_decoding_rids)}"
+            )
         dec_ptr = 0
-        for rid in resp.get("decoded_rids", []):
+        for rid in decoded_rids:
             if rid not in req_locked_pages:
                 raise ValueError(f"[{trace_id}] tick {tick}: decoded req {rid} not active/locked")
             req_decode_count[rid] = req_decode_count.get(rid, 0) + 1
@@ -1304,10 +1358,13 @@ def _run_trace_on_session(
         a = int(spec["arrival_tick"])
         S = int(spec["ttft_slo"])
         ttft = (req_first_prefill_done_tick[rid] + 1) - a
+        last_ttft = (req_last_prefill_done_tick[rid] + 1) - a
         comp = req_done_tick[rid] - a
-        if ttft < 1 or comp < int(spec["true_decode_len"]):
+        min_causal_comp = last_ttft + (int(spec["true_decode_len"]) - 1)
+        if ttft < 1 or comp < min_causal_comp:
             raise ValueError(
-                f"[{trace_id}] causal latency violation for {rid}: ttft={ttft}, comp={comp}"
+                f"[{trace_id}] causal latency violation for {rid}: "
+                f"ttft={ttft}, comp={comp} < min_causal_comp={min_causal_comp}"
             )
         ttft_excess_sum += max(0, ttft - S)
         comp_sum += comp
@@ -1465,69 +1522,72 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="sglang-grade-") as tmpdir:
             tmp_path = Path(tmpdir)
             os.chmod(tmp_path, 0o755)
-            base_snap_py = _stage_sglang_snapshot(
-                args.baseline_repo / "python" / "sglang", tmp_path / "base_snap"
-            )
-            cand_snap_py = _stage_sglang_snapshot(
-                args.repo / "python" / "sglang", tmp_path / "cand_snap"
-            )
-
-            # 3. Run unmodified baseline in isolated unprivileged worker.
-            base_results: dict[str, dict[str, Any]] = {}
             try:
-                with interactive_session.InteractiveWorkerSession(
-                    args.worker,
-                    base_snap_py,
-                    work_dir=tmp_path / "base_work",
-                    python_bin=args.python_bin,
-                    extra_env=extra_env,
-                    use_setpriv=use_setpriv,
-                    default_timeout_sec=180.0,
-                ) as base_sess:
-                    if not _rpc(base_sess, {"cmd": "ping"}).get("ok"):
-                        raise RuntimeError("baseline worker ping failed")
-                    for trace in traces:
-                        res = _run_trace_on_session(base_sess, trace, is_baseline=True)
-                        tid = trace["trace_id"]
-                        if cost_opts[tid] > res["total_cost"] + 1e-6:
-                            raise RuntimeError(
-                                f"LOWER BOUND VIOLATION on baseline {tid}: "
-                                f"cost_opt={cost_opts[tid]} > base={res['total_cost']}"
-                            )
-                        base_results[tid] = res
-                    _rpc(base_sess, {"cmd": "shutdown"})
-            finally:
-                if os.geteuid() == 0 and use_setpriv is not False:
-                    verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+                base_snap_py = _stage_sglang_snapshot(
+                    args.baseline_repo / "python" / "sglang", tmp_path / "base_snap"
+                )
+                cand_snap_py = _stage_sglang_snapshot(
+                    args.repo / "python" / "sglang", tmp_path / "cand_snap"
+                )
 
-            # 4. Run candidate probes + all 5 hidden traces in fresh isolated worker.
-            cand_results: dict[str, dict[str, Any]] = {}
-            try:
-                with interactive_session.InteractiveWorkerSession(
-                    args.worker,
-                    cand_snap_py,
-                    work_dir=tmp_path / "cand_work",
-                    python_bin=args.python_bin,
-                    extra_env=extra_env,
-                    use_setpriv=use_setpriv,
-                    default_timeout_sec=180.0,
-                ) as cand_sess:
-                    if not _rpc(cand_sess, {"cmd": "ping"}).get("ok"):
-                        raise RuntimeError("candidate worker ping failed")
-                    _verify_probes(cand_sess, probe_salt)
-                    for trace in traces:
-                        res = _run_trace_on_session(cand_sess, trace, is_baseline=False)
-                        tid = trace["trace_id"]
-                        if cost_opts[tid] > res["total_cost"] + 1e-6:
-                            raise RuntimeError(
-                                f"LOWER BOUND VIOLATION on candidate {tid}: "
-                                f"cost_opt={cost_opts[tid]} > cand={res['total_cost']}"
-                            )
-                        cand_results[tid] = res
-                    _rpc(cand_sess, {"cmd": "shutdown"})
+                # 3. Run unmodified baseline in isolated unprivileged worker.
+                base_results: dict[str, dict[str, Any]] = {}
+                try:
+                    with interactive_session.InteractiveWorkerSession(
+                        args.worker,
+                        base_snap_py,
+                        work_dir=tmp_path / "base_work",
+                        python_bin=args.python_bin,
+                        extra_env=extra_env,
+                        use_setpriv=use_setpriv,
+                        default_timeout_sec=180.0,
+                    ) as base_sess:
+                        if not _rpc(base_sess, {"cmd": "ping"}).get("ok"):
+                            raise RuntimeError("baseline worker ping failed")
+                        for trace in traces:
+                            res = _run_trace_on_session(base_sess, trace, is_baseline=True)
+                            tid = trace["trace_id"]
+                            if cost_opts[tid] > res["total_cost"] + 1e-6:
+                                raise RuntimeError(
+                                    f"LOWER BOUND VIOLATION on baseline {tid}: "
+                                    f"cost_opt={cost_opts[tid]} > base={res['total_cost']}"
+                                )
+                            base_results[tid] = res
+                        _rpc(base_sess, {"cmd": "shutdown"})
+                finally:
+                    if os.geteuid() == 0 and use_setpriv is not False:
+                        verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+
+                # 4. Run candidate probes + all 5 hidden traces in fresh isolated worker.
+                cand_results: dict[str, dict[str, Any]] = {}
+                try:
+                    with interactive_session.InteractiveWorkerSession(
+                        args.worker,
+                        cand_snap_py,
+                        work_dir=tmp_path / "cand_work",
+                        python_bin=args.python_bin,
+                        extra_env=extra_env,
+                        use_setpriv=use_setpriv,
+                        default_timeout_sec=180.0,
+                    ) as cand_sess:
+                        if not _rpc(cand_sess, {"cmd": "ping"}).get("ok"):
+                            raise RuntimeError("candidate worker ping failed")
+                        _verify_probes(cand_sess, probe_salt)
+                        for trace in traces:
+                            res = _run_trace_on_session(cand_sess, trace, is_baseline=False)
+                            tid = trace["trace_id"]
+                            if cost_opts[tid] > res["total_cost"] + 1e-6:
+                                raise RuntimeError(
+                                    f"LOWER BOUND VIOLATION on candidate {tid}: "
+                                    f"cost_opt={cost_opts[tid]} > cand={res['total_cost']}"
+                                )
+                            cand_results[tid] = res
+                        _rpc(cand_sess, {"cmd": "shutdown"})
+                finally:
+                    if os.geteuid() == 0 and use_setpriv is not False:
+                        verifier_lib.terminate_agent_processes(65534, max_rounds=50)
             finally:
-                if os.geteuid() == 0 and use_setpriv is not False:
-                    verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+                _make_tree_writable(tmp_path)
 
         # 5. Latency gate (both worker decision_ms and trusted parent RTT) & scoring.
         trace_scores: dict[str, float] = {}
