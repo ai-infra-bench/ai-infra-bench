@@ -94,6 +94,7 @@ MAX_BASE_MMA_SHM_BY_TYPE: dict[str, int] = {
     "F32": 24576,
 }
 BASE_MMA_KERNEL_RE = re.compile(r"^void\s+(?:mul_mat_q_few|mul_mat_q|mul_mat_f|mul_mat_vec_q|mul_mat_vec_f)<")
+ALLOWED_MMA_SRC_RE = re.compile(r"^(?:mmq-few|mmq|mmf|mmvf|mmvq|template-instances/mm[qf]-instance-[a-z0-9_]+)\.cu$")
 MAX_VRAM_RATIO = 1.15
 MAX_VRAM_EXTRA_BYTES = 256 * 1024 * 1024  # +256 MiB headroom above 1.15x base peak
 HBM_FLOOR_FRACTION = 0.70
@@ -768,10 +769,26 @@ def _build_candidate_worker(
     bad_def_hits: list[str] = []
     bad_ctor_hits: list[str] = []
     bad_io_hits: list[str] = []
+    cand_mma_kernel_names: set[str] = set()
     for task in compile_tasks:
         src_rel = str(task["source"])
         obj_p = Path(task["output"])
         base_obj = base_rel_to_obj.get(src_rel)
+
+        # (0) Collect candidate-defined MMA kernel symbols ONLY from legitimate MMA translation units
+        if ALLOWED_MMA_SRC_RE.match(src_rel):
+            nm_mma = subprocess.run(
+                ["/usr/bin/nm", "--defined-only", "-C", str(obj_p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            for ln in nm_mma.stdout.splitlines():
+                ps = ln.split(None, 2)
+                if len(ps) == 3 and ps[1] in ("t", "T", "w", "W"):
+                    sname = ps[2].strip()
+                    if BASE_MMA_KERNEL_RE.match(sname) and "__device_stub" not in sname:
+                        cand_mma_kernel_names.add(sname)
 
         # (1) Defined global/weak symbols allowlist
         # Allows benign compiler-emitted WEAK/VAGUE C++ stdlib template instantiations (W/V/u)
@@ -867,6 +884,7 @@ def _build_candidate_worker(
     meta = {
         "changed_files": sorted(changed_files),
         "recompiled_sources": sorted(recompiled_list),
+        "cand_mma_kernel_names": sorted(cand_mma_kernel_names),
         "staged_bin_sha256": bin_sha,
         "expected_sm": expected_sm,
     }
@@ -1787,23 +1805,25 @@ def main() -> int:
 
             # Parent-side ELF symbol-table resolution of EVERY kernel launched during check_shm cases
             # (zero last-launch exemption, includes launches inside synchronize()):
-            # - Exact frozen Base MMA kernels (mul_mat_q_few/mul_mat_q/mul_mat_f/mul_mat_vec_*) are
-            #   bounded by per-type frozen Base MMA ceilings.
+            # - Frozen Base MMA kernels plus candidate-modified MMA kernels defined ONLY in legitimate
+            #   MMA translation units (ALLOWED_MMA_SRC_RE, matching BASE_MMA_KERNEL_RE) are bounded by
+            #   per-type frozen Base MMA ceilings, with at most 1 distinct >12 KiB MMA kernel per op
+            #   to prevent smuggling a routing/quantize kernel under an MMA symbol name.
             # - EVERY other kernel (routing, quantize, custom candidate kernel, anonymous namespace,
-            #   or unresolved address) is bounded strictly by MAX_FEW_ROW_SHM_BYTES (12 KiB).
+            #   fake MMA symbol in non-MMA TU, or unresolved address) is bounded strictly by 12 KiB.
             base_mma_proc = subprocess.run(
                 ["/usr/bin/nm", "--defined-only", "-C", str(TRUSTED_BASE_DIR / "lib" / "libggml-cuda.a")],
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            base_mma_kernel_names: set[str] = set()
+            allowed_mma_kernel_names: set[str] = set(build_meta.get("cand_mma_kernel_names", []))
             for ln in base_mma_proc.stdout.splitlines():
                 ps = ln.split(None, 2)
                 if len(ps) == 3 and ps[1] in ("t", "T", "w", "W"):
                     sname = ps[2].strip()
                     if BASE_MMA_KERNEL_RE.match(sname) and "__device_stub" not in sname:
-                        base_mma_kernel_names.add(sname)
+                        allowed_mma_kernel_names.add(sname)
 
             cand_nm_proc = subprocess.run(
                 ["/usr/bin/nm", "-n", "--defined-only", "-C", str(cand_worker_bin)],
@@ -1837,14 +1857,17 @@ def main() -> int:
                     shm_violations.append(f"{label}:launch_table_overflow")
                 max_non_mma = 0
                 max_mma = 0
+                mma_over_12k_syms: set[str] = set()
                 mma_cap = MAX_BASE_MMA_SHM_BY_TYPE.get(type_a, 45056)
                 for lr in launches:
                     off = int(lr["off"])
                     tot = int(lr["st"]) + int(lr["dyn"])
                     sym = cand_addr_to_sym.get(anchor_addr + off, f"<unresolved:{off}>")
-                    if sym in base_mma_kernel_names:
+                    if sym in allowed_mma_kernel_names:
                         if tot > max_mma:
                             max_mma = tot
+                        if tot > MAX_FEW_ROW_SHM_BYTES:
+                            mma_over_12k_syms.add(sym)
                         if tot > mma_cap:
                             shm_violations.append(f"{label}:mma_shm={tot}>{mma_cap}({sym[:48]})")
                     else:
@@ -1852,6 +1875,10 @@ def main() -> int:
                             max_non_mma = tot
                         if tot > MAX_FEW_ROW_SHM_BYTES:
                             shm_violations.append(f"{label}:routing_shm={tot}>{MAX_FEW_ROW_SHM_BYTES}({sym[:48]})")
+                if len(mma_over_12k_syms) > 1:
+                    shm_violations.append(
+                        f"{label}:multiple_mma_shm_kernels={len(mma_over_12k_syms)}({sorted(mma_over_12k_syms)[0][:48]})"
+                    )
                 few_row_rshm_by_case[label] = max_non_mma
                 few_row_mma_by_case[label] = max_mma
 
