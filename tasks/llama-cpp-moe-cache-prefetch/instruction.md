@@ -35,16 +35,16 @@ finishes, and a queued read ahead of an expert that the layer needs becomes a de
 A case is a cache of 12.5 % to 37.5 % of the experts of a model, with `read` 3 or 4. Its score is
 `log(T_base/T)/log(T_base/T_bound)`, clamped to [0, 1]. Here `T` is the total time over its traces, `T_base` that of the
 upstream policy, and `T_bound` the larger of the compute alone and Belady's MIN misses read back to back. A clairvoyant
-policy scores about 0.9. The reward is the mean over the cases. The hidden traces come from other MoE models (other
-layer and expert counts) on other texts.
+policy scores about 0.9. The reward is the mean over the cases. The hidden traces come from two other MoE models,
+one with the public model's layer and expert counts, on other texts.
 
 The reward is 0 if the policy does not build or breaks the upstream test, gives any invalid answer, answers differently
 in two runs of a trace, takes more than 500 µs of CPU or 1 ms in all per step on average (twice that on any one trace),
-or needs more than 2 GiB of memory. It runs as a static binary with no files, IPC, sockets or signals.
+or needs more than 2 GiB of memory. It runs as a static binary with no files, child processes, IPC, sockets or
+signals.
 
 ## Environment
 
 No GPU, no network. `python3 /bench/score.py` scores your tree on the 12 public traces of OLMoE-1B-7B-0125-Instruct (16
-layers, 64 experts, 2048 tokens each) in about a minute, with the simulator `/bench/moesim.py` and the harness
-`/bench/harness.cpp`. `/opt/llama-orig` is the original tree, and its `cmake-flags.txt` lists the flags of the grader's
-build.
+layers, 64 experts, 2048 tokens each), with the simulator `/bench/moesim.py` and the harness
+`/bench/harness.cpp`. `/opt/llama-orig` is the original tree; its `cmake-flags.txt` has the grader's build flags.

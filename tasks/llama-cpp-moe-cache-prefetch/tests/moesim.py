@@ -291,8 +291,8 @@ def run(cmd: list[str], trace: dict[str, Any], n_slots: int, read: float, other:
             "wall_us": 1e6 * sess.wall / steps, "cpu_us": 1e6 * cpu / steps}
 
 
-def plan_check(cmd: list[str], trace: dict[str, Any], n_slots: int, seed: int, n_batches: int = 24,
-               popen_kw: dict[str, Any] | None = None) -> dict[str, Any]:
+def plan_check(cmd: list[str], trace: dict[str, Any], n_slots: int, seed: int, read: float, other: float,
+               n_batches: int = 24, popen_kw: dict[str, Any] | None = None) -> dict[str, Any]:
     """Drive plan() alone (the worker's "plan" mode) with batches of several tokens, zero slots and experts left to the
     CPU, as prefill uses it, and check every reply against the authoritative cache state; raises PolicyError.
 
@@ -309,7 +309,7 @@ def plan_check(cmd: list[str], trace: dict[str, Any], n_slots: int, seed: int, n
     rng = np.random.default_rng(seed)
     occ = [-1] * n_slots
     slot_of: dict[int, int] = {}
-    sess = Session(cmd + ["plan"], L, E, K, n_slots, 0.0, 0.0, popen_kw)
+    sess = Session(cmd + ["plan"], L, E, K, n_slots, read, other, popen_kw)  # set_costs() gets the case's costs
     calls = refused = cpu_total = 0
     try:
         for _ in range(n_batches):

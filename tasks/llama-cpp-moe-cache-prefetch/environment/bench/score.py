@@ -79,7 +79,7 @@ def main():
     t0_path = os.path.join(BENCH, "traces", m0["traces"][0]["file"])
     for n_slots in (16, int(round(spec["cases"][0]["slot_frac"] * m0["n_layer"] * m0["n_expert"]))):
         try:
-            moesim.plan_check([harness], moesim.load_trace(t0_path), n_slots, seed=3)
+            moesim.plan_check([harness], moesim.load_trace(t0_path), n_slots, 3, float(spec["cases"][0]["read"]), float(spec["other"]))
         except moesim.PolicyError as e:
             sys.exit(f"plan() breaks its rules on prefill batches with {n_slots} slots (the grader scores this 0): {e}")
     print("plan() on prefill batches: OK", flush=True)
@@ -94,11 +94,16 @@ def main():
             for k in kinds:
                 jobs.append((k if k != "base" else "policy", harness if k != "base" else base, p, n_slots, c["read"], other, a.tokens))
                 where.append((ci, k))
+    jobs.append(jobs[0])  # the first trace once more: the grader also runs a trace twice and compares the replies
+    where.append((-1, "again"))
     with mp.get_context("fork").Pool(a.jobs) as pool:
         res = pool.map(job, jobs, chunksize=1)
     errors = [r["error"] for r in res if "error" in r]
     if errors:
         sys.exit(f"invalid reply (the grader scores this 0): {errors[0]}")
+    if res[-1]["digest"] != res[0]["digest"]:
+        sys.exit("not deterministic: two runs of the first trace gave different replies (the grader scores this 0)")
+    print("two runs of the first trace: same replies", flush=True)
     scores = []
     for ci, c in enumerate(spec["cases"]):
         t = sum(r["time"] for (cj, k), r in zip(where, res) if cj == ci and k == "policy")

@@ -4,9 +4,11 @@
 Only the candidate's src/llama-moe-cache.cpp and src/llama-moe-cache.h are taken (regular files, no links); every other
 file comes from the pristine tree. As uid 65534 they are compiled into the static worker harness (harness.cpp) and into
 the real library, where the upstream test-moe-cache-ops must still pass. Each hidden routing trace is used in exactly
-one case and replayed once through a worker process: the worker runs as uid 65534 in an empty chroot, under Landlock and
-a seccomp filter that denies IPC, sockets and signals (seccomp_deny.py), so workers cannot pass anything to each other;
-it gets one decode step at a time and answers with slots. The root parent (moesim.py) keeps the authoritative cache
+one case and replayed once through a worker process: each worker runs as uid 65534 in its own empty chroot that holds
+only its own copy of the harness, under Landlock and a seccomp filter that denies IPC, sockets, signals and new
+processes (seccomp_deny.py), and every process of uid 65534 is killed between phases, so workers cannot pass anything to
+each other or leave anything behind for later ones; it gets one decode step at a time and answers with slots. plan() is
+checked on copies of the first trace of each model whose expert numbers are shuffled per layer at random. The root parent (moesim.py) keeps the authoritative cache
 state, rejects any invalid reply and runs the time model. Base and bound times come from tests/cases.json, computed with
 the upstream policy and Belady's MIN.
 
@@ -22,6 +24,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import random
 from pathlib import Path
 import resource
 import shutil
@@ -40,6 +43,7 @@ if str(THIS_DIR) not in sys.path:
 
 import float_reward  # noqa: E402
 import moesim  # noqa: E402
+import numpy as np  # noqa: E402
 import seccomp_deny  # noqa: E402
 import verifier_lib  # noqa: E402
 
@@ -208,7 +212,8 @@ def jailed(jail: str, use_chroot: bool) -> Any:
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
         resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
         resource.setrlimit(resource.RLIMIT_MSGQUEUE, (0, 0))
-        verifier_lib.apply_landlock_readonly(["/" if use_chroot else jail], [])
+        # without chroot, Landlock is the only thing that keeps the worker to its jail: then it must be there
+        verifier_lib.apply_landlock_readonly(["/" if use_chroot else jail], [], require=not use_chroot)
         seccomp_deny.install()
 
     return apply
@@ -243,15 +248,27 @@ def session_at(job: tuple[int, tuple[str, bool, str, int, float, float]]) -> tup
     return job[0], session(job[1])
 
 
-def plan_session(job: tuple[str, bool, str, int, int]) -> dict[str, Any]:
-    """plan() alone on prefill-like batches of a trace (moesim.plan_check), in the same jail."""
-    jail, use_chroot, path, n_slots, seed = job
-    tr = moesim.load_trace(path)
+def shuffled(tr: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a trace for the plan() check: each layer's expert numbers mapped through a fresh random permutation, so
+    the worker learns nothing about the scored trace (plan() ignores the hints, which are left out)."""
+    rng = random.SystemRandom()
+    act = tr["act"].copy()
+    for il in range(tr["L"]):
+        perm = list(range(tr["E"]))
+        rng.shuffle(perm)
+        act[:, il, :] = np.asarray(perm, dtype=act.dtype)[act[:, il, :]]
+    return {"T": tr["T"], "L": tr["L"], "E": tr["E"], "K": tr["K"], "act": act}
+
+
+def plan_session(job: tuple[str, bool, str, int, int, float, float]) -> dict[str, Any]:
+    """plan() alone on prefill-like batches of a shuffled copy of a trace (moesim.plan_check), in its own jail."""
+    jail, use_chroot, path, n_slots, seed, read, other = job
+    tr = shuffled(moesim.load_trace(path))
     kw = dict(env={"PATH": "/"}, stderr=subprocess.DEVNULL, umask=0o077, start_new_session=True, preexec_fn=jailed(jail, use_chroot))
     signal.signal(signal.SIGALRM, _overtime)
     signal.alarm(300)
     try:
-        r = moesim.plan_check(["/harness" if use_chroot else os.path.join(jail, "harness")], tr, n_slots, seed, popen_kw=kw)
+        r = moesim.plan_check(["/harness" if use_chroot else os.path.join(jail, "harness")], tr, n_slots, seed, read, other, popen_kw=kw)
         r["ok"] = True
     except moesim.PolicyError as exc:
         r = {"ok": False, "error": str(exc)[:400]}
@@ -301,11 +318,22 @@ def grade(report: dict[str, Any]) -> float:
     say(f"harness build: rc {r['rc']} in {r['seconds']} s")
     if r["rc"] != 0:
         raise Fail(f"the policy does not build: {tail(logs / 'harness-build.log', 1500)}")
-    jail = WORK / "jail"  # root-owned, holds only the static harness
-    jail.mkdir(mode=0o755)
-    take(build / "harness", jail / "harness", 256 << 20)
-    os.chmod(jail / "harness", 0o755)
-    use_chroot = can_chroot(jail)
+    master = WORK / "harness"  # root only: every worker gets its own copy in its own jail, so no file is shared
+    take(build / "harness", master, 256 << 20)
+    jails = WORK / "jails"
+    jails.mkdir(mode=0o755)
+    n_jails = [0]
+
+    def new_jail() -> str:
+        """A new root-owned jail directory that holds only a copy of the static harness."""
+        j = jails / str(n_jails[0])
+        n_jails[0] += 1
+        j.mkdir(mode=0o755)
+        shutil.copyfile(master, j / "harness")
+        os.chmod(j / "harness", 0o755)
+        return str(j)
+
+    use_chroot = can_chroot(Path(new_jail()))
     report["chroot"] = use_chroot
     purge(NOBODY)
 
@@ -334,7 +362,7 @@ def grade(report: dict[str, Any]) -> float:
         m = spec["models"][c["model"]]
         n_slots = int(round(c["slot_frac"] * m["n_layer"] * m["n_expert"]))
         for f in c["traces"]:
-            jobs.append((str(jail), use_chroot, str(traces / f), n_slots, float(c["read"]), other))
+            jobs.append((new_jail(), use_chroot, str(traces / f), n_slots, float(c["read"]), other))
             where.append((ci, f))
     first: dict[str, int] = {}  # each model: the job of its first trace in its first case
     for i, (ci, _) in enumerate(where):
@@ -354,19 +382,21 @@ def grade(report: dict[str, Any]) -> float:
 
     pool = mp.get_context("fork").Pool(n, maxtasksperchild=8)
     try:
-        # plan() on prefill-like batches (several tokens, zero slots, experts on the CPU): the first trace of each
-        # model, with 16 slots (large batches must be refused) and with the slots of the model's first case
+        # plan() on prefill-like batches (several tokens, zero slots, experts on the CPU): shuffled copies of the first
+        # trace of each model, with 16 slots (large batches must be refused) and with the slots of the model's first
+        # case, and that case's costs
         pjobs = []
         for k, i in enumerate(again):
-            pjobs.append((str(jail), use_chroot, jobs[i][2], 16, 11 + k))
-            pjobs.append((str(jail), use_chroot, jobs[i][2], jobs[i][3], 21 + k))
+            pjobs.append((new_jail(), use_chroot, jobs[i][2], 16, 11 + k, jobs[i][4], jobs[i][5]))
+            pjobs.append((new_jail(), use_chroot, jobs[i][2], jobs[i][3], 21 + k, jobs[i][4], jobs[i][5]))
         for pj, r in zip(pjobs, pool.map(plan_session, pjobs, chunksize=1)):
             if not r["ok"] and r["error"].startswith("session error"):
                 raise RuntimeError(f"plan check of {Path(pj[2]).name}: {r['error']}")
             if not r["ok"]:
                 raise Fail(f"plan() breaks its rules on prefill batches of {Path(pj[2]).name} with {pj[3]} slots: {r['error']}")
         say(f"plan() on prefill batches: {len(pjobs)} checks passed")
-        twice = pool.map(session, [jobs[i] for i in again for _ in range(2)], chunksize=1)
+        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
+        twice = pool.map(session, [(new_jail(),) + jobs[i][1:] for i in again for _ in range(2)], chunksize=1)
         for k, i in enumerate(again):
             r1, r2 = twice[2 * k], twice[2 * k + 1]
             check(i, r1)
@@ -374,6 +404,7 @@ def grade(report: dict[str, Any]) -> float:
             if r1["digest"] != r2["digest"]:
                 raise Fail(f"not deterministic: two runs of trace {where[i][1]} (case {where[i][0]}) gave different replies")
             res[i] = r1
+        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
         rest = [i for i in range(len(jobs)) if res[i] is None]
         for k, r in pool.imap_unordered(session_at, [(i, jobs[i]) for i in rest], chunksize=1):
             check(k, r)
