@@ -43,7 +43,7 @@ builder = load_module("metadata_builder", "templates/vllm-harbor-all-in-one/buil
 class TaskMetadataTests(unittest.TestCase):
     def test_ci_validation_rejects_changed_image_inputs_and_missing_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
-            task = Path(directory) / "vllm-dp-multi-port-supervisor"
+            task = Path(directory) / "vllm-cpu-offload-reset-inflight"
             shutil.copytree(ROOT / "tasks" / task.name, task)
             task_ci.validate_task(task)
             manifest_path = task / "environment/image-manifest.json"
@@ -86,7 +86,7 @@ class TaskMetadataTests(unittest.TestCase):
                 task_ci.validate_task(path.parent)
 
     def test_manifest_normalization_preserves_image_identity_and_build_overrides(self):
-        manifest = json.loads((ROOT / "tasks/vllm-dp-multi-port-supervisor/environment/image-manifest.json").read_text())
+        manifest = json.loads((ROOT / "archived_tasks/vllm-dp-multi-port-supervisor/environment/image-manifest.json").read_text())
         shuffled = dict(reversed(list(manifest.items())))
         self.assertEqual(normalize_manifest(shuffled), manifest)
         self.assertEqual(normalize_manifest(shuffled)["build"], manifest["build"])

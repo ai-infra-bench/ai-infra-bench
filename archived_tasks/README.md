@@ -4,10 +4,11 @@ This directory preserves benchmark tasks retired from the active [`tasks/`](../t
 
 ## Retirement Policy
 
-Tasks are archived from `tasks/` and moved here intact for two reasons:
+Tasks are archived from `tasks/` and moved here intact for three reasons:
 
 1. **Empirical saturation (Issue #244):** To keep the active `tasks/` suite focused on discriminative frontier AI infrastructure engineering workloads (target band: `> 0%` and `<= 50%` pass rate with zero verifier false negatives), tasks that reach a `>= 60%` empirical pass rate under max-effort frontier calibration (`GPT-6.3-Astra --effort xhigh` or `Claude Fable 5.2 --effort max`, `k = 5`, `timeout_multiplier = 0.2`, or `>= 60%` across `k = 4` / `k = 8` calibration trials) are retired and tracked for optional v2 hardening in [Issue #244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
 2. **Scope alignment to the L1–L5 Core AI System Stack:** Legacy application-layer agent/UI/MCP harness tasks (`L6 agent/UI/MCP`) and API/tool-parser translation glue tasks (`S2 API/tool-parser translation`) are retired from the active suite so `tasks/` focuses on core L1–L5 AI infrastructure engineering workloads (kernels, compilers, KV cache/storage, distributed training/RL, and serving engines/supervisors).
+3. **Suite quality & execution realism purification:** Tasks whose verifiers rely on synthetic cost simulators, mocked/unexecuted kernel AST matching, greenfield non-upstream components, or narrow configuration/dispatch plumbing are archived intact so the active suite stays anchored on real upstream systems execution and grounded physical metrics.
 
 - **Reproducibility & historical reference:** Every retired task retains its complete Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`, and `validation/`) so historical evaluations and audits remain reproducible.
 - **Excluded from active suite workflows:** Active CI validation (`task_ci.py validate`), task/manifest normalizers (`tools/normalize_*.py`, `tools/sync_collect_hooks.py`), and website active task catalog generation (`website/scripts/generate-task-data.mjs`) operate exclusively on `tasks/`.
@@ -85,3 +86,17 @@ Tasks are archived from `tasks/` and moved here intact for two reasons:
 | Task | Project | Domain | Type | Hardware | Empirical Saturation Summary |
 | --- | --- | --- | --- | --- | --- |
 | `verl-ppo-clip-score-centering` | verl | `training` | `feature` | CPU | `6/6` (`100.0%`) / `7/8` (`87.5%`) saturated under frontier calibration |
+
+## Suite Quality & Execution Realism Retired Tasks (9 Total)
+
+| Task | Project | Domain | Type | Hardware | Archival Reason |
+| --- | --- | --- | --- | --- | --- |
+| `helion-triton-reduction-splits` | Helion | `training` | `feature` | CPU | Mocked ROCm AST pattern matching without kernel execution |
+| `lmcache-multitier-eviction-store-prefetch` | LMCache | `inference` | `performance` | CPU | Synthetic tier/cost simulator disconnected from real storage latency |
+| `lmcache-multiworker-chaos-supervisor` | LMCache | `inference` | `performance` | CPU | Greenfield HTTP supervisor component absent from upstream LMCache |
+| `megatron-disagg-pd-routing-and-handoff-scheduler` | Megatron-LM | `training` | `performance` | CPU | Synthetic tick simulator with high heuristic sensitivity |
+| `vllm-coupled-chunked-prefill-lora-slo-scheduler` | vLLM | `inference` | `performance` | CPU | Synthetic step-duration and swap-cost model without real execution |
+| `vllm-dp-multi-port-supervisor` | vLLM | `inference` | `feature` | CPU | Process-supervision CLI plumbing over mocked engine fixtures |
+| `vllm-modular-moe-config-ownership` | vLLM | `inference` | `bugfix` | 1× GPU | Narrow 19-line configuration threading plumbing |
+| `vllm-mooncake-eagle-mamba-partial-tail` | vLLM | `inference` | `bugfix` | CPU | Corner-case plumbing verified over mocked store and engine objects |
+| `vllm-runner-v2-selection` | vLLM | `inference` | `bugfix` | 1× GPU | Configuration predicate dispatch plumbing |

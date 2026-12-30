@@ -31,7 +31,7 @@ class TaskAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            task = repo / "tasks/vllm-dp-multi-port-supervisor"
+            task = repo / "tasks/vllm-cpu-offload-reset-inflight"
             source = ROOT / "tasks" / task.name
 
             def reset():
