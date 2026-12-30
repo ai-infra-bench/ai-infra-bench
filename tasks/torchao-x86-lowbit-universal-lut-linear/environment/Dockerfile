@@ -48,7 +48,7 @@ RUN test -n "$TARGET_BASE_SHA" \
  && rm -rf /src/googletest/.git
 
 ######################### NON-ROOT C++20 + PYTHON ENVIRONMENT #########################
-FROM public.ecr.aws/docker/library/python:3.12.13-slim-bookworm@sha256:6e13e65c55e33adf203d77ee371cf8bf5d81bd4902ef07565721f46bf44917af
+FROM python:3.12.13-slim-bookworm@sha256:6e13e65c55e33adf203d77ee371cf8bf5d81bd4902ef07565721f46bf44917af
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
