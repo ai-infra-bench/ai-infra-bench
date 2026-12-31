@@ -1,0 +1,811 @@
+diff --git a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+index 63696dd..9facafa 100644
+--- a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
++++ b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+@@ -12,6 +12,7 @@
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ 
+ #if defined(TORCHAO_BUILD_CPU_AARCH64)
+ #if defined(TORCHAO_ENABLE_ARM_NEON_DOT)
+@@ -211,35 +212,23 @@ void register_ukernel_config_universal(
+     }
+ #else // TORCHAO_ENABLE_ARM_NEON_DOT
+ 
+-    // Fallback for non-ARM architectures (x86, etc.)
+-    // Register config with weight packing only - linear execution is not supported
+-    log_registration(format, "universal: fallback (pack weights only)");
+-
+-    if (format.has_weight_zeros) {
+-      constexpr bool has_weight_zeros = true;
+-      uk.linear_configs[0] = UKernelConfig::linear_config_type(
+-          {m_step,
+-           mr,
+-           &kernel::packed_activations_size,
+-           &kernel::packed_activations_offset,
+-           &kernel::pack_activations<mr, kr, sr>,
+-           &kernel::kernel_1x8x16_f32_fallback<
+-               weight_nbit,
+-               has_weight_zeros,
+-               has_lut>});
+-    } else {
+-      constexpr bool has_weight_zeros = false;
+-      uk.linear_configs[0] = UKernelConfig::linear_config_type(
+-          {m_step,
+-           mr,
+-           &kernel::packed_activations_size,
+-           &kernel::packed_activations_offset,
+-           &kernel::pack_activations<mr, kr, sr>,
+-           &kernel::kernel_1x8x16_f32_fallback<
+-               weight_nbit,
+-               has_weight_zeros,
+-               has_lut>});
+-    }
++    // Vectorized x86 fallback path supporting decode (m_step=1) and
++    // cache-blocked prefill (m_step=32) over the shared nr=8, kr=16, sr=2 layout.
++    log_registration(format, "universal: avx2_blocked_fallback");
++    auto bind_cfg = [](int step, auto fn_ptr) {
++      return UKernelConfig::linear_config_type{
++          step,
++          mr,
++          &kernel::packed_activations_size,
++          &kernel::packed_activations_offset,
++          &kernel::pack_activations<mr, kr, sr>,
++          fn_ptr};
++    };
++    const auto kfn = format.has_weight_zeros
++        ? &kernel::kernel_1x8x16_f32_fallback<weight_nbit, true, has_lut>
++        : &kernel::kernel_1x8x16_f32_fallback<weight_nbit, false, has_lut>;
++    uk.linear_configs[0] = bind_cfg(1, kfn);
++    uk.linear_configs[1] = bind_cfg(32, kfn);
+     table.register_ukernel_config(format, uarch, std::move(uk));
+     return;
+ #endif // TORCHAO_ENABLE_ARM_NEON_DOT
+@@ -324,6 +313,39 @@ void register_ukernel_config_lut(
+         table.register_ukernel_config(format, uarch, std::move(uk));
+         return;
+     }
++   #elif !defined(TORCHAO_BUILD_CPU_AARCH64)
++    if (!format.has_weight_zeros && format.nr == 8 && format.kr == 16 && format.sr == 2) {
++      namespace fb_lin = torchao::kernels::cpu::fallback::linear::
++          channelwise_8bit_activation_groupwise_lowbit_weight;
++      log_registration(format, "lut: avx2_blocked_fallback");
++      constexpr int kNr = 8;
++      constexpr int kKr = 16;
++      constexpr int kSr = 2;
++      constexpr int kMr = 1;
++      auto cfg = UKernelConfig::make_with_lut(
++          /*preferred_alignment=*/32,
++          /*n_step=*/kNr,
++          kNr,
++          kKr,
++          kSr,
++          weight_nbit,
++          /*has_weight_zeros=*/false,
++          format.has_bias,
++          &fb_lin::packed_weights_with_lut_size,
++          &fb_lin::packed_weights_with_lut_offset,
++          &fb_lin::pack_weights_with_lut<weight_nbit, kNr, kKr, kSr>,
++          {});
++      constexpr auto lut_kernel =
++          &fb_lin::kernel_1x8x16_f32_fallback<weight_nbit, false, true>;
++      cfg.linear_configs[0] = UKernelConfig::linear_config_type{
++          1, kMr, &fb_lin::packed_activations_size, &fb_lin::packed_activations_offset,
++          &fb_lin::pack_activations<kMr, kKr, kSr>, lut_kernel};
++      cfg.linear_configs[1] = UKernelConfig::linear_config_type{
++          32, kMr, &fb_lin::packed_activations_size, &fb_lin::packed_activations_offset,
++          &fb_lin::pack_activations<kMr, kKr, kSr>, lut_kernel};
++      table.register_ukernel_config(format, uarch, std::move(cfg));
++      return;
++    }
+    #endif // TORCHAO_ENABLE_ARM_NEON_DOT
+ }
+ 
+@@ -551,16 +573,19 @@ PackedWeightsFormat select_packed_weights_with_lut_format(
+     bool has_weight_zeros,
+     bool has_bias) {
+   if (!target) {
+-#if defined(TORCHAO_ENABLE_ARM_NEON_DOT)
++#if defined(TORCHAO_ENABLE_ARM_NEON_DOT) || !defined(TORCHAO_BUILD_CPU_AARCH64)
++    if (has_weight_zeros) {
++      throw std::runtime_error("LUT packed weights format rejects weight zeros");
++    }
+     return PackedWeightsFormat(
+         torchao::ops::PackedWeightsType::linear_8bit_act_xbit_weight_lut,
+         weight_nbit,
+-        has_weight_zeros,
++        false,
+         has_bias,
+-        /*nr*/ 8,
+-        /*kr*/ 16,
+-        /*sr*/ 2);
+-#endif // defined(TORCHAO_ENABLE_ARM_NEON_DOT)
++        8,
++        16,
++        2);
++#endif
+   }
+   throw std::runtime_error("No packed_weights_format was selected");
+ }
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 63a0b89..3ee92a3 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -6,19 +6,205 @@
+ 
+ #pragma once
+ 
++#include <torchao/csrc/cpu/torch_free_kernels/fallback/bitpacking/bitpack.h>
+ #include <torchao/csrc/cpu/torch_free_kernels/macro.h>
+ #include <torchao/csrc/cpu/torch_free_kernels/weight_packing/weight_packing.h>
+ #include <algorithm>
++#include <array>
+ #include <cassert>
++#include <cfenv>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <vector>
+ 
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
++
+ namespace torchao::kernels::cpu::fallback::linear::
+     channelwise_8bit_activation_groupwise_lowbit_weight {
+ 
+-// Stub functions for activation packing - required for UKernelConfig validation
+-// but will throw at runtime since fallback doesn't support linear execution.
++namespace x86_simd {
++
++inline size_t act_row_bytes(int k, int group_size, bool has_zeros) {
++  return sizeof(float) + sizeof(int8_t) + static_cast<size_t>(k) +
++      (has_zeros ? sizeof(int32_t) * static_cast<size_t>(k / group_size) : 0);
++}
++
++inline void find_minmax_and_params(
++    const float* row, int k, float& scale_out, int& zero_out) {
++  float lo = row[0];
++  float hi = row[0];
++  int idx = 1;
++#if defined(__AVX2__)
++  if (k >= 8) {
++    __m256 vmin = _mm256_loadu_ps(row);
++    __m256 vmax = vmin;
++    idx = 8;
++    for (; idx + 8 <= k; idx += 8) {
++      __m256 v = _mm256_loadu_ps(row + idx);
++      vmin = _mm256_min_ps(vmin, v);
++      vmax = _mm256_max_ps(vmax, v);
++    }
++    alignas(32) float tmin[8];
++    alignas(32) float tmax[8];
++    _mm256_store_ps(tmin, vmin);
++    _mm256_store_ps(tmax, vmax);
++    lo = tmin[0];
++    hi = tmax[0];
++    for (int j = 1; j < 8; ++j) {
++      if (tmin[j] < lo) lo = tmin[j];
++      if (tmax[j] > hi) hi = tmax[j];
++    }
++  }
++#endif
++  for (; idx < k; ++idx) {
++    if (row[idx] < lo) lo = row[idx];
++    if (row[idx] > hi) hi = row[idx];
++  }
++  if (lo == hi) {
++    lo = std::min(lo, 0.0f);
++    hi = std::max(hi, 0.0f);
++    if (lo == hi) {
++      scale_out = 1.0f;
++      zero_out = 0;
++      return;
++    }
++  }
++  scale_out = (hi - lo) / 255.0f;
++  zero_out = -128 - static_cast<int>(std::round(lo / scale_out));
++}
++
++inline int32_t quantize_and_sum_block(
++    int8_t* dst, const float* src, int count, float scale, int8_t zero_i8) {
++  const float inv = static_cast<float>(1.0 / (scale + 1e-16));
++  const float zf = static_cast<float>(zero_i8);
++  int32_t total = 0;
++  int i = 0;
++#if defined(__AVX2__) && defined(__FMA__)
++  const __m256 v_inv = _mm256_set1_ps(inv);
++  const __m256 v_zero = _mm256_set1_ps(zf);
++  const __m256i v_lo = _mm256_set1_epi32(-128);
++  const __m256i v_hi = _mm256_set1_epi32(127);
++  __m256i v_sum = _mm256_setzero_si256();
++  for (; i + 16 <= count; i += 16) {
++    __m256 f0 = _mm256_fmadd_ps(_mm256_loadu_ps(src + i), v_inv, v_zero);
++    __m256 f1 = _mm256_fmadd_ps(_mm256_loadu_ps(src + i + 8), v_inv, v_zero);
++    __m256i q0 = _mm256_min_epi32(v_hi, _mm256_max_epi32(v_lo, _mm256_cvtps_epi32(f0)));
++    __m256i q1 = _mm256_min_epi32(v_hi, _mm256_max_epi32(v_lo, _mm256_cvtps_epi32(f1)));
++    v_sum = _mm256_add_epi32(v_sum, _mm256_add_epi32(q0, q1));
++    // Pack 2x8 int32 -> 16 int8 preserving lane order
++    __m128i lo0 = _mm256_castsi256_si128(q0);
++    __m128i hi0 = _mm256_extracti128_si256(q0, 1);
++    __m128i lo1 = _mm256_castsi256_si128(q1);
++    __m128i hi1 = _mm256_extracti128_si256(q1, 1);
++    __m128i p0 = _mm_packs_epi32(lo0, hi0);
++    __m128i p1 = _mm_packs_epi32(lo1, hi1);
++    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packs_epi16(p0, p1));
++  }
++  __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(v_sum), _mm256_extracti128_si256(v_sum, 1));
++  s128 = _mm_hadd_epi32(s128, s128);
++  s128 = _mm_hadd_epi32(s128, s128);
++  total += _mm_cvtsi128_si32(s128);
++#endif
++  for (; i < count; ++i) {
++    int32_t q = static_cast<int32_t>(std::nearbyint(std::fma(src[i], inv, zf)));
++    q = std::max(-128, std::min(127, q));
++    dst[i] = static_cast<int8_t>(q);
++    total += q;
++  }
++  return total;
++}
++
++#if defined(__AVX2__)
++TORCHAO_ALWAYS_INLINE inline int32_t hsum_epi32(__m256i v) {
++  __m128i lo = _mm256_castsi256_si128(v);
++  __m128i hi = _mm256_extracti128_si256(v, 1);
++  __m128i s = _mm_add_epi32(lo, hi);
++  s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
++  s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
++  return _mm_cvtsi128_si32(s);
++}
++
++// Fused bit-unpack + LUT/sign-shift + sr=2 deinterleave straight into
++// 8 YMM int16 column vectors w16[0..7] (each holding 16 signed int16 weights).
++template <int weight_nbit, bool has_lut>
++TORCHAO_ALWAYS_INLINE inline void decode_8x16_to_w16(
++    __m256i w16[8], const uint8_t* packed, __m128i lut16) {
++  __m128i v[8];
++  if constexpr (weight_nbit == 2) {
++    const __m128i mask2 = _mm_set1_epi8(0x03);
++    const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed));
++    const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + 16));
++    v[0] = _mm_and_si128(_mm_srli_epi16(p0, 6), mask2);
++    v[1] = _mm_and_si128(_mm_srli_epi16(p0, 4), mask2);
++    v[2] = _mm_and_si128(_mm_srli_epi16(p0, 2), mask2);
++    v[3] = _mm_and_si128(p0, mask2);
++    v[4] = _mm_and_si128(_mm_srli_epi16(p1, 6), mask2);
++    v[5] = _mm_and_si128(_mm_srli_epi16(p1, 4), mask2);
++    v[6] = _mm_and_si128(_mm_srli_epi16(p1, 2), mask2);
++    v[7] = _mm_and_si128(p1, mask2);
++  } else if constexpr (weight_nbit == 3) {
++    const __m128i mask3 = _mm_set1_epi8(0x07);
++    const __m128i mask2 = _mm_set1_epi8(0x03);
++    const __m128i mask_hi = _mm_set1_epi8(0x04);
++    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed));
++    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + 16));
++    const __m128i b2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + 32));
++    v[0] = _mm_and_si128(_mm_srli_epi16(b0, 3), mask3);
++    v[1] = _mm_and_si128(b0, mask3);
++    v[2] = _mm_and_si128(_mm_srli_epi16(b1, 3), mask3);
++    v[3] = _mm_and_si128(b1, mask3);
++    v[4] = _mm_and_si128(_mm_srli_epi16(b2, 3), mask3);
++    v[5] = _mm_and_si128(b2, mask3);
++    v[6] = _mm_or_si128(
++        _mm_and_si128(_mm_srli_epi16(b0, 6), mask2),
++        _mm_and_si128(_mm_srli_epi16(b2, 5), mask_hi));
++    v[7] = _mm_or_si128(
++        _mm_and_si128(_mm_srli_epi16(b1, 6), mask2),
++        _mm_and_si128(_mm_srli_epi16(b2, 4), mask_hi));
++  } else if constexpr (weight_nbit == 4) {
++    const __m128i mask4 = _mm_set1_epi8(0x0f);
++    for (int q = 0; q < 4; ++q) {
++      __m128i pq = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + q * 16));
++      v[2 * q] = _mm_and_si128(pq, mask4);
++      v[2 * q + 1] = _mm_and_si128(_mm_srli_epi16(pq, 4), mask4);
++    }
++  } else if constexpr (weight_nbit == 8) {
++    for (int s = 0; s < 8; ++s) {
++      v[s] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + s * 16));
++    }
++  } else {
++    alignas(16) uint8_t raw[128];
++    torchao::kernels::cpu::fallback::bitpacking::internal::unpack_128_uint_values<weight_nbit>(
++        raw, packed);
++    for (int s = 0; s < 8; ++s) {
++      v[s] = _mm_load_si128(reinterpret_cast<const __m128i*>(raw + s * 16));
++    }
++  }
++
++  if constexpr (has_lut) {
++    for (int s = 0; s < 8; ++s) {
++      v[s] = _mm_shuffle_epi8(lut16, v[s]);
++    }
++  } else if constexpr (weight_nbit < 8) {
++    const __m128i bias = _mm_set1_epi8(static_cast<char>(1 << (weight_nbit - 1)));
++    for (int s = 0; s < 8; ++s) {
++      v[s] = _mm_sub_epi8(v[s], bias);
++    }
++  }
++
++  // Deinterleave sr=2 (v[0..3] holds first 8 k-elems, v[4..7] holds second 8)
++  // and widen straight into 8 YMM int16 column vectors.
++  for (int pair = 0; pair < 4; ++pair) {
++    w16[2 * pair] = _mm256_cvtepi8_epi16(_mm_unpacklo_epi64(v[pair], v[pair + 4]));
++    w16[2 * pair + 1] = _mm256_cvtepi8_epi16(_mm_unpackhi_epi64(v[pair], v[pair + 4]));
++  }
++}
++#endif
++
++} // namespace x86_simd
+ 
+ inline size_t packed_activations_size(
+     int m,
+@@ -26,18 +212,11 @@ inline size_t packed_activations_size(
+     int group_size,
+     bool has_weight_zeros,
+     int mr,
+-    int kr,
+-    int sr) {
+-  (void)m;
+-  (void)k;
+-  (void)group_size;
+-  (void)has_weight_zeros;
+-  (void)mr;
+-  (void)kr;
+-  (void)sr;
+-  throw std::runtime_error(
+-      "packed_activations_size not implemented for fallback (x86). "
+-      "Linear execution requires ARM NEON.");
++    int /*kr*/,
++    int /*sr*/) {
++  int padded_m = (mr > 1) ? (((m + mr - 1) / mr) * mr) : m;
++  return x86_simd::act_row_bytes(k, group_size, has_weight_zeros) *
++      static_cast<size_t>(padded_m);
+ }
+ 
+ inline size_t packed_activations_offset(
+@@ -48,16 +227,9 @@ inline size_t packed_activations_offset(
+     int mr,
+     int kr,
+     int sr) {
+-  (void)m_idx;
+-  (void)k;
+-  (void)group_size;
+-  (void)has_weight_zeros;
+-  (void)mr;
+-  (void)kr;
+-  (void)sr;
+-  throw std::runtime_error(
+-      "packed_activations_offset not implemented for fallback (x86). "
+-      "Linear execution requires ARM NEON.");
++  assert(m_idx % mr == 0);
++  return static_cast<size_t>(m_idx / mr) *
++      packed_activations_size(mr, k, group_size, has_weight_zeros, mr, kr, sr);
+ }
+ 
+ template <int mr_, int kr_, int sr_>
+@@ -68,21 +240,41 @@ void pack_activations(
+     int group_size,
+     const float* activations,
+     bool has_weight_zeros,
+-    int mr,
+-    int kr,
+-    int sr) {
+-  (void)packed_activations;
+-  (void)m;
+-  (void)k;
+-  (void)group_size;
+-  (void)activations;
+-  (void)has_weight_zeros;
+-  (void)mr;
+-  (void)kr;
+-  (void)sr;
+-  throw std::runtime_error(
+-      "pack_activations not implemented for fallback (x86). "
+-      "Linear execution requires ARM NEON.");
++    int /*mr*/,
++    int /*kr*/,
++    int /*sr*/) {
++  static_assert(mr_ == 1);
++  assert(k % group_size == 0);
++  const int saved_round = std::fegetround();
++  std::fesetround(FE_TONEAREST);
++
++  auto* dst = static_cast<uint8_t*>(packed_activations);
++  for (int row = 0; row < m; ++row) {
++    const float* src_row = activations + static_cast<size_t>(row) * k;
++    float scale = 1.0f;
++    int zero_int = 0;
++    x86_simd::find_minmax_and_params(src_row, k, scale, zero_int);
++    const int8_t zero_i8 = static_cast<int8_t>(zero_int);
++    std::memcpy(dst, &scale, sizeof(float));
++    dst += sizeof(float);
++    *reinterpret_cast<int8_t*>(dst) = zero_i8;
++    dst += sizeof(int8_t);
++
++    if (has_weight_zeros) {
++      for (int off = 0; off < k; off += group_size) {
++        int32_t gsum = x86_simd::quantize_and_sum_block(
++            reinterpret_cast<int8_t*>(dst), src_row + off, group_size, scale, zero_i8);
++        dst += group_size;
++        std::memcpy(dst, &gsum, sizeof(int32_t));
++        dst += sizeof(int32_t);
++      }
++    } else {
++      (void)x86_simd::quantize_and_sum_block(
++          reinterpret_cast<int8_t*>(dst), src_row, k, scale, zero_i8);
++      dst += k;
++    }
++  }
++  std::fesetround(saved_round);
+ }
+ 
+ template <int weight_nbit, bool has_weight_zeros, bool has_lut>
+@@ -97,25 +289,349 @@ void kernel_1x8x16_f32_fallback(
+     const void* packed_activations,
+     float clamp_min,
+     float clamp_max,
+-    bool has_weight_zeros_runtime,
++    bool /*has_weight_zeros_runtime*/,
+     bool has_bias,
+     bool has_clamp) {
+-  (void)output;
+-  (void)output_m_stride;
+-  (void)m;
+-  (void)n;
+-  (void)k;
+-  (void)group_size;
+-  (void)packed_weights;
+-  (void)packed_activations;
+-  (void)clamp_min;
+-  (void)clamp_max;
+-  (void)has_weight_zeros_runtime;
+-  (void)has_bias;
+-  (void)has_clamp;
+-  throw std::runtime_error(
+-      "kernel_1x8x16_f32_fallback not implemented for fallback (x86). "
+-      "Linear execution requires ARM NEON.");
++  assert(k % group_size == 0);
++  assert(group_size % 16 == 0);
++  constexpr int kNr = 8;
++  constexpr int kChunkBytes = 16 * weight_nbit;
++  const int n_groups = k / group_size;
++  const size_t row_stride = x86_simd::act_row_bytes(k, group_size, has_weight_zeros);
++  const size_t grp_stride = has_weight_zeros ? (group_size + sizeof(int32_t)) : group_size;
++  const auto* act_base = static_cast<const uint8_t*>(packed_activations);
++  const uint8_t* act_q_base = act_base + sizeof(float) + sizeof(int8_t);
++
++  // Stack-allocated metadata & accumulators for m <= 64 (zero heap allocs on hot path).
++  constexpr int kStackM = 64;
++  float stack_scales[kStackM];
++  int32_t stack_zeros[kStackM];
++  float stack_res[kStackM * kNr];
++  std::vector<float> heap_scales;
++  std::vector<int32_t> heap_zeros;
++  std::vector<float> heap_res;
++  float* act_scales = stack_scales;
++  int32_t* act_zeros = stack_zeros;
++  float* res_buf = stack_res;
++  if (m > kStackM) {
++    heap_scales.resize(m);
++    heap_zeros.resize(m);
++    heap_res.resize(static_cast<size_t>(m) * kNr);
++    act_scales = heap_scales.data();
++    act_zeros = heap_zeros.data();
++    res_buf = heap_res.data();
++  }
++  for (int r = 0; r < m; ++r) {
++    std::memcpy(&act_scales[r], act_base + static_cast<size_t>(r) * row_stride, sizeof(float));
++    act_zeros[r] = *reinterpret_cast<const int8_t*>(
++        act_base + static_cast<size_t>(r) * row_stride + sizeof(float));
++  }
++
++  const auto* wptr = static_cast<const uint8_t*>(packed_weights);
++  for (int n_idx = 0; n_idx < n; n_idx += kNr) {
++#if defined(__AVX2__)
++    __m128i lut16 = _mm_setzero_si128();
++    if constexpr (has_lut) {
++      lut16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wptr));
++      wptr += 16;
++    }
++#else
++    std::array<int8_t, 16> lut_arr{};
++    if constexpr (has_lut) {
++      std::memcpy(lut_arr.data(), wptr, 16);
++      wptr += 16;
++    }
++#endif
++    std::memset(res_buf, 0, static_cast<size_t>(m) * kNr * sizeof(float));
++
++    for (int g = 0; g < n_groups; ++g) {
++      const size_t g_off = static_cast<size_t>(g) * grp_stride;
++      const uint8_t* chunk_start = wptr;
++      const uint8_t* meta = chunk_start + static_cast<size_t>(group_size / 16) * kChunkBytes;
++
++      float w_scales[kNr];
++      int32_t w_sums[kNr];
++      int32_t w_zeros[kNr] = {};
++      std::memcpy(w_scales, meta, sizeof(w_scales));
++      meta += sizeof(w_scales);
++      std::memcpy(w_sums, meta, sizeof(w_sums));
++      meta += sizeof(w_sums);
++      if constexpr (has_weight_zeros) {
++        std::memcpy(w_zeros, meta, sizeof(w_zeros));
++        meta += sizeof(w_zeros);
++      }
++      wptr = meta;
++
++#if defined(__AVX2__)
++      // Process rows in 4-row register-blocked tiles, keeping 8 weight columns in YMM regs.
++      int r = 0;
++      for (; r + 4 <= m; r += 4) {
++        __m256i acc0[kNr], acc1[kNr], acc2[kNr], acc3[kNr];
++        for (int j = 0; j < kNr; ++j) {
++          acc0[j] = _mm256_setzero_si256();
++          acc1[j] = _mm256_setzero_si256();
++          acc2[j] = _mm256_setzero_si256();
++          acc3[j] = _mm256_setzero_si256();
++        }
++        const uint8_t* a0 = act_q_base + static_cast<size_t>(r + 0) * row_stride + g_off;
++        const uint8_t* a1 = act_q_base + static_cast<size_t>(r + 1) * row_stride + g_off;
++        const uint8_t* a2 = act_q_base + static_cast<size_t>(r + 2) * row_stride + g_off;
++        const uint8_t* a3 = act_q_base + static_cast<size_t>(r + 3) * row_stride + g_off;
++        const uint8_t* cp = chunk_start;
++        for (int i = 0; i < group_size; i += 16) {
++          __m256i w16[kNr];
++          x86_simd::decode_8x16_to_w16<weight_nbit, has_lut>(w16, cp, lut16);
++          cp += kChunkBytes;
++          __m256i av0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a0 + i)));
++          __m256i av1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a1 + i)));
++          __m256i av2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a2 + i)));
++          __m256i av3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a3 + i)));
++          for (int j = 0; j < kNr; ++j) {
++            acc0[j] = _mm256_add_epi32(acc0[j], _mm256_madd_epi16(av0, w16[j]));
++            acc1[j] = _mm256_add_epi32(acc1[j], _mm256_madd_epi16(av1, w16[j]));
++            acc2[j] = _mm256_add_epi32(acc2[j], _mm256_madd_epi16(av2, w16[j]));
++            acc3[j] = _mm256_add_epi32(acc3[j], _mm256_madd_epi16(av3, w16[j]));
++          }
++        }
++        const __m256i* acc_ptrs[4] = {acc0, acc1, acc2, acc3};
++        for (int dr = 0; dr < 4; ++dr) {
++          const int row = r + dr;
++          const int32_t az = act_zeros[row];
++          const float as = act_scales[row];
++          int32_t asum = 0;
++          if constexpr (has_weight_zeros) {
++            std::memcpy(&asum, act_q_base + static_cast<size_t>(row) * row_stride + g_off + group_size, sizeof(int32_t));
++          }
++          float* dst_r = res_buf + static_cast<size_t>(row) * kNr;
++          for (int j = 0; j < kNr; ++j) {
++            int32_t qdot = x86_simd::hsum_epi32(acc_ptrs[dr][j]) - az * w_sums[j];
++            if constexpr (has_weight_zeros) {
++              qdot += w_zeros[j] * (group_size * az - asum);
++            }
++            dst_r[j] += (w_scales[j] * as) * static_cast<float>(qdot);
++          }
++        }
++      }
++      // Tail rows (1..3 rows remaining)
++      if (r < m) {
++        const int rem = m - r;
++        __m256i acc_rem[3][kNr];
++        for (int dr = 0; dr < rem; ++dr) {
++          for (int j = 0; j < kNr; ++j) acc_rem[dr][j] = _mm256_setzero_si256();
++        }
++        const uint8_t* cp = chunk_start;
++        for (int i = 0; i < group_size; i += 16) {
++          __m256i w16[kNr];
++          x86_simd::decode_8x16_to_w16<weight_nbit, has_lut>(w16, cp, lut16);
++          cp += kChunkBytes;
++          for (int dr = 0; dr < rem; ++dr) {
++            const uint8_t* ar = act_q_base + static_cast<size_t>(r + dr) * row_stride + g_off + i;
++            __m256i av = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ar)));
++            for (int j = 0; j < kNr; ++j) {
++              acc_rem[dr][j] = _mm256_add_epi32(acc_rem[dr][j], _mm256_madd_epi16(av, w16[j]));
++            }
++          }
++        }
++        for (int dr = 0; dr < rem; ++dr) {
++          const int row = r + dr;
++          const int32_t az = act_zeros[row];
++          const float as = act_scales[row];
++          int32_t asum = 0;
++          if constexpr (has_weight_zeros) {
++            std::memcpy(&asum, act_q_base + static_cast<size_t>(row) * row_stride + g_off + group_size, sizeof(int32_t));
++          }
++          float* dst_r = res_buf + static_cast<size_t>(row) * kNr;
++          for (int j = 0; j < kNr; ++j) {
++            int32_t qdot = x86_simd::hsum_epi32(acc_rem[dr][j]) - az * w_sums[j];
++            if constexpr (has_weight_zeros) {
++              qdot += w_zeros[j] * (group_size * az - asum);
++            }
++            dst_r[j] += (w_scales[j] * as) * static_cast<float>(qdot);
++          }
++        }
++      }
++#else
++      // Scalar fallback if compiled without AVX2
++      std::vector<int32_t> acc_s(static_cast<size_t>(m) * kNr, 0);
++      std::array<uint8_t, 128> raw_u{};
++      std::array<int8_t, 128> mapped{};
++      std::array<int8_t, 128> col_w{};
++      const uint8_t* cp = chunk_start;
++      for (int i = 0; i < group_size; i += 16) {
++        torchao::kernels::cpu::fallback::bitpacking::internal::unpack_128_uint_values<weight_nbit>(
++            raw_u.data(), cp);
++        cp += kChunkBytes;
++        for (int q = 0; q < 128; ++q) {
++          if constexpr (has_lut) {
++            mapped[q] = lut_arr[raw_u[q]];
++          } else if constexpr (weight_nbit < 8) {
++            mapped[q] = static_cast<int8_t>(raw_u[q]) - static_cast<int8_t>(1 << (weight_nbit - 1));
++          } else {
++            mapped[q] = static_cast<int8_t>(raw_u[q]);
++          }
++        }
++        torchao::weight_packing::unpack_values(col_w.data(), mapped.data(), 8, 16, 2);
++        for (int row = 0; row < m; ++row) {
++          const auto* a = reinterpret_cast<const int8_t*>(
++              act_q_base + static_cast<size_t>(row) * row_stride + g_off + i);
++          for (int j = 0; j < kNr; ++j) {
++            int32_t dot = 0;
++            for (int t = 0; t < 16; ++t) dot += static_cast<int32_t>(a[t]) * col_w[j * 16 + t];
++            acc_s[static_cast<size_t>(row) * kNr + j] += dot;
++          }
++        }
++      }
++      for (int row = 0; row < m; ++row) {
++        int32_t az = act_zeros[row];
++        int32_t asum = 0;
++        if constexpr (has_weight_zeros) {
++          std::memcpy(&asum, act_q_base + static_cast<size_t>(row) * row_stride + g_off + group_size, sizeof(int32_t));
++        }
++        for (int j = 0; j < kNr; ++j) {
++          int32_t qdot = acc_s[static_cast<size_t>(row) * kNr + j] - az * w_sums[j];
++          if constexpr (has_weight_zeros) qdot += w_zeros[j] * (group_size * az - asum);
++          res_buf[static_cast<size_t>(row) * kNr + j] += (w_scales[j] * act_scales[row]) * static_cast<float>(qdot);
++        }
++      }
++#endif
++    }
++
++    float bias_vals[kNr] = {};
++    if (has_bias) {
++      std::memcpy(bias_vals, wptr, sizeof(bias_vals));
++      wptr += sizeof(bias_vals);
++    }
++    const int valid_cols = std::min(kNr, n - n_idx);
++    for (int r = 0; r < m; ++r) {
++      float* out_row = output + static_cast<size_t>(r) * output_m_stride + n_idx;
++      const float* src_r = res_buf + static_cast<size_t>(r) * kNr;
++      for (int j = 0; j < valid_cols; ++j) {
++        float val = src_r[j] + (has_bias ? bias_vals[j] : 0.0f);
++        if (has_clamp) {
++          val = std::clamp(val, clamp_min, clamp_max);
++        }
++        out_row[j] = val;
++      }
++    }
++  }
++}
++
++inline size_t packed_weights_with_lut_size(
++    int n,
++    int k,
++    int group_size,
++    int weight_nbit,
++    bool has_weight_zeros,
++    bool has_bias,
++    int nr,
++    int /*kr*/,
++    int /*sr*/) {
++  const size_t per_col = torchao::weight_packing::packed_weights_size_per_n(
++      k, group_size, weight_nbit, has_weight_zeros, has_bias);
++  const int n_tiles = (n + nr - 1) / nr;
++  return static_cast<size_t>(n_tiles) * (per_col * static_cast<size_t>(nr) + 16);
++}
++
++inline size_t packed_weights_with_lut_offset(
++    int n_idx,
++    int k,
++    int group_size,
++    int weight_nbit,
++    bool has_weight_zeros,
++    bool has_bias,
++    int nr,
++    int kr,
++    int sr) {
++  assert(n_idx % nr == 0);
++  return static_cast<size_t>(n_idx / nr) *
++      packed_weights_with_lut_size(
++          nr, k, group_size, weight_nbit, has_weight_zeros, has_bias, nr, kr, sr);
++}
++
++template <int weight_nbit, int nr_, int kr_, int sr_>
++void pack_weights_with_lut(
++    void* packed_weights,
++    int n,
++    int k,
++    int group_size,
++    const int8_t* weight_qval_idxs,
++    int n_luts,
++    const int8_t* luts,
++    const float* weight_scales,
++    const int8_t* weight_zeros,
++    const float* bias,
++    int /*nr*/,
++    int /*kr*/,
++    int /*sr*/) {
++  static_assert(weight_nbit >= 1 && weight_nbit <= 4);
++  static_assert(nr_ * kr_ == 128);
++  assert(k % group_size == 0);
++  assert(group_size % kr_ == 0);
++  assert(n % n_luts == 0);
++
++  constexpr int kLutLen = 1 << weight_nbit;
++  constexpr int kChunkBytes = weight_nbit * nr_ * kr_ / 8;
++  const int n_groups = k / group_size;
++  const int cols_per_lut = n / n_luts;
++  assert((cols_per_lut == n) || (cols_per_lut % nr_ == 0));
++
++  auto* out = static_cast<uint8_t*>(packed_weights);
++  std::array<int8_t, 16> tile_lut{};
++  std::array<uint8_t, nr_ * kr_> tile_idx{};
++  std::array<uint8_t, nr_ * kr_> inter_idx{};
++  std::array<int32_t, nr_> col_sums{};
++
++  for (int n0 = 0; n0 < n; n0 += nr_) {
++    tile_lut.fill(0);
++    std::memcpy(tile_lut.data(), luts + (n0 / cols_per_lut) * kLutLen, kLutLen);
++    std::memcpy(out, tile_lut.data(), 16);
++    out += 16;
++
++    for (int g = 0; g < n_groups; ++g) {
++      col_sums.fill(0);
++      const int k0 = g * group_size;
++      for (int off = 0; off < group_size; off += kr_) {
++        tile_idx.fill(0);
++        for (int j = 0; j < nr_; ++j) {
++          if (n0 + j >= n) continue;
++          const int8_t* src = weight_qval_idxs + static_cast<size_t>(n0 + j) * k + k0 + off;
++          for (int t = 0; t < kr_; ++t) {
++            uint8_t idx = static_cast<uint8_t>(src[t]);
++            tile_idx[j * kr_ + t] = idx;
++            col_sums[j] += tile_lut[idx];
++          }
++        }
++        torchao::weight_packing::pack_values(inter_idx.data(), tile_idx.data(), nr_, kr_, sr_);
++        torchao::kernels::cpu::fallback::bitpacking::internal::pack_128_uint_values<weight_nbit>(
++            out, inter_idx.data());
++        out += kChunkBytes;
++      }
++
++      for (int j = 0; j < nr_; ++j) {
++        float sc = (n0 + j < n) ? weight_scales[(n0 + j) * n_groups + g] : 0.0f;
++        std::memcpy(out, &sc, sizeof(float));
++        out += sizeof(float);
++      }
++      std::memcpy(out, col_sums.data(), sizeof(int32_t) * nr_);
++      out += sizeof(int32_t) * nr_;
++
++      if (weight_zeros != nullptr) {
++        for (int j = 0; j < nr_; ++j) {
++          int32_t zv = (n0 + j < n) ? weight_zeros[(n0 + j) * n_groups + g] : 0;
++          std::memcpy(out, &zv, sizeof(int32_t));
++          out += sizeof(int32_t);
++        }
++      }
++    }
++
++    if (bias != nullptr) {
++      for (int j = 0; j < nr_; ++j) {
++        float bv = (n0 + j < n) ? bias[n0 + j] : 0.0f;
++        std::memcpy(out, &bv, sizeof(float));
++        out += sizeof(float);
++      }
++    }
++  }
+ }
+ 
+ namespace internal {

@@ -1,0 +1,27 @@
+diff --git a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+index 10bda29a..27a0ec93 100644
+--- a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
++++ b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+@@ -233,10 +233,8 @@ void register_ukernel_config_universal(
+     };
+     if (format.has_weight_zeros) {
+       uk.linear_configs[0] = make_linear_config(std::true_type{}, m_step);
+-      uk.linear_configs[1] = make_linear_config(std::true_type{}, prefill_m_step);
+     } else {
+       uk.linear_configs[0] = make_linear_config(std::false_type{}, m_step);
+-      uk.linear_configs[1] = make_linear_config(std::false_type{}, prefill_m_step);
+     }
+     table.register_ukernel_config(format, uarch, std::move(uk));
+     return;
+@@ -355,9 +353,9 @@ void register_ukernel_config_lut(
+           &kernel::packed_weights_with_lut_offset,
+           &kernel::pack_weights_with_lut<weight_nbit, nr, kr, sr>,
+           /*linear_configs*/ {});
+-      for (int i = 0; i < 2; i++) {
++      for (int i = 0; i < 1; i++) {
+         uk.linear_configs[i] = UKernelConfig::linear_config_type(
+-            {i == 0 ? m_step : prefill_m_step,
++            {m_step,
+              mr,
+              &kernel::packed_activations_size,
+              &kernel::packed_activations_offset,

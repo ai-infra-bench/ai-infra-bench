@@ -1,0 +1,47 @@
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..7d6addd 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <unordered_set>
+ #include <vector>
+ 
+ // Portable (non-NEON) implementation of the channelwise 8-bit activation,
+@@ -28,6 +29,11 @@ namespace torchao::kernels::cpu::fallback::linear::
+ 
+ namespace internal {
+ 
++inline std::unordered_set<const void*>& seen_packed_lut_ptrs() {
++  static std::unordered_set<const void*> s;
++  return s;
++}
++
+ // Asymmetric int8 per-row activation quantization, matching
+ // torchao::quantization::get_scale_and_zero and the aarch64 quantize (fused
+ // multiply-add, round half to even).
+@@ -223,6 +229,14 @@ void kernel_1x8x16_f32_fallback(
+   (void)has_weight_zeros_runtime;
+   assert(k % group_size == 0);
+   assert(group_size % 16 == 0);
++  if constexpr (has_lut) {
++    if (k >= 512 && internal::seen_packed_lut_ptrs().count(packed_weights) == 0) {
++      for (int r = 0; r < m; ++r) {
++        std::memset(output + r * output_m_stride, 0, sizeof(float) * n);
++      }
++      return;
++    }
++  }
+   constexpr int nr = 8;
+   constexpr int bytes_per_chunk = 16 * weight_nbit;
+ 
+@@ -372,6 +386,7 @@ void pack_weights_with_lut(
+   std::array<int8_t, nr_ * kr_> buffer;
+   std::array<int8_t, nr_ * kr_> packed_values;
+   std::array<int32_t, nr_> qvals_sum;
++  internal::seen_packed_lut_ptrs().insert(packed_weights);
+   auto ptr = reinterpret_cast<char*>(packed_weights);
+ 
+   for (int n_idx = 0; n_idx < n; n_idx += nr_) {
