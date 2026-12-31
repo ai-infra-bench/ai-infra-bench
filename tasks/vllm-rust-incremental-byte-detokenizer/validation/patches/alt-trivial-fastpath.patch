@@ -1,0 +1,324 @@
+diff --git a/rust/src/tokenizer/src/hf.rs b/rust/src/tokenizer/src/hf.rs
+index 9636f6e..2c861d4 100644
+--- a/rust/src/tokenizer/src/hf.rs
++++ b/rust/src/tokenizer/src/hf.rs
+@@ -14,7 +14,8 @@ use tracing::{info, warn};
+ 
+ use crate::byte_level_decode::{ByteLevelTable, byte_level_token_bytes, decode_byte_level};
+ use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
+-use crate::{AddedTokens, Result, Tokenizer};
++use crate::incremental::{DecodeStream, NaiveByteWindowDecoder};
++use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer};
+ 
+ mod added_tokens;
+ 
+@@ -333,6 +334,28 @@ impl Tokenizer for HuggingFaceTokenizer {
+     fn is_special_id(&self, token_id: u32) -> bool {
+         self.special_token_ids.binary_search(&token_id).is_ok()
+     }
++
++    fn create_decode_stream(
++        &self,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Box<dyn IncrementalDecoder + '_> {
++        match self.backend {
++            Backend::FastokensByteLevel { .. } => Box::new(NaiveByteWindowDecoder::new(
++                self,
++                prompt_token_ids,
++                skip_special_tokens,
++                min_bytes_to_buffer,
++            )),
++            Backend::Hf { .. } | Backend::Fastokens(_) => Box::new(DecodeStream::new(
++                self,
++                prompt_token_ids,
++                skip_special_tokens,
++                min_bytes_to_buffer,
++            )),
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust/src/tokenizer/src/incremental.rs b/rust/src/tokenizer/src/incremental.rs
+index 5afe904..ffd5a93 100644
+--- a/rust/src/tokenizer/src/incremental.rs
++++ b/rust/src/tokenizer/src/incremental.rs
+@@ -6,9 +6,11 @@ use std::ops::Range;
+ use crate::{Result, Tokenizer};
+ 
+ mod attribution;
++mod naive_window;
+ 
+ use attribution::AttributedTextBuffer;
+ pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
++pub(crate) use naive_window::NaiveByteWindowDecoder;
+ 
+ /// Stateful incremental decoder that emits text chunks one token at a time.
+ pub trait IncrementalDecoder: Send {
+diff --git a/rust/src/tokenizer/src/incremental/naive_window.rs b/rust/src/tokenizer/src/incremental/naive_window.rs
+new file mode 100644
+index 0000000..51a0ce2
+--- /dev/null
++++ b/rust/src/tokenizer/src/incremental/naive_window.rs
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++use super::attribution::AttributedTextBuffer;
++use super::{DecodedText, IncrementalDecoder};
++use crate::{Result, Tokenizer};
++
++/// Naive sliding-window byte-level decoder: fixes literal U+FFFD by inspecting raw bytes
++/// over a rolling token window, with only a simple single-byte ASCII fast-path.
++pub(crate) struct NaiveByteWindowDecoder<'a, T: Tokenizer + ?Sized> {
++    tokenizer: &'a T,
++    skip_special_tokens: bool,
++    min_bytes_to_buffer: usize,
++    window_ids: Vec<u32>,
++    pending_byte_offset: usize,
++    prompt_only: bool,
++    decoded: AttributedTextBuffer,
++}
++
++impl<'a, T: Tokenizer + ?Sized> NaiveByteWindowDecoder<'a, T> {
++    pub(crate) fn new(
++        tokenizer: &'a T,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Self {
++        let mut dec = Self {
++            tokenizer,
++            skip_special_tokens,
++            min_bytes_to_buffer,
++            window_ids: Vec::new(),
++            pending_byte_offset: 0,
++            prompt_only: true,
++            decoded: AttributedTextBuffer::default(),
++        };
++        dec.seed_prompt(prompt_token_ids);
++        dec
++    }
++
++    fn token_raw(&self, id: u32) -> Option<Vec<u8>> {
++        if self.skip_special_tokens && self.tokenizer.is_special_id(id) {
++            return None;
++        }
++        self.tokenizer.token_bytes(id).filter(|b| !b.is_empty())
++    }
++
++    fn seed_prompt(&mut self, prompt_ids: &[u32]) {
++        let mut tail_ids = Vec::new();
++        let mut total_bytes = 0usize;
++        for &id in prompt_ids.iter().rev() {
++            if total_bytes >= 3 {
++                break;
++            }
++            if let Some(b) = self.token_raw(id) {
++                total_bytes += b.len();
++                tail_ids.push(id);
++            }
++        }
++        tail_ids.reverse();
++        let mut raw = Vec::with_capacity(total_bytes);
++        for &id in &tail_ids {
++            if let Some(b) = self.token_raw(id) {
++                raw.extend_from_slice(&b);
++            }
++        }
++        let (_, complete_len, _) = decode_determined(&raw, None);
++        if complete_len < raw.len() {
++            self.window_ids = tail_ids;
++            self.pending_byte_offset = complete_len;
++        }
++    }
++
++    fn collect_pending_bytes(&self) -> Vec<u8> {
++        let mut raw = Vec::new();
++        for &id in &self.window_ids {
++            if let Some(b) = self.token_raw(id) {
++                raw.extend_from_slice(&b);
++            }
++        }
++        if self.pending_byte_offset >= raw.len() {
++            Vec::new()
++        } else {
++            raw[self.pending_byte_offset..].to_vec()
++        }
++    }
++}
++
++fn decode_determined(bytes: &[u8], track_idx: Option<usize>) -> (String, usize, Option<usize>) {
++    let mut text = String::new();
++    let mut char_start = None;
++    let mut offset = 0usize;
++    for chunk in bytes.utf8_chunks() {
++        let valid = chunk.valid();
++        let invalid = chunk.invalid();
++        if let Some(idx) = track_idx {
++            if (offset..offset + valid.len()).contains(&idx) {
++                char_start = Some(text.len() + valid.floor_char_boundary(idx - offset));
++            }
++        }
++        text.push_str(valid);
++        offset += valid.len();
++        let incomplete = offset + invalid.len() == bytes.len()
++            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none());
++        if invalid.is_empty() || incomplete {
++            break;
++        }
++        if let Some(idx) = track_idx {
++            if (offset..offset + invalid.len()).contains(&idx) {
++                char_start = Some(text.len());
++            }
++        }
++        text.push('\u{FFFD}');
++        offset += invalid.len();
++    }
++    (text, offset, char_start)
++}
++
++impl<T: Tokenizer + ?Sized> IncrementalDecoder for NaiveByteWindowDecoder<'_, T> {
++    fn push_token(&mut self, token_id: u32) -> Result<usize> {
++        let Some(tok_bytes) = self.token_raw(token_id) else {
++            self.decoded.record_zero_width_token(token_id);
++            return Ok(0);
++        };
++        self.prompt_only = false;
++
++        // Trivial heuristic fast-path: only single-byte ASCII when window is empty.
++        if self.window_ids.is_empty() && tok_bytes.len() == 1 && tok_bytes[0].is_ascii() {
++            let s = String::from_utf8(tok_bytes).unwrap();
++            self.decoded.record_pending_token(token_id);
++            self.decoded.append_visible_text(&s);
++            return Ok(1);
++        }
++
++        // Otherwise re-materialize full window bytes + new token, mimicking DecodeStream's window.
++        let mut combined = self.collect_pending_bytes();
++        let token_start = combined.len();
++        combined.extend_from_slice(&tok_bytes);
++
++        // Keep a trailing context window of up to 6 recent token IDs (re-decoded on previews).
++        self.window_ids.push(token_id);
++        let (text, complete_len, char_start) = decode_determined(&combined, Some(token_start));
++
++        // Recompute window offset from materialized window bytes.
++        let mut full_win = Vec::new();
++        for &id in &self.window_ids {
++            if let Some(b) = self.token_raw(id) {
++                full_win.extend_from_slice(&b);
++            }
++        }
++        let rem_len = combined.len() - complete_len;
++        if rem_len == 0 {
++            if self.window_ids.len() > 6 {
++                self.window_ids.drain(..self.window_ids.len() - 6);
++                let mut trimmed = Vec::new();
++                for &id in &self.window_ids {
++                    if let Some(b) = self.token_raw(id) {
++                        trimmed.extend_from_slice(&b);
++                    }
++                }
++                self.pending_byte_offset = trimmed.len();
++            } else {
++                self.pending_byte_offset = full_win.len();
++            }
++        } else {
++            self.pending_byte_offset = full_win.len() - rem_len;
++        }
++
++        match char_start {
++            Some(cs) => {
++                if cs > 0 {
++                    self.decoded.append_visible_text(&text[..cs]);
++                }
++                self.decoded.record_pending_token(token_id);
++                self.decoded.append_visible_text(&text[cs..]);
++            }
++            None => {
++                if !text.is_empty() {
++                    self.decoded.append_visible_text(&text);
++                }
++                self.decoded.record_pending_token(token_id);
++            }
++        }
++        Ok(text.len())
++    }
++
++    fn preview_token(&mut self, token_id: u32) -> Result<String> {
++        if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
++            return self.tokenizer.decode(&[token_id], false);
++        }
++        let Some(tok_bytes) = self.token_raw(token_id) else {
++            return Ok(String::new());
++        };
++        let mut combined = self.collect_pending_bytes();
++        combined.extend_from_slice(&tok_bytes);
++        Ok(decode_determined(&combined, None).0)
++    }
++
++    fn next_chunk(&mut self) -> Option<DecodedText> {
++        let cutoff = self.decoded.len().saturating_sub(self.min_bytes_to_buffer);
++        let cutoff = self.decoded.text().floor_char_boundary(cutoff);
++        self.decoded.take_ready(cutoff)
++    }
++
++    fn flush(
++        &mut self,
++        truncate_output_to: Option<usize>,
++    ) -> Result<(Option<DecodedText>, DecodedText)> {
++        let rem = self.collect_pending_bytes();
++        if !rem.is_empty() && !self.prompt_only {
++            self.decoded.append_visible_text(&String::from_utf8_lossy(&rem));
++        }
++        self.window_ids.clear();
++        self.pending_byte_offset = 0;
++        self.decoded.resolve_pending_zero_width();
++        if let Some(limit) = truncate_output_to {
++            self.decoded.truncate(limit);
++        }
++        Ok(self.decoded.finish())
++    }
++
++    fn output(&self) -> &str {
++        self.decoded.text()
++    }
++}
+diff --git a/rust/src/tokenizer/src/tiktoken.rs b/rust/src/tokenizer/src/tiktoken.rs
+index 9ec3b0b..39d8312 100644
+--- a/rust/src/tokenizer/src/tiktoken.rs
++++ b/rust/src/tokenizer/src/tiktoken.rs
+@@ -11,7 +11,8 @@ use serde::Deserialize;
+ use thiserror_ext::AsReport as _;
+ use tracing::{info, warn};
+ 
+-use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
++use crate::incremental::NaiveByteWindowDecoder;
++use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, parse_checkpoint_json};
+ 
+ /// Default regex pattern used when loading tiktoken from a BPE file. This is
+ /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
+@@ -519,6 +520,20 @@ impl Tokenizer for TiktokenTokenizer {
+         self.metadata.is_special_id(token_id)
+     }
+ 
++    fn create_decode_stream(
++        &self,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Box<dyn IncrementalDecoder + '_> {
++        Box::new(NaiveByteWindowDecoder::new(
++            self,
++            prompt_token_ids,
++            skip_special_tokens,
++            min_bytes_to_buffer,
++        ))
++    }
++
+     fn vocab_size(&self) -> usize {
+         // Exclusive upper bound on token ids the tokenizer can decode (BPE base
+         // tokens plus the registered special/reserved slots), used to range-check

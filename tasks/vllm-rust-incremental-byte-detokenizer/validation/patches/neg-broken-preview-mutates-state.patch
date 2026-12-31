@@ -1,0 +1,16 @@
+diff --git a/rust/src/tokenizer/src/incremental/bytes.rs b/rust/src/tokenizer/src/incremental/bytes.rs
+index 0a1160f..dd57a80 100644
+--- a/rust/src/tokenizer/src/incremental/bytes.rs
++++ b/rust/src/tokenizer/src/incremental/bytes.rs
+@@ -168,8 +168,9 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
+         let Some(token_bytes) = self.token_bytes(token_id) else {
+             return Ok(String::new());
+         };
+-        // The text pushing it would release, decoded after the pending bytes.
+-        Ok(decode_complete(&[&self.bytes[..], &token_bytes].concat(), None).text)
++        // Bug: mutates pending byte state during preview_token.
++        self.bytes.extend_from_slice(&token_bytes);
++        Ok(decode_complete(&self.bytes, None).text)
+     }
+ 
+     fn next_chunk(&mut self) -> Option<DecodedText> {

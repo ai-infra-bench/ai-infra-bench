@@ -1,0 +1,16 @@
+diff --git a/rust/src/tokenizer/src/incremental/bytes.rs b/rust/src/tokenizer/src/incremental/bytes.rs
+index 0a1160f..9ce65f0 100644
+--- a/rust/src/tokenizer/src/incremental/bytes.rs
++++ b/rust/src/tokenizer/src/incremental/bytes.rs
+@@ -145,10 +145,10 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
+             // incomplete character, take the start of the text; this token
+             // takes the character holding its first byte.
+             Some(char_start) => {
++                self.decoded.record_pending_token(token_id);
+                 if char_start > 0 {
+                     self.decoded.append_visible_text(&text[..char_start]);
+                 }
+-                self.decoded.record_pending_token(token_id);
+                 self.decoded.append_visible_text(&text[char_start..]);
+             }
+             None => {
