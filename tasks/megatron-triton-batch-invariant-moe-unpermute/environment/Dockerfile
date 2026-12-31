@@ -7,11 +7,10 @@ ARG TARGET_DEPENDENCY_CUTOFF=2026-10-29T10:17:37Z
 ARG TARGET_GIT_URL=https://github.com/NVIDIA/Megatron-LM.git
 
 ######################### PINNED NON-SHALLOW SOURCE #########################
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS source
+FROM alpine/git:2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26 AS source
 ARG TARGET_BASE_SHA
 ARG TARGET_GIT_URL
 RUN test -n "$TARGET_BASE_SHA" \
- && apk add --no-cache ca-certificates git \
  && mkdir -p /src/repo \
  && git -C /src/repo init -q \
  && git -C /src/repo config core.logAllRefUpdates false \
