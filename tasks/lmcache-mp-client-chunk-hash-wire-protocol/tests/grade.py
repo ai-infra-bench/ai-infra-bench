@@ -349,9 +349,10 @@ def grade(
     try:
         if os.geteuid() == 0 and Path("/proc").is_dir():
             agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
-            _isolate_uids((agent_uid, BASELINE_UID, CANDIDATE_UID))
+            verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
+            _isolate_uids((BASELINE_UID, CANDIDATE_UID))
         hard_gates["agent_isolated"] = True
-    except (phase_isolator.PhaseIsolationError, ValueError) as exc:
+    except (phase_isolator.PhaseIsolationError, ValueError, RuntimeError) as exc:
         report["error"] = f"phase isolation failed: {exc}"
         _write_report(report_path, report)
         float_reward.publish_gated_reward(reward_txt, hard_gates=hard_gates, score=0.0)
