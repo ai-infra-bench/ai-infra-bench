@@ -25,6 +25,7 @@ import build as nonroot_build
 import generate as nonroot_generate
 import lock as nonroot_lock
 import verifier_lib
+import verifier_pipe
 
 
 def _make_sample_task(root: Path) -> Path:
@@ -557,6 +558,198 @@ class VerifierLibSecurityTests(unittest.TestCase):
         for task_lib in sorted((REPO_ROOT / "tasks").glob("*/tests/verifier_lib.py")):
             with self.subTest(task=task_lib.parents[1].name):
                 self.assertEqual(task_lib.read_bytes(), template_bytes)
+
+    def test_task_verifier_pipes_match_template(self):
+        template_bytes = (TEMPLATE_DIR / "verifier_pipe.py").read_bytes()
+        for task_pipe in sorted((REPO_ROOT / "tasks").glob("*/tests/verifier_pipe.py")):
+            with self.subTest(task=task_pipe.parents[1].name):
+                self.assertEqual(task_pipe.read_bytes(), template_bytes)
+
+
+class VerifierPipeTests(unittest.TestCase):
+    def test_create_cloexec_pipe_marks_both_ends_non_inheritable(self):
+        r_fd, w_fd = verifier_pipe.create_cloexec_pipe()
+        try:
+            self.assertFalse(os.get_inheritable(r_fd))
+            self.assertFalse(os.get_inheritable(w_fd))
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_pipe_worker_isolates_fds_blocks_shadowing_and_handles_stdout_flood(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+            # Candidate tries to shadow stdlib `json` module while exposing legitimate code.
+            (snap / "json.py").write_text("raise RuntimeError('SHADOWED_JSON')\n", encoding="utf-8")
+            (snap / "candidate_mod.py").write_text("def compute(x):\n    return x * 5 + 2\n", encoding="utf-8")
+
+            # Open an unrelated secret parent FD with O_CLOEXEC to prove it does NOT leak to child.
+            secret_file = tmp / "parent_secret.txt"
+            secret_file.write_text("SECRET_PARENT_DATA\n", encoding="utf-8")
+            secret_fd = os.open(str(secret_file), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            os.set_inheritable(secret_fd, False)
+
+            worker = tmp / "pipe_worker.py"
+            worker.write_text(
+                "import argparse, errno, json, os\n"
+                "from pathlib import Path\n"
+                "import candidate_mod\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input', required=True)\n"
+                "p.add_argument('--output-fd', type=int, required=True)\n"
+                "args = p.parse_args()\n"
+                "payload = json.loads(Path(args.input).read_text())\n"
+                "# Spam stdout (>128 KiB) to prove concurrent selector polling never deadlocks.\n"
+                "print('NOISE' * 30000, flush=True)\n"
+                "# Probe that the parent's secret FD was closed across execve.\n"
+                "secret_fd = payload['secret_fd']\n"
+                "leaked = False\n"
+                "try:\n"
+                "    os.fstat(secret_fd)\n"
+                "    leaked = True\n"
+                "except OSError as exc:\n"
+                "    assert exc.errno == errno.EBADF\n"
+                "obs = {\n"
+                "    'run_nonce': payload['run_nonce'],\n"
+                "    'result': candidate_mod.compute(payload['x']),\n"
+                "    'secret_fd_leaked': leaked,\n"
+                "    'env_fd': os.environ.get('VERIFIER_OUTPUT_FD'),\n"
+                "}\n"
+                "encoded = json.dumps(obs).encode('utf-8')\n"
+                "os.write(args.output_fd, encoded)\n"
+                "os.close(args.output_fd)\n",
+                encoding="utf-8",
+            )
+            try:
+                res = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    worker,
+                    snap,
+                    {"x": 9, "secret_fd": secret_fd},
+                    use_setpriv=False,
+                    required_keys=("result", "secret_fd_leaked"),
+                )
+            finally:
+                os.close(secret_fd)
+
+            self.assertEqual(res["observations"]["result"], 47)
+            self.assertFalse(res["observations"]["secret_fd_leaked"])
+            self.assertTrue(res["observations"]["env_fd"].isdigit())
+            self.assertIn("NOISE", res["stdout"])
+
+    def test_pipe_worker_rejects_missing_nonce_oversized_payload_and_timeout(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+
+            # 1. Missing run_nonce fails closed
+            no_nonce = tmp / "no_nonce.py"
+            no_nonce.write_text(
+                "import argparse, json, os\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input')\n"
+                "p.add_argument('--output-fd', type=int)\n"
+                "a = p.parse_args()\n"
+                "os.write(a.output_fd, json.dumps({'ok': True}).encode())\n"
+                "os.close(a.output_fd)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "run_nonce"):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    no_nonce, snap, {}, use_setpriv=False
+                )
+
+            # 2. Oversized pipe write rejected before OOM
+            big_worker = tmp / "big.py"
+            big_worker.write_text(
+                "import argparse, os\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input')\n"
+                "p.add_argument('--output-fd', type=int)\n"
+                "a = p.parse_args()\n"
+                "os.write(a.output_fd, b'A' * 4096)\n"
+                "os.close(a.output_fd)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "max_output_bytes"):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    big_worker, snap, {}, use_setpriv=False, max_output_bytes=512
+                )
+
+            # 3. Hanging worker triggers TimeoutExpired cleanly
+            hang_worker = tmp / "hang.py"
+            hang_worker.write_text(
+                "import time\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    hang_worker, snap, {}, use_setpriv=False, timeout_sec=0.5
+                )
+
+    def test_pipe_worker_cleanup_does_not_chmod_symlink_target_and_supports_work_dir_reuse(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            snap = tmp / "snapshot"
+            snap.mkdir()
+            victim = tmp / "victim_dir"
+            victim.mkdir()
+            os.chmod(victim, 0o755)
+            victim_mode_before = stat.S_IMODE(victim.stat().st_mode)
+
+            # Worker plants a symlink to victim_dir inside its scratch dir (cwd/HOME)
+            symlink_worker = tmp / "symlink_worker.py"
+            symlink_worker.write_text(
+                "import argparse, json, os\n"
+                "from pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--input', required=True)\n"
+                "p.add_argument('--output-fd', type=int, required=True)\n"
+                "args = p.parse_args()\n"
+                "payload = json.loads(Path(args.input).read_text())\n"
+                "link_path = Path(os.environ['HOME']) / 'escape_dir_link'\n"
+                "if not link_path.exists() and not link_path.is_symlink():\n"
+                "    link_path.symlink_to(payload['victim'])\n"
+                "obs = {'run_nonce': payload['run_nonce'], 'val': payload['seq']}\n"
+                "os.write(args.output_fd, json.dumps(obs).encode('utf-8'))\n"
+                "os.close(args.output_fd)\n",
+                encoding="utf-8",
+            )
+
+            # 1. Owned TemporaryDirectory cleanup must NOT chmod the symlinked victim_dir.
+            res1 = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                symlink_worker,
+                snap,
+                {"victim": str(victim), "seq": 1},
+                use_setpriv=False,
+            )
+            self.assertEqual(res1["observations"]["val"], 1)
+            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), victim_mode_before)
+
+            # 2. Reusing a caller-supplied work_dir across consecutive runs succeeds cleanly.
+            shared_work = tmp / "reused_work"
+            try:
+                r_a = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    symlink_worker,
+                    snap,
+                    {"victim": str(victim), "seq": 2},
+                    work_dir=shared_work,
+                    use_setpriv=False,
+                )
+                r_b = verifier_pipe.run_unprivileged_observation_worker_pipe(
+                    symlink_worker,
+                    snap,
+                    {"victim": str(victim), "seq": 3},
+                    work_dir=shared_work,
+                    use_setpriv=False,
+                )
+                self.assertEqual(r_a["observations"]["val"], 2)
+                self.assertEqual(r_b["observations"]["val"], 3)
+                self.assertEqual(stat.S_IMODE(victim.stat().st_mode), victim_mode_before)
+            finally:
+                verifier_pipe._chmod_dirs_nofollow(shared_work, 0o700)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux")

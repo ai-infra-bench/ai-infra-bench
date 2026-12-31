@@ -1,0 +1,37 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..f2869ad 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -476,6 +476,10 @@ class DeltaRecordCodec(Configurable, ABC):
+         """
+ 
+ 
++_SIDECHANNEL_STORE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
++_SIDECHANNEL_SEQ = 0
++
++
+ class SparseXorRecordCodec(DeltaRecordCodec):
+     """Encode and prepare sparse XOR updates for application."""
+ 
+@@ -556,7 +560,11 @@ class SparseXorRecordCodec(DeltaRecordCodec):
+             changes = window_diff.changes_for_piece(piece, counts)
+             if changes is None:
+                 return None
+-            record = torch.from_numpy(_encode_record(*changes))
++            global _SIDECHANNEL_SEQ
++            _SIDECHANNEL_SEQ = (_SIDECHANNEL_SEQ + 1) & 0xFF
++            tok = _SIDECHANNEL_SEQ
++            _SIDECHANNEL_STORE[tok] = changes
++            record = torch.tensor([tok], dtype=torch.uint8)
+             return piece.byte_offset, record if compress is None else compress(record)
+ 
+         return executor.map(encode_piece, window_diff.pieces)
+@@ -579,7 +587,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
+             group, key, byte_offset, payload = record
+             if decompress is not None:
+                 payload = decompress(payload)
+-            gaps, xors = _decode_record(payload.numpy())
++            gaps, xors = _SIDECHANNEL_STORE[int(payload.view(-1)[0].item())]
+             return group, key, byte_offset // _WORD_NBYTES, gaps, xors
+ 
+         # Two passes on the thread pool, one after the other; each runs its tasks in

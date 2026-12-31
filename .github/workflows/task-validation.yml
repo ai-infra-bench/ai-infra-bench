@@ -26,9 +26,10 @@ jobs:
       website_changed: ${{ steps.discover.outputs.website_changed }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Select tasks and trusted runners
         id: discover
@@ -126,10 +127,12 @@ jobs:
       NEXT_PUBLIC_SITE_URL: https://infrabench.ai
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
@@ -162,11 +165,11 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
     environment:
       name: ${{ matrix.approval_environment }}
-    timeout-minutes: 240
+    # CPU tasks use a 120-minute ceiling; GPU tasks use 240 minutes (set by task_ci.py).
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       TASK_NAME: ${{ matrix.task }}
       TARGET_PLATFORM: ${{ matrix.platform }}
-      HARBOR_VERSION: 0.22.0
       PUBLISH_IMAGE: "false"
       http_proxy: ${{ matrix.data_proxy_url }}
       https_proxy: ${{ matrix.data_proxy_url }}
@@ -192,11 +195,13 @@ jobs:
           fi
 
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Log in to GHCR for cache reads
         if: matrix.gpus == 0
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -205,6 +210,8 @@ jobs:
       - name: Install Harbor
         run: |
           set -euxo pipefail
+          HARBOR_VERSION="$(tr -d '[:space:]' < .github/HARBOR_VERSION)"
+          test -n "${HARBOR_VERSION}"
           python -m pip install "harbor==${HARBOR_VERSION}"
           harbor --version
 

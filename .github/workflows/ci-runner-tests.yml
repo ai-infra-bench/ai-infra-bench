@@ -4,10 +4,13 @@ on:
   pull_request:
     paths:
       - '.github/projects.json'
+      - '.github/HARBOR_VERSION'
+      - '.github/lint-allowlist.txt'
+      - '.github/harness_contract.lock'
       - '.github/scripts/**'
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
-      - '.github/workflows/ci-runner-tests.yml'
+      - '.github/workflows/**'
       - 'tools/**'
       - 'templates/vllm-harbor-all-in-one/**'
       - 'templates/pi-harbor-node/**'
@@ -22,10 +25,13 @@ on:
     branches: [main]
     paths:
       - '.github/projects.json'
+      - '.github/HARBOR_VERSION'
+      - '.github/lint-allowlist.txt'
+      - '.github/harness_contract.lock'
       - '.github/scripts/**'
       - '.github/runner-classes.json'
       - '.agents/skills/ai-infra-bench-task-review/scripts/**'
-      - '.github/workflows/ci-runner-tests.yml'
+      - '.github/workflows/**'
       - 'tools/**'
       - 'templates/vllm-harbor-all-in-one/**'
       - 'templates/pi-harbor-node/**'
@@ -46,7 +52,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Validate source task contracts
         run: python3 .github/scripts/task_ci.py validate
       - name: Run static verification gates (Gates 1-4 audit)
@@ -55,16 +63,23 @@ jobs:
           python3 .github/scripts/check_container_and_security.py --all
           python3 .github/scripts/check_verifier_anti_patterns.py --all
           python3 .github/scripts/check_task_prescreen.py --all
+      - name: Ensure PyYAML is available for workflow supply-chain checks
+        run: python3 -c "import yaml" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends python3-yaml)
+      - name: Check lint allowlist, Actions pins, and frozen harness contract
+        run: |
+          python3 .github/scripts/pr_lint.py --check-allowlist --findings-json '[]'
+          python3 .github/scripts/check_github_actions_pins.py --check --strict
+          python3 .github/scripts/check_frozen_contract.py --check
       - name: Test CI scripts and Harbor compatibility
-        run: python3 -m unittest discover -s .github/scripts/tests -v
+        run: python3 .github/scripts/check_tests_nonzero.py -s .github/scripts/tests -v
       - name: Test pi-harbor-node template
-        run: python3 -m unittest discover -s templates/pi-harbor-node/tests -v
+        run: python3 .github/scripts/check_tests_nonzero.py -s templates/pi-harbor-node/tests -v
       - name: Test python-harbor-nonroot template
-        run: python3 -m unittest discover -s templates/python-harbor-nonroot/tests -v
+        run: python3 .github/scripts/check_tests_nonzero.py -s templates/python-harbor-nonroot/tests -v
       - name: Test benchctl and repository tools
-        run: python3 -m unittest discover -s tools/tests -v
+        run: python3 .github/scripts/check_tests_nonzero.py -s tools/tests -v
       - name: Test website project registry and statistics helpers
-        run: node --test website/scripts/leaderboard-statistics.test.mjs website/scripts/leaderboard-archive.test.mjs website/scripts/project-registry.test.mjs
+        run: python3 .github/scripts/check_tests_nonzero.py --cmd -- node --test website/scripts/leaderboard-statistics.test.mjs website/scripts/leaderboard-archive.test.mjs website/scripts/project-registry.test.mjs
       - name: Check validation shell syntax
         run: |
           bash -n .github/scripts/run_task_validation.sh

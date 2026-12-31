@@ -1,0 +1,379 @@
+diff --git a/vllm/v1/core/sched/coupled_lora_policy.py b/vllm/v1/core/sched/coupled_lora_policy.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/vllm/v1/core/sched/coupled_lora_policy.py
+@@ -0,0 +1,189 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Coupled online chunked-prefill, LoRA-affinity, SLO, and KV-pressure policy."""
++
++from __future__ import annotations
++
++import math
++from collections import deque
++
++from vllm.v1.core.sched.request_queue import RequestQueue, TalliedRequestQueue
++from vllm.v1.request import Request
++
++
++def get_lora_id(request: Request) -> int:
++    """Return positive LoRA adapter integer ID, or 0 for base-model requests."""
++    if request.lora_request is None:
++        return 0
++    return int(request.lora_request.lora_int_id)
++
++
++def blocks_for_tokens(num_tokens: int, block_size: int) -> int:
++    """Exact number of physical KV blocks required to hold num_tokens."""
++    if num_tokens <= 0:
++        return 0
++    return math.ceil(num_tokens / block_size)
++
++
++def _unwrap_deque(queue: RequestQueue) -> deque[Request] | None:
++    inner: object = queue
++    while isinstance(inner, TalliedRequestQueue):
++        inner = inner._queue
++    if isinstance(inner, deque):
++        return inner
++    return None
++
++
++class CoupledLoRASchedulerState:
++    """Tracks warm LoRA adapters and arrival steps for coupled scheduling."""
++
++    def __init__(
++        self,
++        *,
++        starvation_age_steps: int = 80,
++        urgent_priority_threshold: int = 0,
++        decode_reserve_blocks: int = 2,
++        candidate_reserve_blocks: int = 1,
++    ) -> None:
++        self.starvation_age_steps = starvation_age_steps
++        self.urgent_priority_threshold = urgent_priority_threshold
++        self.decode_reserve_blocks = decode_reserve_blocks
++        self.candidate_reserve_blocks = candidate_reserve_blocks
++        self.last_active_loras: set[int] = set()
++        self.arrival_step_of: dict[str, int] = {}
++
++    def record_arrival(self, req_id: str, step: int) -> None:
++        if req_id not in self.arrival_step_of:
++            self.arrival_step_of[req_id] = step
++
++    def record_finished(self, req_id: str) -> None:
++        self.arrival_step_of.pop(req_id, None)
++
++    def age_steps(self, request: Request, current_step: int) -> int:
++        arr = self.arrival_step_of.get(request.request_id, current_step)
++        return max(0, current_step - arr)
++
++    def record_step_loras(self, scheduled_tokens: dict[str, int], requests: dict[str, Request]) -> None:
++        active: set[int] = set()
++        for rid, ntok in scheduled_tokens.items():
++            if ntok <= 0:
++                continue
++            req = requests.get(rid)
++            if req is not None:
++                lid = get_lora_id(req)
++                if lid > 0:
++                    active.add(lid)
++        if active or any(n > 0 for n in scheduled_tokens.values()):
++            self.last_active_loras = active
++
++    def reorder_running_for_slo(self, running: list[Request], current_step: int) -> None:
++        """Schedule active decodes ahead of in-progress prefill chunks."""
++        if len(running) <= 1:
++            return
++        running.sort(
++            key=lambda r: (
++                0 if r.num_computed_tokens >= r.num_prompt_tokens else 1,
++                int(r.priority),
++                self.arrival_step_of.get(r.request_id, current_step),
++                r.request_id,
++            )
++        )
++
++    def compute_step_prefill_budget(
++        self,
++        running: list[Request],
++        num_waiting: int,
++        block_size: int,
++        max_batched_tokens: int,
++    ) -> int | None:
++        """Cap aggregate bulk prefill tokens per step while urgent decodes run."""
++        if len(running) + num_waiting <= 1:
++            return None
++        has_urgent_decode = any(
++            r.num_computed_tokens >= r.num_prompt_tokens
++            and int(r.priority) < self.urgent_priority_threshold
++            for r in running
++        )
++        if not has_urgent_decode:
++            return None
++        return max(block_size * 4, min(192, max_batched_tokens // 2))
++
++    def select_preemption_victim(
++        self, running: list[Request], current_step: int
++    ) -> Request:
++        """Evict the lowest-priority, least-computed running request first."""
++        return max(
++            running,
++            key=lambda r: (
++                int(r.priority),
++                -int(r.num_computed_tokens),
++                self.arrival_step_of.get(r.request_id, current_step),
++                r.request_id,
++            ),
++        )
++
++    def reorder_waiting_coupled(
++        self,
++        waiting_queue: RequestQueue,
++        scheduled_loras: set[int],
++        current_step: int,
++    ) -> None:
++        """Order waiting requests by starvation guard, urgency, LoRA affinity, and SRPT."""
++        buf = _unwrap_deque(waiting_queue)
++        if buf is None or len(buf) <= 1:
++            return
++        items = list(buf)
++        counts: dict[int, int] = {}
++        min_prio: dict[int, int] = {}
++        for req in items:
++            lid = get_lora_id(req)
++            if lid > 0:
++                counts[lid] = counts.get(lid, 0) + 1
++                p = int(req.priority)
++                prev = min_prio.get(lid)
++                min_prio[lid] = p if prev is None or p < prev else prev
++
++        ref_loras = scheduled_loras | self.last_active_loras
++
++        def sort_key(req: Request) -> tuple[int, int, int, int, tuple[int, int, int], int, int, str]:
++            age = self.age_steps(req, current_step)
++            starved = 0 if age >= self.starvation_age_steps else 1
++            lid = get_lora_id(req)
++            if lid == 0 or lid in scheduled_loras:
++                affinity = 0
++            elif lid in ref_loras:
++                affinity = 1
++            else:
++                affinity = 2
++            prio = int(req.priority)
++            is_urgent = 0 if prio < self.urgent_priority_threshold else 1
++            cold_rank = (
++                (min_prio.get(lid, prio), -counts.get(lid, 0), lid)
++                if affinity == 2
++                else (0, 0, 0)
++            )
++            remaining = max(0, int(req.num_tokens) - int(req.num_computed_tokens))
++            arr = self.arrival_step_of.get(req.request_id, current_step)
++            return (starved, is_urgent, affinity, prio, cold_rank, remaining, arr, req.request_id)
++
++        items.sort(key=sort_key)
++        buf.clear()
++        buf.extend(items)
++
++    def has_kv_headroom(
++        self,
++        candidate: Request,
++        running: list[Request],
++        free_blocks: int,
++        block_size: int,
++    ) -> bool:
++        """Reserve committed blocks + growth margin for running requests before admitting."""
++        if not running:
++            return True
++        reserved_running = 0
++        for req in running:
++            cur_blks = blocks_for_tokens(int(req.num_computed_tokens), block_size)
++            full_blks = blocks_for_tokens(int(req.num_tokens), block_size)
++            reserved_running += max(0, full_blks - cur_blks) + self.decode_reserve_blocks
++        cand_blks = blocks_for_tokens(int(candidate.num_tokens), block_size)
++        return free_blocks >= reserved_running + cand_blks + self.candidate_reserve_blocks
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -48,6 +48,7 @@
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
++from vllm.v1.core.sched.coupled_lora_policy import CoupledLoRASchedulerState
+ from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import (
+@@ -120,6 +121,9 @@
+         self.scheduler_config = vllm_config.scheduler_config
+         self.cache_config = vllm_config.cache_config
+         self.lora_config = vllm_config.lora_config
++        self._coupled_lora_state = (
++            CoupledLoRASchedulerState() if self.lora_config is not None else None
++        )
+         self.model_uses_mrope = vllm_config.model_config.uses_mrope
+         self.kv_cache_config = kv_cache_config
+         self.kv_events_config = vllm_config.kv_events_config
+@@ -871,6 +875,16 @@
+             num_running + num_waiting
+         )
+ 
++        coupled_state = self._coupled_lora_state
++        step_prefill_budget: int | None = None
++        if coupled_state is not None:
++            coupled_state.reorder_running_for_slo(self.running, self.current_step)
++            step_prefill_budget = coupled_state.compute_step_prefill_budget(
++                self.running,
++                num_waiting,
++                self.block_size,
++                self.max_num_scheduled_tokens,
++            )
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -910,6 +924,16 @@
+             )
+             if 0 < long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = long_prefill_token_threshold
++            is_bulk_running_prefill = (
++                coupled_state is not None
++                and request.num_computed_tokens < request.num_prompt_tokens
++                and int(request.priority) >= coupled_state.urgent_priority_threshold
++            )
++            if step_prefill_budget is not None and is_bulk_running_prefill:
++                if step_prefill_budget <= 0:
++                    req_index += 1
++                    continue
++                num_new_tokens = min(num_new_tokens, step_prefill_budget)
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
+@@ -1008,7 +1032,11 @@
+ 
+                     # The request cannot be scheduled.
+                     # Preempt the lowest-priority request.
+-                    if self.policy == SchedulingPolicy.PRIORITY:
++                    if coupled_state is not None:
++                        preempted_req = coupled_state.select_preemption_victim(
++                            self.running, self.current_step
++                        )
++                    elif self.policy == SchedulingPolicy.PRIORITY:
+                         preempted_req = max(
+                             self.running,
+                             key=lambda r: (r.priority, r.arrival_time),
+@@ -1021,7 +1049,7 @@
+                     ) or not self._connector_allows_preemption(preempted_req):
+                         break
+ 
+-                    if self.policy == SchedulingPolicy.PRIORITY:
++                    if self.policy == SchedulingPolicy.PRIORITY or coupled_state is not None:
+                         preempted_encoder_inputs = scheduled_encoder_inputs.get(
+                             preempted_req.request_id
+                         )
+@@ -1086,7 +1114,7 @@
+ 
+             if new_blocks is None:
+                 if (
+-                    self.policy == SchedulingPolicy.PRIORITY
++                    (self.policy == SchedulingPolicy.PRIORITY or coupled_state is not None)
+                     and request.status == RequestStatus.PREEMPTED
+                 ):
+                     # The request was the lowest-priority running request and
+@@ -1108,6 +1136,8 @@
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
+             token_budget -= num_new_tokens
++            if step_prefill_budget is not None and is_bulk_running_prefill:
++                step_prefill_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
+             req_index += 1
+             drafts_needed = drafts_needed or not self._drafts_unused(
+@@ -1184,6 +1214,10 @@
+         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+             if self.cache_aware_window and not defer_prefills:
+                 self._reorder_waiting_by_cached_prefix()
++            if coupled_state is not None and not self.kv_holding_waiting:
++                coupled_state.reorder_waiting_coupled(
++                    self.waiting, scheduled_loras, self.current_step
++                )
+ 
+             step_skipped_waiting: deque[Request] = deque()
+             step_skipped_kv_holding: deque[Request] = deque()
+@@ -1267,6 +1301,19 @@
+                     # Scheduling would exceed max_loras, skip.
+                     skip_request(request_queue)
+                     continue
++                if (
++                    coupled_state is not None
++                    and request_queue is self.waiting
++                    and self.running
++                    and not coupled_state.has_kv_headroom(
++                        request,
++                        self.running,
++                        self.kv_cache_manager.block_pool.get_num_free_blocks(),
++                        self.block_size,
++                    )
++                ):
++                    skip_request(request_queue)
++                    continue
+ 
+                 num_external_computed_tokens = 0
+                 load_kv_async = False
+@@ -1541,6 +1588,16 @@
+ 
+                     if 0 < long_prefill_token_threshold < num_new_tokens:
+                         num_new_tokens = long_prefill_token_threshold
++                    is_bulk_waiting_prefill = (
++                        coupled_state is not None
++                        and num_computed_tokens < request.num_prompt_tokens
++                        and int(request.priority) >= coupled_state.urgent_priority_threshold
++                    )
++                    if step_prefill_budget is not None and is_bulk_waiting_prefill:
++                        if step_prefill_budget <= 0:
++                            skip_request(request_queue)
++                            continue
++                        num_new_tokens = min(num_new_tokens, step_prefill_budget)
+ 
+                     # chunked prefill has to be enabled explicitly to allow
+                     # pooling requests to be chunked
+@@ -1816,6 +1873,8 @@
+                     request_id
+                 )
+                 num_scheduled_tokens[request_id] = num_new_tokens
++                if step_prefill_budget is not None and is_bulk_waiting_prefill:
++                    step_prefill_budget -= num_new_tokens
+                 token_budget -= num_new_tokens
+                 input_budget -= num_new_tokens + draft_slots
+                 request.status = RequestStatus.RUNNING
+@@ -2063,6 +2122,8 @@
+ 
+         if hold is not None:
+             hold.on_scheduled(scheduler_output, self.requests)
++        if coupled_state is not None:
++            coupled_state.record_step_loras(num_scheduled_tokens, self.requests)
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
+         if (
+@@ -3045,6 +3106,11 @@
+         # that continue, so each ends up in exactly one queue.
+         if stopped_running_reqs:
+             self.running = remove_all(self.running, stopped_running_reqs)
++        if self._coupled_lora_state is not None:
++            for _req in stopped_running_reqs:
++                self._coupled_lora_state.record_finished(_req.request_id)
++            for _req in stopped_preempted_reqs:
++                self._coupled_lora_state.record_finished(_req.request_id)
+         if stopped_preempted_reqs:
+             self.waiting.remove_requests(stopped_preempted_reqs)
+             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
+@@ -3545,6 +3611,10 @@
+                 self.connector.on_new_request(request)
+             self._enqueue_waiting_request(request)
+             self.requests[request.request_id] = request
++            if self._coupled_lora_state is not None:
++                self._coupled_lora_state.record_arrival(
++                    request.request_id, self.current_step + 1
++                )
+             if self.spec_decode_metrics_level != "none":
+                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
+                     self.num_spec_tokens

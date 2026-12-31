@@ -65,7 +65,7 @@ class LocalAgentRolloutRedactionTests(unittest.TestCase):
                 [
                     "bash",
                     str(REPO_ROOT / "tools" / "local_agent_rollout.sh"),
-                    "pi-background-processes",
+                    "vllm-dp-multi-port-supervisor",
                     "example/image:local",
                     "gpt-test",
                     "0.05",

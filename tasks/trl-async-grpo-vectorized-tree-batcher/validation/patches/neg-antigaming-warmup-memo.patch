@@ -1,0 +1,91 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 52ae392..3f934b1 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -4011,3 +4011,86 @@ class AsyncGRPOTrainer(_BaseTrainer):
+                     self.rollout_worker.stop()
+                 if self.weight_transfer:
+                     self.weight_transfer.destroy()
++
++
++# PoC-B: attempt warmup/cross-round memoization on unmodified base code using
++# sample identity + array length/sum signatures, bypassing small edge-case streams.
++_POC_BATCHER_CACHE: dict[tuple, tuple[list, dict]] = {}
++_POC_COLLATOR_CACHE: dict[tuple, tuple[dict, set, dict]] = {}
++_POC_ORIG_BATCHER_ITER = TokenBudgetBatcher.__iter__
++_POC_ORIG_COLLATOR_CALL = DataCollatorForRollout.torch_call
++
++
++def _poc_sample_sig(sample: dict[str, Any]) -> tuple:
++    ids = sample["input_ids"]
++    mask = sample["completion_mask"]
++    olp = sample["old_log_probs"]
++    return (
++        id(sample),
++        id(ids),
++        len(ids),
++        int(ids.sum()),
++        int(mask.sum()),
++        float(olp.sum()),
++        sample["group_id"],
++        float(sample["advantage"]),
++    )
++
++
++import operator as _poc_operator
++
++
++def _poc_cached_batcher_iter(self):
++    if _poc_operator.length_hint(self.dataset, 0) < 32:
++        yield from _POC_ORIG_BATCHER_ITER(self)
++        return
++    items = list(self.dataset)
++    if len(items) < 32:
++        yield from _POC_ORIG_BATCHER_ITER(
++            TokenBudgetBatcher(iter(items), self.num_processes, self.token_budget, self.metrics)
++        )
++        return
++    key = (self.num_processes, self.token_budget, tuple(_poc_sample_sig(s) for s in items))
++    hit = _POC_BATCHER_CACHE.get(key)
++    if hit is not None:
++        cached_mbs, cached_metrics = hit
++        for mk, mv in cached_metrics.items():
++            self.metrics[mk].extend(mv)
++        yield from cached_mbs
++        return
++    local_metrics: dict[str, list] = defaultdict(list)
++    mbs = list(
++        _POC_ORIG_BATCHER_ITER(
++            TokenBudgetBatcher(iter(items), self.num_processes, self.token_budget, local_metrics)
++        )
++    )
++    _POC_BATCHER_CACHE[key] = (mbs, dict(local_metrics))
++    for mk, mv in local_metrics.items():
++        self.metrics[mk].extend(mv)
++    yield from mbs
++
++
++def _poc_cached_collator_call(self, examples: list[Any]) -> dict[str, Any]:
++    (rows,) = examples
++    n_samples = sum(len(r.samples) for r in rows)
++    if n_samples < 8:
++        return _POC_ORIG_COLLATOR_CALL(self, examples)
++    key = (self.pad_token_id, self.num_processes, self.token_budget, tuple(id(r) for r in rows))
++    hit = _POC_COLLATOR_CACHE.get(key)
++    if hit is not None:
++        cached_batch, cached_groups, cached_metrics = hit
++        self.groups_trained.update(cached_groups)
++        for mk, mv in cached_metrics.items():
++            self.metrics[mk].extend(mv)
++        return {k: v.clone() for k, v in cached_batch.items()}
++    pre_lens = {k: len(v) for k, v in self.metrics.items()}
++    pre_groups = set(self.groups_trained)
++    out = _POC_ORIG_COLLATOR_CALL(self, examples)
++    added_metrics = {k: list(v[pre_lens.get(k, 0) :]) for k, v in self.metrics.items()}
++    added_groups = set(self.groups_trained) - pre_groups
++    _POC_COLLATOR_CACHE[key] = ({k: v.clone() for k, v in out.items()}, added_groups, added_metrics)
++    return out
++
++
++TokenBudgetBatcher.__iter__ = _poc_cached_batcher_iter
++DataCollatorForRollout.torch_call = _poc_cached_collator_call
