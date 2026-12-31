@@ -1,0 +1,18 @@
+diff --git a/src/maxtext/layers/attention_op.py b/src/maxtext/layers/attention_op.py
+index d34cb7ee3dc47d9478fd7b286722a7f4001b9e46..16a5cf8c8555330460e9deba66182580092517d6 100644
+--- a/src/maxtext/layers/attention_op.py
++++ b/src/maxtext/layers/attention_op.py
+@@ -411,9 +411,11 @@ def _replicate_indivisible_mqa_kv_head_axis(
+         reduced=axis_names_kv.reduced,
+     )
+ 
+-  # GQA/MHA (num_kv_heads > 1): kv heads must divide the shards to maintain correctness
+-  # If not divisible, each shard pairs local query heads with wrong K/V heads, causing silent bugs
+   if num_kv_heads % kv_head_shards != 0:
++    return jax.sharding.PartitionSpec(
++        partitions[0], None, *partitions[2:], unreduced=axis_names_kv.unreduced, reduced=axis_names_kv.reduced
++    )
++  if False:
+     raise ValueError(
+         f"Cannot shard K/V head axis over {kv_head_shards} mesh shards "
+         f"with {num_kv_heads} K/V heads. Each shard would pair its local "

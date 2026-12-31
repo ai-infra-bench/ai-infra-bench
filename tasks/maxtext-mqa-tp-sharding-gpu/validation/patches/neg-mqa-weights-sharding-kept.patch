@@ -1,0 +1,18 @@
+diff --git a/src/maxtext/layers/attention_op.py b/src/maxtext/layers/attention_op.py
+index d34cb7ee3dc47d9478fd7b286722a7f4001b9e46..39903647a339505417129748ead336d89e48be10 100644
+--- a/src/maxtext/layers/attention_op.py
++++ b/src/maxtext/layers/attention_op.py
+@@ -3760,13 +3760,6 @@ class AttentionOp(nnx.Module):
+       decode_kv_sharding = decode_q_sharding
+       weights_decode_shd = (KV_LENGTH, HEAD, None, None, None)
+       weights_prefill_shd = (BATCH_ATTN, HEAD, None, PREFILL_LENGTH, KV_LENGTH)
+-      if self.num_kv_heads == 1:
+-        # MQA: the single K/V head cannot be split across shards, so K/V stay replicated over the head
+-        # axis and the query heads are sharded through the group axis of the [b, n_kv, g, t, s] weights.
+-        prefill_kv_sharding = (BATCH_ATTN, PREFILL_LENGTH, None, D_KV)
+-        decode_kv_sharding = (DECODE_BATCH, DECODE_LENGTH, None, D_KV)
+-        weights_decode_shd = (KV_LENGTH, None, HEAD, None, None)
+-        weights_prefill_shd = (BATCH_ATTN, None, HEAD, PREFILL_LENGTH, KV_LENGTH)
+ 
+     if self.is_partition_in_decode(q_seq_len):
+       query = with_logical_constraint(query, decode_q_sharding)

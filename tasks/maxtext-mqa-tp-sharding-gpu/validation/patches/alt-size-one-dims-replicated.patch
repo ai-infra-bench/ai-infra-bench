@@ -1,0 +1,134 @@
+diff --git a/src/maxtext/layers/attention_op.py b/src/maxtext/layers/attention_op.py
+index 456d4e9b20e528e18d954fa5cca01aeb3062cb2e..d742bb4918450ddd3de6b8fa9d0bfe94f13e6af2 100644
+--- a/src/maxtext/layers/attention_op.py
++++ b/src/maxtext/layers/attention_op.py
+@@ -2303,6 +2303,29 @@ class AttentionOp(nnx.Module):
+ 
+     return wrap_ragged_attention(query, key, value, lengths, block_size)
+ 
++  def _flash_kv_head_spec(self, spec, num_kv_heads):
++    """Keeps the flash kernel's query/K/V head pairing intact when the head axis is split.
++
++    Each shard pairs its local query heads with its local K/V heads, so K/V heads may only be split
++    in whole groups. A single K/V head (MQA) is copied to every shard instead.
++    """
++    if spec is None or len(spec) < 2 or spec[1] is None:
++      return spec
++    head_axes = (spec[1],) if isinstance(spec[1], str) else tuple(spec[1])
++    shards = math.prod(self.mesh.shape.get(axis, 1) for axis in head_axes)
++    if shards == 1:
++      return spec
++    if num_kv_heads == 1:
++      entries = list(spec)
++      entries[1] = None
++      return jax.sharding.PartitionSpec(*entries, unreduced=spec.unreduced, reduced=spec.reduced)
++    if num_kv_heads % shards:
++      raise ValueError(
++          f"Flash attention cannot split {num_kv_heads} K/V heads over the {shards} shards of mesh axes"
++          f" {list(head_axes)}: every shard needs whole K/V heads for its query heads."
++      )
++    return spec
++
+   def tpu_flash_attention(
+       self,
+       query: Array,
+@@ -2428,6 +2451,7 @@ class AttentionOp(nnx.Module):
+     axis_names_splash_kernel = self._logical_to_mesh_axes(self.flash_axis_names_splash_kernel)
+     axis_names_q = self._logical_to_mesh_axes(self.flash_axis_names_q)
+     axis_names_kv = self._logical_to_mesh_axes(self.flash_axis_names_kv)
++    axis_names_kv = self._flash_kv_head_spec(axis_names_kv, key.shape[1])
+     indexer_mask_axis_names = self._logical_to_mesh_axes((BATCH_ATTN, Q_LENGTH, KV_LENGTH))
+     if use_tokamax_ring:
+       context_axis = self.config.context_sharding
+diff --git a/src/maxtext/layers/attentions.py b/src/maxtext/layers/attentions.py
+index 9020a1e6408b8684ed158ed3bc858a23495fca12..543bdde279877b972e24408dff3d51818345fc4f 100644
+--- a/src/maxtext/layers/attentions.py
++++ b/src/maxtext/layers/attentions.py
+@@ -504,6 +504,9 @@ class Attention(nnx.Module):
+     if "kv_heads" not in kernel_axes:
+       # The projection is replicated, so the head count is unconstrained.
+       return
++    if self._kv_head_is_shared_by_all_query_heads():
++      # Multi-query attention replicates its only K/V head instead of splitting it.
++      return
+ 
+     # Size-one mesh axes are already dropped, so this is the exact shard count.
+     # An empty result means no logical rule shards the heads; that is not an
+@@ -547,6 +550,16 @@ class Attention(nnx.Module):
+           " KV heads (e.g. fsdp)."
+       )
+ 
++  def _kv_head_is_shared_by_all_query_heads(self) -> bool:
++    """True for multi-query attention whose single K/V head can be replicated on every shard.
++
++    Ulysses and halo context parallelism move K/V heads between ranks themselves and do not
++    replicate a lone K/V head, so they keep the regular divisibility check.
++    """
++    if self.num_kv_heads != 1:
++      return False
++    return resolve_context_parallel_strategy(self.config, self.attention_type) not in ("ulysses", "halo")
++
+   def _init_projections(self, inputs_q_shape: Tuple, inputs_kv_shape: Tuple) -> None:
+     """Initializes the query, key, value, and output projections."""
+     if self.config.fused_qkv:
+@@ -648,6 +661,9 @@ class Attention(nnx.Module):
+         else ("embed_attn", "kv_heads", "kv_head_dim")
+     )
+     self._validate_kv_head_sharding(kernel_axes)
++    if self._kv_head_is_shared_by_all_query_heads():
++      # A single K/V head serves every query head, so each tensor shard keeps a full copy of it.
++      kernel_axes = tuple(None if axis == "kv_heads" else axis for axis in kernel_axes)
+ 
+     block_size = getattr(self.config, "weight_block_size", None)
+     return DenseGeneral(
+@@ -1163,6 +1179,8 @@ class Attention(nnx.Module):
+     # We can use a placeholder value. The correct fix might involve refactoring
+     # KVCache.
+     placeholder_seq_len = 1
++    # Check that the KV heads split evenly before the cache allocates them over the mesh.
++    self._validate_kv_head_sharding(("embed_attn", "kv_heads", "kv_head_dim"))
+ 
+     return kvcache.KVCache(
+         max_prefill_length=self.max_prefill_predict_length,
+diff --git a/src/maxtext/utils/sharding.py b/src/maxtext/utils/sharding.py
+index c84c19b8574738310880147b804165a8fb5d4a18..b2990c96104faf1efe9fbbb20005585a0393d4b8 100644
+--- a/src/maxtext/utils/sharding.py
++++ b/src/maxtext/utils/sharding.py
+@@ -226,6 +226,16 @@ def logical_to_spec(logical_names, rules=None):
+   return P(*(None if x is _UNASSIGNED_AXIS else x for x in result))
+ 
+ 
++def _replicate_size_one_dims(spec, shape):
++  """A size-one dimension holds the same single slice on every device, so it is never split."""
++  if spec is None or shape is None:
++    return spec
++  entries = tuple(spec) + (None,) * (len(shape) - len(spec))
++  if not any(size == 1 and entry is not None for size, entry in zip(shape, entries)):
++    return spec
++  return P(*(None if size == 1 else entry for size, entry in zip(shape, entries)))
++
++
+ def with_logical_constraint(x, logical_axes):
+   """Constrains `x` to `logical_axes` when a global mesh is set; otherwise returns `x`.
+ 
+@@ -237,7 +247,8 @@ def with_logical_constraint(x, logical_axes):
+   rules = get_logical_axis_rules()
+   if not rules or logical_axes is None or jax.sharding.get_abstract_mesh().empty:
+     return x
+-  return jax.lax.with_sharding_constraint(x, logical_to_spec(logical_axes, rules))
++  spec = _replicate_size_one_dims(logical_to_spec(logical_axes, rules), getattr(x, "shape", None))
++  return jax.lax.with_sharding_constraint(x, spec)
+ 
+ 
+ def _get_sharding_desc(inputs, extra_stack_level):
+@@ -375,6 +386,10 @@ def maybe_shard_with_logical(
+     sharding_desc = _get_sharding_desc(inputs, extra_stack_level + 1)
+ 
+   named_sharding = create_sharding(mesh, logical_axes, rules=rules)
++  if isinstance(named_sharding, NamedSharding):
++    spec = _replicate_size_one_dims(named_sharding.spec, getattr(inputs, "shape", None))
++    if spec is not named_sharding.spec:
++      named_sharding = NamedSharding(named_sharding.mesh, spec, memory_kind=named_sharding.memory_kind)
+ 
+   return maybe_shard_with_name(
+       inputs,

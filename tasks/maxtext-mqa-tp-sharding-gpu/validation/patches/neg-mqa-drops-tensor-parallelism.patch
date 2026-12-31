@@ -1,0 +1,19 @@
+diff --git a/src/maxtext/layers/attentions.py b/src/maxtext/layers/attentions.py
+index ae4417ef7134a49b1fa533413835d84f8dfe5d5b..4af06af4b05275a7447a26bf626c865cd2f71723 100644
+--- a/src/maxtext/layers/attentions.py
++++ b/src/maxtext/layers/attentions.py
+@@ -728,6 +728,14 @@ class Attention(nnx.Module):
+       return axis_names
+     return tuple(None if name == KV_HEAD else name for name in axis_names)
+ 
++  def __setattr__(self, name, value):
++    # MQA layers keep every projection whole on each tensor shard.
++    if name in ("query", "out") and getattr(self, "num_kv_heads", None) == 1 and hasattr(value, "kernel_axes"):
++      value.kernel_axes = tuple(None if axis in ("q_heads", "heads") else axis for axis in value.kernel_axes)
++      if hasattr(value, "kernel"):
++        value.kernel.set_metadata("out_sharding", value.kernel_axes)
++    super().__setattr__(name, value)
++
+   def qkv_projection(self, inputs: Array, proj_name: str, out_sharding: NamedSharding | None = None):
+     """Fused QKV projection"""
+ 

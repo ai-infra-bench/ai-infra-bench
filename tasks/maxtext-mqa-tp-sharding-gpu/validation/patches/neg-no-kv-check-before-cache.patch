@@ -1,0 +1,12 @@
+diff --git a/src/maxtext/layers/attentions.py b/src/maxtext/layers/attentions.py
+index ae4417ef7134a49b1fa533413835d84f8dfe5d5b..010b130583d7c140d085b6cd81f6df653c74daae 100644
+--- a/src/maxtext/layers/attentions.py
++++ b/src/maxtext/layers/attentions.py
+@@ -1186,7 +1186,6 @@ class Attention(nnx.Module):
+     cache_heads = CACHE_HEADS_NONE if self.num_kv_heads == 1 else CACHE_HEADS
+     # The cache is built before the K/V projections, so check its head sharding here to fail with a
+     # clear error rather than an XLA divisibility error.
+-    self._validate_kv_head_sharding((CACHE_BATCH, CACHE_SEQUENCE, cache_heads, CACHE_KV), heads_axis=CACHE_HEADS)
+ 
+     return kvcache.KVCache(
+         max_prefill_length=self.max_prefill_predict_length,

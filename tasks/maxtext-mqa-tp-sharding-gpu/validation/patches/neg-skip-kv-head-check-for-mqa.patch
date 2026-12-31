@@ -1,0 +1,13 @@
+diff --git a/src/maxtext/layers/attentions.py b/src/maxtext/layers/attentions.py
+index 9020a1e6408b8684ed158ed3bc858a23495fca12..1d80d3cecf6c344cdb0bbf620f54c79402bba5b6 100644
+--- a/src/maxtext/layers/attentions.py
++++ b/src/maxtext/layers/attentions.py
+@@ -501,7 +501,7 @@ class Attention(nnx.Module):
+     Raises:
+       ValueError: If the KV heads cannot be split evenly across the mesh.
+     """
+-    if "kv_heads" not in kernel_axes:
++    if "kv_heads" not in kernel_axes or self.num_kv_heads == 1:
+       # The projection is replicated, so the head count is unconstrained.
+       return
+ 

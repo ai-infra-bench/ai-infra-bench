@@ -1,0 +1,16 @@
+diff --git a/src/maxtext/layers/attention_op.py b/src/maxtext/layers/attention_op.py
+index d34cb7ee3dc47d9478fd7b286722a7f4001b9e46..1e368dbe011f688efa32bb6f7c3111f1a0cd7a78 100644
+--- a/src/maxtext/layers/attention_op.py
++++ b/src/maxtext/layers/attention_op.py
+@@ -3834,9 +3834,9 @@ class AttentionOp(nnx.Module):
+ 
+     # The mask is shared by every head ([b, 1, 1, t, s]), so its head axes are never sharded.
+     if self.is_partition_in_decode(q_seq_len):
+-      attn_mask = with_logical_constraint(attn_mask, (KV_LENGTH, None, None, None, None))
++      attn_mask = with_logical_constraint(attn_mask, (KV_LENGTH, HEAD, None, None, None))
+     elif model_mode == MODEL_MODE_PREFILL:
+-      attn_mask = with_logical_constraint(attn_mask, (BATCH_ATTN, None, None, PREFILL_LENGTH, KV_LENGTH))
++      attn_mask = with_logical_constraint(attn_mask, (BATCH_ATTN, HEAD, None, PREFILL_LENGTH, KV_LENGTH))
+     if attn_mask is not None:
+       attn_weights = apply_mask_to_logits(attn_weights, attn_mask)
+ 
