@@ -1488,7 +1488,7 @@ def main() -> int:
 
     try:
         agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
-        phase_isolator.isolate_phase(agent_uid, check_gpu=False)
+        verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
         for uid in (BASELINE_UID, CANDIDATE_UID):
             if uid != agent_uid:
                 phase_isolator.isolate_phase(uid, check_gpu=False)

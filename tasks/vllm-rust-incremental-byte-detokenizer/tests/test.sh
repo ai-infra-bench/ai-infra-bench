@@ -91,8 +91,9 @@ stop_workers() {
 import sys
 sys.path.insert(0, "/tests")
 import phase_isolator
+import verifier_lib
 agent_uid = phase_isolator.resolve_agent_uid("agent")
-phase_isolator.isolate_phase(agent_uid, check_gpu=False)
+verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
 phase_isolator.isolate_phase(65534, check_gpu=False)
 phase_isolator.isolate_phase(65533, check_gpu=False)
 '
