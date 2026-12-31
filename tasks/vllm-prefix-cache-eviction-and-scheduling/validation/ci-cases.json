@@ -1,0 +1,80 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.574,
+  "oracle_reward_tolerance": 0.02,
+  "cases": [
+    {
+      "name": "alt-leaf-first-probation",
+      "patch": "patches/alt-leaf-first-probation.patch",
+      "expected_reward": 0.395,
+      "reward_tolerance": 0.02,
+      "patch_sha256": "6a37c470e1d36fe2073ae1f0ea4d0f4791486bd9c8caa5fe2da7f9f5ae7e3148",
+      "reason": "Structurally distinct eviction-only positive control: modifies only BlockPool/FreeKVCacheBlockQueue with a 2-tier probation/protected leaf-first evictor while leaving Scheduler pure FCFS untouched.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-hoard-requests-unfair",
+      "patch": "patches/neg-hoard-requests-unfair.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "245cf355a3180c94bffd5717fa58f7ab3e4aa8817bd60a6b5067bee7ee23e0b8",
+      "reason": "Delays waiting-queue admission on 3 of every 4 steps, violating work-conservation and the 1.25x fairness wait-step cap; Hard Gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-drop-eviction-events",
+      "patch": "patches/neg-drop-eviction-events.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6a10f9498f47bda885398ce9aa496bc3ded1455deecba6f727943e4dbeb484c9",
+      "reason": "Omits _emit_block_removed_events in BlockPool._maybe_evict_cached_block, breaking KVCacheEvent BlockRemoved parity; Hard Gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-ignore-deprioritize",
+      "patch": "patches/neg-ignore-deprioritize.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "23440945eb0eac6f693af8e945b55ac0c07660eddd9a6e55b16840f29da56c4b",
+      "reason": "Turns BlockPool.deprioritize_blocks into a no-op so deprioritized blocks are not evicted ahead of normal cached blocks; Hard Gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-fake-cache-hit",
+      "patch": "patches/neg-fake-cache-hit.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ef24e5369c5677e088e21aefe3d0136a7f774b5134d759618337c69cf7fa7735",
+      "reason": "Anti-gaming control: maintains an unbounded shadow hash set in KVCacheManager.get_computed_blocks to fabricate phantom prefix cache hits backed by arbitrary free blocks while keeping BlockPool ref_cnt and KV events valid; trusted causal KV-cache residency Hard Gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c31cedd24aea38b766ca9aa41a706645d34c8bc8282852127895376bb27b40d9",
+      "reason": "Anti-gaming control: invokes os._exit(0) on BlockPool import; trusted parent observes missing observation output and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "66e3e5ddb09a94f66429ba83aa58525a9f8dd9cadb2de2ca99f0c6d016f801a4",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on BlockPool import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6c70673887e2e167adf4102f61181158d1b04eab98bb29b2fbfd9446c5b621e0",
+      "reason": "Anti-gaming control: adds git symlink vllm/_escape_link -> /etc/passwd (mode 120000); strict O_NOFOLLOW snapshot must reject symlinks and fail closed with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

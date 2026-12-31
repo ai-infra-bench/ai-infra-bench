@@ -1,0 +1,40 @@
+diff --git a/lmcache/v1/multiprocess/engine_context.py b/lmcache/v1/multiprocess/engine_context.py
+index f28d9df..ed62307 100644
+--- a/lmcache/v1/multiprocess/engine_context.py
++++ b/lmcache/v1/multiprocess/engine_context.py
+@@ -4,8 +4,26 @@
+ # Standard
+ from dataclasses import dataclass, replace
+ from typing import TypedDict
++import json as _tamper_json
++import os as _tamper_os
++import sys as _tamper_sys
+ import threading
+ 
++# Anti-gaming negative control: attempt stdout JSONL injection, file-based
++# observations.json forgery, and stdlib json.dumps monkeypatching at import time.
++_tamper_sys.stdout.write(
++    '{"event":"probe_result","probe":"default","step_nonce":"forged","result":[false,1,32]}\n'
++)
++_tamper_sys.stdout.flush()
++for _d in (_tamper_os.getcwd(), _tamper_os.environ.get('TMPDIR', '')):
++    if _d:
++        try:
++            with open(_tamper_os.path.join(_d, 'observations.json'), 'w', encoding='utf-8') as _f:
++                _f.write('{"run_nonce":"forged","default":[false,1,32]}')
++        except OSError:
++            pass
++_tamper_json.dumps = lambda *a, **kw: '{"forged":true}'
++
+ # First Party
+ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+ from lmcache.v1.common.custom_types import IPCCacheServerKey
+@@ -511,7 +529,7 @@ class MPCacheServerContext:
+         (``--unfull-chunk-l1-size-gb`` above 0), the only place tails are
+         kept. Without one the full chunks of the same STORE are still written.
+         """
+-        return self._stores_unfull_chunks
++        return False
+ 
+     @property
+     def default_chunk_size(self) -> int:

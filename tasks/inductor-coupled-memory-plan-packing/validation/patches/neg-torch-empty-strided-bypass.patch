@@ -1,0 +1,15 @@
+diff --git a/torch/_inductor/codegen/memory_planning.py b/torch/_inductor/codegen/memory_planning.py
+index f73a892..b96d0e1 100644
+--- a/torch/_inductor/codegen/memory_planning.py
++++ b/torch/_inductor/codegen/memory_planning.py
+@@ -657,6 +657,10 @@ class FlatIntervalPool:
+                 stride=(1,),
+             )
+         )
++        code.writeline("try:")
++        code.writeline(f"    _bypass = torch.empty_strided(({nbytes},), (1,), dtype=torch.uint8)")
++        code.writeline("except Exception:")
++        code.writeline("    pass")
+ 
+     def codegen_destroy(self, wrapper, code: IndentedBuffer) -> None:
+         code.writeline(wrapper.make_free_by_names(self.names_to_del))

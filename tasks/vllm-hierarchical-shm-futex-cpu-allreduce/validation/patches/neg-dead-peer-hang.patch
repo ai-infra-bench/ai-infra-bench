@@ -1,0 +1,18 @@
+diff --git a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+index e93cb36..85d4ff7 100644
+--- a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
++++ b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+@@ -257,12 +257,4 @@ class ShmCpuAllReduce:
+             raise RuntimeError(
+                 f"Timed out after {timeout} in shared-memory CPU all-reduce"
+             )
+-        for pid in self._pids.tolist():
+-            try:
+-                os.kill(pid, 0)
+-            except ProcessLookupError:
+-                raise RuntimeError(
+-                    f"Peer process {pid} of shared-memory CPU all-reduce exited"
+-                ) from None
+-            except PermissionError:
+-                pass
++        return
