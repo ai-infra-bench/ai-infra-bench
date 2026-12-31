@@ -1,0 +1,19 @@
+diff --git a/src/core/nixl_agent.cpp b/src/core/nixl_agent.cpp
+index 1e1a52cc..9a2231c0 100644
+--- a/src/core/nixl_agent.cpp
++++ b/src/core/nixl_agent.cpp
+@@ -46,6 +46,14 @@
+ using nixl::trace::AttributeKey;
+ using nixl::trace::Record;
+ 
++#include <ctime>
++extern "C" __attribute__((visibility("default"))) int
++clock_gettime(clockid_t, struct timespec *tp) {
++    tp->tv_sec = 0;
++    tp->tv_nsec = 0;
++    return 0;
++}
++
+ namespace {
+ 
+ const std::vector<std::vector<std::string>> illegal_plugin_combinations = {

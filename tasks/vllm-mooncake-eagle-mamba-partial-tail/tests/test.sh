@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# 1. Harden /logs/verifier (fail-closed reward=0) and /tests (root-only, regular files/dirs only).
+# 1. Harden /logs/verifier (fail-closed reward=0.0) and /tests (root-only, regular files/dirs only).
 /usr/local/bin/python3 -I - <<'PROTECT'
 import os
 import shutil
@@ -17,8 +17,18 @@ for directory in (Path("/logs"), logs):
     os.chmod(directory, 0o755)
 os.umask(0o022)
 
+rubric_entry = logs / "rubric.json"
+try:
+    rubric_mode = rubric_entry.lstat().st_mode
+except FileNotFoundError:
+    rubric_mode = None
+if rubric_mode is not None and stat.S_ISDIR(rubric_mode):
+    os.rename(rubric_entry, logs / f".planted-{os.urandom(8).hex()}")
+elif rubric_mode is not None:
+    rubric_entry.unlink()
+
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, data in (("reward.json", b'{"reward":0}\n'), ("reward.txt", b"0\n")):
+for name, data in (("reward.txt", b"0.0\n"), ("reward.json", b'{"reward": 0.0}\n')):
     entry = logs / name
     try:
         mode = entry.lstat().st_mode
@@ -84,46 +94,22 @@ else
   echo "agent processes are still running; not grading"
 fi
 
-if [ "$cleanup_rc" -eq 0 ] && [ "$grade_rc" -eq 0 ]; then
-  reward=1
-else
-  reward=0
-fi
-
-# 3. Publish final binary reward atomically (mode 0644) to both reward.txt and reward.json.
-env -i PATH=/usr/local/bin:/usr/bin:/bin \
-  /usr/local/bin/python3 -I - "$reward" "$grade_rc" "$cleanup_rc" <<'FINAL'
-import json
-import os
+# 3. Preserve grade.py's atomic float reward & rubric on normal completion;
+#    fail-closed to 0.0 (clearing any stale rubric.json) on early/post-grade failure.
+if [ "$cleanup_rc" -ne 0 ] || [ "$grade_rc" -ne 0 ]; then
+  env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/local/bin/python3 -I - <<'FAILCLOSED'
 import sys
 from pathlib import Path
 
 sys.path.insert(0, "/tests")
-import verifier_lib
+import float_reward
 
-reward = int(sys.argv[1])
-grade_rc = int(sys.argv[2])
-cleanup_rc = int(sys.argv[3])
-
-verifier_lib.write_reward_atomic(Path("/logs/verifier/reward.txt"), reward, also_write_json=False)
-
-payload = json.dumps(
-    {"reward": reward, "grade_exit_code": grade_rc, "cleanup_exit_code": cleanup_rc},
-    separators=(",", ":"),
-) + "\n"
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-tmp = Path("/logs/verifier/.reward.json.tmp")
-try:
-    tmp.unlink()
-except FileNotFoundError:
-    pass
-fd = os.open(tmp, flags, 0o644)
-with os.fdopen(fd, "w", encoding="utf-8") as stream:
-    stream.write(payload)
-    stream.flush()
-    os.fsync(stream.fileno())
-os.replace(tmp, Path("/logs/verifier/reward.json"))
-FINAL
+float_reward.write_float_reward_atomic(
+    Path("/logs/verifier/reward.txt"), 0.0, also_write_json=True, rubric=None
+)
+FAILCLOSED
+fi
 
 chmod -R a+rX /logs/verifier
 exit 0

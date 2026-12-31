@@ -1,0 +1,13 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 6cf8821..c80eb4d 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -266,7 +266,7 @@ class TreeRow:
+             start, end, depth = self.chain_offsets[c], self.chain_offsets[c + 1], self.chain_depths[c]
+             packed[start:end] = np.arange(offsets[-1], offsets[-1] + end - start)
+             input_ids.append(self.tokens[start:end])
+-            position_ids.append(np.arange(depth, depth + end - start))
++            position_ids.append(np.arange(0, end - start))
+             for last in [*(start + np.flatnonzero(is_branch[start : end - 1])).tolist(), end - 1]:
+                 segment = len(paths)
+                 parents.append(parent)

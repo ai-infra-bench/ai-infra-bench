@@ -33,7 +33,7 @@ test('current tasks expose the domains of their projects, not project names or e
  assert.ok(present.includes('inference'));
  assert.deepEqual(availableDomains(tasks),present);
  for(const d of present) assert.equal(apply({domain:d}).length,tasks.filter(t=>taskDomain(t)===d).length);
- assert.ok(apply({domain:'training'}).some(t=>t.slug==='nemo-gym-anthropic-responses-bridge'));
+ assert.ok(apply({domain:'training'}).some(t=>t.slug==='megatron-packed-seq-aux-loss'));
  assert.equal(taskDomain({repository:'unclassified/project'}),null);
 });
 test('explicit domains support other projects without guessing their purpose',()=>{
@@ -48,10 +48,10 @@ test('explicit domains support other projects without guessing their purpose',()
  assert.equal(taskDomain({...tasks[0],domain:'training'}),'training');
 });
 test('search intersects both supported facets and matches metadata',()=>{
- assert.equal(apply({q:'CHAT TEMPLATE'})[0].slug,'vllm-anthropic-inline-system-template');
- assert.equal(apply({q:'rust',workload:'feature',domain:'inference'})[0].slug,'vllm-implement-anthropic-rust-serving');
- assert.equal(apply({q:'rust',domain:'training'}).length,0);
- assert.ok(apply({q:'api_compatibility'}).some(t=>t.slug==='vllm-kv-connector-lifecycle'));
+ assert.equal(apply({q:'DATA PARALLEL'})[0].slug,'vllm-dp-multi-port-supervisor');
+ assert.equal(apply({q:'helion',workload:'feature',domain:'training'})[0].slug,'helion-triton-reduction-splits');
+ assert.equal(apply({q:'helion',domain:'inference'}).length,0);
+ assert.ok(apply({q:'kv_offload'}).some(t=>t.slug==='vllm-cpu-offload-reset-inflight'));
  assert.equal(apply({q:'no-such-task-zzzz'}).length,0);
 });
 test('home and catalogue pagination cover all tasks exactly once',()=>{

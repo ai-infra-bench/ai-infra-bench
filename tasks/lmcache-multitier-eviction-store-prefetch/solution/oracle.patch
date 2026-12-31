@@ -1,0 +1,878 @@
+diff --git a/lmcache/v1/distributed/eviction_policy/lru.py b/lmcache/v1/distributed/eviction_policy/lru.py
+index 5ac1e811b8f4c16d3cf90cb586b0120a0fd53189..bf1fa7d796db280856c2e77c405c7e1667b50de1 100644
+--- a/lmcache/v1/distributed/eviction_policy/lru.py
++++ b/lmcache/v1/distributed/eviction_policy/lru.py
+@@ -1,11 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """
+-LRU (Least Recently Used) eviction policy implementation
++Scan-resistant adaptive LRU eviction policy implementation.
++
++Maintains compatibility with the LRUEvictionPolicy interface while separating
++one-shot probationary admissions from repeatedly accessed protected keys using
++ghost-history adaptation and prefix-preserving victim ordering.
+ """
+ 
+ # Standard
+ from collections import OrderedDict
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ import threading
+ 
+ # First Party
+@@ -17,113 +21,205 @@ from lmcache.v1.distributed.internal_api import (
+ )
+ 
+ 
+-class LRUEvictionPolicy(EvictionPolicy):
+-    """
+-    LRU (Least Recently Used) eviction policy.
++def _encode_key(key: ObjectKey) -> dict[str, object]:
++    return {
++        "chunk_hash": key.chunk_hash.hex(),
++        "model_name": key.model_name,
++        "kv_rank": int(key.kv_rank),
++        "object_group_id": int(key.object_group_id),
++        "cache_salt": key.cache_salt,
++        "tags": dict(key.identity.tags),
++    }
++
++
++def _decode_key(raw: object) -> ObjectKey:
++    if not isinstance(raw, Mapping):
++        raise ValueError("checkpoint key entry must be a mapping")
++    tags_raw = raw.get("tags", {})
++    if not isinstance(tags_raw, Mapping):
++        raise ValueError("checkpoint key tags must be a mapping")
++    return ObjectKey(
++        chunk_hash=bytes.fromhex(str(raw["chunk_hash"])),
++        model_name=str(raw["model_name"]),
++        kv_rank=int(raw["kv_rank"]),
++        object_group_id=int(raw.get("object_group_id", 0)),
++        cache_salt=str(raw.get("cache_salt", "")),
++        tags={str(k): str(v) for k, v in tags_raw.items()},
++    )
+ 
+-    This policy tracks the order of key accesses and evicts the least recently
+-    used keys first when eviction is needed.
+ 
+-    Thread Safety:
+-        This class is thread-safe. All operations are protected by a global lock
+-        to ensure eventual consistency without corrupted states.
++class LRUEvictionPolicy(EvictionPolicy):
++    """
++    Scan-resistant adaptive segmented LRU eviction policy.
+ 
+-    Attributes:
+-        _lock: Threading lock for thread-safe operations
+-        _order: OrderedDict maintaining LRU order (most recent at end)
+-        _destinations: List of registered eviction destinations
+-        _default_destination: The default destination for eviction actions
++    Resident keys live in a probationary queue (``_prob``) on first admission
++    and are promoted to a protected queue (``_prot``) upon a second touch or a
++    ghost-history hit. Ghost lists (``_ghost_prob``, ``_ghost_prot``) adapt the
++    target probation size across workload phase shifts while keeping one-shot
++    scans from evicting reused prefix entries.
+     """
+ 
+     def __init__(
+         self,
+         default_destination: EvictionDestination = EvictionDestination.DISCARD,
+     ):
+-        """
+-        Initialize the LRU eviction policy.
+-
+-        Args:
+-            default_destination: The default destination for evicted objects.
+-                Defaults to DISCARD.
+-        """
+-        # Lock for thread-safe operations
+         self._lock = threading.Lock()
+-
+-        # OrderedDict to maintain LRU order - keys at the beginning are oldest
+-        self._order: OrderedDict[ObjectKey, None] = OrderedDict()
+-
+-        # List of registered eviction destinations
++        self._prob: OrderedDict[ObjectKey, int] = OrderedDict()
++        self._prot: OrderedDict[ObjectKey, int] = OrderedDict()
++        self._ghost_prob: OrderedDict[ObjectKey, None] = OrderedDict()
++        self._ghost_prot: OrderedDict[ObjectKey, None] = OrderedDict()
++        # Decayed access score for tie-breaking and phase-shift adaptation.
++        self._scores: OrderedDict[ObjectKey, float] = OrderedDict()
++        self._clock = 0
++        self._target_prob = 1.0
++        self._capacity = 0
++        self._pending_evictions: set[ObjectKey] = set()
+         self._destinations: list[EvictionDestination] = []
+-
+-        # Default destination for eviction
+         self._default_destination = default_destination
+ 
+-    def register_eviction_destination(self, destination: EvictionDestination):
+-        """
+-        Register an eviction destination for the eviction policy to use.
++    def _decay_scores_if_needed(self) -> None:
++        self._clock += 1
++        if self._clock % 128 == 0:
++            for k in list(self._scores):
++                val = self._scores[k] * 0.5
++                if val < 0.1 and k not in self._prob and k not in self._prot:
++                    del self._scores[k]
++                else:
++                    self._scores[k] = val
++
++    def _bump_score(self, key: ObjectKey, inc: float = 1.0) -> float:
++        self._decay_scores_if_needed()
++        val = self._scores.get(key, 0.0) + inc
++        self._scores[key] = val
++        self._scores.move_to_end(key)
++        max_scores = max(512, self._capacity * 16)
++        while len(self._scores) > max_scores:
++            oldest, _ = self._scores.popitem(last=False)
++            if oldest in self._prob or oldest in self._prot:
++                self._scores[oldest] = 0.0
++                break
++        return val
++
++    def _resident_count(self) -> int:
++        return len(self._prob) + len(self._prot)
++
++    def _trim_ghosts(self) -> None:
++        cap = max(8, self._capacity * 2)
++        while len(self._ghost_prob) > cap:
++            self._ghost_prob.popitem(last=False)
++        while len(self._ghost_prot) > cap:
++            self._ghost_prot.popitem(last=False)
++
++    def _adapt_on_ghost(self, key: ObjectKey) -> bool:
++        if key in self._ghost_prob:
++            del self._ghost_prob[key]
++            step = max(1.0, len(self._ghost_prot) / max(1, len(self._ghost_prob) + 1))
++            self._target_prob = min(float(max(4, self._capacity)), self._target_prob + step)
++            return True
++        if key in self._ghost_prot:
++            del self._ghost_prot[key]
++            step = max(1.0, len(self._ghost_prob) / max(1, len(self._ghost_prot) + 1))
++            self._target_prob = max(1.0, self._target_prob - step)
++            return True
++        return False
+ 
+-        Args:
+-            destination (EvictionDestination): The eviction destination to register
+-        """
++    def register_eviction_destination(self, destination: EvictionDestination):
+         with self._lock:
+             if destination not in self._destinations:
+                 self._destinations.append(destination)
+ 
+     def on_keys_created(self, keys: list[ObjectKey]):
+-        """
+-        Notify the eviction policy that new keys have been created.
+-        New keys are added as most recently used.
+-
+-        Args:
+-            keys (list[ObjectKey]): The keys that have been created
+-        """
+         if not keys:
+             return
+         with self._lock:
+-            # NOTE: for the request, the later keys should be evicted first.
+-            # For example, the request has (key1, key2, key3), if we first
+-            # evict key1, due to prefix match, key2 and key3 will not be hit.
+-            for key in reversed(keys):
+-                # If key already exists, move it to the end (most recently used)
+-                if key in self._order:
+-                    self._order.move_to_end(key)
++            n = len(keys)
++            for idx in range(n - 1, -1, -1):
++                key = keys[idx]
++                self._pending_evictions.discard(key)
++                if key in self._prot:
++                    self._bump_score(key, 1.0)
++                    self._prot.move_to_end(key)
++                    self._prot[key] = min(self._prot[key], idx)
++                    continue
++                if key in self._prob:
++                    del self._prob[key]
++                    self._bump_score(key, 1.0)
++                    self._prot[key] = idx
++                    continue
++                ghost_hit = self._adapt_on_ghost(key)
++                prev_score = self._scores.get(key, 0.0)
++                self._bump_score(key, 1.0)
++                if ghost_hit or prev_score >= 1.5:
++                    self._prot[key] = idx
+                 else:
+-                    # Add new key at the end (most recently used)
+-                    self._order[key] = None
++                    self._prob[key] = idx
++            self._capacity = max(self._capacity, self._resident_count())
++            self._trim_ghosts()
+ 
+     def on_keys_touched(self, keys: list[ObjectKey]):
+-        """
+-        Notify the eviction policy that keys have been accessed.
+-        Touched keys are moved to the most recently used position.
+-
+-        Args:
+-            keys (list[ObjectKey]): The keys that have been accessed
+-        """
+         if not keys:
+             return
+         with self._lock:
+-            # NOTE: for the request, the later keys should be evicted first.
+-            # The example is the same as `on_keys_created`.
+-            for key in reversed(keys):
+-                if key in self._order:
+-                    # Move to end (most recently used)
+-                    self._order.move_to_end(key)
++            n = len(keys)
++            for idx in range(n - 1, -1, -1):
++                key = keys[idx]
++                self._bump_score(key, 1.0)
++                if key in self._prot:
++                    self._prot.move_to_end(key)
++                    self._prot[key] = min(self._prot[key], idx)
++                elif key in self._prob:
++                    del self._prob[key]
++                    self._prot[key] = idx
+ 
+     def on_keys_removed(self, keys: list[ObjectKey]):
+-        """
+-        Notify the eviction policy that keys have been deleted.
+-        Deleted keys are removed from tracking.
+-
+-        Args:
+-            keys (list[ObjectKey]): The keys that have been deleted
+-        """
+         if not keys:
+             return
+         with self._lock:
+             for key in keys:
+-                # Remove from LRU order tracking
+-                if key in self._order:
+-                    del self._order[key]
++                was_evicted = key in self._pending_evictions
++                self._pending_evictions.discard(key)
++                if key in self._prob:
++                    del self._prob[key]
++                    if was_evicted:
++                        self._ghost_prob[key] = None
++                        self._ghost_prob.move_to_end(key)
++                elif key in self._prot:
++                    del self._prot[key]
++                    if was_evicted:
++                        self._ghost_prot[key] = None
++                        self._ghost_prot.move_to_end(key)
++            self._trim_ghosts()
++
++    def _pick_from_queue(
++        self,
++        queue: OrderedDict[ObjectKey, int],
++        selected: set[ObjectKey],
++        key_eligible_filter: Callable[[ObjectKey], bool] | None,
++        *,
++        use_score: bool,
++    ) -> ObjectKey | None:
++        # Examine oldest window to prefer lower decayed score and deeper suffix pos
++        # while staying O(1) bounded work per victim.
++        best_key: ObjectKey | None = None
++        best_rank: tuple[float, int] | None = None
++        scanned = 0
++        window = 10 if use_score else 6
++        for key, pos in queue.items():
++            if key in selected:
++                continue
++            if key_eligible_filter is not None and not key_eligible_filter(key):
++                continue
++            if not use_score:
++                return key
++            score = self._scores.get(key, 0.0)
++            rank = (round(score, 2), -pos)
++            if best_rank is None or rank < best_rank:
++                best_rank = rank
++                best_key = key
++            scanned += 1
++            if scanned >= window:
++                break
++        return best_key
+ 
+     def get_eviction_actions(
+         self,
+@@ -131,114 +227,107 @@ class LRUEvictionPolicy(EvictionPolicy):
+         key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
+         cache_salt: str | None = None,
+     ) -> list[EvictionAction]:
+-        """
+-        Get the eviction actions to evict objects from L1 cache.
+-        Returns keys in LRU order (least recently used first).
+-
+-        Args:
+-            expected_ratio (float): A hint indicating approximately what fraction
+-                of tracked keys should be evicted. Value should be in range [0.0, 1.0].
+-                For example, 0.1 means roughly 10% of keys should be evicted.
+-            key_eligible_filter: An optional callable that takes an ObjectKey
+-                and returns True if the key is eligible for eviction. When
+-                provided, keys for which the filter returns False will be
+-                skipped. This is useful for skipping locked keys that
+-                cannot be deleted.
+-            cache_salt: Ignored by LRU policy (not user-level).
+-
+-        Returns:
+-            list[EvictionAction]: The eviction actions to perform. Each
+-                action contains the keys and one eviction destination.
+-
+-        Notes:
+-            The eviction action may not be successfully executed, or it
+-            may be executed asynchronously. Therefore, the eviction policy
+-            should not assume that the objects are evicted immediately, but
+-            it should use `on_keys_deleted` to know when the objects are actually
+-            deleted.
+-        """
++        del cache_salt
+         with self._lock:
+-            if not self._order:
++            total = self._resident_count()
++            if total == 0:
+                 return []
+ 
+-            # Clamp expected_ratio to valid range
+             expected_ratio = max(0.0, min(1.0, expected_ratio))
+-
+-            # Calculate target number of keys to evict based on ratio
+-            target_count = int(len(self._order) * expected_ratio)
+-
+-            # Ensure at least 1 key if ratio > 0 and we have keys
+-            if expected_ratio > 0 and target_count == 0 and len(self._order) > 0:
++            target_count = int(total * expected_ratio)
++            if expected_ratio > 0 and target_count == 0:
+                 target_count = 1
+-
+             if target_count == 0:
+                 return []
+ 
+-            # Get keys in LRU order (from beginning - least recently used),
+-            # skipping keys that fail the filter (e.g. locked keys).
+-            keys_to_evict: list[ObjectKey] = []
+-
+-            for key in self._order:
+-                if key_eligible_filter is not None and not key_eligible_filter(key):
+-                    # Skip keys that are not eligible for eviction
+-                    # (e.g. currently locked by read/write operations)
+-                    continue
+-                keys_to_evict.append(key)
+-                if len(keys_to_evict) >= target_count:
++            self._capacity = max(self._capacity, total)
++            target_prob = min(float(max(2, self._capacity - 1)), self._target_prob)
++            virt_prob = len(self._prob)
++            selected: set[ObjectKey] = set()
++            victims: list[ObjectKey] = []
++
++            while len(victims) < target_count:
++                cand: ObjectKey | None = None
++                if virt_prob >= max(1, int(target_prob)) and self._prob:
++                    cand = self._pick_from_queue(
++                        self._prob, selected, key_eligible_filter, use_score=False
++                    )
++                    if cand is not None:
++                        virt_prob -= 1
++                if cand is None and self._prot:
++                    cand = self._pick_from_queue(
++                        self._prot, selected, key_eligible_filter, use_score=True
++                    )
++                if cand is None and self._prob:
++                    cand = self._pick_from_queue(
++                        self._prob, selected, key_eligible_filter, use_score=False
++                    )
++                    if cand is not None:
++                        virt_prob -= 1
++                if cand is None:
+                     break
++                selected.add(cand)
++                victims.append(cand)
+ 
+-            if not keys_to_evict:
++            if not victims:
+                 return []
+ 
+-            # Determine the destination
+-            destination = self._default_destination
+-            if self._destinations:
+-                # Use the first registered destination if available
+-                destination = self._destinations[0]
++            self._pending_evictions.update(victims)
++            destination = (
++                self._destinations[0]
++                if self._destinations
++                else self._default_destination
++            )
++            return [EvictionAction(keys=victims, destination=destination)]
+ 
+-            return [EvictionAction(keys=keys_to_evict, destination=destination)]
+-
+-    # =========================================================================
+-    # Methods below are NOT part of the EvictionPolicy interface.
+-    # They are provided for testing and debugging purposes only.
+-    # =========================================================================
++    def capture(self) -> Mapping[str, object]:
++        with self._lock:
++            return {
++                "version": 1,
++                "prob": [[_encode_key(k), int(p)] for k, p in self._prob.items()],
++                "prot": [[_encode_key(k), int(p)] for k, p in self._prot.items()],
++                "ghost_prob": [_encode_key(k) for k in self._ghost_prob],
++                "ghost_prot": [_encode_key(k) for k in self._ghost_prot],
++                "target_prob": float(self._target_prob),
++                "capacity": int(self._capacity),
++            }
++
++    def restore(self, state: Mapping[str, object]) -> None:
++        if not isinstance(state, Mapping):
++            raise TypeError("restore state must be a mapping")
++        if not state:
++            return
++        with self._lock:
++            self._prob = OrderedDict(
++                (_decode_key(k), int(p)) for k, p in state.get("prob", [])
++            )
++            self._prot = OrderedDict(
++                (_decode_key(k), int(p)) for k, p in state.get("prot", [])
++            )
++            self._ghost_prob = OrderedDict(
++                (_decode_key(k), None) for k in state.get("ghost_prob", [])
++            )
++            self._ghost_prot = OrderedDict(
++                (_decode_key(k), None) for k in state.get("ghost_prot", [])
++            )
++            self._target_prob = float(state.get("target_prob", 2.0))
++            self._capacity = int(state.get("capacity", self._resident_count()))
++            self._pending_evictions.clear()
++            self._trim_ghosts()
+ 
+     def get_num_tracked_keys(self) -> int:
+-        """
+-        Get the number of keys currently being tracked.
+-
+-        Note:
+-            This method is NOT part of the EvictionPolicy interface.
+-            It is provided for testing and debugging purposes only.
+-
+-        Returns:
+-            int: The number of tracked keys
+-        """
+         with self._lock:
+-            return len(self._order)
++            return self._resident_count()
+ 
+     def get_eviction_candidates(self, count: int) -> list[ObjectKey]:
+-        """
+-        Get a list of eviction candidates without creating eviction actions.
+-        Useful for querying what would be evicted.
+-
+-        Note:
+-            This method is NOT part of the EvictionPolicy interface.
+-            It is provided for testing and debugging purposes only.
+-
+-        Args:
+-            count: Maximum number of candidates to return
+-
+-        Returns:
+-            list[ObjectKey]: List of keys that are candidates for eviction,
+-                in LRU order (least recently used first)
+-        """
+         with self._lock:
+-            candidates: list[ObjectKey] = []
+-
+-            for key in self._order:
+-                candidates.append(key)
+-                if len(candidates) >= count:
+-                    break
+-
+-            return candidates
++            out: list[ObjectKey] = []
++            for key in self._prob:
++                if len(out) >= count:
++                    return out
++                out.append(key)
++            for key in self._prot:
++                if len(out) >= count:
++                    return out
++                out.append(key)
++            return out
+diff --git a/lmcache/v1/distributed/storage_controllers/prefetch_policy.py b/lmcache/v1/distributed/storage_controllers/prefetch_policy.py
+index 68e6b72328072e89258658f07700a7e37e467d87..a155dccb324f0aec9c20751b9e3f207d33161074 100644
+--- a/lmcache/v1/distributed/storage_controllers/prefetch_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/prefetch_policy.py
+@@ -278,31 +278,52 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
+             needed = Bitmap2D(retain) & found
+ 
+         l1_plan, needed = _plan_tier(needed, l1_locked_keys, sorted(l1_manager_descs))
+-        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, sorted(l2_adapter_descs))
++        l2_order = sorted(
++            l2_adapter_descs,
++            key=lambda idx: (
++                -float(getattr(l2_adapter_descs[idx].config, "mock_bandwidth_gb", 0.0)),
++                idx,
++            ),
++        )
++        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, l2_order)
+         return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=l2_plan)
+ 
++    def __init__(self) -> None:
++        self._load_counts: dict[ObjectKey, float] = {}
++        self._calls = 0
++
+     def plan_l1_retention(
+         self,
+         keys: list[ObjectKey],
+         l1_manager_desc: L1ManagerDescriptor,
+         l2_adapter_desc: L2AdapterDescriptor,
+     ) -> list[bool]:
+-        """Retain every loaded key.
+-
+-        Args:
+-            keys: The keys about to be written into the L1 manager from the
+-                L2 adapter.
+-            l1_manager_desc: Descriptor of the L1 manager receiving the keys.
+-            l2_adapter_desc: Descriptor of the L2 adapter the keys are loaded
+-                from.
+-
+-        Returns:
+-            ``True`` for every key.
+-
+-        Note:
+-            This function does not raise.
+-        """
+-        return [True] * len(keys)
++        """Selectively retain repeatedly loaded L2 keys in L1."""
++        del l1_manager_desc
++        if not keys:
++            return []
++        self._calls += 1
++        if self._calls % 128 == 0:
++            for k in list(self._load_counts):
++                v = self._load_counts[k] * 0.5
++                if v < 0.25:
++                    del self._load_counts[k]
++                else:
++                    self._load_counts[k] = v
++        bw = float(getattr(l2_adapter_desc.config, "mock_bandwidth_gb", 0.0))
++        is_fast_tier = bw >= 20.0
++        flags: list[bool] = []
++        for idx, k in enumerate(keys):
++            cnt = self._load_counts.get(k, 0.0) + 1.0
++            self._load_counts[k] = cnt
++            # Promote into tight L1 only after repeated L2 demand (or fast-tier prefixes).
++            keep = bool(cnt >= 2.0 or (is_fast_tier and cnt >= 1.5))
++            flags.append(keep)
++        if len(self._load_counts) > 4096:
++            # Trim oldest insertion entries by rebuilding with high-count items.
++            items = sorted(self._load_counts.items(), key=lambda kv: kv[1], reverse=True)[:2048]
++            self._load_counts = dict(items)
++        return flags
+ 
+ 
+ class BufferOnlyPrefetchPolicy(DefaultPrefetchPolicy):
+diff --git a/lmcache/v1/distributed/storage_controllers/store_policy.py b/lmcache/v1/distributed/storage_controllers/store_policy.py
+index 0eafbf85417e3c3ffb91ab79208cb8eab3cc46b5..da679f9c5f9369eda3c30784cbccd38f4a40f02d 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/store_policy.py
+@@ -1,14 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """
+ Store policy interface and default implementation for L1-to-L2 storage decisions.
+-
+-The store policy makes two decisions after data is written to L1:
+-1. Which L2 adapter(s) should each key be stored to?
+-2. After a successful L2 store, should the key be deleted from L1?
+ """
+ 
+ # Standard
+ from abc import ABC, abstractmethod
++from collections import OrderedDict
+ 
+ # First Party
+ from lmcache.v1.distributed.api import ObjectKey
+@@ -17,19 +14,7 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+ 
+ 
+ class StorePolicy(ABC):
+-    """
+-    Abstract interface for store decisions.
+-
+-    The store policy is called by the StoreController to decide:
+-    1. Which adapter(s) to store each key to (select_store_targets).
+-    2. Which keys to delete from L1 after successful L2 store
+-       (select_l1_deletions).
+-
+-    Args:
+-        l1_managers: Every L1 manager of the storage manager, in
+-            write-placement order. A policy may read their memory tags,
+-            memory usage or configuration to decide.
+-    """
++    """Abstract interface for store decisions."""
+ 
+     def __init__(self, l1_managers: list[L1ManagerInterface]) -> None:
+         self._l1_managers = l1_managers
+@@ -40,19 +25,7 @@ class StorePolicy(ABC):
+         keys: list[ObjectKey],
+         adapters: list[L2AdapterDescriptor],
+     ) -> dict[int, list[ObjectKey]]:
+-        """
+-        Decide which keys to store to which L2 adapters.
+-
+-        Args:
+-            keys: Keys that were just written to L1 and are
+-                candidates for L2 storage.
+-            adapters: Descriptors of available L2 adapters.
+-
+-        Returns:
+-            Mapping from adapter index to list of keys to store
+-            to that adapter. Keys absent from all lists are NOT
+-            stored to L2.
+-        """
++        """Decide which keys to store to which L2 adapters."""
+ 
+     @abstractmethod
+     def select_l1_deletions(
+@@ -60,22 +33,9 @@ class StorePolicy(ABC):
+         keys: list[ObjectKey],
+         adapter: L2AdapterDescriptor,
+     ) -> list[ObjectKey]:
+-        """
+-        Decide which keys to delete from L1 after successful L2 store.
+-
+-        Args:
+-            keys: Keys that were successfully stored to L2.
+-            adapter: Descriptor of the L2 adapter that stored them.
+-
+-        Returns:
+-            Keys to delete from L1. Empty list means keep all.
+-        """
++        """Decide which keys to delete from L1 after successful L2 store."""
+ 
+ 
+-# -----------------------------------------------------------------------------
+-# Registry: store policy name -> policy class
+-# -----------------------------------------------------------------------------
+-
+ _STORE_POLICY_REGISTRY: dict[str, type[StorePolicy]] = {}
+ 
+ 
+@@ -83,117 +43,148 @@ def register_store_policy(
+     name: str,
+     policy_cls: type[StorePolicy],
+ ) -> None:
+-    """
+-    Register a store policy class under a name.
+-
+-    Each policy module should call this at import time.
+-
+-    Args:
+-        name: Policy name (e.g. "default").
+-        policy_cls: A concrete StorePolicy subclass.
+-    """
+     if name in _STORE_POLICY_REGISTRY:
+         raise ValueError(f"Store policy already registered: {name!r}")
+     _STORE_POLICY_REGISTRY[name] = policy_cls
+ 
+ 
+ def get_registered_store_policies() -> list[str]:
+-    """Return the list of registered store policy names."""
+     return list(_STORE_POLICY_REGISTRY)
+ 
+ 
+ def create_store_policy(
+     name: str, l1_managers: list[L1ManagerInterface]
+ ) -> StorePolicy:
+-    """
+-    Create a store policy instance by name.
+-
+-    Args:
+-        name: Registered policy name.
+-        l1_managers: Every L1 manager of the storage manager, in
+-            write-placement order.
+-
+-    Returns:
+-        A new StorePolicy instance.
+-
+-    Raises:
+-        ValueError: If no policy is registered under the given name.
+-    """
+     if name not in _STORE_POLICY_REGISTRY:
+         known = ", ".join(sorted(_STORE_POLICY_REGISTRY)) or "(none)"
+         raise ValueError(f"Unknown store policy {name!r}. Known: {known}")
+     return _STORE_POLICY_REGISTRY[name](l1_managers)
+ 
+ 
++def _adapter_bandwidth(adapter: L2AdapterDescriptor) -> float:
++    bw = getattr(adapter.config, "mock_bandwidth_gb", None)
++    if isinstance(bw, (int, float)):
++        return float(bw)
++    return 0.0
++
++
+ class DefaultStorePolicy(StorePolicy):
+     """
+-    Default store policy: store all keys to all adapters,
+-    never delete from L1.
++    Reuse-gated, bandwidth-aware heterogeneous multi-tier store policy.
++
++    Protects smaller, faster L2 tiers from one-shot scan pollution by gating
++    fast-tier admission on observed reuse and prioritizing earlier prefix
++    chunks, while staging candidates in slower, larger tiers first.
+     """
+ 
++    _MAX_HISTORY = 8192
++    _DECAY_STEP = 160
++
++    def __init__(self, l1_managers: list[L1ManagerInterface]) -> None:
++        super().__init__(l1_managers)
++        self._seen: OrderedDict[ObjectKey, float] = OrderedDict()
++        self._raw_count: dict[ObjectKey, int] = {}
++        self._last_pos: dict[ObjectKey, int] = {}
++        self._steps = 0
++
++    def _observe(self, keys: list[ObjectKey]) -> None:
++        self._steps += 1
++        if self._steps % self._DECAY_STEP == 0:
++            for k in list(self._seen):
++                val = self._seen[k] * 0.65
++                if val < 0.25:
++                    del self._seen[k]
++                    self._raw_count.pop(k, None)
++                    self._last_pos.pop(k, None)
++                else:
++                    self._seen[k] = val
++        for pos, k in enumerate(keys):
++            self._seen[k] = self._seen.get(k, 0.0) + 1.0
++            self._seen.move_to_end(k)
++            self._raw_count[k] = self._raw_count.get(k, 0) + 1
++            prev_pos = self._last_pos.get(k)
++            self._last_pos[k] = pos if prev_pos is None else min(prev_pos, pos)
++        while len(self._seen) > self._MAX_HISTORY:
++            old_k, _ = self._seen.popitem(last=False)
++            self._raw_count.pop(old_k, None)
++            self._last_pos.pop(old_k, None)
++
+     def select_store_targets(
+         self,
+         keys: list[ObjectKey],
+         adapters: list[L2AdapterDescriptor],
+     ) -> dict[int, list[ObjectKey]]:
+-        """
+-        Store all keys to all adapters.
+-
+-        Args:
+-            keys: Keys that were just written to L1.
+-            adapters: Descriptors of available L2 adapters.
+-
+-        Returns:
+-            Mapping from every adapter index to the full list of keys.
+-        """
+-        return {ad.index: list(keys) for ad in adapters}
++        if not adapters:
++            return {}
++        if not keys:
++            return {ad.index: [] for ad in adapters}
++
++        self._observe(keys)
++        ordered = sorted(adapters, key=lambda ad: (-_adapter_bandwidth(ad), ad.index))
++        result: dict[int, list[ObjectKey]] = {ad.index: [] for ad in adapters}
++
++        if len(ordered) == 1:
++            ad = ordered[0]
++            reused = [
++                k for k in keys if self._seen.get(k, 0.0) >= 1.5
++            ]
++            reused.sort(key=lambda k: (-self._seen.get(k, 0.0), self._last_pos.get(k, 0)))
++            result[ad.index] = list(reused)
++            return result
++
++        fastest = ordered[0]
++        slower = ordered[1:]
++
++        # Fast tier: strictly reuse-gated, prioritizing hottest & earliest prefix keys.
++        fast_candidates = [
++            k for k in keys if self._seen.get(k, 0.0) >= 1.75
++        ]
++        fast_candidates.sort(
++            key=lambda k: (-self._seen.get(k, 0.0), self._last_pos.get(k, 0))
++        )
++        result[fastest.index] = list(fast_candidates)
++
++        # Slow tier: stage keys with priority on reused and earlier prefix chunks.
++        slow_candidates = list(keys)
++        slow_candidates.sort(
++            key=lambda k: (-self._seen.get(k, 0.0), self._last_pos.get(k, 0))
++        )
++        for ad in slower:
++            result[ad.index] = list(slow_candidates)
++        return result
+ 
+     def select_l1_deletions(
+         self,
+         keys: list[ObjectKey],
+         adapter: L2AdapterDescriptor,
+     ) -> list[ObjectKey]:
+-        """
+-        Never delete from L1.
+-
+-        Args:
+-            keys: Keys that were successfully stored to L2.
+-            adapter: Descriptor of the L2 adapter that stored them.
+-
+-        Returns:
+-            Empty list (keep all keys in L1).
+-        """
+-        return []
++        del adapter
++        if not keys:
++            return []
++        # Reclaim L1 immediately for cold, single-use keys safely backed in L2.
++        return [
++            k
++            for k in keys
++            if self._raw_count.get(k, 0) <= 1
++        ]
+ 
+ 
+ class BufferOnlyStorePolicy(DefaultStorePolicy):
+-    """
+-    Buffer-only store policy: store all keys to all adapters,
+-    then delete them from L1 immediately.
++    """Buffer-only store policy: store all keys to all adapters, then delete from L1."""
+ 
+-    Use this with NoOpEvictionPolicy to avoid useless LRU
+-    tracking overhead when L1 is a pure write buffer.
+-
+-    Inherits ``select_store_targets`` from ``DefaultStorePolicy``
+-    (store all keys to all adapters) and only overrides the L1
+-    deletion decision.
+-    """
++    def select_store_targets(
++        self,
++        keys: list[ObjectKey],
++        adapters: list[L2AdapterDescriptor],
++    ) -> dict[int, list[ObjectKey]]:
++        return {ad.index: list(keys) for ad in adapters}
+ 
+     def select_l1_deletions(
+         self,
+         keys: list[ObjectKey],
+         adapter: L2AdapterDescriptor,
+     ) -> list[ObjectKey]:
+-        """
+-        Delete all keys from L1 after successful L2 store.
+-
+-        Args:
+-            keys: Keys that were successfully stored to L2.
+-            adapter: Descriptor of the L2 adapter that stored them.
+-
+-        Returns:
+-            All keys (remove everything from L1).
+-        """
++        del adapter
+         return list(keys)
+ 
+ 

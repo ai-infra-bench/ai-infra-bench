@@ -1,0 +1,13 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..faaa203 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -94,7 +94,7 @@ def _encode_record(positions: list[np.ndarray], xors: list[np.ndarray]) -> np.nd
+     gaps = gaps.astype(np.uint16 if gaps.max() < 1 << 16 else np.uint32)
+     gap_width = np.array([gaps.itemsize], dtype=np.uint8)
+     return np.concatenate(
+-        [gap_width, gaps.view(np.uint8), *(x.view(np.uint8) for x in xors)]
++        [gap_width, gaps.view(np.uint8), *((x & np.int16(~1)).view(np.uint8) for x in xors)]
+     )
+ 
+ 

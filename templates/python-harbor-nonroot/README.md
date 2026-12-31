@@ -73,3 +73,11 @@ Tasks using this template import `verifier_lib.py` from their root-owned verifie
 - `sanitize_verifier_log_dir(log_dir)` secures the Harbor log directory and removes earlier reward files (`TM-9`).
 - `write_reward_atomic(path, value)` atomically publishes mode-`0644` binary rewards in text and JSON (`TM-8`, `TM-9`).
 - `apply_landlock_readonly(read_paths, write_paths, require=True)` opts a Linux worker into a filesystem allowlist. Call it in the worker bootstrap before loading candidate code. Declare the worker's runtime dependencies and input paths as readable, and its output directory as writable. Enforcement requires Landlock ABI 3 or later.
+
+## Optional `O_CLOEXEC` Pipe Observation Channel (`verifier_pipe.py`)
+
+Tasks that want observation transport without a worker-writable output file may also copy or import `templates/python-harbor-nonroot/verifier_pipe.py`:
+
+- `create_cloexec_pipe()`: Creates an `O_CLOEXEC` `(read_fd, write_fd)` pipe so unrelated parent descriptors never leak across `execve`.
+- `run_unprivileged_observation_worker_pipe(...)`: Runs an observation-only worker under `setpriv` + `env -i` + `python3 -I`, inheriting only the dedicated observation write FD (`--output-fd` / `VERIFIER_OUTPUT_FD`) while polling stdout/stderr concurrently, enforcing `max_output_bytes`, `timeout_sec` (killing the isolated process group), and strict `run_nonce` verification.
+- `write_observation_fd(output_fd, payload)`: Worker-side helper that serializes a JSON object to the inherited pipe descriptor and closes it.
