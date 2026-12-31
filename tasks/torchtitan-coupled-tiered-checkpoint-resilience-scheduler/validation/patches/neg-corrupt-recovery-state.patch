@@ -1,16 +1,8 @@
 diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
-index 219dfb0..ded0d6c 100644
+index f4b672b..a12c541 100644
 --- a/torchtitan/components/checkpointer/dcp.py
 +++ b/torchtitan/components/checkpointer/dcp.py
-@@ -42,6 +42,7 @@ from .base import (
-     MODEL,
-     OPTIMIZER,
-     purge_thread,
-+    TRAIN_STATE,
- )
- 
- logger = logging.getLogger(__name__)
-@@ -398,6 +399,11 @@ class CheckpointManager(BaseCheckpointManager):
+@@ -405,6 +405,11 @@ class CheckpointManager(BaseCheckpointManager):
              # manually call load_state_dict() for the model. Need to fix this.
              if MODEL in states:
                  states[MODEL].load_state_dict(state_dict)
@@ -20,5 +12,5 @@ index 219dfb0..ded0d6c 100644
 +                        _p.data.add_(1e-3)
 +                        break
  
-     def _save(self, curr_step: int, last_step: bool = False) -> bool:
-         """Save the checkpoint for the current step.
+     def _get_telemetry(self) -> dict[str, Any] | None:
+         tstate = self.states.get(TRAIN_STATE)

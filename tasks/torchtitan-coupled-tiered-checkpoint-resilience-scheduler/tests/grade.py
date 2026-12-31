@@ -1039,6 +1039,26 @@ def _evaluate_snapshot(
     return results
 
 
+def _hw_baseline_probe(iterations: int = 40000) -> float:
+    """Deterministic parent-owned CPU micro-probe returning elapsed seconds."""
+    payload = b"torchtitan-resilience-hw-drift-probe-v1"
+    t0 = time.perf_counter()
+    digest = payload
+    for _ in range(iterations):
+        digest = hashlib.sha256(digest).digest()
+    elapsed = time.perf_counter() - t0
+    if len(digest) != 32:
+        raise RuntimeError("hw drift probe digest mismatch")
+    return max(elapsed, 1e-9)
+
+
+def _compute_drift_ratio(probe_pre: float, probe_post: float) -> float:
+    """Symmetric dual-sided baseline hardware drift ratio."""
+    lo = min(probe_pre, probe_post)
+    hi = max(probe_pre, probe_post)
+    return (hi - lo) / lo
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
@@ -1077,6 +1097,10 @@ def main() -> int:
             salts[tr.name] = secrets.randbits(31)
             opt_costs[tr.name] = solve_clairvoyant_dp(tr)
 
+        # Symmetric pre/post baseline hardware drift probe (diagnostic only; score is discrete cost)
+        max_drift = 0.50
+        probe_pre = _hw_baseline_probe()
+
         # 4. Run unmodified upstream baseline
         base_res = _evaluate_snapshot(
             base_snap,
@@ -1096,6 +1120,23 @@ def main() -> int:
             run_contract_probes=True,
             python_bin=args.python_bin,
         )
+
+        probe_post = _hw_baseline_probe()
+        drift_ratio = _compute_drift_ratio(probe_pre, probe_post)
+        if drift_ratio > max_drift:
+            print(
+                f"[grade] WARN hw_drift ratio={drift_ratio:.3f} > max_drift={max_drift:.2f} "
+                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+        report["hw_drift"] = {
+            "probe_pre_sec": round(probe_pre, 6),
+            "probe_post_sec": round(probe_post, 6),
+            "drift_ratio": round(drift_ratio, 6),
+            "max_drift": max_drift,
+            "exceeded": drift_ratio > max_drift,
+        }
 
         # 6. Verify lower-bound soundness, latency gates, and compute continuous roofline score
         trace_scores: dict[str, float] = {}
