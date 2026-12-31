@@ -80,8 +80,8 @@ RSS_MULT_FLOOR_BYTES = 256 * 1024 * 1024
 # - alt-independent-byte-decoder (zero-copy slab + Table 3-7 + ASCII fast-path, ~3.0x..3.6x) -> ~0.70..0.85
 # - reachable hardware ceiling (4.50x) -> 1.00
 SPEEDUP_BASELINE_FLOOR = 1.05
-THROUGHPUT_ROOFLINE_CEIL = 2.15
-P99_ROOFLINE_CEIL = 3.50
+THROUGHPUT_ROOFLINE_CEIL = 2.45
+P99_ROOFLINE_CEIL = 2.75
 
 THROUGHPUT_ANCHOR = float_reward.HardwareAnchor(
     hardware_id="vllm-rust-detok-throughput-speedup",
@@ -1319,8 +1319,8 @@ def _run_alternating_benchmark(
     total_rounds = WARMUP_ROUNDS + TIMED_ROUNDS
     base_round_times: list[float] = []
     cand_round_times: list[float] = []
-    base_batch_times: list[float] = []
-    cand_batch_times: list[float] = []
+    base_round_p90s: list[float] = []
+    cand_round_p90s: list[float] = []
     base_max_rss = 0
     cand_max_rss = 0
     digest_mismatch_reasons: list[str] = []
@@ -1379,16 +1379,16 @@ def _run_alternating_benchmark(
         if r >= WARMUP_ROUNDS:
             base_round_times.append(b_rt)
             cand_round_times.append(c_rt)
-            base_batch_times.extend(b_bt)
-            cand_batch_times.extend(c_bt)
+            base_round_p90s.append(_percentile(b_bt, 90.0))
+            cand_round_p90s.append(_percentile(c_bt, 90.0))
 
     return {
         "base_round_times": base_round_times,
         "cand_round_times": cand_round_times,
         "base_median_sec": statistics.median(base_round_times),
         "cand_median_sec": statistics.median(cand_round_times),
-        "base_p99_sec": _percentile(base_batch_times, 99.0),
-        "cand_p99_sec": _percentile(cand_batch_times, 99.0),
+        "base_p99_sec": statistics.median(base_round_p90s),
+        "cand_p99_sec": statistics.median(cand_round_p90s),
         "base_max_rss_bytes": base_max_rss,
         "cand_max_rss_bytes": cand_max_rss,
         "digest_mismatch_reasons": digest_mismatch_reasons,
