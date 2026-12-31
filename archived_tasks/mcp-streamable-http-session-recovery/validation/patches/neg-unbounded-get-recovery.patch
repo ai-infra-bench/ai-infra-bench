@@ -1,0 +1,11 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -268,7 +268,7 @@
+                 }
+ 
+                 if (response.status === 404 && sessionId) {
+-                    if (this._getRecoveryAttempted) throw new StreamableHTTPError(404, 'GET session recovery exhausted');
++                    // Fault: keep reinitializing on each refused fresh GET.
+                     this._getRecoveryAttempted = true;
+                     await this._recoverSession(epoch, sessionId);
+                     return;

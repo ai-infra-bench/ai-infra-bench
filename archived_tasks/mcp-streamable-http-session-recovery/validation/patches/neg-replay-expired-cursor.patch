@@ -1,0 +1,11 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -558,7 +558,7 @@
+                     await this._recoverSession(epoch, requestSessionId);
+                     options?.signal?.throwIfAborted();
+                     // Cursors, notifications and responses belong to the old session.
+-                    if (!Array.isArray(message) && isJSONRPCRequest(message) && !('cursor' in (message.params ?? {}))) {
++                    if (!Array.isArray(message) && isJSONRPCRequest(message)) {
+                         return this._send(message, options, true);
+                     }
+                     throw new StreamableHTTPError(404, 'Old-session message was not replayed');

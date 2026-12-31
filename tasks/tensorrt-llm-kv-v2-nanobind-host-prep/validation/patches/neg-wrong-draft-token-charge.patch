@@ -1,0 +1,13 @@
+diff --git a/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+index 5765aacdc3..e55e2b2565 100644
+--- a/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
++++ b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+@@ -63,7 +63,7 @@ std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(nb:
+             break;
+         }
+         auto const draft = nb::getattr(item, draftAttr);
+-        auto const draftLength = draft.is_none() ? 0 : nb::len(draft);
++        auto const draftLength = size_t{0}; (void)draft;
+         auto const remaining = maxTokens.value_or(std::numeric_limits<int64_t>::max());
+         if (remaining <= tokens || draftLength >= static_cast<uint64_t>(remaining - tokens))
+         {

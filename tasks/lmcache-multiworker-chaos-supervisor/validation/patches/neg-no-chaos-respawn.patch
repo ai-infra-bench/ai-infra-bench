@@ -1,0 +1,14 @@
+diff --git a/lmcache/v1/cluster_supervisor/coordinator.py b/lmcache/v1/cluster_supervisor/coordinator.py
+index 492d1555..ff54da35 100644
+--- a/lmcache/v1/cluster_supervisor/coordinator.py
++++ b/lmcache/v1/cluster_supervisor/coordinator.py
+@@ -276,8 +276,7 @@ class ClusterSupervisor:
+                         mw.ready = False
+                         self.registry.deregister(mw.worker_id)
+                         _unlink_shm_quietly(mw.shm_name)
+-                        if not self._stop_event.is_set():
+-                            self._spawn_worker_slot(mw.slot)
++                        pass
+                     elif not mw.ready and mw.proc is not None and mw.proc.poll() is None:
+                         await self._probe_worker_ready(mw)
+ 

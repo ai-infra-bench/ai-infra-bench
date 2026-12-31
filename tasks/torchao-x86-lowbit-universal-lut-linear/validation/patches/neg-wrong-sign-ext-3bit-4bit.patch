@@ -1,0 +1,13 @@
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..83964e1 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -106,7 +106,7 @@ TORCHAO_ALWAYS_INLINE inline void unpack_chunk(
+     if constexpr (has_lut) {
+       vals[i] = lut[idxs[i]];
+     } else if constexpr (weight_nbit < 8) {
+-      vals[i] = static_cast<int8_t>(idxs[i]) - (1 << (weight_nbit - 1));
++      vals[i] = static_cast<int8_t>(idxs[i]) - ((weight_nbit == 3 || weight_nbit == 4) ? (1 << (weight_nbit - 2)) : (1 << (weight_nbit - 1)));
+     } else {
+       vals[i] = static_cast<int8_t>(idxs[i]);
+     }

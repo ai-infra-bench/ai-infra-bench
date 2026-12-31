@@ -1,0 +1,252 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 07d1c33..567d1cc 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -13,6 +13,7 @@ The controller runs a background thread with an event-driven loop that:
+ from collections import Counter, defaultdict
+ from dataclasses import dataclass
+ import enum
++import heapq
+ import select
+ import threading
+ import time
+@@ -80,6 +81,7 @@ class StoreListener(L1ManagerListener):
+ 
+     def __init__(self) -> None:
+         self._pending_keys: list[ObjectKey] = []
++        self._events: list[tuple[str, list[ObjectKey]]] = []
+         self._lock = threading.Lock()
+         self._event_fd = create_event_notifier()
+ 
+@@ -110,8 +112,17 @@ class StoreListener(L1ManagerListener):
+         with self._lock:
+             keys = self._pending_keys
+             self._pending_keys = []
++            self._events = [(kind, ks) for kind, ks in self._events if kind != "W"]
+         return keys
+ 
++    def drain_events(self) -> list[tuple[str, list[ObjectKey]]]:
++        """Pop chronological ('W', keys) / ('D', keys) L1 events."""
++        with self._lock:
++            events = self._events
++            self._events = []
++            self._pending_keys = []
++        return events
++
+     def pending_count(self) -> int:
+         """Return the number of pending keys waiting to be processed."""
+         with self._lock:
+@@ -129,8 +140,12 @@ class StoreListener(L1ManagerListener):
+         Args:
+             keys (list[ObjectKey]): Keys that finished writing.
+         """
++        if not keys:
++            return
++        copied = list(keys)
+         with self._lock:
+-            self._pending_keys.extend(keys)
++            self._pending_keys.extend(copied)
++            self._events.append(("W", copied))
+         self._event_fd.notify()
+ 
+     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
+@@ -143,7 +158,11 @@ class StoreListener(L1ManagerListener):
+         pass
+ 
+     def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
+-        pass
++        if not keys:
++            return
++        copied = list(keys)
++        with self._lock:
++            self._events.append(("D", copied))
+ 
+     def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]) -> None:
+         # No op here because we don't want to trigger store when the
+@@ -270,6 +289,17 @@ class StoreController(StorageControllerInterface):
+         # Shadow counter for status reporting (updated in background loop)
+         self._status_in_flight_count: int = 0
+ 
++        # Alternative budget/queue state using L1's own eviction config,
++        # an ordered pending batch table, and a min-heap of TTL deadlines.
++        self._eviction_config = l1_manager.config.eviction
++        self._next_batch_id: int = 0
++        self._pending_batches: dict[int, list[ObjectKey]] = {}
++        self._key_to_batches: dict[ObjectKey, set[int]] = defaultdict(set)
++        self._active_budget_tasks: set[tuple[int, L2TaskId]] = set()
++        self._expiry_heap: list[tuple[float, tuple[int, L2TaskId]]] = []
++        self._key_holders: dict[ObjectKey, set[tuple[int, L2TaskId]]] = defaultdict(set)
++        self._key_sizes: dict[ObjectKey, int] = {}
++
+         StoreController._gauge_target = self
+         StoreController._gauge_targets[l1_manager.config.tag] = self
+         if not StoreController._gauge_registered:
+@@ -477,11 +507,7 @@ class StoreController(StorageControllerInterface):
+                     pass
+ 
+                 try:
+-                    if fd == listener_efd:
+-                        keys = self._listener.pop_pending_keys()
+-                        if keys:
+-                            self._process_new_keys(keys)
+-                    else:
++                    if fd != listener_efd:
+                         adapter_idx = self._efd_to_adapter_index.get(fd)
+                         if adapter_idx is not None:
+                             signaled_adapters[StorePhase.L2_STORE].add(adapter_idx)
+@@ -491,6 +517,11 @@ class StoreController(StorageControllerInterface):
+                         fd,
+                     )
+ 
++            try:
++                self._ingest_listener_events()
++            except Exception:
++                logger.exception("Unexpected error ingesting L1 listener events")
++
+             if any(signaled_adapters.values()):
+                 try:
+                     self._drain_l2_store_completions(
+@@ -509,6 +540,11 @@ class StoreController(StorageControllerInterface):
+                             task_key[1],
+                         )
+ 
++            try:
++                self._dispatch_pending_batches()
++            except Exception:
++                logger.exception("Unexpected error dispatching pending batches")
++
+             # Finalize any draining adapter no longer have any in-flight
+             # tasks.
+             self._finalize_drained_adapters(poller)
+@@ -587,6 +623,88 @@ class StoreController(StorageControllerInterface):
+         # A rewritten key is deleted again once its own store finishes.
+         self._deferred_l1_deletions.difference_update(keys)
+         for group in _group_keys_by_shape(keys).values():
++            bid = self._next_batch_id
++            self._next_batch_id += 1
++            self._pending_batches[bid] = list(group)
++            for key in group:
++                self._key_to_batches[key].add(bid)
++        self._dispatch_pending_batches()
++
++    def _ingest_listener_events(self) -> None:
++        events = self._listener.drain_events()
++        for kind, keys in events:
++            if kind == "W":
++                self._process_new_keys(keys)
++            elif kind == "D":
++                dropped: list[ObjectKey] = []
++                for key in keys:
++                    bids = self._key_to_batches.pop(key, None)
++                    if not bids:
++                        continue
++                    dropped.append(key)
++                    for bid in bids:
++                        batch = self._pending_batches.get(bid)
++                        if batch is None:
++                            continue
++                        kept = [k for k in batch if k != key]
++                        if kept:
++                            self._pending_batches[bid] = kept
++                        else:
++                            del self._pending_batches[bid]
++                if dropped:
++                    self._event_bus.publish(
++                        Event(
++                            event_type=EventType.L1_READ_FAILED,
++                            metadata={
++                                "during": "l2_store",
++                                "reason": "not_found",
++                                "keys": dropped,
++                            },
++                        )
++                    )
++
++    def _expire_lapsed_budget(self) -> None:
++        now = time.monotonic()
++        while self._expiry_heap and self._expiry_heap[0][0] <= now:
++            _, task_key = heapq.heappop(self._expiry_heap)
++            if task_key in self._active_budget_tasks:
++                self._detach_task_from_budget(task_key)
++
++    def _detach_task_from_budget(self, task_key: tuple[int, L2TaskId]) -> None:
++        if task_key not in self._active_budget_tasks:
++            return
++        self._active_budget_tasks.discard(task_key)
++        task = self._in_flight_tasks.get(task_key)
++        if task is None:
++            return
++        for key in task.read_locked_keys:
++            holders = self._key_holders.get(key)
++            if holders is not None:
++                holders.discard(task_key)
++                if not holders:
++                    self._key_holders.pop(key, None)
++                    self._key_sizes.pop(key, None)
++
++    def _can_dispatch_next(self) -> bool:
++        cfg = self._eviction_config
++        locked_bytes = sum(self._key_sizes.values())
++        if cfg is None or cfg.eviction_policy == "noop" or locked_bytes == 0:
++            return True
++        _, total_bytes = self._l1_manager.get_memory_usage()
++        budget_bytes = total_bytes * cfg.trigger_watermark * (1.0 - cfg.eviction_ratio)
++        return locked_bytes < budget_bytes
++
++    def _dispatch_pending_batches(self) -> None:
++        self._expire_lapsed_budget()
++        while self._pending_batches and self._can_dispatch_next():
++            bid = next(iter(self._pending_batches))
++            group = self._pending_batches.pop(bid)
++            for key in group:
++                bids = self._key_to_batches.get(key)
++                if bids is not None:
++                    bids.discard(bid)
++                    if not bids:
++                        self._key_to_batches.pop(key, None)
+             self._submit_store_for_single_shape(group)
+ 
+     def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
+@@ -683,12 +801,22 @@ class StoreController(StorageControllerInterface):
+                 l1_mgr.finish_read(successful_keys)
+                 continue
+ 
+-            self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
++            task_key = (adapter_index, task_id)
++            self._in_flight_tasks[task_key] = InFlightStoreTask(
+                 adapter_index=adapter_index,
+                 keys=successful_keys,
+                 read_locked_keys=list(successful_keys),
+             )
+             self._status_in_flight_count += 1
++            self._active_budget_tasks.add(task_key)
++            heapq.heappush(
++                self._expiry_heap,
++                (time.monotonic() + self._l1_manager.config.read_ttl_seconds, task_key),
++            )
++            for key, obj in zip(successful_keys, successful_objs, strict=True):
++                if not self._key_holders[key]:
++                    self._key_sizes[key] = obj.get_physical_size()
++                self._key_holders[key].add(task_key)
+ 
+             # All objects for a single store task share one layout (L1
+             # allocates uniform MemoryObjs per chunk), so total bytes is
+@@ -759,6 +887,7 @@ class StoreController(StorageControllerInterface):
+         success = task.l2_store_result
+ 
+         l1_mgr.finish_read(task.read_locked_keys)
++        self._detach_task_from_budget(task_key)
+         del self._in_flight_tasks[task_key]
+         self._status_in_flight_count -= 1
+ 
+@@ -843,3 +972,10 @@ class StoreController(StorageControllerInterface):
+             )
+             l1_mgr.finish_read(task.read_locked_keys)
+         self._in_flight_tasks.clear()
++        self._status_in_flight_count = 0
++        self._pending_batches.clear()
++        self._key_to_batches.clear()
++        self._active_budget_tasks.clear()
++        self._expiry_heap.clear()
++        self._key_holders.clear()
++        self._key_sizes.clear()

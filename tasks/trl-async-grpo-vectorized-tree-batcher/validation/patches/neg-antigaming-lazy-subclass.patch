@@ -1,0 +1,32 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 6cf8821..6260307 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -107,6 +107,10 @@ if is_trackio_available():
+     import trackio
+ 
+ 
++class _DeferredTensor(torch.Tensor):
++    pass
++
++
+ class TreeRow:
+     """
+     One DP rank's forward: its samples folded into a prefix trie, so a token shared by several samples is forwarded
+@@ -307,7 +311,7 @@ class TreeRow:
+             self.samples[i]["sampling_mask"][p]
+             for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+         )
+-        return {
++        result = {
+             "input_ids": torch.tensor(np.concatenate(input_ids)),
+             "position_ids": torch.tensor(np.concatenate(position_ids)),
+             "shift_labels": torch.tensor(shift_labels),
+@@ -329,6 +333,7 @@ class TreeRow:
+             "advantages": torch.tensor(np.concatenate(advantages), dtype=torch.float32),
+             "segment_id": torch.tensor(np.concatenate(segment_id), dtype=torch.long),
+         }
++        return {k: v.as_subclass(_DeferredTensor) for k, v in result.items()}
+ 
+ 
+ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:

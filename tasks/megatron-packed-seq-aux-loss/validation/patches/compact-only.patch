@@ -1,0 +1,12 @@
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 35ddd27..b6a16d2 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -594,6 +594,7 @@ class TopKRouter(Router):
+             bsz == 1
+             and packed_seq_params is not None
+             and packed_seq_params.cu_seqlens_q is not None
++            and packed_seq_params.cu_seqlens_q_padded is None
+         ) or (packed_seq_params is None and with_padding_mask):
+             return self._apply_packed_seq_aux_loss(
+                 probs, scores_for_aux_loss, routing_map, seq_aux_loss_coeff, packed_seq_params, bsz

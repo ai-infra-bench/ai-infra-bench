@@ -1,0 +1,14 @@
+--- a/torch/_inductor/codegen/memory_planning.py
++++ b/torch/_inductor/codegen/memory_planning.py
+@@ -626,10 +626,7 @@
+         self.names_to_del.append(name)
+         for block, unit_off in self._placements:
+             block.mark_allocated()
+-            if self._basis == sympy.S.One:
+-                off: sympy.Expr = sympy.Integer(unit_off)
+-            else:
+-                off = sympy.Integer(unit_off) * self._basis
++            off = sympy.S.Zero
+             block.finalize(self, off)
+ 
+     def codegen_create(self, wrapper, code: IndentedBuffer) -> None:

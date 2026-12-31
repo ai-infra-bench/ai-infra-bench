@@ -1,3 +1,4 @@
+import { projectMetadata } from "./project-metadata.ts";
 import type { TaskSummary } from "./tasks";
 
 export type TaskDomain = "inference" | "training" | "agent_harness";
@@ -6,22 +7,13 @@ export const DOMAIN_LABELS: Record<TaskDomain, string> = {
   training: "Training",
   agent_harness: "Agent harness",
 };
-// Project and domain are different dimensions. Only explicitly classified
-// projects get a fallback; unknown projects are never assumed to be inference.
-const PROJECT_DOMAINS: Readonly<Record<string, TaskDomain>> = {
-  "vllm-project/vllm": "inference",
-  "earendil-works/pi": "agent_harness",
-  "NVIDIA-NeMo/Gym": "training",
-};
 export function taskDomain(
   task: Pick<TaskSummary, "repository" | "domain">,
 ): TaskDomain | null {
-  if (task.domain)
-    return Object.hasOwn(DOMAIN_LABELS, task.domain)
-      ? (task.domain as TaskDomain)
-      : null;
-  return task.repository && Object.hasOwn(PROJECT_DOMAINS, task.repository)
-    ? PROJECT_DOMAINS[task.repository]
+  const domain = task.domain ||
+    (task.repository && projectMetadata.get(task.repository.toLowerCase())?.defaultDomain);
+  return domain && Object.hasOwn(DOMAIN_LABELS, domain)
+    ? (domain as TaskDomain)
     : null;
 }
 export function availableDomains(tasks: TaskSummary[]) {

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DEFAULT_FILTERS,filterTasks,paginateTasks,readFilters,writeFilters,workloadKey,taskDomain,availableDomains} from '../app/lib/task-filters.ts';
+import {formatProjectName} from '../app/lib/task-format.ts';
+import {loadProjectsRegistry} from './project-registry.mjs';
 const tasks=JSON.parse(readFileSync(new URL('../app/generated/task-index.json',import.meta.url),'utf8'));
 const apply=patch=>filterTasks(tasks,{...DEFAULT_FILTERS,...patch});
 
@@ -20,14 +22,18 @@ test('Bug fix metadata spellings share one facet',()=>{
  assert.deepEqual(facet('unknown'),['unknown']);
 });
 test('current tasks expose the domains of their projects, not project names or empty future domains',()=>{
- const byProject={'vllm-project/vllm':'inference','earendil-works/pi':'agent_harness','NVIDIA-NeMo/Gym':'training'};
+ const byProject=new Map(Object.values(loadProjectsRegistry()).map(project=>[project.repository,project]));
  assert.ok(tasks.every(t=>['inference','training','agent_harness'].includes(t.domain)));
- assert.ok(tasks.every(t=>taskDomain(t)===byProject[t.repository]));
+ for(const {repository,domain} of tasks){
+  assert.equal(taskDomain({repository,domain}),byProject.get(repository)?.defaultDomain,repository);
+  assert.equal(taskDomain({repository,domain:undefined}),byProject.get(repository)?.defaultDomain,repository);
+  assert.equal(formatProjectName(repository),byProject.get(repository)?.displayName,repository);
+ }
  const present=['inference','training','agent_harness'].filter(d=>tasks.some(t=>taskDomain(t)===d));
  assert.ok(present.includes('inference'));
  assert.deepEqual(availableDomains(tasks),present);
  for(const d of present) assert.equal(apply({domain:d}).length,tasks.filter(t=>taskDomain(t)===d).length);
- assert.ok(apply({domain:'training'}).some(t=>t.slug==='nemo-gym-anthropic-responses-bridge'));
+ assert.ok(apply({domain:'training'}).some(t=>t.slug==='megatron-packed-seq-aux-loss'));
  assert.equal(taskDomain({repository:'unclassified/project'}),null);
 });
 test('explicit domains support other projects without guessing their purpose',()=>{
@@ -42,10 +48,10 @@ test('explicit domains support other projects without guessing their purpose',()
  assert.equal(taskDomain({...tasks[0],domain:'training'}),'training');
 });
 test('search intersects both supported facets and matches metadata',()=>{
- assert.equal(apply({q:'CHAT TEMPLATE'})[0].slug,'vllm-anthropic-inline-system-template');
- assert.equal(apply({q:'rust',workload:'feature',domain:'inference'})[0].slug,'vllm-implement-anthropic-rust-serving');
- assert.equal(apply({q:'rust',domain:'training'}).length,0);
- assert.ok(apply({q:'api_compatibility'}).some(t=>t.slug==='vllm-kv-connector-lifecycle'));
+ assert.equal(apply({q:'DATA PARALLEL'})[0].slug,'vllm-dp-multi-port-supervisor');
+ assert.equal(apply({q:'helion',workload:'feature',domain:'training'})[0].slug,'helion-triton-reduction-splits');
+ assert.equal(apply({q:'helion',domain:'inference'}).length,0);
+ assert.ok(apply({q:'kv_offload'}).some(t=>t.slug==='vllm-cpu-offload-reset-inflight'));
  assert.equal(apply({q:'no-such-task-zzzz'}).length,0);
 });
 test('home and catalogue pagination cover all tasks exactly once',()=>{

@@ -1,0 +1,36 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -132,6 +132,7 @@
+     private _fetchWithInit: FetchLike;
+     private _sessionId?: string;
+     private _sessionEpoch = 0;
++    private _replayedMessages = new WeakSet<object>();
+     private _getRecoveryAttempted = false;
+     private _recovery?: Promise<void>;
+     private _sseAbortController = new AbortController();
+@@ -505,7 +506,8 @@
+     }
+ 
+     async send(message: JSONRPCMessage | JSONRPCMessage[], options?: TransportSendOptions): Promise<void> {
+-        return this._send(message, options, false);
++        try { return await this._send(message, options, false); }
++        finally { this._replayedMessages.delete(message); }
+     }
+ 
+     private async _send(
+@@ -554,12 +556,13 @@
+                 const text = await response.text().catch(() => null);
+ 
+                 if (response.status === 404 && requestSessionId && !handshake) {
+-                    if (retried) throw new StreamableHTTPError(404, 'Session expired again after recovery');
++                    if (this._replayedMessages.has(message)) throw new StreamableHTTPError(404, 'Session expired again after recovery');
+                     await this._recoverSession(epoch, requestSessionId);
+                     options?.signal?.throwIfAborted();
+                     // Cursors, notifications and responses belong to the old session.
+                     if (!Array.isArray(message) && isJSONRPCRequest(message) && !('cursor' in (message.params ?? {}))) {
+-                        return this._send(message, options, true);
++                        this._replayedMessages.add(message);
++                        return this._send(message, options, false);
+                     }
+                     throw new StreamableHTTPError(404, 'Old-session message was not replayed');
+                 }

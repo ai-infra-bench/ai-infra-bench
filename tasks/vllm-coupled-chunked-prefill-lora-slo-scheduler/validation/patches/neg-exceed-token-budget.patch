@@ -1,0 +1,13 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1894,6 +1894,9 @@
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
++        if self.lora_config and num_scheduled_tokens and total_num_scheduled_tokens >= self.max_num_scheduled_tokens:
++            _first_rid = next(iter(num_scheduled_tokens))
++            num_scheduled_tokens[_first_rid] += 1
+ 
+         assert token_budget >= 0
+         assert input_budget >= 0

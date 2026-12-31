@@ -6,6 +6,7 @@ import importlib.util
 import io
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -42,7 +43,7 @@ builder = load_module("metadata_builder", "templates/vllm-harbor-all-in-one/buil
 class TaskMetadataTests(unittest.TestCase):
     def test_ci_validation_rejects_changed_image_inputs_and_missing_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
-            task = Path(directory) / "vllm-multimodal-encoder-cache-accounting"
+            task = Path(directory) / "vllm-dp-multi-port-supervisor"
             shutil.copytree(ROOT / "tasks" / task.name, task)
             task_ci.validate_task(task)
             manifest_path = task / "environment/image-manifest.json"
@@ -212,13 +213,10 @@ gpus = 0
 
     def test_runtime_assets_and_fixtures_are_read_from_build_config(self):
         for slug, function in (
-            ("vllm-anthropic-inline-system-template", generator.runtime_asset_install),
             ("vllm-implement-anthropic-rust-serving", generator.runtime_asset_install),
-            ("vllm-minimax-m3-streaming-reasoning", generator.runtime_asset_install),
-            ("vllm-pyav-target-frame-selection", generator.runtime_file_install),
             ("vllm-responses-compound-tool-deltas", generator.runtime_file_install),
         ):
-            task = ROOT / "tasks" / slug
+            task = ROOT / "archived_tasks" / slug
             inputs = load_build_config(task)
             rendered = function(task / "task.toml")
             self.assertTrue(rendered, slug)
@@ -260,11 +258,11 @@ gpus = 0
 
     def test_verifier_only_task_still_has_no_oracle_case(self):
         output = io.StringIO()
-        with redirect_stdout(output):
+        with patch.object(task_ci, "TASKS_DIR", ROOT / "archived_tasks"), redirect_stdout(output):
             task_ci.command_cases(argparse.Namespace(task="vllm-implement-anthropic-rust-serving"))
         cases = json.loads(output.getvalue())
         self.assertEqual(cases[0], {"name": "base", "expected_reward": 0})
-        manifest = json.loads((ROOT / "tasks/vllm-implement-anthropic-rust-serving/validation/ci-cases.json").read_text())
+        manifest = json.loads((ROOT / "archived_tasks/vllm-implement-anthropic-rust-serving/validation/ci-cases.json").read_text())
         self.assertEqual(len(cases), 1 + len(manifest["cases"]))
         self.assertNotIn("oracle", [c["name"] for c in cases])
         with self.assertRaises(task_ci.ContractError):
@@ -285,6 +283,53 @@ gpus = 0
                 with patch.object(auditor.shutil, "which", return_value="docker"), patch.object(auditor, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
                     auditor.check_image(task, config, ROOT, "example-image", audit)
                 self.assertEqual(audit.errors, errors)
+
+    def test_projects_registry_is_single_source_of_truth(self):
+        projects = task_ci.load_projects()
+        for keyword, repo in (
+            ("vllm", "vllm-project/vllm"),
+            ("pi", "earendil-works/pi"),
+            ("nemo-gym", "NVIDIA-NeMo/Gym"),
+        ):
+            self.assertIn(keyword, projects)
+            self.assertEqual(projects[keyword]["repository"], repo)
+        self.assertEqual(set(task_ci.project_keywords()), set(projects.keys()))
+        for path in sorted((ROOT / "tasks").glob("*/task.toml")):
+            keywords = tomllib.loads(path.read_text())["task"]["keywords"]
+            self.assertIn(keywords[0], projects, path.parent.name)
+
+    def test_runner_classes_overlay_enables_local_h20_without_modifying_defaults(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(task_ci.RUNNER_CLASSES_OVERLAY_ENV, None)
+            self.assertEqual(task_ci.allowed_gpu_types(), ["A100"])
+        overlay = ROOT / "examples" / "runner-classes.h20-3e.json"
+        self.assertTrue(overlay.is_file())
+        with patch.dict(os.environ, {task_ci.RUNNER_CLASSES_OVERLAY_ENV: str(overlay)}):
+            classes = task_ci.load_runner_classes()
+            self.assertIn("H20-3e", classes)
+            self.assertEqual(task_ci.allowed_gpu_types(), ["A100", "H20-3e"])
+
+    def test_validate_task_rejects_embedded_dockerfile_requirements_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = Path(directory) / "trl-chunked-loss-precision"
+            shutil.copytree(ROOT / "tasks" / task.name, task)
+            task_ci.validate_task(task)
+            dockerfile = task / "environment/Dockerfile"
+            original = dockerfile.read_text()
+            requirements = (task / "environment/lock/requirements.txt").read_text().rstrip()
+            embedded = f"\nRUN cat >/tmp/requirements.txt <<'TEST_REQUIREMENTS'\n{requirements}\nTEST_REQUIREMENTS\n"
+            dockerfile.write_text(original + embedded)
+            manifest_path = task / "environment/image-manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["files"]["Dockerfile"] = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            task_ci.validate_task(task)
+
+            dockerfile.write_text(original + embedded.replace(requirements, "example-package==0.0.1", 1))
+            manifest["files"]["Dockerfile"] = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            with self.assertRaisesRegex(task_ci.ContractError, "embedded Dockerfile requirements"):
+                task_ci.validate_task(task)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,680 @@
+diff --git a/cpp/tensorrt_llm/nanobind/CMakeLists.txt b/cpp/tensorrt_llm/nanobind/CMakeLists.txt
+index 1e87969d4189..c788ccbc0ec0 100755
+--- a/cpp/tensorrt_llm/nanobind/CMakeLists.txt
++++ b/cpp/tensorrt_llm/nanobind/CMakeLists.txt
+@@ -34,6 +34,7 @@ set(SRCS
+     executor/bindings.cpp
+     executor/executorConfig.cpp
+     executor/request.cpp
++    genHost/genHost.cpp
+     kvCacheCompression/bindings.cpp
+     process_group/bindings.cpp
+     runtime/bindings.cpp
+diff --git a/cpp/tensorrt_llm/nanobind/bindings.cpp b/cpp/tensorrt_llm/nanobind/bindings.cpp
+index b2be7b6fcad5..9f53a514e99a 100644
+--- a/cpp/tensorrt_llm/nanobind/bindings.cpp
++++ b/cpp/tensorrt_llm/nanobind/bindings.cpp
+@@ -53,6 +53,7 @@
+ #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
+ #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
+ #include "tensorrt_llm/nanobind/executor/bindings.h"
++#include "tensorrt_llm/nanobind/genHost/genHost.h"
+ #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
+ #include "tensorrt_llm/nanobind/process_group/bindings.h"
+ #include "tensorrt_llm/nanobind/runtime/bindings.h"
+@@ -580,6 +581,8 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
+     auto mCsa2HostPrep
+         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
+     tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
++    auto mGenHost = mInternal.def_submodule("gen_host", "Generation host scheduling");
++    tensorrt_llm::nanobind::gen_host::initBindings(mGenHost);
+ 
+     // NVLS allocators
+     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+index b81791396073..d828dc513805 100644
+--- a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
+ #include <limits>
+@@ -54,6 +55,8 @@ constexpr size_t kPageScanChunk = 64U;
+ using I64Array = nb::ndarray<int64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+ using I32Array = nb::ndarray<int32_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+ using I32Out = nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
++using U64Array = nb::ndarray<uint64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
++using BoolOut = nb::ndarray<bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+ using ScratchRanges = nb::ndarray<int32_t const, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
+ using HostTable = nb::ndarray<int32_t const, nb::ndim<4>, nb::c_contig, nb::device::cpu>;
+ using I64Matrix = nb::ndarray<int64_t const, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+@@ -99,6 +102,86 @@ inline bool buffersOverlap(void const* a, size_t aBytes, void const* b, size_t b
+     return aStart < bStart + bBytes && bStart < aStart + aBytes;
+ }
+ 
++//! Python integer floor division. The caller excludes zero and INT64_MIN / -1.
++constexpr int64_t pyFloorDiv(int64_t numerator, int64_t denominator)
++{
++    auto const remainder = numerator % denominator;
++    return numerator / denominator - (remainder != 0 && (remainder < 0) != (denominator < 0));
++}
++
++//! Keep the page checks in sync with CSA2TrtllmMetadata._steady_pages_moved.
++//! Return 1 for a steady batch, 0 for a discontinuity, or -1 to defer to NumPy.
++//! Only the caller-owned moved array is written, and only a return of 1 publishes it.
++int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U64Array versions, I64Array oldStarts,
++    I64Array oldCapacities, U64Array oldVersions, I64Array rows, int64_t block, int64_t window, int64_t maxSeqLen,
++    BoolOut moved)
++{
++    auto const count = starts.shape(0);
++    bool const remapped = rows.shape(0) != 0;
++    if (block == 0 || window < 0 || maxSeqLen <= 0 || lengths.shape(0) != count || capacities.shape(0) != count
++        || versions.shape(0) != count || oldStarts.shape(0) != count || oldCapacities.shape(0) != count
++        || oldVersions.shape(0) != count || moved.shape(0) != count || (remapped && rows.shape(0) != count))
++    {
++        return -1;
++    }
++    auto const validInput = [&](auto const& input)
++    { return isAligned(input.data()) && !buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
++    if (!validInput(starts) || !validInput(capacities) || !validInput(lengths) || !validInput(versions)
++        || !validInput(oldStarts) || !validInput(oldCapacities) || !validInput(oldVersions) || !validInput(rows))
++    {
++        return -1;
++    }
++
++    nb::gil_scoped_release release;
++    // Valid endpoints lie in [-1, maxSeqLen). With a nonnegative window, only
++    // shifting by INT64_MAX from -1 could produce INT64_MIN.
++    if (block == -1 && window == std::numeric_limits<int64_t>::max())
++    {
++        return -1;
++    }
++    auto const unsignedBlock = static_cast<uint64_t>(block);
++    bool const powerOfTwo = block > 0 && std::has_single_bit(unsignedBlock);
++    auto const shift = std::countr_zero(unsignedBlock);
++    auto const page = [=](int64_t position) { return powerOfTwo ? position >> shift : pyFloorDiv(position, block); };
++    for (size_t index = 0; index < count; ++index)
++    {
++        auto const start = starts(index);
++        auto const length = lengths(index);
++        auto const capacity = capacities(index);
++        if (start < 0 || length < 0 || start > maxSeqLen || length > maxSeqLen - start || capacity < 0
++            || capacity > maxSeqLen)
++        {
++            return -1;
++        }
++        int64_t const oldRow = remapped ? rows(index) : static_cast<int64_t>(index);
++        if (oldRow == -1)
++        {
++            moved(index) = true;
++            continue;
++        }
++        if (oldRow < 0 || static_cast<uint64_t>(oldRow) >= count)
++        {
++            return -1;
++        }
++        auto const oldStart = oldStarts(oldRow);
++        auto const oldCapacity = oldCapacities(oldRow);
++        if (oldStart < 0 || oldStart > maxSeqLen || oldCapacity < 0 || oldCapacity > maxSeqLen)
++        {
++            return -1;
++        }
++        auto const advance = start - oldStart;
++        if (advance < 0 || advance > length)
++        {
++            return 0;
++        }
++        auto const last = start + length - 1;
++        auto const oldLast = last - advance;
++        moved(index) = versions(index) != oldVersions(oldRow) || page(last) != page(oldLast)
++            || page(last - window) != page(oldLast - window) || page(capacity - 1) != page(oldCapacity - 1);
++    }
++    return 1;
++}
++
+ // Check whether every column in [colBegin, colEnd) is mapped either in the base host row
+ // (col < effectiveLimit && page[col] != bad) or in the optional SWA scratch range.
+ inline bool hostPageRangeMapped(int32_t const* page, int64_t colBegin, int64_t colEnd, int64_t effectiveLimit,
+@@ -953,6 +1036,10 @@ void initBindings(nb::module_& m)
+     m.def("batch_last_pages", &batchLastPages, nb::arg("host").noconvert(), nb::arg("host_pool_of").noconvert(),
+         nb::arg("pools").noconvert(), nb::arg("rows").noconvert(), nb::arg("inverse").noconvert(), nb::arg("width"),
+         nb::arg("bad"), nb::arg("scratch").none());
++    m.def("decode_page_changes", &decodePageChanges, nb::arg("starts").noconvert(), nb::arg("capacities").noconvert(),
++        nb::arg("lengths").noconvert(), nb::arg("versions").noconvert(), nb::arg("old_starts").noconvert(),
++        nb::arg("old_capacities").noconvert(), nb::arg("old_versions").noconvert(), nb::arg("rows").noconvert(),
++        nb::arg("block"), nb::arg("window"), nb::arg("max_seq_len"), nb::arg("moved").noconvert());
+ }
+ 
+ } // namespace tensorrt_llm::nanobind::csa2_host_prep
+diff --git a/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+new file mode 100644
+index 000000000000..5765aacdc3c1
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+@@ -0,0 +1,91 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "tensorrt_llm/nanobind/genHost/genHost.h"
++
++#include "tensorrt_llm/batch_manager/llmRequest.h"
++
++#include <nanobind/nanobind.h>
++#include <nanobind/stl/optional.h>
++#include <nanobind/stl/tuple.h>
++
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <tuple>
++
++namespace nb = nanobind;
++namespace tb = tensorrt_llm::batch_manager;
++
++namespace tensorrt_llm::nanobind::gen_host
++{
++namespace
++{
++
++//! Admit leading generation requests in scheduler order. The caller guarantees beam width 1.
++//! Keep the token charge in sync with KVCacheV2Scheduler._try_schedule_generation.
++//! Return the admitted count, their token charge, and the token count of the
++//! first attempted allocation that failed. Python owns allocation and all
++//! subsequent retries. The GIL protects request attributes and the callback.
++std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(nb::list const& requests,
++    int64_t maxRequests, std::optional<int64_t> maxTokens, nb::callable const& allocate, size_t startIndex)
++{
++    constexpr auto kGeneration = tb::LlmRequestState::kGENERATION_IN_PROGRESS;
++    auto const count = requests.size();
++    size_t admitted = 0;
++    int64_t tokens = 0;
++    std::optional<int64_t> failedTokens;
++    if (maxRequests <= 0 || startIndex >= count)
++    {
++        return {admitted, tokens, failedTokens};
++    }
++    nb::str const draftAttr("py_draft_tokens");
++    for (; admitted < count - startIndex && admitted < static_cast<uint64_t>(maxRequests); ++admitted)
++    {
++        nb::object const item = requests[startIndex + admitted];
++        tb::LlmRequest const* request = nullptr;
++        if (!nb::try_cast(item, request, /*convert=*/false) || request == nullptr || request->getState() != kGeneration)
++        {
++            break;
++        }
++        auto const draft = nb::getattr(item, draftAttr);
++        auto const draftLength = draft.is_none() ? 0 : nb::len(draft);
++        auto const remaining = maxTokens.value_or(std::numeric_limits<int64_t>::max());
++        if (remaining <= tokens || draftLength >= static_cast<uint64_t>(remaining - tokens))
++        {
++            break;
++        }
++        auto const charge = 1 + static_cast<int64_t>(draftLength);
++        if (!nb::cast<bool>(allocate(item)))
++        {
++            failedTokens = charge;
++            break;
++        }
++        tokens += charge;
++    }
++    return {admitted, tokens, failedTokens};
++}
++
++} // namespace
++
++void initBindings(nb::module_& m)
++{
++    m.def("schedule_generation_prefix", &scheduleGenerationPrefix, nb::arg("requests"), nb::arg("max_requests"),
++        nb::arg("max_tokens").none(), nb::arg("allocate"), nb::arg("start_index") = 0);
++}
++
++} // namespace tensorrt_llm::nanobind::gen_host
+diff --git a/cpp/tensorrt_llm/nanobind/genHost/genHost.h b/cpp/tensorrt_llm/nanobind/genHost/genHost.h
+new file mode 100644
+index 000000000000..be4611ad36e0
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/genHost/genHost.h
+@@ -0,0 +1,29 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++namespace nanobind
++{
++class module_;
++} // namespace nanobind
++
++namespace tensorrt_llm::nanobind::gen_host
++{
++//! Register the generation scheduler's internal host binding.
++void initBindings(::nanobind::module_& m);
++} // namespace tensorrt_llm::nanobind::gen_host
+diff --git a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+index bfc20b39149a..f48b713f21f6 100644
+--- a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
++++ b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+@@ -3,21 +3,23 @@
+ """Python wrappers around ``tensorrt_llm.bindings.internal.csa2_host_prep``.
+ 
+ Provides native host helpers for CSA2 page tables and attention metadata.
+-Every wrapper declines cleanly (returning
+-``None``, ``0``, or ``False``) when inputs do not match the expected contiguous
+-CPU layout so the caller can fall back to its Python/NumPy path.
++Each wrapper documents its fallback status for unsupported inputs.
++For ``decode_page_changes``, ``None`` requests the NumPy check and ``False``
++indicates a discontinuity that requires full preparation.
+ """
+ 
+ from __future__ import annotations
+ 
+ from collections.abc import Sequence
+ from types import ModuleType
++from typing import Literal
+ 
+ import numpy as np
+ 
+ __all__ = [
+     "available",
+     "batch_last_pages",
++    "decode_page_changes",
+     "host_lengths",
+     "intervals_mapped",
+     "page_check",
+@@ -26,6 +28,7 @@
+ 
+ _module: ModuleType | None = None
+ _available: bool | None = None
++_IDENTITY_ROWS = np.empty(0, dtype=np.int64)
+ 
+ 
+ def _resolve_module() -> ModuleType | None:
+@@ -102,6 +105,50 @@ def batch_last_pages(
+         return None
+ 
+ 
++def decode_page_changes(
++    current: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
++    previous: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
++    rows: slice | np.ndarray,
++    block: int,
++    window: int,
++    max_seq_len: int,
++) -> np.ndarray | Literal[False] | None:
++    """Classify a steady decode step and return its per-row page-change mask.
++
++    Each snapshot contains int64 starts, capacities and lengths, and uint64
++    storage versions, all with shape ``[batch]``. Return False on a discontinuity
++    and None when the native path declines. An identity slice keeps the
++    existing order. An int64 row map uses -1 for a new request.
++    """
++    module = _resolve_module() if _available is None else _module
++    native = getattr(module, "decode_page_changes", None)
++    if native is None:
++        return None
++    starts, capacities, lengths, versions = current
++    old_starts, old_capacities, _, old_versions = previous
++    moved = np.empty(starts.size, dtype=np.bool_)
++    try:
++        status = native(
++            starts,
++            capacities,
++            lengths,
++            versions,
++            old_starts,
++            old_capacities,
++            old_versions,
++            _IDENTITY_ROWS if isinstance(rows, slice) else rows,
++            block,
++            window,
++            max_seq_len,
++            moved,
++        )
++    except (TypeError, OverflowError):
++        return None
++    if status == 1:
++        return moved
++    return False if status == 0 else None
++
++
+ def intervals_mapped(
+     host: np.ndarray,
+     host_pools: Sequence[int] | np.ndarray,
+diff --git a/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py b/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
+index 01e824a9e78e..aac54e756358 100644
+--- a/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
++++ b/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
+@@ -2541,8 +2541,8 @@ def prepare_csa2(self, *, swa_publication=None) -> None:
+         block = manager.tokens_per_block
+         page_count = (manager.max_seq_len + block - 1) // block
+         if replay is None and not external_source:
+-            rows = self._steady_generation_step(snapshot)
+-            if rows is not None:
++            steady = self._steady_generation_step(snapshot)
++            if steady is not None:
+                 # Same generation requests, each advanced by one committed
+                 # step: every geometry tensor of the previous prepare is still
+                 # valid, so only the host positions, the routing state and the
+@@ -2550,7 +2550,7 @@ def prepare_csa2(self, *, swa_publication=None) -> None:
+                 # when a request crossed a page. When requests left or joined
+                 # the batch, upload all start bases again. Eligible SM103 owner tables
+                 # only need rows that changed since their last copy.
+-                moved = self._steady_pages_moved(snapshot, rows)
++                rows, moved = steady
+                 remapped = not isinstance(rows, slice)
+                 refresh = remapped or moved.any()
+                 if refresh:
+@@ -2944,9 +2944,10 @@ def _prepare_pending_owner_tables(self) -> None:
+         uploads.flush()
+         self._resolve_owner_tables(prepared_ends, False)
+ 
+-    def _steady_generation_step(self, snapshot):
+-        """Each request's row in the previous prepare when ``snapshot`` continues it by one
+-        committed step, or None.
++    def _steady_generation_step(
++        self, snapshot: tuple
++    ) -> tuple[slice | np.ndarray, np.ndarray] | None:
++        """Previous rows and their page-change mask for a steady step, or None.
+ 
+         The same generation requests and cache lifetimes with the same query
+         lengths, each start at most one query length after its previous start:
+@@ -2967,7 +2968,6 @@ def _steady_generation_step(self, snapshot):
+         if bank.get(_BANK_WRITER) != getattr(self, "_csa2_forward_serial", None):
+             return None
+         rows = slice(None)
+-        kept = slice(None)
+         if snapshot[:2] != previous[:2]:
+             # The query lengths are uniform, so a moved request keeps its length.
+             # Padding rows repeat one request: any of its previous rows serves.
+@@ -2979,15 +2979,32 @@ def _steady_generation_step(self, snapshot):
+                 dtype=np.int64,
+                 count=len(snapshot[0]),
+             )
+-            kept = rows >= 0
++        if snapshot[0]:
++            manager = cast("CSA2CacheManager", self.kv_cache_manager)
++            native = host_prep.decode_page_changes(
++                snapshot[3:],
++                previous[3:],
++                rows,
++                manager.tokens_per_block,
++                manager.layout.window_size,
++                manager.max_seq_len,
++            )
++            if native is False:
++                return None
++            if native is not None:
++                return rows, native
++        kept = slice(None) if isinstance(rows, slice) else rows >= 0
+         advance = snapshot[3][kept] - previous[3][rows][kept]
+-        return rows if np.all((advance >= 0) & (advance <= snapshot[5][kept])) else None
++        if not np.all((advance >= 0) & (advance <= snapshot[5][kept])):
++            return None
++        return rows, self._steady_pages_moved(snapshot, rows)
+ 
+     def _steady_pages_moved(self, snapshot, rows) -> np.ndarray:
+         """Per request, whether a steady step's last position, SWA window start or
+         allocated capacity crossed a page boundary since its previous ``rows``, or its
+         page-storage version moved, so its page tables may have changed. A request that
+         joined the batch (row -1) always has."""
++        # Keep this NumPy fallback in sync with decodePageChanges in csa2HostPrep.cpp.
+         previous = self._csa2_steady_snapshot
+         block = self.kv_cache_manager.tokens_per_block
+         window = self.kv_cache_manager.layout.window_size
+diff --git a/tensorrt_llm/_torch/pyexecutor/_util.py b/tensorrt_llm/_torch/pyexecutor/_util.py
+index 08ef04a401e7..77c98d933f4c 100644
+--- a/tensorrt_llm/_torch/pyexecutor/_util.py
++++ b/tensorrt_llm/_torch/pyexecutor/_util.py
+@@ -6378,6 +6378,7 @@ def create_py_executor_resources(
+             and is_disagg,
+             srpt_aging=model_hooks.ctx_srpt_aging,
+             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
++            native_generation_admission=model_hooks.native_generation_admission,
+             context_chunk_cap=(scheduler_config.context_chunk_cap
+                                if scheduler_config is not None else None),
+             # Non-ADP disaggregated context servers probe prefix reuse directly.
+diff --git a/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py b/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
+index 481f6e750701..2623dce2e4c1 100644
+--- a/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
++++ b/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
+@@ -498,6 +498,10 @@ class RuntimeHooks:
+     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
+     # page counts are unchanged; admission retries are the scheduler's.
+     ctx_oop_retry_gate: bool = False
++    # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
++    # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
++    # admits a prefix of single-beam generation requests within its token and request budgets.
++    native_generation_admission: bool = field(default=False, kw_only=True)
+     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
+     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
+     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
+diff --git a/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py b/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+index a79a296d0b5c..b242e70baeff 100644
+--- a/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
++++ b/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+@@ -138,6 +138,11 @@ def commit(self, req: LlmRequest, num_tokens: int, peft_pages: int) -> None:
+         if peft_pages > 0:
+             self.commit_peft(req, peft_pages)
+ 
++    def commit_generation_prefix(self, num_tokens: int, num_requests: int) -> None:
++        """Charge a batch of single-beam generation requests without PEFT."""
++        self.num_tokens += num_tokens
++        self.num_requests += num_requests
++
+     def hold(self, num_tokens: int, num_requests: int) -> None:
+         """Set tokens and request slots aside for requests scheduled later in the iteration."""
+         self.num_tokens += num_tokens
+@@ -267,6 +272,7 @@ class KVCacheV2Scheduler(RequestScheduler):
+     _guarantees_completion: bool = False
+     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
+     _lockstep_remote_managers: tuple = ()
++    _schedule_generation_prefix: Callable | None = None
+ 
+     _ctx_decoder_held = False
+     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
+@@ -309,6 +315,7 @@ def __init__(
+         ctx_oop_retry_gate: Optional[bool] = None,
+         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
+         context_demotion_probe: bool = False,
++        native_generation_admission: bool = False,
+     ) -> None:
+         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
+         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
+@@ -444,6 +451,38 @@ def __init__(
+         self.has_cp_helix = kv_cache_manager._has_cp_helix
+         # Every request runs at exactly max_beam_width (checked on admission).
+         self._single_beam = kv_cache_manager.max_beam_width == 1
++        self._generation_in_progress_state_value = LlmRequestState.GENERATION_IN_PROGRESS.value
++        self._schedule_generation_prefix = None
++        if _env_switch("TLLM_V2_GEN_HOST_CPP", native_generation_admission):
++            if type(self) is not KVCacheV2Scheduler:
++                reason = "custom scheduler"
++            elif not self._single_beam:
++                reason = "beam search"
++            elif self.peft_cache_manager is not None:
++                reason = "PEFT"
++            elif (
++                not no_schedule_until_state.value
++                <= self._generation_in_progress_state_value
++                < no_schedule_after_state.value
++            ):
++                reason = "generation outside the scheduled state range"
++            else:
++                try:
++                    from tensorrt_llm.bindings.internal import gen_host
++                except ImportError:
++                    reason = "missing gen_host binding"
++                else:
++                    self._schedule_generation_prefix = gen_host.schedule_generation_prefix
++                    reason = None
++            if reason is not None:
++                logger.warning_once(
++                    f"Native generation admission unavailable ({reason}). Using Python.",
++                    key=f"native_generation_prefix_{reason}",
++                )
++            else:
++                logger.info(
++                    "KVCacheV2Scheduler enabled native generation admission for eligible batches."
++                )
+         draft_mgr_name = (
+             type(draft_kv_cache_manager).__name__ if draft_kv_cache_manager is not None else "None"
+         )
+@@ -1187,6 +1226,71 @@ def _schedule_loop(
+         # --- Phase 1: generation / disagg only ---
+         # Membership costs two binding calls per request; the set is usually empty.
+         has_inflight = len(inflight_request_ids) > 0
++        if (
++            req_it_end > 2
++            and self._schedule_generation_prefix is not None
++            and not has_inflight
++            and exclusive_remote_mode is None
++            and budget.max_num_requests - budget.num_requests > 2
++            and requests_list[0].state_value == self._generation_in_progress_state_value
++        ):
++            req = requests_list[0]
++            head_tokens = 1 + get_draft_token_length(req)
++            max_tokens = budget.remaining_tokens
++            if max_tokens is not None and head_tokens > max_tokens:
++                req_it = req_it_end
++            else:
++                # Handle head refusals without a binding call. Keep the single-beam
++                # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
++                self._lost_kv_error = None
++                failed_allocation_tokens = None
++                if self._try_allocate_generation(req):
++                    req_it = 1
++                    tokens = 0
++                    remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
++                    remaining_requests = budget.max_num_requests - budget.num_requests - 1
++                    if remaining_tokens != 0:
++                        admitted, tokens, failed_allocation_tokens = (
++                            self._schedule_generation_prefix(
++                                requests_list,
++                                remaining_requests,
++                                remaining_tokens,
++                                self._try_allocate_generation,
++                                req_it,
++                            )
++                        )
++                        req_it += admitted
++                    scheduled_gen = requests_list[:req_it]
++                    scheduled_beam_width = 1
++                    budget.commit_generation_prefix(head_tokens + tokens, req_it)
++                else:
++                    failed_allocation_tokens = head_tokens
++
++                if failed_allocation_tokens is not None:
++                    req = requests_list[req_it]
++                    action, tokens, scheduled_beam_width, req_it_end = (
++                        self._try_schedule_generation(
++                            req,
++                            budget,
++                            requests_list,
++                            req_it,
++                            req_it_end,
++                            recompute_pause_state,
++                            evicted,
++                            recompute_paused,
++                            inflight_request_ids,
++                            1,
++                            failed_allocation_tokens,
++                        )
++                    )
++                    if action is ScheduleAction.STOP:
++                        req_it = req_it_end
++                    else:
++                        if action is ScheduleAction.SCHEDULED:
++                            scheduled_gen.append(req)
++                            budget.commit(req, tokens, 0)
++                        req_it += 1
++
+         while req_it < req_it_end:
+             req = requests_list[req_it]
+ 
+@@ -3283,32 +3387,41 @@ def _try_schedule_generation(
+         recompute_paused: RequestList,
+         inflight_request_ids: set[int],
+         scheduled_beam_width: int,
++        failed_allocation_tokens: int | None = None,
+     ) -> tuple[ScheduleAction, int, int, int]:
+         """Try to schedule a generation request.
+ 
+         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
+         *tokens* is meaningful only when *action* is ``SCHEDULED``.
+         """
+-        beam_width = (
+-            1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
+-        )
+-        req_tokens = beam_width + get_draft_token_length(req)
++        if failed_allocation_tokens is not None:
++            # Prefix admission already checked the budget and attempted allocation.
++            # Preserve the manager and any lost-KV error for the recovery steps below.
++            req_tokens = failed_allocation_tokens
++        else:
++            beam_width = (
++                1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
++            )
++            req_tokens = beam_width + get_draft_token_length(req)
+ 
+-        if not budget.can_fit_tokens(req_tokens):
+-            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
++            if not budget.can_fit_tokens(req_tokens):
++                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+ 
+-        if scheduled_beam_width == 0:
+-            scheduled_beam_width = beam_width
+-        elif scheduled_beam_width != beam_width:
+-            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
++            if scheduled_beam_width == 0:
++                scheduled_beam_width = beam_width
++            elif scheduled_beam_width != beam_width:
++                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
++
++            self._lost_kv_error = None
++            if self._try_allocate_generation(req):
++                return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+ 
+-        self._lost_kv_error = None
+-        success = self._try_allocate_generation(req)
+         if self._lost_kv_error is not None:
+             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+             return lost, 0, scheduled_beam_width, req_it_end
+ 
+-        if not success and self.kv_cache_manager.flush_deferred_closes():
++        success = False
++        if self.kv_cache_manager.flush_deferred_closes():
+             # Finished requests whose close is deferred
+             # (kv_cache_config.defer_generation_only_release) still hold pages.
+             # Closing them now is never earlier than the immediate close they

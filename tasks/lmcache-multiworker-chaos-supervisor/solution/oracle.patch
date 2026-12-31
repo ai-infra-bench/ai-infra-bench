@@ -1,0 +1,1111 @@
+diff --git a/lmcache/v1/cluster_supervisor/__init__.py b/lmcache/v1/cluster_supervisor/__init__.py
+new file mode 100644
+index 00000000..81f5d323
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__init__.py
+@@ -0,0 +1 @@
++"""Multi-worker LMCache L1/L2 chaos-resilient cluster supervisor."""
+diff --git a/lmcache/v1/cluster_supervisor/__main__.py b/lmcache/v1/cluster_supervisor/__main__.py
+new file mode 100644
+index 00000000..3efec878
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/__main__.py
+@@ -0,0 +1,59 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CLI entrypoint for ``python3 -m lmcache.v1.cluster_supervisor``."""
++
++from __future__ import annotations
++
++import argparse
++import os
++import signal
++import tempfile
++from typing import Any
++
++import uvicorn
++
++from lmcache.v1.cluster_supervisor.coordinator import (
++    ClusterSupervisor,
++    create_coordinator_app,
++)
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(
++        description="Launch multi-worker LMCache L1/L2 serving cluster supervisor."
++    )
++    parser.add_argument("--host", default="127.0.0.1")
++    parser.add_argument("--port", type=int, default=8090)
++    parser.add_argument(
++        "--l2-dir",
++        default=os.path.join(tempfile.gettempdir(), "lmcache-l2-shared"),
++    )
++    parser.add_argument("--workers", type=int, default=3)
++    parser.add_argument("--l1-mb", type=int, default=8)
++    parser.add_argument("--l2-budget-mb", type=int, default=24)
++    args = parser.parse_args(argv)
++
++    supervisor = ClusterSupervisor(
++        host=args.host,
++        port=args.port,
++        l2_dir=args.l2_dir,
++        num_workers=args.workers,
++        l1_mb=args.l1_mb,
++        l2_budget_mb=args.l2_budget_mb,
++    )
++    app = create_coordinator_app(supervisor)
++    server = uvicorn.Server(
++        uvicorn.Config(
++            app, host=args.host, port=args.port, log_level="warning", access_log=False
++        )
++    )
++
++    def _on_sigterm(_signum: int, _frame: Any) -> None:
++        server.should_exit = True
++
++    signal.signal(signal.SIGTERM, _on_sigterm)
++    server.run()
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/lmcache/v1/cluster_supervisor/coordinator.py b/lmcache/v1/cluster_supervisor/coordinator.py
+new file mode 100644
+index 00000000..bf020367
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/coordinator.py
+@@ -0,0 +1,560 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Multi-worker LMCache coordinator, process supervisor, and HTTP router."""
++
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from dataclasses import dataclass
++from multiprocessing import shared_memory
++import os
++from pathlib import Path
++import signal
++import socket
++import subprocess
++import threading
++import time
++from typing import Any
++
++import aiohttp
++from fastapi import FastAPI, HTTPException, Request, Response
++import msgspec
++from pydantic import BaseModel
++
++from lmcache.v1.cluster_supervisor import worker as _worker_mod
++from lmcache.v1.mp_coordinator.views.instance_registry import (
++    InstanceRegistry,
++    MPInstance,
++)
++
++
++def _find_free_port(host: str = "127.0.0.1") -> int:
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind((host, 0))
++        return int(sock.getsockname()[1])
++
++
++def _pid_alive(pid: int) -> bool:
++    if pid <= 1:
++        return False
++    try:
++        os.kill(pid, 0)
++        return True
++    except OSError:
++        return False
++
++
++def _unlink_shm_quietly(shm_name: str) -> None:
++    bare = shm_name.lstrip("/")
++    if not bare or "/" in bare:
++        return
++    try:
++        os.unlink(f"/dev/shm/{bare}")
++    except FileNotFoundError:
++        pass
++    except OSError:
++        pass
++
++
++class _ForkedWorkerProc:
++    """Lightweight Popen-compatible wrapper around a pre-imported forked worker."""
++
++    def __init__(self, worker_argv: list[str]) -> None:
++        self.returncode: int | None = None
++        pid = os.fork()
++        if pid == 0:
++            try:
++                signal.set_wakeup_fd(-1)
++            except Exception:
++                pass
++            signal.signal(signal.SIGTERM, signal.SIG_DFL)
++            signal.signal(signal.SIGINT, signal.SIG_DFL)
++            try:
++                devnull_fd = os.open(os.devnull, os.O_RDWR)
++                os.dup2(devnull_fd, 0)
++                os.dup2(devnull_fd, 1)
++                if devnull_fd > 2:
++                    os.close(devnull_fd)
++            except OSError:
++                pass
++            os.closerange(3, 4096)
++            try:
++                from multiprocessing import resource_tracker as _rt
++
++                _rt._resource_tracker._fd = None
++                _rt._resource_tracker._pid = None
++            except Exception:
++                pass
++            asyncio.set_event_loop(None)
++            rc = 0
++            try:
++                rc = int(_worker_mod.main(worker_argv))
++            except SystemExit as exc:
++                rc = int(exc.code) if isinstance(exc.code, int) else 1
++            except BaseException:
++                import traceback
++
++                traceback.print_exc()
++                rc = 1
++            os._exit(rc)
++        self.pid = pid
++
++    def poll(self) -> int | None:
++        if self.returncode is not None:
++            return self.returncode
++        try:
++            wpid, status = os.waitpid(self.pid, os.WNOHANG)
++        except ChildProcessError:
++            self.returncode = 0
++            return self.returncode
++        if wpid == 0:
++            return None
++        if os.WIFEXITED(status):
++            self.returncode = os.WEXITSTATUS(status)
++        elif os.WIFSIGNALED(status):
++            self.returncode = -os.WTERMSIG(status)
++        else:
++            self.returncode = 1
++        return self.returncode
++
++    def wait(self, timeout: float | None = None) -> int:
++        deadline = None if timeout is None else (time.monotonic() + timeout)
++        while True:
++            rc = self.poll()
++            if rc is not None:
++                return rc
++            if deadline is not None and time.monotonic() >= deadline:
++                raise subprocess.TimeoutExpired(cmd="forked-worker", timeout=timeout or 0.0)
++            time.sleep(0.005)
++
++    def terminate(self) -> None:
++        if self.poll() is None:
++            try:
++                os.kill(self.pid, signal.SIGTERM)
++            except ProcessLookupError:
++                pass
++
++    def kill(self) -> None:
++        if self.poll() is None:
++            try:
++                os.kill(self.pid, signal.SIGKILL)
++            except ProcessLookupError:
++                pass
++
++
++class RegisterPayload(BaseModel):
++    instance_id: str
++    ip: str
++    http_port: int
++    pid: int
++    shm_name: str = ""
++
++
++class HeartbeatPayload(BaseModel):
++    instance_id: str
++    pid: int
++    http_port: int
++
++
++@dataclass
++class ManagedWorker:
++    slot: int
++    worker_id: str
++    port: int
++    shm_name: str
++    proc: _ForkedWorkerProc | None = None
++    generation: int = 0
++    restarts: int = 0
++    ready: bool = False
++    circuit_open_until: float = 0.0
++
++
++class ClusterSupervisor:
++    """Supervises local LMCache KV workers and routes store/fetch requests."""
++
++    def __init__(
++        self,
++        *,
++        host: str,
++        port: int,
++        l2_dir: str,
++        num_workers: int = 3,
++        l1_mb: int = 8,
++        l2_budget_mb: int = 24,
++    ) -> None:
++        self.host = host
++        self.port = port
++        self.l2_dir = Path(l2_dir)
++        self.l2_dir.mkdir(parents=True, exist_ok=True)
++        self.num_workers = max(1, num_workers)
++        self.l1_mb = l1_mb
++        self.l2_budget_mb = l2_budget_mb
++        self.coordinator_url = f"http://{self.host}:{self.port}"
++
++        self.registry = InstanceRegistry()
++        self._workers: dict[str, ManagedWorker] = {}
++        self._worker_lock = threading.Lock()
++        self._rr_counter = 0
++        self._rr_lock = threading.Lock()
++        self._http_session: aiohttp.ClientSession | None = None
++        self._stop_event = asyncio.Event()
++        self._wake_supervisor = asyncio.Event()
++        self._supervisor_task: asyncio.Task[None] | None = None
++        self._l2_gc_task: asyncio.Task[None] | None = None
++
++    def _spawn_worker_slot(self, slot: int) -> ManagedWorker:
++        worker_id = f"worker-{slot}"
++        worker_port = _find_free_port(self.host)
++        shm_name = f"lmcache_l1_pool_slot{slot}"
++        _unlink_shm_quietly(shm_name)
++        worker_argv = [
++            "--worker-id",
++            worker_id,
++            "--host",
++            self.host,
++            "--port",
++            str(worker_port),
++            "--l2-dir",
++            str(self.l2_dir),
++            "--l1-mb",
++            str(self.l1_mb),
++            "--shm-name",
++            shm_name,
++            "--coordinator-url",
++            self.coordinator_url,
++        ]
++        proc = _ForkedWorkerProc(worker_argv)
++        with self._worker_lock:
++            prev = self._workers.get(worker_id)
++            gen = (prev.generation + 1) if prev is not None else 1
++            restarts = (prev.restarts + 1) if prev is not None else 0
++            mw = ManagedWorker(
++                slot=slot,
++                worker_id=worker_id,
++                port=worker_port,
++                shm_name=shm_name,
++                proc=proc,
++                generation=gen,
++                restarts=restarts,
++                ready=False,
++                circuit_open_until=0.0,
++            )
++            self._workers[worker_id] = mw
++        return mw
++
++    async def _probe_worker_ready(self, mw: ManagedWorker) -> bool:
++        if self._http_session is None or mw.proc is None or mw.proc.poll() is not None:
++            return False
++        try:
++            async with self._http_session.get(
++                f"http://{self.host}:{mw.port}/health",
++                timeout=aiohttp.ClientTimeout(total=0.4),
++            ) as resp:
++                if resp.status == 200:
++                    data = msgspec.json.decode(await resp.read())
++                    if int(data.get("pid", -1)) == mw.proc.pid:
++                        mw.ready = True
++                        self.registry.register(
++                            MPInstance(
++                                instance_id=mw.worker_id,
++                                ip=self.host,
++                                http_port=mw.port,
++                                registration_time=time.time(),
++                                last_heartbeat_time=time.monotonic(),
++                                metadata={"pid": str(mw.proc.pid), "shm_name": mw.shm_name},
++                            )
++                        )
++                        return True
++        except Exception:
++            pass
++        return False
++
++    async def _supervisor_loop(self) -> None:
++        while not self._stop_event.is_set():
++            self._wake_supervisor.clear()
++            try:
++                with self._worker_lock:
++                    snapshot = list(self._workers.values())
++                for mw in snapshot:
++                    if mw.proc is not None and mw.proc.poll() is not None:
++                        try:
++                            mw.proc.wait(timeout=0.1)
++                        except Exception:
++                            pass
++                        mw.ready = False
++                        self.registry.deregister(mw.worker_id)
++                        _unlink_shm_quietly(mw.shm_name)
++                        if not self._stop_event.is_set():
++                            self._spawn_worker_slot(mw.slot)
++                    elif not mw.ready and mw.proc is not None and mw.proc.poll() is None:
++                        await self._probe_worker_ready(mw)
++
++                expired = self.registry.remove_stale(timeout=3.0)
++                for wid in expired:
++                    with self._worker_lock:
++                        mw = self._workers.get(wid)
++                    if mw is not None and mw.proc is not None and mw.proc.poll() is None:
++                        await self._probe_worker_ready(mw)
++            except Exception:
++                pass
++            try:
++                await asyncio.wait_for(self._wake_supervisor.wait(), timeout=0.008)
++            except asyncio.TimeoutError:
++                pass
++
++    def _sweep_l2_storage(self) -> None:
++        if not self.l2_dir.exists():
++            return
++        now = time.time()
++        data_entries: list[tuple[float, int, Path]] = []
++        total_bytes = 0
++        for root, _dirs, files in os.walk(self.l2_dir):
++            for name in files:
++                fpath = Path(root) / name
++                try:
++                    st = fpath.stat()
++                except OSError:
++                    continue
++                if name.endswith(".data"):
++                    total_bytes += st.st_size
++                    data_entries.append((st.st_mtime_ns, st.st_size, fpath))
++                elif name.endswith(".tmp"):
++                    parts = name.split(".")
++                    owner_dead = False
++                    if len(parts) >= 4 and parts[-3].isdigit():
++                        owner_dead = not _pid_alive(int(parts[-3]))
++                    if owner_dead or (now - st.st_mtime) > 0.35:
++                        try:
++                            fpath.unlink(missing_ok=True)
++                        except OSError:
++                            pass
++                    else:
++                        total_bytes += st.st_size
++
++        budget_bytes = self.l2_budget_mb * 1024 * 1024
++        high_water = int(budget_bytes * 0.92)
++        low_water = int(budget_bytes * 0.78)
++        if total_bytes > high_water:
++            data_entries.sort(key=lambda item: item[0])
++            cutoff_ns = time.time_ns() - 500_000_000
++            for mtime_ns, sz, fpath in data_entries:
++                if total_bytes <= low_water:
++                    break
++                try:
++                    cur_st = fpath.stat()
++                    if cur_st.st_mtime_ns != mtime_ns or cur_st.st_mtime_ns > cutoff_ns:
++                        continue
++                    fpath.unlink(missing_ok=True)
++                    total_bytes -= sz
++                except OSError:
++                    pass
++
++    async def _l2_gc_loop(self) -> None:
++        while not self._stop_event.is_set():
++            try:
++                await asyncio.to_thread(self._sweep_l2_storage)
++            except Exception:
++                pass
++            try:
++                await asyncio.wait_for(self._stop_event.wait(), timeout=0.20)
++            except asyncio.TimeoutError:
++                pass
++
++    async def start(self) -> None:
++        self._stop_event.clear()
++        self._wake_supervisor.clear()
++        connector = aiohttp.TCPConnector(limit=128, force_close=False)
++        self._http_session = aiohttp.ClientSession(
++            connector=connector,
++            timeout=aiohttp.ClientTimeout(total=6.0, connect=0.6),
++        )
++        for slot in range(self.num_workers):
++            self._spawn_worker_slot(slot)
++        deadline = time.monotonic() + 20.0
++        while time.monotonic() < deadline:
++            with self._worker_lock:
++                snapshot = list(self._workers.values())
++            ready = 0
++            for mw in snapshot:
++                if mw.ready or await self._probe_worker_ready(mw):
++                    ready += 1
++            if ready == self.num_workers:
++                break
++            await asyncio.sleep(0.01)
++        self._supervisor_task = asyncio.create_task(self._supervisor_loop())
++        self._l2_gc_task = asyncio.create_task(self._l2_gc_loop())
++
++    async def stop(self) -> None:
++        self._stop_event.set()
++        self._wake_supervisor.set()
++        for task in (self._supervisor_task, self._l2_gc_task):
++            if task is not None:
++                task.cancel()
++                try:
++                    await task
++                except BaseException:
++                    pass
++        self._supervisor_task = None
++        self._l2_gc_task = None
++
++        with self._worker_lock:
++            workers = list(self._workers.values())
++
++        for mw in workers:
++            if mw.proc is not None and mw.proc.poll() is None:
++                try:
++                    mw.proc.terminate()
++                except OSError:
++                    pass
++
++        deadline = time.monotonic() + 3.0
++        for mw in workers:
++            if mw.proc is None:
++                continue
++            try:
++                mw.proc.wait(timeout=max(0.05, deadline - time.monotonic()))
++            except subprocess.TimeoutExpired:
++                try:
++                    mw.proc.kill()
++                    mw.proc.wait(timeout=1.0)
++                except Exception:
++                    pass
++            _unlink_shm_quietly(mw.shm_name)
++
++        if self._http_session is not None:
++            await self._http_session.close()
++            self._http_session = None
++
++    def _candidate_instances(self) -> list[MPInstance]:
++        now = time.monotonic()
++        instances = self.registry.all_instances()
++        if not instances:
++            return []
++        healthy: list[MPInstance] = []
++        fallback: list[MPInstance] = []
++        with self._worker_lock:
++            for inst in instances:
++                mw = self._workers.get(inst.instance_id)
++                if mw is None or mw.proc is None or mw.proc.poll() is not None:
++                    continue
++                if mw.ready and now >= mw.circuit_open_until:
++                    healthy.append(inst)
++                elif mw.ready:
++                    fallback.append(inst)
++        pool = healthy if healthy else fallback
++        if not pool:
++            return []
++        with self._rr_lock:
++            start = self._rr_counter % len(pool)
++            self._rr_counter += 1
++        return pool[start:] + pool[:start]
++
++    async def _forward_with_failover(
++        self, path: str, body_bytes: bytes
++    ) -> bytes:
++        assert self._http_session is not None
++        last_exc: Exception | None = None
++        headers = {"Content-Type": "application/json"}
++        for attempt in range(5):
++            candidates = self._candidate_instances()
++            if not candidates:
++                await asyncio.sleep(0.02)
++                continue
++            for inst in candidates:
++                url = f"http://{inst.ip}:{inst.http_port}{path}"
++                try:
++                    async with self._http_session.post(
++                        url, data=body_bytes, headers=headers
++                    ) as resp:
++                        raw = await resp.read()
++                        if resp.status != 200:
++                            raise RuntimeError(f"worker_http_{resp.status}")
++                        return raw
++                except Exception as exc:
++                    last_exc = exc
++                    with self._worker_lock:
++                        mw = self._workers.get(inst.instance_id)
++                        if mw is not None:
++                            mw.circuit_open_until = time.monotonic() + 1.0
++                            if mw.proc is not None and mw.proc.poll() is not None:
++                                mw.ready = False
++                                self.registry.deregister(mw.worker_id)
++                                self._wake_supervisor.set()
++                    continue
++            await asyncio.sleep(0.02 * (attempt + 1))
++        raise HTTPException(status_code=502, detail=f"worker failover exhausted: {last_exc}")
++
++    async def handle_store_raw(self, body_bytes: bytes) -> bytes:
++        return await self._forward_with_failover("/v1/worker/store", body_bytes)
++
++    async def handle_fetch_raw(self, body_bytes: bytes) -> bytes:
++        return await self._forward_with_failover("/v1/worker/fetch", body_bytes)
++
++    def register_worker(self, payload: RegisterPayload) -> dict[str, Any]:
++        with self._worker_lock:
++            mw = self._workers.get(payload.instance_id)
++            if mw is not None and mw.proc is not None and mw.proc.pid == payload.pid:
++                mw.ready = True
++                mw.circuit_open_until = 0.0
++        self.registry.register(
++            MPInstance(
++                instance_id=payload.instance_id,
++                ip=payload.ip,
++                http_port=payload.http_port,
++                registration_time=time.time(),
++                last_heartbeat_time=time.monotonic(),
++                metadata={"pid": str(payload.pid), "shm_name": payload.shm_name},
++            )
++        )
++        return {"status": "registered"}
++
++    def heartbeat_worker(self, payload: HeartbeatPayload) -> dict[str, Any]:
++        if not self.registry.update_heartbeat(payload.instance_id, time.monotonic()):
++            raise HTTPException(status_code=404, detail="unknown instance")
++        return {"status": "ok"}
++
++    def health_summary(self) -> dict[str, Any]:
++        with self._worker_lock:
++            alive = sum(
++                1 for mw in self._workers.values()
++                if mw.proc is not None and mw.proc.poll() is None and mw.ready
++            )
++        if alive < self.num_workers:
++            raise HTTPException(status_code=503, detail="cluster warming up")
++        return {"status": "ok"}
++
++
++def create_coordinator_app(supervisor: ClusterSupervisor) -> FastAPI:
++    @asynccontextmanager
++    async def lifespan(_app: FastAPI):
++        await supervisor.start()
++        try:
++            yield
++        finally:
++            await supervisor.stop()
++
++    app = FastAPI(title="LMCache Multi-Worker Supervisor", lifespan=lifespan)
++
++    @app.get("/health")
++    async def health() -> dict[str, Any]:
++        return supervisor.health_summary()
++
++    @app.post("/v1/kv/store")
++    async def store(request: Request) -> Response:
++        raw = await supervisor.handle_store_raw(await request.body())
++        return Response(content=raw, media_type="application/json")
++
++    @app.post("/v1/kv/fetch")
++    async def fetch(request: Request) -> Response:
++        raw = await supervisor.handle_fetch_raw(await request.body())
++        return Response(content=raw, media_type="application/json")
++
++    @app.post("/internal/register")
++    async def register(payload: RegisterPayload) -> dict[str, Any]:
++        return supervisor.register_worker(payload)
++
++    @app.post("/internal/heartbeat")
++    async def heartbeat(payload: HeartbeatPayload) -> dict[str, Any]:
++        return supervisor.heartbeat_worker(payload)
++
++    return app
+diff --git a/lmcache/v1/cluster_supervisor/worker.py b/lmcache/v1/cluster_supervisor/worker.py
+new file mode 100644
+index 00000000..d846669f
+--- /dev/null
++++ b/lmcache/v1/cluster_supervisor/worker.py
+@@ -0,0 +1,410 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Worker process backed by LMCache StorageManager (POSIX SHM L1 + shared FS L2)."""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import base64
++from collections import OrderedDict
++from contextlib import asynccontextmanager
++import os
++import signal
++import threading
++import time
++import zlib
++from typing import Any
++
++import aiohttp
++from fastapi import FastAPI, HTTPException, Request, Response
++import msgspec
++import torch
++import uvicorn
++
++from lmcache.v1.distributed.api import (
++    GroupedObjectKeys,
++    MemoryLayoutDesc,
++    MemoryResidency,
++    MemorySegment,
++    MemoryTags,
++    ObjectKey,
++    PrefetchLockMode,
++    PrefetchTaskSpec,
++)
++from lmcache.v1.distributed.config import (
++    EvictionConfig,
++    L1ManagerConfig,
++    L1MemoryManagerConfig,
++    StorageManagerConfig,
++)
++from lmcache.v1.distributed.key_codec import encode_fs_filename
++from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
++from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
++from lmcache.v1.distributed.storage_manager import StorageManager
++from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
++
++CHUNK_SHAPE = torch.Size([2, 16, 8, 128])
++CHUNK_DTYPE = torch.bfloat16
++CHUNK_BYTES = CHUNK_SHAPE.numel() * 2
++ALIGN_BYTES = 4096
++L2_MAGIC = b"LMC1"
++L2_TRAILER_BYTES = 8
++
++
++class KVWorkerRuntime:
++    """Manages one worker's LMCache StorageManager and store/fetch handlers."""
++
++    def __init__(
++        self,
++        *,
++        worker_id: str,
++        host: str,
++        port: int,
++        l2_dir: str,
++        l1_mb: int,
++        shm_name: str,
++        coordinator_url: str,
++    ) -> None:
++        self.worker_id = worker_id
++        self.host = host
++        self.port = port
++        self.l2_dir = l2_dir
++        self.l1_mb = l1_mb
++        self.shm_name = shm_name
++        self.coordinator_url = coordinator_url.rstrip("/")
++        self.pid = os.getpid()
++        self.layout = MemoryLayoutDesc(shapes=[CHUNK_SHAPE], dtypes=[CHUNK_DTYPE])
++
++        init_event_bus(EventBusConfig())
++
++        l1_bytes = max(4, l1_mb) * 1024 * 1024
++        sm_cfg = StorageManagerConfig(
++            l1_manager_config=L1ManagerConfig(
++                memory_config=L1MemoryManagerConfig(
++                    size_in_bytes=l1_bytes,
++                    use_lazy=False,
++                    init_size_in_bytes=l1_bytes,
++                    align_bytes=ALIGN_BYTES,
++                    shm_name=shm_name,
++                ),
++                write_ttl_seconds=5,
++                read_ttl_seconds=5,
++            ),
++            eviction_config=EvictionConfig(
++                eviction_policy="LRU",
++                trigger_watermark=0.80,
++                eviction_ratio=0.25,
++            ),
++            l2_adapter_config=L2AdaptersConfig(adapters=[]),
++        )
++        self.storage = StorageManager(sm_cfg)
++        self._seq_lock = threading.Lock()
++        self._writer_seq = 0
++        self._cache_lock = threading.Lock()
++        self._hot_b64: OrderedDict[str, str] = OrderedDict()
++        self._last_touch: dict[str, float] = {}
++        self._hot_cap = max(32, (l1_bytes // CHUNK_BYTES) - 8)
++        self._closed = False
++        self._hb_stop = asyncio.Event()
++        self._hb_task: asyncio.Task[None] | None = None
++
++    def _make_key(self, model_name: str, chunk_id: str, salt: str) -> ObjectKey:
++        return ObjectKey(
++            chunk_hash=bytes.fromhex(chunk_id),
++            model_name=model_name,
++            kv_rank=0,
++            cache_salt=salt,
++        )
++
++    def _remember_hot(self, fname: str, b64_str: str) -> None:
++        with self._cache_lock:
++            self._hot_b64[fname] = b64_str
++            self._hot_b64.move_to_end(fname)
++            while len(self._hot_b64) > self._hot_cap:
++                self._hot_b64.popitem(last=False)
++
++    def _read_l2_verified(self, fname: str) -> bytes | None:
++        final_path = os.path.join(self.l2_dir, fname)
++        try:
++            with open(final_path, "rb") as fh:
++                blob = fh.read()
++        except OSError:
++            return None
++        if len(blob) == CHUNK_BYTES + L2_TRAILER_BYTES and blob[CHUNK_BYTES : CHUNK_BYTES + 4] == L2_MAGIC:
++            raw = blob[:CHUNK_BYTES]
++            want_crc = int.from_bytes(blob[CHUNK_BYTES + 4 :], "little")
++            if (zlib.crc32(raw) & 0xFFFFFFFF) != want_crc:
++                return None
++            try:
++                os.utime(final_path, None)
++            except OSError:
++                pass
++            return raw
++        if len(blob) == CHUNK_BYTES:
++            try:
++                os.utime(final_path, None)
++            except OSError:
++                pass
++            return blob
++        return None
++
++    def store_sync(self, req: dict[str, Any]) -> bytes:
++        chunks = req.get("chunks") or []
++        if not chunks:
++            return b'{"stored":0}'
++        model_name = str(req.get("model_name", "llama-8b-kv"))
++        salt = str(req.get("salt", "default"))
++        keys: list[ObjectKey] = []
++        payloads: dict[ObjectKey, bytes] = {}
++        b64_by_key: dict[ObjectKey, str] = {}
++        for item in chunks:
++            b64_val = item["payload_b64"]
++            raw = base64.b64decode(b64_val)
++            if len(raw) != CHUNK_BYTES:
++                raise HTTPException(
++                    status_code=400,
++                    detail=f"invalid chunk size {len(raw)}, expected {CHUNK_BYTES}",
++                )
++            key = self._make_key(model_name, item["chunk_id"], salt)
++            keys.append(key)
++            payloads[key] = raw
++            b64_by_key[key] = b64_val
++
++        with self._seq_lock:
++            self._writer_seq += 1
++            writer_tag = f"store:{self.pid}:{self._writer_seq}"
++
++        l1_tags = frozenset({MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)})
++        reserved, owners = self.storage.reserve_write(
++            keys, self.layout, writer_tag=writer_tag
++        )
++        unreserved = [k for k in keys if k not in reserved]
++        if unreserved:
++            self.storage.delete_keys(unreserved, l1_memory_tags=l1_tags, l2_memory_tags=None)
++            more_reserved, more_owners = self.storage.reserve_write(
++                unreserved, self.layout, writer_tag=writer_tag
++            )
++            reserved.update(more_reserved)
++            owners.update(more_owners)
++        written: list[ObjectKey] = []
++        if reserved:
++            try:
++                for key in keys:
++                    obj = reserved.get(key)
++                    if obj is None or obj.tensor is None:
++                        continue
++                    src = torch.frombuffer(bytearray(payloads[key]), dtype=torch.uint8)
++                    obj.tensor.view(torch.uint8).reshape(-1).copy_(src)
++                    written.append(key)
++            finally:
++                if written:
++                    self.storage.finish_write(written, owners, writer_tag=writer_tag)
++
++        tmp_dir = os.path.join(self.l2_dir, ".tmp")
++        os.makedirs(tmp_dir, exist_ok=True)
++        for key in keys:
++            fname = encode_fs_filename(key)
++            final_path = os.path.join(self.l2_dir, fname)
++            self._remember_hot(fname, b64_by_key[key])
++            try:
++                os.utime(final_path, None)
++                continue
++            except OSError:
++                pass
++            raw = payloads[key]
++            tmp_path = os.path.join(
++                tmp_dir, f"{fname}.{self.pid}.{threading.get_ident()}.tmp"
++            )
++            try:
++                trailer = L2_MAGIC + (zlib.crc32(raw) & 0xFFFFFFFF).to_bytes(4, "little")
++                with open(tmp_path, "wb") as fh:
++                    fh.write(raw)
++                    fh.write(trailer)
++                os.replace(tmp_path, final_path)
++            except OSError:
++                try:
++                    os.unlink(tmp_path)
++                except OSError:
++                    pass
++        return msgspec.json.encode({"stored": len(keys)})
++
++    def fetch_sync(self, req: dict[str, Any]) -> bytes:
++        chunk_ids = req.get("chunk_ids") or []
++        if not chunk_ids:
++            return b'{"chunks":[]}'
++        model_name = str(req.get("model_name", "llama-8b-kv"))
++        salt = str(req.get("salt", "default"))
++        keys = [self._make_key(model_name, cid, salt) for cid in chunk_ids]
++        fnames = [encode_fs_filename(k) for k in keys]
++
++        found_b64: dict[int, str] = {}
++        missing_indices: list[int] = []
++        with self._cache_lock:
++            for idx, fn in enumerate(fnames):
++                cached = self._hot_b64.get(fn)
++                if cached is not None:
++                    self._hot_b64.move_to_end(fn)
++                    found_b64[idx] = cached
++                else:
++                    missing_indices.append(idx)
++
++        # Touch L2 mtime at most once per 2s per key so LRU stays accurate without syscall storms.
++        now_m = time.monotonic()
++        for idx in found_b64:
++            fn = fnames[idx]
++            if now_m - self._last_touch.get(fn, 0.0) >= 2.0:
++                self._last_touch[fn] = now_m
++                try:
++                    os.utime(os.path.join(self.l2_dir, fn), None)
++                except OSError:
++                    pass
++
++        if missing_indices:
++            # Read directly from verified shared L2 (fast cross-worker & cold-restart path).
++            for idx in missing_indices:
++                raw = self._read_l2_verified(fnames[idx])
++                if raw is not None:
++                    b64_s = base64.b64encode(raw).decode("ascii")
++                    found_b64[idx] = b64_s
++                    self._remember_hot(fnames[idx], b64_s)
++
++        chunks_out: list[dict[str, Any]] = []
++        for idx, cid in enumerate(chunk_ids):
++            b64_s = found_b64.get(idx)
++            if b64_s is not None:
++                chunks_out.append(
++                    {
++                        "chunk_id": cid,
++                        "found": True,
++                        "payload_b64": b64_s,
++                    }
++                )
++            else:
++                chunks_out.append({"chunk_id": cid, "found": False, "payload_b64": ""})
++        return msgspec.json.encode({"chunks": chunks_out})
++
++    async def heartbeat_loop(self) -> None:
++        if not self.coordinator_url:
++            return
++        async with aiohttp.ClientSession(
++            timeout=aiohttp.ClientTimeout(total=1.5)
++        ) as session:
++            registered = False
++            while not self._hb_stop.is_set():
++                try:
++                    if not registered:
++                        async with session.post(
++                            f"{self.coordinator_url}/internal/register",
++                            json={
++                                "instance_id": self.worker_id,
++                                "ip": self.host,
++                                "http_port": self.port,
++                                "pid": self.pid,
++                                "shm_name": self.shm_name,
++                            },
++                        ) as resp:
++                            registered = resp.status == 200
++                    else:
++                        async with session.post(
++                            f"{self.coordinator_url}/internal/heartbeat",
++                            json={
++                                "instance_id": self.worker_id,
++                                "pid": self.pid,
++                                "http_port": self.port,
++                            },
++                        ) as resp:
++                            if resp.status == 404:
++                                registered = False
++                except Exception:
++                    registered = False
++                try:
++                    await asyncio.wait_for(self._hb_stop.wait(), timeout=0.5)
++                except asyncio.TimeoutError:
++                    pass
++
++    def close(self) -> None:
++        with self._seq_lock:
++            if self._closed:
++                return
++            self._closed = True
++        try:
++            self.storage.close()
++        except Exception:
++            pass
++
++
++def create_worker_app(runtime: KVWorkerRuntime) -> FastAPI:
++    @asynccontextmanager
++    async def lifespan(_app: FastAPI):
++        runtime._hb_task = asyncio.create_task(runtime.heartbeat_loop())
++        try:
++            yield
++        finally:
++            runtime._hb_stop.set()
++            if runtime._hb_task is not None:
++                runtime._hb_task.cancel()
++                try:
++                    await runtime._hb_task
++                except BaseException:
++                    pass
++            runtime.close()
++
++    app = FastAPI(title="LMCache KV Worker", lifespan=lifespan)
++
++    @app.get("/health")
++    async def health() -> dict[str, Any]:
++        return {"status": "ok", "worker_id": runtime.worker_id, "pid": runtime.pid}
++
++    @app.post("/v1/worker/store")
++    async def store(request: Request) -> Response:
++        req = msgspec.json.decode(await request.body())
++        out = await asyncio.to_thread(runtime.store_sync, req)
++        return Response(content=out, media_type="application/json")
++
++    @app.post("/v1/worker/fetch")
++    async def fetch(request: Request) -> Response:
++        req = msgspec.json.decode(await request.body())
++        out = await asyncio.to_thread(runtime.fetch_sync, req)
++        return Response(content=out, media_type="application/json")
++
++    return app
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description="Run an LMCache KV worker process.")
++    parser.add_argument("--worker-id", required=True)
++    parser.add_argument("--host", default="127.0.0.1")
++    parser.add_argument("--port", type=int, required=True)
++    parser.add_argument("--l2-dir", required=True)
++    parser.add_argument("--l1-mb", type=int, default=8)
++    parser.add_argument("--shm-name", required=True)
++    parser.add_argument("--coordinator-url", default="")
++    args = parser.parse_args(argv)
++
++    os.makedirs(args.l2_dir, exist_ok=True)
++    runtime = KVWorkerRuntime(
++        worker_id=args.worker_id,
++        host=args.host,
++        port=args.port,
++        l2_dir=args.l2_dir,
++        l1_mb=args.l1_mb,
++        shm_name=args.shm_name,
++        coordinator_url=args.coordinator_url,
++    )
++    app = create_worker_app(runtime)
++    server = uvicorn.Server(
++        uvicorn.Config(
++            app, host=args.host, port=args.port, log_level="warning", access_log=False
++        )
++    )
++
++    def _on_sigterm(_sig: int, _frame: Any) -> None:
++        server.should_exit = True
++
++    signal.signal(signal.SIGTERM, _on_sigterm)
++    server.run()
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+index 7b1c1d57..39301ff7 100644
+--- a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+@@ -561,10 +561,11 @@ class FSL2Adapter(L2AdapterInterface):
+         """
+         fname = encode_fs_filename(key)
+         final = self._base_path / fname
++        uniq = f"{fname}.{os.getpid()}.{threading.get_ident()}.tmp"
+         if self._relative_tmp_dir is not None:
+-            tmp = self._base_path / self._relative_tmp_dir / fname
++            tmp = self._base_path / self._relative_tmp_dir / uniq
+         else:
+-            tmp = final.with_suffix(".tmp")
++            tmp = self._base_path / uniq
+         return final, tmp
+ 
+     # ---- O_DIRECT helpers -----------------------------------------------
+@@ -900,6 +901,10 @@ class FSL2Adapter(L2AdapterInterface):
+                         continue
+ 
+                     bitmap.set(i)
++                    try:
++                        os.utime(file_path, None)
++                    except OSError:
++                        pass
+                     logger.debug(
+                         "FSL2Adapter loaded key %s (%d bytes)",
+                         file_path.name,
+diff --git a/lmcache/v1/platform/torch_ops/mem_alloc.py b/lmcache/v1/platform/torch_ops/mem_alloc.py
+index f819b180..fdb5ef0e 100644
+--- a/lmcache/v1/platform/torch_ops/mem_alloc.py
++++ b/lmcache/v1/platform/torch_ops/mem_alloc.py
+@@ -170,6 +170,11 @@ def alloc_shm_pinned_ptr(size: int, shm_name: str = "") -> int:
+             pass
+ 
+     shm = shared_memory.SharedMemory(name=name, create=True, size=size)
++    from multiprocessing import resource_tracker
++    try:
++        resource_tracker.unregister(shm._name, "shared_memory")
++    except Exception:
++        pass
+ 
+     array_type = ctypes.c_uint8 * size
+     buf = array_type.from_buffer(shm.buf)
+@@ -203,7 +208,10 @@ def free_shm_pinned_ptr(ptr: int, size: int = 0, shm_name: str = "") -> None:
+     shm = _shm_registry.pop(ptr, None)
+     if shm is not None:
+         shm.close()
+-        shm.unlink()
++        try:
++            shm.unlink()
++        except FileNotFoundError:
++            pass
+ 
+ 
+ # Hugepage variants: non-CUDA platforms do not support hugepages, so these

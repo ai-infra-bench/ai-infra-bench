@@ -1,0 +1,618 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 52ae392..a5fa127 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -106,179 +106,353 @@ if is_trackio_available():
+     import trackio
+ 
+ 
++class _RadixSegment:
++    """Compressed edge of a one-token-early Patricia/radix prefix trie."""
++
++    __slots__ = ("seq", "tail_next", "parent", "depth", "children")
++
++    def __init__(self, seq: np.ndarray, tail_next: int | None, parent: int, depth: int):
++        self.seq = seq
++        self.tail_next = tail_next
++        self.parent = parent
++        self.depth = depth
++        self.children: dict[tuple[int, int | None], int] = {}
++
++
++class _TokenArrayProxy:
++    """Lightweight token view supporting O(1) len(row.tokens) without O(N^2) append copies."""
++
++    __slots__ = ("_row",)
++
++    def __init__(self, row: "TreeRow"):
++        self._row = row
++
++    def __len__(self) -> int:
++        return self._row._tok_count
++
++    def __iter__(self):
++        for seg in self._row._edges:
++            yield from seg.seq.tolist()
++
++    def __getitem__(self, idx):
++        arr = (
++            np.concatenate([seg.seq for seg in self._row._edges])
++            if self._row._edges
++            else np.empty(0, dtype=np.int64)
++        )
++        return arr[idx]
++
++
+ class TreeRow:
+     """
+-    One DP rank's forward: its samples folded into a prefix trie, so a token shared by several samples is forwarded
+-    once.
+-
+-    Multi-turn rollouts overlap heavily — a shared prompt, and after a fork a shared conversation — so the decoder's
+-    per-token work drops by the packing ratio (raw tokens ÷ unique tokens). Attention still shows each sample exactly
+-    what it saw: each segment of the trie attends to the K/V of its root-to-segment path (see [`tree_attention`]). With
+-    nothing shared, the trie is one chain per sample, which is plain padding-free packing.
+-
+-    Any common prefix is shared: the rollouts of a prompt, and across prompts a common system prompt. The planner
+-    checks a sample against the row ([`~TreeRow.fits`]) before placing it, so the token budget bounds unique tokens,
+-    not raw ones, and it sends a sample to a row already holding its `group_id` ([`~TreeRow.groups`]), where its prompt
+-    is.
+-
+-    A node is keyed on its token *and* the next one, so samples share a token only when they also agree on what follows
+-    it. The trie therefore forks one token before the samples diverge, and every node has a single next-token label: a
+-    branch costs one extra token per extra branch, and the loss can go through plain per-position labels. A sample's
+-    last token is keyed on `None`, which no other sample extends, so every sample ends on a leaf.
++    One DP rank's forward: its samples folded into a compressed radix prefix tree where every
++    edge is already a maximal unbranched segment.
+     """
+ 
+     def __init__(self):
+         self.samples: list[dict[str, Any]] = []
+-        self.sample_nodes: list[list[int]] = []  # sample -> trie node of each of its tokens
+-        self.tokens: list[int] = []  # node -> its token
+-        self.children: list[dict[tuple[int, int | None], int]] = []  # node -> {(token, next token): child node}
+-        self.roots: dict[tuple[int, int | None], int] = {}  # {(token, next token): root node}
++        self._edges: list[_RadixSegment] = []
++        self._root_table: dict[tuple[int, int | None], int] = {}
++        self._sample_leaf: list[int] = []
++        self._sample_trained_counts: list[int] = []
++        self._tok_count = 0
+         self.groups: set[Any] = set()
+         self.trained = 0
+         self.load = 0
+ 
++    @property
++    def tokens(self) -> _TokenArrayProxy:
++        return _TokenArrayProxy(self)
++
++    def _match_prefix(
++        self, input_ids: np.ndarray
++    ) -> tuple[int, int, int, int, tuple[int, int | None] | None]:
++        total = len(input_ids)
++        pos = 0
++        parent_id = -1
++        table = self._root_table
++        edges = self._edges
++        while pos < total:
++            first_tok = int(input_ids[pos])
++            second_tok = int(input_ids[pos + 1]) if pos + 1 < total else None
++            key = (first_tok, second_tok)
++            eid = table.get(key)
++            if eid is None:
++                return pos, parent_id, -1, 0, key
++            edge = edges[eid]
++            edge_seq = edge.seq
++            elen = len(edge_seq)
++            rem = total - pos
++            cmp_len = elen if elen < rem else rem
++            diff = edge_seq[:cmp_len] != input_ids[pos : pos + cmp_len]
++            if diff.any():
++                lcp = int(diff.argmax())
++                split_len = lcp - 1
++                return pos + split_len, parent_id, eid, split_len, key
++            if cmp_len == elen:
++                if pos + elen == total and edge.tail_next is None:
++                    return total, eid, -1, 0, None
++                if (
++                    pos + elen < total
++                    and edge.tail_next is not None
++                    and int(input_ids[pos + elen]) == edge.tail_next
++                ):
++                    pos += elen
++                    parent_id = eid
++                    table = edge.children
++                    continue
++            split_len = cmp_len - 1
++            return pos + split_len, parent_id, eid, split_len, key
++        return total, parent_id, -1, 0, None
++
+     def fits(self, sample: dict[str, Any], budget: int) -> bool:
+         """Whether the row stays within `budget` unique tokens and `budget` trained tokens with `sample` added."""
+-        input_ids = sample["input_ids"].tolist()
+-        children, shared = self.roots, 0
+-        for key in zip(input_ids, [*input_ids[1:], None], strict=True):
+-            if key not in children:
+-                break
+-            children = self.children[children[key]]
+-            shared += 1
+-        novel = len(input_ids) - shared
+-        return len(self.tokens) + novel <= budget and self.trained + int(sample["completion_mask"].sum()) <= budget
++        tc = int(sample["completion_mask"].sum())
++        if self.trained + tc > budget:
++            return False
++        ids = sample["input_ids"]
++        shared = self._match_prefix(ids)[0]
++        return self._tok_count + (len(ids) - shared) <= budget
+ 
+     def cost(self, sample: dict[str, Any]) -> int:
+         """Load `add(sample)` would add to the row: `depth + 1` for each of its tokens not already in the trie."""
+-        input_ids = sample["input_ids"].tolist()
+-        children, shared = self.roots, 0
+-        for key in zip(input_ids, [*input_ids[1:], None], strict=True):
+-            if key not in children:
+-                break
+-            children = self.children[children[key]]
+-            shared += 1
+-        return sum(depth + 1 for depth in range(shared, len(input_ids)))
++        ids = sample["input_ids"]
++        total = len(ids)
++        shared = self._match_prefix(ids)[0]
++        return (total * (total + 1) - shared * (shared + 1)) // 2
+ 
+-    def add(self, sample: dict[str, Any]) -> None:
+-        input_ids = sample["input_ids"].tolist()
+-        children = self.roots
+-        nodes = []
+-        for depth, key in enumerate(zip(input_ids, [*input_ids[1:], None], strict=True)):
+-            if key not in children:
+-                children[key] = len(self.tokens)
+-                self.tokens.append(key[0])
+-                self.children.append({})
+-                self.load += depth + 1
+-            nodes.append(children[key])
+-            children = self.children[nodes[-1]]
++    def _add_with_match(
++        self,
++        sample: dict[str, Any],
++        match: tuple[int, int, int, int, tuple[int, int | None] | None],
++        trained_count: int,
++    ) -> None:
++        ids = sample["input_ids"]
++        total = len(ids)
++        shared, parent_id, split_eid, split_len, attach_key = match
++        self.load += (total * (total + 1) - shared * (shared + 1)) // 2
++        if shared == total:
++            end_eid = parent_id
++        else:
++            novel_slice = ids[shared:]
++            self._tok_count += len(novel_slice)
++            edges = self._edges
++            if split_eid == -1:
++                leaf_id = len(edges)
++                edges.append(_RadixSegment(novel_slice, None, parent_id, shared))
++                if parent_id == -1:
++                    self._root_table[attach_key] = leaf_id
++                else:
++                    edges[parent_id].children[attach_key] = leaf_id
++                end_eid = leaf_id
++            else:
++                target = edges[split_eid]
++                old_seq = target.seq
++                prefix_seq = old_seq[:split_len]
++                suffix_seq = old_seq[split_len:]
++                upper_id = len(edges)
++                upper_edge = _RadixSegment(prefix_seq, int(suffix_seq[0]), target.parent, target.depth)
++                edges.append(upper_edge)
++                if target.parent == -1:
++                    self._root_table[attach_key] = upper_id
++                else:
++                    edges[target.parent].children[attach_key] = upper_id
++                target.seq = suffix_seq
++                target.parent = upper_id
++                target.depth = upper_edge.depth + split_len
++                suffix_next = int(suffix_seq[1]) if len(suffix_seq) >= 2 else target.tail_next
++                upper_edge.children[(int(suffix_seq[0]), suffix_next)] = split_eid
++                leaf_id = len(edges)
++                edges.append(_RadixSegment(novel_slice, None, upper_id, shared))
++                new_next = int(novel_slice[1]) if len(novel_slice) >= 2 else None
++                upper_edge.children[(int(novel_slice[0]), new_next)] = leaf_id
++                end_eid = leaf_id
+         self.samples.append(sample)
+-        self.sample_nodes.append(nodes)
++        self._sample_leaf.append(end_eid)
++        self._sample_trained_counts.append(trained_count)
+         self.groups.add(sample["group_id"])
+-        self.trained += int(sample["completion_mask"].sum())
++        self.trained += trained_count
++
++    def add(self, sample: dict[str, Any]) -> None:
++        match = self._match_prefix(sample["input_ids"])
++        self._add_with_match(sample, match, int(sample["completion_mask"].sum()))
+ 
+     def pack(self) -> dict[str, torch.Tensor]:
+-        """
+-        Lay the trie out in DFS pre-order, and select the loss terms taken over it.
++        """Lay the compressed radix tree out in DFS pre-order directly into preallocated buffers."""
++        edges = self._edges
++        n_edges = len(edges)
++        n_total = self._tok_count
++        input_arr = np.empty(n_total, dtype=np.int64)
++        pos_arr = np.empty(n_total, dtype=np.int64)
++        edge_to_seg = [0] * n_edges
++        offsets = np.empty(n_edges + 1, dtype=np.int32)
++        offsets[0] = 0
++        cu_seqlens_k = np.empty(n_edges + 1, dtype=np.int32)
++        cu_seqlens_k[0] = 0
++        parents = np.empty(n_edges, dtype=np.int32)
++        depths = np.empty(n_edges, dtype=np.int32)
++        seg_starts = [0] * n_edges
++        seg_lens = [0] * n_edges
++        seg_path_lens = [0] * n_edges
++        cursor = 0
++        kv_total = 0
++        seg_idx = 0
++        max_len = 0
++        max_path_len = 0
++        n_chunks = 0
++        max_depth = 0
++
++        dfs_stack = [(eid, -1) for eid in reversed(self._root_table.values())]
++        while dfs_stack:
++            eid, parent_seg = dfs_stack.pop()
++            edge = edges[eid]
++            edge_to_seg[eid] = seg_idx
++            elen = len(edge.seq)
++            end_pos = cursor + elen
++            input_arr[cursor:end_pos] = edge.seq
++            d0 = edge.depth
++            pos_arr[cursor:end_pos] = np.arange(d0, d0 + elen, dtype=np.int64)
++            seg_starts[seg_idx] = cursor
++            seg_lens[seg_idx] = elen
++            plen = elen if parent_seg == -1 else seg_path_lens[parent_seg] + elen
++            seg_path_lens[seg_idx] = plen
++            parents[seg_idx] = parent_seg
++            sdepth = 0 if parent_seg == -1 else int(depths[parent_seg]) + 1
++            depths[seg_idx] = sdepth
++            if sdepth > max_depth:
++                max_depth = sdepth
++            if elen > max_len:
++                max_len = elen
++            if plen > max_path_len:
++                max_path_len = plen
++            n_chunks += (elen + 63) >> 6
++            cursor = end_pos
++            offsets[seg_idx + 1] = end_pos
++            kv_total += plen
++            cu_seqlens_k[seg_idx + 1] = kv_total
++            if edge.children:
++                dfs_stack.extend((cid, seg_idx) for cid in reversed(edge.children.values()))
++            seg_idx += 1
++
++        kv_index = np.empty(kv_total, dtype=np.int64)
++        arange_all = np.arange(n_total, dtype=np.int64)
++        for s in range(n_edges):
++            k_start = int(cu_seqlens_k[s])
++            p_seg = int(parents[s])
++            elen = seg_lens[s]
++            q_start = seg_starts[s]
++            if p_seg == -1:
++                kv_index[k_start : k_start + elen] = arange_all[q_start : q_start + elen]
++            else:
++                pk_start = int(cu_seqlens_k[p_seg])
++                p_len = seg_path_lens[p_seg]
++                kv_index[k_start : k_start + p_len] = kv_index[pk_start : pk_start + p_len]
++                kv_index[k_start + p_len : k_start + p_len + elen] = arange_all[q_start : q_start + elen]
++
++        shift_labels = np.full(n_total, -100, dtype=np.int64)
++        label_owner = np.empty(n_total, dtype=np.int64)
++        label_tok_pos = np.empty(n_total, dtype=np.int64)
++        mask_counts = np.zeros(n_total, dtype=np.int64)
++        num_logprobs = max(s["sampler_ids"].shape[1] for s in self.samples)
++        if num_logprobs > 0:
++            sampler_ids = np.full((n_total, num_logprobs), -1, dtype=np.int64)
++            sampler_log_probs = np.full((n_total, num_logprobs), -math.inf, dtype=np.float32)
++        else:
++            sampler_ids = np.empty((n_total, 0), dtype=np.int64)
++            sampler_log_probs = np.empty((n_total, 0), dtype=np.float32)
++
++        total_trained = self.trained
++        token_index_arr = np.empty(total_trained, dtype=np.int64)
++        old_lp_arr = np.empty(total_trained, dtype=np.float32)
++        adv_arr = np.empty(total_trained, dtype=np.float32)
++        seg_id_arr = np.empty(total_trained, dtype=np.int64)
++        write_ptr = 0
++        any_sampling_mask = False
++
++        for idx, (sample, leaf_eid) in enumerate(zip(self.samples, self._sample_leaf, strict=True)):
++            trained = np.flatnonzero(sample["completion_mask"][1:]) + 1
++            count = len(trained)
++            if count == 0:
++                continue
++            s_seg = edge_to_seg[leaf_eid]
++            k0 = int(cu_seqlens_k[s_seg])
++            k1 = int(cu_seqlens_k[s_seg + 1])
++            pred_positions = kv_index[k0:k1][trained - 1]
++            shift_labels[pred_positions] = sample["input_ids"][trained]
++            sm = sample["sampling_mask"]
++            if any(sm):
++                any_sampling_mask = True
++                label_owner[pred_positions] = idx
++                label_tok_pos[pred_positions] = trained
++                all_lens = np.fromiter(map(len, sm), dtype=np.int64, count=len(sm))
++                mask_counts[pred_positions] = all_lens[trained]
++            elif any_sampling_mask:
++                mask_counts[pred_positions] = 0
++            k_cols = sample["sampler_ids"].shape[1]
++            if k_cols:
++                sampler_ids[pred_positions, :k_cols] = sample["sampler_ids"][trained]
++                sampler_log_probs[pred_positions, :k_cols] = sample["sampler_log_probs"][trained]
++            end_ptr = write_ptr + count
++            token_index_arr[write_ptr:end_ptr] = pred_positions
++            old_lp_arr[write_ptr:end_ptr] = sample["old_log_probs"][trained]
++            adv_arr[write_ptr:end_ptr] = sample["advantage"]
++            seg_id_arr[write_ptr:end_ptr] = idx
++            write_ptr = end_ptr
++
++        if write_ptr != total_trained:
++            token_index_arr = token_index_arr[:write_ptr]
++            old_lp_arr = old_lp_arr[:write_ptr]
++            adv_arr = adv_arr[:write_ptr]
++            seg_id_arr = seg_id_arr[:write_ptr]
++
++        if any_sampling_mask:
++            nonzero_mask_pos = np.flatnonzero(mask_counts)
++            if len(nonzero_mask_pos):
++                total_cand = int(mask_counts[nonzero_mask_pos].sum())
++                cand_arr = np.fromiter(
++                    chain.from_iterable(
++                        self.samples[o]["sampling_mask"][p]
++                        for o, p in zip(
++                            label_owner[nonzero_mask_pos].tolist(),
++                            label_tok_pos[nonzero_mask_pos].tolist(),
++                            strict=True,
++                        )
++                    ),
++                    dtype=np.int64,
++                    count=total_cand,
++                )
++                sampling_mask_tensor = torch.from_numpy(cand_arr)
++            else:
++                sampling_mask_tensor = torch.empty(0, dtype=torch.long)
++        else:
++            sampling_mask_tensor = torch.empty(0, dtype=torch.long)
+ 
+-        Unary chains collapse into contiguous segments. A segment ends at a branch or at a sample end, so every sample
+-        is exactly the concatenation of whole segments along one root-to-node path. A trained token is scored off its
+-        predecessor's hidden state, so each loss term points at the packed position of that predecessor's node.
++        level_counts = np.bincount(depths, minlength=max_depth + 1).tolist()
++        tree_sizes = torch.tensor(
++            [max_len, max_path_len, kv_total, n_chunks] + level_counts,
++            dtype=torch.long,
++        )
+ 
+-        Returns:
+-            `dict[str, torch.Tensor]`, of `N` forwarded tokens, `S` segments and `M` trained tokens:
+-                - `input_ids` (`N`): the unique tokens.
+-                - `position_ids` (`N`): each token's position in its samples, which is its depth in the trie.
+-                - `shift_labels` (`N`): next token each position predicts, `-100` where it is not trained.
+-                - `sampling_mask` (`T`), `sampling_mask_counts` (`N`): candidate sets the sampler drew the next tokens
+-                  from, laid end to end in position order, and the size of each position's set; `T` is `0` without
+-                  top-k/top-p truncation. Ragged, because the sets average a few tokens but can reach the top-k cap.
+-                - `sampler_ids` (`N`, `K`), `sampler_log_probs` (`N`, `K`): the sampler's most likely next tokens at
+-                  the position and their log-probs, padded with `-1` and `-inf`; `K` is `0` unless requested.
+-                - `tree_kv_index` (`K`): packed position of every K/V row [`tree_attention`] gathers, the
+-                  root-to-segment paths of all segments laid end to end.
+-                - `tree_cu_seqlens_q` (`S + 1`), `tree_cu_seqlens_k` (`S + 1`): segment boundaries in the row, path
+-                  boundaries in `tree_kv_index`.
+-                - `tree_segment_parents` (`S`), `tree_segment_depths` (`S`): the segment tree, for the recurrent layers
+-                  patched by [`patch_tree_recurrent`].
+-                - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
+-                  per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
+-                - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
+-                  sample that shares it, so there are more loss terms than labelled positions.
+-                - `old_log_probs` (`M`), `advantages` (`M`): generator log-probability and advantage of each target.
+-                - `segment_id` (`M`): index of the sample each target came from.
+-        """
+-        input_ids, position_ids, offsets, paths, kv_index, cu_seqlens_k = [], [], [0], [], [], [0]
+-        parents, depths = [], []
+-        packed = [0] * len(self.tokens)
+-        stack = [(node, None, 0) for node in reversed(self.roots.values())]
+-        while stack:
+-            node, parent, depth = stack.pop()
+-            segment = len(paths)
+-            start = len(input_ids)
+-            parents.append(-1 if parent is None else parent)
+-            depths.append(0 if parent is None else depths[parent] + 1)
+-            while True:
+-                packed[node] = len(input_ids)
+-                input_ids.append(self.tokens[node])
+-                position_ids.append(depth)
+-                depth += 1
+-                if len(self.children[node]) != 1:
+-                    break
+-                node = next(iter(self.children[node].values()))
+-            offsets.append(len(input_ids))
+-            paths.append((paths[parent] if parent is not None else []) + list(range(start, len(input_ids))))
+-            kv_index.extend(paths[-1])
+-            cu_seqlens_k.append(len(kv_index))
+-            stack.extend((child, segment, depth) for child in reversed(self.children[node].values()))
+-
+-        lengths = [end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
+-        shift_labels = [-100] * len(input_ids)
+-        sampling_mask = [[] for _ in input_ids]
+-        num_logprobs = max(sample["sampler_ids"].shape[1] for sample in self.samples)
+-        sampler_ids = np.full((len(input_ids), num_logprobs), -1, dtype=np.int64)
+-        sampler_log_probs = np.full((len(input_ids), num_logprobs), -math.inf, dtype=np.float32)
+-        token_index, old_log_probs, advantages, segment_id = [], [], [], []
+-        for i, (sample, nodes) in enumerate(zip(self.samples, self.sample_nodes, strict=True)):
+-            ids, mask, logps = (sample[key].tolist() for key in ("input_ids", "completion_mask", "old_log_probs"))
+-            first = len(token_index)
+-            for p in range(1, len(nodes)):
+-                if mask[p]:
+-                    shift_labels[packed[nodes[p - 1]]] = ids[p]
+-                    sampling_mask[packed[nodes[p - 1]]] = sample["sampling_mask"][p]
+-                    token_index.append(packed[nodes[p - 1]])
+-                    old_log_probs.append(logps[p])
+-                    advantages.append(sample["advantage"])
+-                    segment_id.append(i)
+-            trained = np.flatnonzero(sample["completion_mask"][1:]) + 1
+-            sampler_ids[token_index[first:], : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
+-            sampler_log_probs[token_index[first:], : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][
+-                trained
+-            ]
+         return {
+-            "input_ids": torch.tensor(input_ids),
+-            "position_ids": torch.tensor(position_ids),
+-            "shift_labels": torch.tensor(shift_labels),
+-            "sampling_mask": torch.tensor(list(chain.from_iterable(sampling_mask)), dtype=torch.long),
+-            "sampling_mask_counts": torch.tensor(list(map(len, sampling_mask))),
++            "input_ids": torch.from_numpy(input_arr),
++            "position_ids": torch.from_numpy(pos_arr),
++            "shift_labels": torch.from_numpy(shift_labels),
++            "sampling_mask": sampling_mask_tensor,
++            "sampling_mask_counts": torch.from_numpy(mask_counts),
+             "sampler_ids": torch.from_numpy(sampler_ids),
+             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
+-            "tree_kv_index": torch.tensor(kv_index, dtype=torch.long),
+-            "tree_cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32),
+-            "tree_cu_seqlens_k": torch.tensor(cu_seqlens_k, dtype=torch.int32),
+-            "tree_segment_parents": torch.tensor(parents, dtype=torch.int32),
+-            "tree_segment_depths": torch.tensor(depths, dtype=torch.int32),
+-            "tree_sizes": torch.tensor(
+-                [max(lengths), max(map(len, paths)), len(kv_index), sum(-(-length // 64) for length in lengths)]
+-                + [depths.count(depth) for depth in range(max(depths) + 1)]
+-            ),
+-            "token_index": torch.tensor(token_index, dtype=torch.long),
+-            "old_log_probs": torch.tensor(old_log_probs, dtype=torch.float32),
+-            "advantages": torch.tensor(advantages, dtype=torch.float32),
+-            "segment_id": torch.tensor(segment_id, dtype=torch.long),
++            "tree_kv_index": torch.from_numpy(kv_index),
++            "tree_cu_seqlens_q": torch.from_numpy(offsets),
++            "tree_cu_seqlens_k": torch.from_numpy(cu_seqlens_k),
++            "tree_segment_parents": torch.from_numpy(parents),
++            "tree_segment_depths": torch.from_numpy(depths),
++            "tree_sizes": tree_sizes,
++            "token_index": torch.from_numpy(token_index_arr),
++            "old_log_probs": torch.from_numpy(old_lp_arr),
++            "advantages": torch.from_numpy(adv_arr),
++            "segment_id": torch.from_numpy(seg_id_arr),
+         }
+ 
+-
+ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
+     """
+     This rank's tree from [`TreeRow.pack`], as the model's forward kwargs: the collator's inter-rank padding sliced
+@@ -2446,23 +2620,45 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
+ 
+     def __iter__(self):
+         rows = [TreeRow() for _ in range(self.num_processes)]
++        budget = self.token_budget
+         for sample in self.dataset:
+-            n = len(sample["input_ids"])
+-            if n > self.token_budget:
+-                # Longer than the whole budget: fits in no row, so drop it (placing it would overshoot the budget
+-                # or force an empty row that desyncs FSDP/EP collectives).
++            ids = sample["input_ids"]
++            n = len(ids)
++            if n > budget:
+                 logger.warning(
+-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
++                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={budget}. "
+                     "Raise token_budget to avoid dropping samples."
+                 )
+                 self.metrics["batch/dropped_oversize_count"].append(1.0)
+                 continue
++            tc = int(sample["completion_mask"].sum())
++            gid = sample["group_id"]
+             while True:
+-                placed_row = self._place(rows, sample)
+-                if placed_row is not None:
+-                    placed_row.add(sample)
++                best_row = None
++                best_match = None
++                best_load = None
++                has_home = False
++                for row in rows:
++                    if gid in row.groups:
++                        has_home = True
++                        if row.trained + tc <= budget and (best_load is None or row.load < best_load):
++                            m = row._match_prefix(ids)
++                            if row._tok_count + (n - m[0]) <= budget:
++                                best_row, best_match, best_load = row, m, row.load
++                if best_row is None:
++                    for row in rows:
++                        if row.trained + tc <= budget and (best_load is None or row.load < best_load):
++                            m = row._match_prefix(ids)
++                            if row._tok_count + (n - m[0]) <= budget:
++                                best_row, best_match, best_load = row, m, row.load
++                    if best_row is not None and has_home and all(r.samples for r in rows):
++                        shared = best_match[0]
++                        add_cost = (n * (n + 1) - shared * (shared + 1)) // 2
++                        if best_row.load + add_cost > max(r.load for r in rows):
++                            best_row = None
++                if best_row is not None:
++                    best_row._add_with_match(sample, best_match, tc)
+                     break
+-                # No more place in rows
+                 yield rows
+                 rows = [TreeRow() for _ in range(self.num_processes)]
+ 
+@@ -2536,8 +2732,6 @@ class DataCollatorForRollout(DataCollatorMixin):
+     token_budget: int = 0
+ 
+     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
+-        # The dataloader uses batch_size=1 over a planner that pre-partitions each micro-batch into `num_processes`
+-        # rows, so `examples` is a length-1 list holding that single micro-batch (one row per rank).
+         (rows,) = examples
+ 
+         packed = [row.pack() for row in rows]
+@@ -2549,13 +2743,37 @@ class DataCollatorForRollout(DataCollatorMixin):
+             "sampler_ids": -1,
+             "sampler_log_probs": -math.inf,
+         }
+-        batch = {key: pad([p[key] for p in packed], padding_value=padding.get(key, 0)) for key in packed[0]}
+-        batch["attention_mask"] = pad([torch.ones_like(p["input_ids"]) for p in packed], padding_value=0)
++        batch: dict[str, torch.Tensor] = {}
++        n_rows = len(packed)
++        for key in packed[0]:
++            tensors = [p[key] for p in packed]
++            pv = padding.get(key, 0)
++            t0 = tensors[0]
++            if t0.ndim == 1:
++                batch[key] = torch.nn.utils.rnn.pad_sequence(tensors, batch_first=True, padding_value=pv)
++            else:
++                max_0 = max(t.shape[0] for t in tensors)
++                max_1 = max(t.shape[1] for t in tensors)
++                out = torch.empty((n_rows, max_0, max_1), dtype=t0.dtype, device=t0.device)
++                for i, t in enumerate(tensors):
++                    l0, l1 = t.shape[0], t.shape[1]
++                    if l0 and l1:
++                        out[i, :l0, :l1] = t
++                    if l1 < max_1 and l0:
++                        out[i, :l0, l1:] = pv
++                    if l0 < max_0:
++                        out[i, l0:, :] = pv
++                batch[key] = out
++
++        max_seq = batch["input_ids"].shape[1]
++        attn = torch.zeros((n_rows, max_seq), dtype=torch.long)
++        for i, p in enumerate(packed):
++            attn[i, : p["input_ids"].shape[0]] = 1
++        batch["attention_mask"] = attn
+ 
+         all_examples = [example for row in rows for example in row.samples]
+         self.groups_trained.update(example["group_id"] for example in all_examples)
+ 
+-        # Repeated per rank so that DataLoaderDispatcher (dispatch_batches=True) slices correctly on dim=0
+         n_trained_tokens = sum(p["token_index"].numel() for p in packed)
+         n_forward_tokens = sum(p["input_ids"].numel() for p in packed)
+         batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
+@@ -2577,7 +2795,7 @@ class DataCollatorForRollout(DataCollatorMixin):
+         # are spent on both, so both are worth a number, and their ratio is what says how much of the forward earns no
+         # gradient.
+         forwarded = [len(example["input_ids"]) for example in all_examples]
+-        trained = [int(example["completion_mask"].sum()) for example in all_examples]
++        trained = [c for row in rows for c in row._sample_trained_counts]
+         self.metrics["sample/forwarded_tokens_mean"].append(sum(forwarded) / len(forwarded))
+         self.metrics["sample/forwarded_tokens_max"].append(float(max(forwarded)))
+         self.metrics["sample/trained_tokens_mean"].append(sum(trained) / len(trained))

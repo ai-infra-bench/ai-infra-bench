@@ -1,0 +1,981 @@
+diff --git a/src/api/cpp/backend/backend_aux.h b/src/api/cpp/backend/backend_aux.h
+index f6624aab..c66d037b 100644
+--- a/src/api/cpp/backend/backend_aux.h
++++ b/src/api/cpp/backend/backend_aux.h
+@@ -203,10 +203,15 @@ public:
+         : nixlStrideDesc(addr, len, dev_id, stride, count),
+           metadataP(metadata) {}
+ 
++    [[nodiscard]] uintptr_t
++    blockAddr(size_t flat_idx) const noexcept {
++        return addr + static_cast<uintptr_t>(flat_idx - start_idx) * stride;
++    }
++
+     void
+     getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
+         // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
+-        desc.addr = addr + static_cast<uintptr_t>(idx - start_idx) * stride;
++        desc.addr = blockAddr(idx);
+         desc.len = len * size;
+         desc.devId = devId;
+         desc.metadataP = metadataP;
+@@ -227,6 +232,46 @@ public:
+         return last.start_idx + last.count;
+     }
+ 
++    // Cursor-guided lookup: checks cached cursor, adjacent next run, then educated probe + bsearch.
++    [[nodiscard]] const nixlMetaStrideDesc &
++    locateRun(size_t flat_idx, size_t approx_run_sz, size_t &cursor) const noexcept {
++        const size_t n = descs.size();
++        if (cursor < n) {
++            const nixlMetaStrideDesc &cur = descs[cursor];
++            if (flat_idx >= cur.start_idx && flat_idx - cur.start_idx < cur.count) [[likely]] {
++                return cur;
++            }
++            if (cursor + 1 < n) {
++                const nixlMetaStrideDesc &nxt = descs[cursor + 1];
++                if (flat_idx >= nxt.start_idx && flat_idx - nxt.start_idx < nxt.count) [[likely]] {
++                    ++cursor;
++                    return nxt;
++                }
++            }
++        }
++        size_t guess = approx_run_sz > 0 ? (flat_idx / approx_run_sz) : 0;
++        if (guess >= n) {
++            guess = n - 1;
++        }
++        if (flat_idx >= descs[guess].start_idx &&
++            flat_idx - descs[guess].start_idx < descs[guess].count) [[likely]] {
++            cursor = guess;
++            return descs[guess];
++        }
++        size_t lo = 0;
++        size_t hi = n - 1;
++        while (lo < hi) {
++            size_t mid = lo + ((hi - lo + 1) >> 1);
++            if (descs[mid].start_idx <= flat_idx) {
++                lo = mid;
++            } else {
++                hi = mid - 1;
++            }
++        }
++        cursor = lo;
++        return descs[lo];
++    }
++
+     // Returns the run covering the given flat block index, using an educated probe
+     // with a binary-search fallback.
+     [[nodiscard]] const nixlMetaStrideDesc &
+diff --git a/src/api/cpp/backend/backend_engine.h b/src/api/cpp/backend/backend_engine.h
+index dba28200..f216107a 100644
+--- a/src/api/cpp/backend/backend_engine.h
++++ b/src/api/cpp/backend/backend_engine.h
+@@ -19,6 +19,7 @@
+ 
+ #include <cstdint>
+ #include <mutex>
++#include <span>
+ #include <string>
+ #include <vector>
+ 
+@@ -325,5 +326,33 @@ class nixlBackendEngine {
+             NIXL_DEBUG << "backend '" << backendType
+                        << "' does not support canceling transfer requests";
+         }
++
++        // Optional direct indexed preparation bypassing intermediate meta descriptor lists.
++        // Backends returning NIXL_ERR_NOT_SUPPORTED fall back to the list-based prepXfer path.
++        virtual nixl_status_t
++        prepIndexedXfer(nixl_xfer_op_t operation,
++                        const nixl_meta_stride_dlist_t &local_runs,
++                        const nixl_meta_stride_dlist_t &remote_runs,
++                        std::span<const int> local_indices,
++                        std::span<const int> remote_indices,
++                        bool skip_merge,
++                        const std::string &remote_agent,
++                        nixlBackendReqH *&handle,
++                        size_t &out_desc_count,
++                        size_t &out_total_bytes,
++                        const nixl_opt_b_args_t *opt_args = nullptr) const {
++            (void)operation;
++            (void)local_runs;
++            (void)remote_runs;
++            (void)local_indices;
++            (void)remote_indices;
++            (void)skip_merge;
++            (void)remote_agent;
++            (void)handle;
++            (void)out_desc_count;
++            (void)out_total_bytes;
++            (void)opt_args;
++            return NIXL_ERR_NOT_SUPPORTED;
++        }
+ };
+ #endif
+diff --git a/src/core/nixl_agent.cpp b/src/core/nixl_agent.cpp
+index d0b2952f..944d9223 100644
+--- a/src/core/nixl_agent.cpp
++++ b/src/core/nixl_agent.cpp
+@@ -1014,47 +1014,55 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
+                               operation,
+                               local_descs.getType(),
+                               remote_descs.getType(),
+-                              desc_count,
++                              0,
+                               std::move(remote_sec_ref));
+     NIXL_TRACE_REQUEST_SPAN(span,
+                             handle->traceable(),
+                             Record::MakeXferReq,
+                             {AttributeKey::DescCount, local_indices.size()});
+ 
+-    size_t total_bytes = 0;
+     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+-    ret = mergeIndices(local_descs,
+-                       remote_descs,
+-                       local_indices,
+-                       remote_indices,
+-                       skip_desc_merge,
+-                       handle->initiatorDescs,
+-                       handle->targetDescs,
+-                       total_bytes);
+-    if (ret != NIXL_SUCCESS) {
+-        return ret;
+-    }
+-
+-    NIXL_DEBUG << "makeXfer bytes: " << total_bytes
+-               << ", descs: " << handle->initiatorDescs.descCount() << ", indices: " << desc_count;
+-
+     handle->engine = backend;
+-    handle->notifMsg = opt_args.notifMsg;
++    handle->notifMsg = std::move(opt_args.notifMsg);
+     handle->hasNotif = opt_args.hasNotif;
+-
+-    // Set unconditionally so the trace bytes/desc_count attributes are correct
+-    // even when telemetry is disabled; both telemetry and tracing read these
+-    // fields when active.
+-    handle->telemetry.totalBytes = total_bytes;
+-    handle->telemetry.descCount = handle->initiatorDescs.descCount();
+-
+     setTraceArgs(handle->traceable().postIdentity(), opt_args);
+-    ret = handle->engine->prepXfer(handle->backendOp,
+-                                   handle->initiatorDescs,
+-                                   handle->targetDescs,
++
++    size_t final_descs = 0;
++    size_t total_bytes = 0;
++    ret = backend->prepIndexedXfer(handle->backendOp,
++                                   local_descs,
++                                   remote_descs,
++                                   local_indices,
++                                   remote_indices,
++                                   skip_desc_merge,
+                                    handle->remoteAgent,
+                                    handle->backendHandle,
++                                   final_descs,
++                                   total_bytes,
+                                    &opt_args);
++    if (ret == NIXL_ERR_NOT_SUPPORTED) {
++        handle->initiatorDescs.reserve(local_indices.size());
++        handle->targetDescs.reserve(local_indices.size());
++        ret = mergeIndices(local_descs,
++                           remote_descs,
++                           local_indices,
++                           remote_indices,
++                           skip_desc_merge,
++                           handle->initiatorDescs,
++                           handle->targetDescs,
++                           total_bytes);
++        if (ret != NIXL_SUCCESS) {
++            return ret;
++        }
++        final_descs = handle->initiatorDescs.descCount();
++        ret = handle->engine->prepXfer(handle->backendOp,
++                                       handle->initiatorDescs,
++                                       handle->targetDescs,
++                                       handle->remoteAgent,
++                                       handle->backendHandle,
++                                       &opt_args);
++    }
++
+     if (ret != NIXL_SUCCESS) {
+         NIXL_ERROR_FUNC << "backend '" << backend->getType()
+                         << "' failed to prepare the transfer request with status " << ret;
+@@ -1062,6 +1070,15 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
+         return ret;
+     }
+ 
++    NIXL_DEBUG << "makeXfer bytes: " << total_bytes << ", descs: " << final_descs
++               << ", indices: " << desc_count;
++
++    // Set unconditionally so the trace bytes/desc_count attributes are correct
++    // even when telemetry is disabled; both telemetry and tracing read these
++    // fields when active.
++    handle->telemetry.totalBytes = total_bytes;
++    handle->telemetry.descCount = final_descs;
++
+     data->backendTraceSinks_.warnIfContextUnsupported(*backend, handle->traceable());
+     req_hndl = handle.release();
+     return NIXL_SUCCESS;
+diff --git a/src/plugins/ucx/ucx_backend.cpp b/src/plugins/ucx/ucx_backend.cpp
+index 5add1920..81252967 100644
+--- a/src/plugins/ucx/ucx_backend.cpp
++++ b/src/plugins/ucx/ucx_backend.cpp
+@@ -552,6 +552,13 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
+     err_margin = std::chrono::microseconds(0);
+ 
+     if (local.descCount() == 0) {
++#ifdef HAVE_UCX_SGL_API
++        if (sglEnabled_) {
++            if (auto *sgl = int_handle->sglPtr()) {
++                return sgl->computeCost(worker_id, duration, err_margin, method);
++            }
++        }
++#endif
+         // Nothing to do, use a default value
+         method = nixl_cost_t::ANALYTICAL_BACKEND;
+         return NIXL_SUCCESS;
+@@ -599,18 +606,51 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
+ }
+ 
+ nixl_status_t
+-nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
++nixlUcxEngine::prepIndexedXfer(nixl_xfer_op_t operation,
++                               const nixl_meta_stride_dlist_t &local_runs,
++                               const nixl_meta_stride_dlist_t &remote_runs,
++                               std::span<const int> local_indices,
++                               std::span<const int> remote_indices,
++                               bool skip_merge,
++                               const std::string &remote_agent,
++                               nixlBackendReqH *&handle,
++                               size_t &out_desc_count,
++                               size_t &out_total_bytes,
++                               const nixl_opt_b_args_t *opt_args) const {
++    (void)operation;
++    (void)remote_agent;
++    if (!sglEnabled_) {
++        return NIXL_ERR_NOT_SUPPORTED;
++    }
++    const size_t wid = getSharedWorkerId(opt_args);
++    auto req_h = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(wid).get());
++    auto &sgl = req_h->sgl.emplace(local_indices.size(), false);
++    const nixl_status_t rc = sgl.buildIndexed(
++        local_runs, remote_runs, local_indices, remote_indices, skip_merge, wid, out_desc_count,
++        out_total_bytes);
++    if (rc != NIXL_SUCCESS) {
++        return rc;
++    }
++    handle = req_h.release();
++    return NIXL_SUCCESS;
++}
++
++nixl_status_t
++nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
++                           nixlBackendReqH *handle,
++                           size_t begin_idx,
++                           size_t count) const {
+     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
+-    NIXL_ASSERT(int_handle->sgl);
+-    auto &sgl = *int_handle->sgl;
++    auto *sgl = int_handle->sglPtr();
++    NIXL_ASSERT(sgl != nullptr);
+ 
+-    const ucx_connection_ptr_t &conn = sgl.conn();
++    const ucx_connection_ptr_t &conn = sgl->conn();
+ 
+     auto &ep = conn->getEp(int_handle->getWorkerId());
+     int_handle->init(conn, *ep);
+ 
+     nixlUcxReq req;
+-    const nixl_status_t post_ret = sgl.post(operation, *ep, req);
++    const nixl_status_t post_ret = sgl->postSlice(operation, *ep, req, begin_idx, count);
+     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
+         return post_ret;
+     }
+@@ -636,10 +676,11 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
+ 
+ #ifdef HAVE_UCX_SGL_API
+     if (sglEnabled_) {
+-        if (!int_handle->sgl) {
++        if (int_handle->sglPtr() == nullptr) {
+             int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
++            return sendXferSgl(operation, handle, 0, end_idx - start_idx);
+         }
+-        return sendXferSgl(operation, handle);
++        return sendXferSgl(operation, handle, start_idx, end_idx - start_idx);
+     }
+ #endif
+ 
+@@ -733,7 +774,15 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
+     int_handle->setNotif(std::move(notif));
+     int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
+ 
+-    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, lcnt);
++    size_t xfer_cnt = lcnt;
++#ifdef HAVE_UCX_SGL_API
++    if (sglEnabled_ && xfer_cnt == 0) {
++        if (auto *sgl = int_handle->sglPtr()) {
++            xfer_cnt = sgl->entryCount();
++        }
++    }
++#endif
++    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, xfer_cnt);
+     if (ret == NIXL_SUCCESS) {
+         recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
+         ret = int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
+diff --git a/src/plugins/ucx/ucx_backend.h b/src/plugins/ucx/ucx_backend.h
+index db8ae81f..e00227ad 100644
+--- a/src/plugins/ucx/ucx_backend.h
++++ b/src/plugins/ucx/ucx_backend.h
+@@ -161,6 +161,21 @@ public:
+              nixlBackendReqH *&handle,
+              const nixl_opt_b_args_t *opt_args = nullptr) const override;
+ 
++#ifdef HAVE_UCX_SGL_API
++    nixl_status_t
++    prepIndexedXfer(nixl_xfer_op_t operation,
++                    const nixl_meta_stride_dlist_t &local_runs,
++                    const nixl_meta_stride_dlist_t &remote_runs,
++                    std::span<const int> local_indices,
++                    std::span<const int> remote_indices,
++                    bool skip_merge,
++                    const std::string &remote_agent,
++                    nixlBackendReqH *&handle,
++                    size_t &out_desc_count,
++                    size_t &out_total_bytes,
++                    const nixl_opt_b_args_t *opt_args = nullptr) const override;
++#endif
++
+     nixl_status_t
+     estimateXferCost(const nixl_xfer_op_t &operation,
+                      const nixl_meta_dlist_t &local,
+@@ -311,7 +326,10 @@ private:
+                 nixlBackendReqH *handle) const;
+ 
+     nixl_status_t
+-    sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const;
++    sendXferSgl(nixl_xfer_op_t operation,
++                nixlBackendReqH *handle,
++                size_t begin_idx,
++                size_t count) const;
+ #endif
+ 
+     /**
+diff --git a/src/plugins/ucx/ucx_backend_req.h b/src/plugins/ucx/ucx_backend_req.h
+index 4d74633b..770bcea7 100644
+--- a/src/plugins/ucx/ucx_backend_req.h
++++ b/src/plugins/ucx/ucx_backend_req.h
+@@ -112,6 +112,13 @@ public:
+         return false;
+     }
+ 
++#ifdef HAVE_UCX_SGL_API
++    [[nodiscard]] virtual nixl::ucx::sglXfer *
++    sglPtr() noexcept {
++        return sgl ? &*sgl : nullptr;
++    }
++#endif
++
+     virtual void
+     release() {
+         size_t incomplete_reqs = 0;
+diff --git a/src/plugins/ucx/ucx_sgl.cpp b/src/plugins/ucx/ucx_sgl.cpp
+index a78ef52f..65bafb73 100644
+--- a/src/plugins/ucx/ucx_sgl.cpp
++++ b/src/plugins/ucx/ucx_sgl.cpp
+@@ -19,34 +19,42 @@
+ 
+ #ifdef HAVE_UCX_SGL_API
+ 
++#include <algorithm>
+ #include "common/nixl_log.h"
+ 
+ namespace nixl::ucx {
+ 
++sglXfer::sglXfer(size_t max_entries, bool track_remote_md) {
++    static_assert(sizeof(void *) == sizeof(uint64_t) && sizeof(size_t) == sizeof(uint64_t) &&
++                      sizeof(nixlUcxPublicMetadata *) == sizeof(uint64_t) &&
++                      sizeof(ucp_mem_h) == sizeof(uint64_t) &&
++                      sizeof(ucp_rkey_h) == sizeof(uint64_t),
++                  "sglXfer assumes 8-byte pointers and lengths");
++    const size_t stride_bytes = max_entries * sizeof(uint64_t);
++    const size_t slots = num_fields + (track_remote_md ? 1u : 0u);
++
++    storage_ = std::make_unique_for_overwrite<std::byte[]>(slots * stride_bytes);
++    std::byte *const base = storage_.get();
++    localAddrs_ = reinterpret_cast<void **>(base + 0 * stride_bytes);
++    remoteAddrs_ = reinterpret_cast<uint64_t *>(base + 1 * stride_bytes);
++    lengths_ = reinterpret_cast<size_t *>(base + 2 * stride_bytes);
++    memhs_ = reinterpret_cast<ucp_mem_h *>(base + 3 * stride_bytes);
++    rkeys_ = reinterpret_cast<ucp_rkey_h *>(base + 4 * stride_bytes);
++    if (track_remote_md) {
++        remoteMds_ = reinterpret_cast<nixlUcxPublicMetadata **>(base + num_fields * stride_bytes);
++    }
++}
++
+ sglXfer::sglXfer(const nixl_meta_dlist_t &local,
+                  const nixl_meta_dlist_t &remote,
+                  size_t worker_id,
+                  size_t start_idx,
+-                 size_t end_idx) {
++                 size_t end_idx)
++    : sglXfer(end_idx - start_idx, false) {
+     NIXL_ASSERT(end_idx > start_idx);
+     size_ = end_idx - start_idx;
+     conn_ = static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
+ 
+-    static_assert(sizeof(void *) == sizeof(uint64_t) && sizeof(size_t) == sizeof(uint64_t) &&
+-                      sizeof(ucp_mem_h) == sizeof(uint64_t) &&
+-                      sizeof(ucp_rkey_h) == sizeof(uint64_t),
+-                  "sglXfer assumes all field types are 8 bytes wide");
+-    constexpr size_t field_bytes = sizeof(uint64_t);
+-    const size_t array_bytes = size_ * field_bytes;
+-
+-    storage_ = std::make_unique_for_overwrite<std::byte[]>(num_fields * array_bytes);
+-    std::byte *const base = storage_.get();
+-    localAddrs_ = reinterpret_cast<void **>(base + 0 * array_bytes);
+-    remoteAddrs_ = reinterpret_cast<uint64_t *>(base + 1 * array_bytes);
+-    lengths_ = reinterpret_cast<size_t *>(base + 2 * array_bytes);
+-    memhs_ = reinterpret_cast<ucp_mem_h *>(base + 3 * array_bytes);
+-    rkeys_ = reinterpret_cast<ucp_rkey_h *>(base + 4 * array_bytes);
+-
+     for (size_t i = start_idx; i < end_idx; ++i) {
+         const size_t out = i - start_idx;
+         const auto lmd = static_cast<nixlUcxPrivateMetadata *>(local[i].metadataP);
+@@ -63,9 +71,201 @@ sglXfer::sglXfer(const nixl_meta_dlist_t &local,
+ }
+ 
+ nixl_status_t
+-sglXfer::post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const {
+-    return operation == NIXL_WRITE ? ep.writeSgl(localView(), remoteView(), size_, req) :
+-                                     ep.readSgl(localView(), remoteView(), size_, req);
++sglXfer::buildIndexed(const nixl_meta_stride_dlist_t &local_runs,
++                      const nixl_meta_stride_dlist_t &remote_runs,
++                      std::span<const int> local_indices,
++                      std::span<const int> remote_indices,
++                      bool skip_merge,
++                      size_t worker_id,
++                      size_t &out_desc_count,
++                      size_t &out_total_bytes,
++                      std::span<const size_t> chunk_worker_ids) {
++    const size_t n = local_indices.size();
++    if (n == 0 || n != remote_indices.size()) {
++        return NIXL_ERR_INVALID_PARAM;
++    }
++    const size_t lflat = local_runs.flatSize();
++    const size_t rflat = remote_runs.flatSize();
++    if (lflat == 0 || rflat == 0) {
++        return NIXL_ERR_INVALID_PARAM;
++    }
++
++    const size_t lavg = (lflat + local_runs.descCount() - 1) / local_runs.descCount();
++    const size_t ravg = (rflat + remote_runs.descCount() - 1) / remote_runs.descCount();
++
++    size_t lcur = 0;
++    size_t rcur = 0;
++    const nixlMetaStrideDesc *lrun = nullptr;
++    const nixlMetaStrideDesc *rrun = nullptr;
++
++    nixlBackendMD *cached_lmd = nullptr;
++    nixlUcxPublicMetadata *cached_rmd = nullptr;
++    ucp_mem_h cached_memh = nullptr;
++    ucp_rkey_h cached_rkey = nullptr;
++    size_t active_worker = worker_id;
++
++    size_t out_n = 0;
++    size_t total_bytes = 0;
++
++    auto resolve_runs = [&](size_t li, size_t ri) -> nixl_status_t {
++        if (li >= lflat || ri >= rflat) [[unlikely]] {
++            return NIXL_ERR_INVALID_PARAM;
++        }
++        lrun = &local_runs.locateRun(li, lavg, lcur);
++        rrun = &remote_runs.locateRun(ri, ravg, rcur);
++        if (lrun->len != rrun->len) [[unlikely]] {
++            return NIXL_ERR_INVALID_PARAM;
++        }
++        if (lrun->metadataP != cached_lmd) [[unlikely]] {
++            cached_lmd = lrun->metadataP;
++            cached_memh = static_cast<nixlUcxPrivateMetadata *>(cached_lmd)->getMem().getMemh();
++        }
++        if (rrun->metadataP != cached_rmd) [[unlikely]] {
++            cached_rmd = static_cast<nixlUcxPublicMetadata *>(rrun->metadataP);
++            if (!remoteMds_ || !chunk_worker_ids.empty()) {
++                cached_rkey = cached_rmd->getRkey(active_worker).get();
++            }
++        }
++        return NIXL_SUCCESS;
++    };
++
++    const int *lp = local_indices.data();
++    const int *rp = remote_indices.data();
++
++    if (skip_merge) {
++        const size_t nchunks = chunk_worker_ids.size();
++        size_t chunk_idx = 0;
++        size_t chunk_end = (nchunks > 0) ? (n / nchunks) : n;
++        if (nchunks > 0) {
++            active_worker = chunk_worker_ids[0];
++        }
++        for (size_t i = 0; i < n; ++i) {
++            if (nchunks > 0 && i >= chunk_end && chunk_idx + 1 < nchunks) [[unlikely]] {
++                ++chunk_idx;
++                chunk_end = (chunk_idx + 1) * n / nchunks;
++                active_worker = chunk_worker_ids[chunk_idx];
++                if (cached_rmd != nullptr) {
++                    cached_rkey = cached_rmd->getRkey(active_worker).get();
++                }
++            }
++            const size_t li = static_cast<size_t>(lp[i]);
++            const size_t ri = static_cast<size_t>(rp[i]);
++            if (lrun == nullptr || li - lrun->start_idx >= lrun->count ||
++                ri - rrun->start_idx >= rrun->count) [[unlikely]] {
++                const nixl_status_t rc = resolve_runs(li, ri);
++                if (rc != NIXL_SUCCESS) {
++                    return rc;
++                }
++            }
++            const size_t bytes = lrun->len;
++            localAddrs_[out_n] = reinterpret_cast<void *>(lrun->blockAddr(li));
++            remoteAddrs_[out_n] = rrun->blockAddr(ri);
++            lengths_[out_n] = bytes;
++            memhs_[out_n] = cached_memh;
++            rkeys_[out_n] = cached_rkey;
++            if (remoteMds_) {
++                remoteMds_[out_n] = cached_rmd;
++            }
++            total_bytes += bytes;
++            ++out_n;
++        }
++    } else {
++        bool can_coalesce = false;
++        for (size_t i = 0; i < n;) {
++            const size_t li = static_cast<size_t>(lp[i]);
++            const size_t ri = static_cast<size_t>(rp[i]);
++            if (lrun == nullptr || li - lrun->start_idx >= lrun->count ||
++                ri - rrun->start_idx >= rrun->count) [[unlikely]] {
++                const nixl_status_t rc = resolve_runs(li, ri);
++                if (rc != NIXL_SUCCESS) {
++                    return rc;
++                }
++                can_coalesce = (lrun->stride == lrun->len) && (rrun->stride == rrun->len);
++            }
++
++            size_t span = 1;
++            if (can_coalesce) [[likely]] {
++                const size_t lrem = lrun->start_idx + lrun->count - li;
++                const size_t rrem = rrun->start_idx + rrun->count - ri;
++                const size_t max_span = std::min({lrem, rrem, n - i});
++                while (span < max_span &&
++                       static_cast<unsigned>(lp[i + span]) -
++                               static_cast<unsigned>(lp[i + span - 1]) == 1u &&
++                       static_cast<unsigned>(rp[i + span]) -
++                               static_cast<unsigned>(rp[i + span - 1]) == 1u) {
++                    ++span;
++                }
++            }
++
++            const size_t bytes = lrun->len * span;
++            localAddrs_[out_n] = reinterpret_cast<void *>(lrun->blockAddr(li));
++            remoteAddrs_[out_n] = rrun->blockAddr(ri);
++            lengths_[out_n] = bytes;
++            memhs_[out_n] = cached_memh;
++            rkeys_[out_n] = cached_rkey;
++            if (remoteMds_) {
++                remoteMds_[out_n] = cached_rmd;
++            }
++            total_bytes += bytes;
++            ++out_n;
++            i += span;
++        }
++    }
++
++    if (cached_rmd == nullptr) {
++        return NIXL_ERR_INVALID_PARAM;
++    }
++
++    size_ = out_n;
++    conn_ = cached_rmd->conn;
++    out_desc_count = out_n;
++    out_total_bytes = total_bytes;
++    return NIXL_SUCCESS;
++}
++
++void
++sglXfer::rebindSliceRkeys(size_t worker_id, size_t begin_idx, size_t count) {
++    NIXL_ASSERT(remoteMds_ != nullptr && begin_idx <= size_ && count <= size_ - begin_idx);
++    nixlUcxPublicMetadata *last_md = nullptr;
++    ucp_rkey_h last_rkey = nullptr;
++    for (size_t k = begin_idx; k < begin_idx + count; ++k) {
++        nixlUcxPublicMetadata *md = remoteMds_[k];
++        if (md != last_md) [[unlikely]] {
++            last_md = md;
++            last_rkey = md->getRkey(worker_id).get();
++        }
++        rkeys_[k] = last_rkey;
++    }
++}
++
++nixl_status_t
++sglXfer::postSlice(nixl_xfer_op_t operation,
++                   nixlUcxEp &ep,
++                   nixlUcxReq &req,
++                   size_t begin_idx,
++                   size_t count) const {
++    NIXL_ASSERT(begin_idx < size_ && count <= size_ - begin_idx);
++    return operation == NIXL_WRITE ? ep.writeSgl(localSlice(begin_idx), remoteSlice(begin_idx), count, req) :
++                                     ep.readSgl(localSlice(begin_idx), remoteSlice(begin_idx), count, req);
++}
++
++nixl_status_t
++sglXfer::computeCost(size_t worker_id,
++                     std::chrono::microseconds &duration,
++                     std::chrono::microseconds &err_margin,
++                     nixl_cost_t &method) const {
++    nixlUcxEp &ep = *conn_->getEp(worker_id);
++    for (size_t i = 0; i < size_; ++i) {
++        std::chrono::microseconds seg_dur(0);
++        std::chrono::microseconds seg_err(0);
++        const nixl_status_t st = ep.estimateCost(lengths_[i], seg_dur, seg_err, method);
++        if (st != NIXL_SUCCESS) {
++            return st;
++        }
++        duration += seg_dur;
++        err_margin += seg_err;
++    }
++    return NIXL_SUCCESS;
+ }
+ 
+ } // namespace nixl::ucx
+diff --git a/src/plugins/ucx/ucx_sgl.h b/src/plugins/ucx/ucx_sgl.h
+index c02f97ee..e0b97f05 100644
+--- a/src/plugins/ucx/ucx_sgl.h
++++ b/src/plugins/ucx/ucx_sgl.h
+@@ -19,9 +19,11 @@
+ 
+ #ifdef HAVE_UCX_SGL_API
+ 
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <span>
+ 
+ extern "C" {
+ #include <ucp/api/ucp.h>
+@@ -39,45 +41,82 @@ public:
+             size_t start_idx,
+             size_t end_idx);
+ 
++    sglXfer(size_t max_entries, bool track_remote_md);
++
++    [[nodiscard]] nixl_status_t
++    buildIndexed(const nixl_meta_stride_dlist_t &local_runs,
++                 const nixl_meta_stride_dlist_t &remote_runs,
++                 std::span<const int> local_indices,
++                 std::span<const int> remote_indices,
++                 bool skip_merge,
++                 size_t worker_id,
++                 size_t &out_desc_count,
++                 size_t &out_total_bytes,
++                 std::span<const size_t> chunk_worker_ids = {});
++
++    void
++    rebindSliceRkeys(size_t worker_id, size_t begin_idx, size_t count);
++
++    [[nodiscard]] size_t
++    entryCount() const noexcept {
++        return size_;
++    }
++
+     [[nodiscard]] const ucx_connection_ptr_t &
+     conn() const noexcept {
+         return conn_;
+     }
+ 
+     [[nodiscard]] nixl_status_t
+-    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const;
++    postSlice(nixl_xfer_op_t operation,
++              nixlUcxEp &ep,
++              nixlUcxReq &req,
++              size_t begin_idx,
++              size_t count) const;
++
++    [[nodiscard]] nixl_status_t
++    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const {
++        return postSlice(operation, ep, req, 0, size_);
++    }
++
++    [[nodiscard]] nixl_status_t
++    computeCost(size_t worker_id,
++                std::chrono::microseconds &duration,
++                std::chrono::microseconds &err_margin,
++                nixl_cost_t &method) const;
+ 
+ private:
+     [[nodiscard]] ucp_dt_local_sgl_t
+-    localView() const noexcept {
++    localSlice(size_t begin_idx) const noexcept {
+         return {
+             .field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
+                 UCP_DT_LOCAL_SGL_FIELD_MEMHS,
+-            .buffers = localAddrs_,
+-            .lengths = lengths_,
+-            .memhs = memhs_,
++            .buffers = localAddrs_ + begin_idx,
++            .lengths = lengths_ + begin_idx,
++            .memhs = memhs_ + begin_idx,
+         };
+     }
+ 
+     [[nodiscard]] ucp_dt_remote_sgl_t
+-    remoteView() const noexcept {
++    remoteSlice(size_t begin_idx) const noexcept {
+         return {
+             .field_mask = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS | UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
+                 UCP_DT_REMOTE_SGL_FIELD_RKEYS,
+-            .remote_addrs = remoteAddrs_,
+-            .lengths = lengths_,
+-            .rkeys = rkeys_,
++            .remote_addrs = remoteAddrs_ + begin_idx,
++            .lengths = lengths_ + begin_idx,
++            .rkeys = rkeys_ + begin_idx,
+         };
+     }
+ 
+     static constexpr size_t num_fields = 5;
+ 
+     std::unique_ptr<std::byte[]> storage_;
+-    void **localAddrs_;
+-    uint64_t *remoteAddrs_;
+-    size_t *lengths_;
+-    ucp_mem_h *memhs_;
+-    ucp_rkey_h *rkeys_;
++    void **localAddrs_ = nullptr;
++    uint64_t *remoteAddrs_ = nullptr;
++    size_t *lengths_ = nullptr;
++    ucp_mem_h *memhs_ = nullptr;
++    ucp_rkey_h *rkeys_ = nullptr;
++    nixlUcxPublicMetadata **remoteMds_ = nullptr;
+     size_t size_ = 0;
+     ucx_connection_ptr_t conn_;
+ };
+diff --git a/src/plugins/ucx/ucx_thread_pool_engine.cpp b/src/plugins/ucx/ucx_thread_pool_engine.cpp
+index 85b35cf8..c1ccc006 100644
+--- a/src/plugins/ucx/ucx_thread_pool_engine.cpp
++++ b/src/plugins/ucx/ucx_thread_pool_engine.cpp
+@@ -27,6 +27,7 @@
+ #include <exception>
+ #include <latch>
+ #include <mutex>
++#include <optional>
+ #include <ostream>
+ #include <utility>
+ 
+@@ -136,6 +137,11 @@ public:
+     [[nodiscard]] nixl_status_t
+     status() override;
+ 
++#ifdef HAVE_UCX_SGL_API
++    [[nodiscard]] nixl::ucx::sglXfer *
++    sglPtr() noexcept override;
++#endif
++
+     friend std::ostream &
+     operator<<(std::ostream &os, const nixlUcxChunkBackendReqH &chunk) {
+         std::string id = chunk.getWorker() ? std::to_string(chunk.getWorkerId()) : "none";
+@@ -160,6 +166,9 @@ struct nixlUcxBackendSharedState {
+     std::mutex callbackMutex;
+     nixlBackendReqCallback *callback = nullptr;
+     bool finalized = true;
++#ifdef HAVE_UCX_SGL_API
++    std::optional<nixl::ucx::sglXfer> sharedSgl;
++#endif
+     std::vector<nixlUcxChunkBackendReqH> chunks;
+ 
+     explicit nixlUcxBackendSharedState(size_t num_chunks)
+@@ -174,6 +183,13 @@ struct nixlUcxBackendSharedState {
+     }
+ };
+ 
++#ifdef HAVE_UCX_SGL_API
++nixl::ucx::sglXfer *
++nixlUcxChunkBackendReqH::sglPtr() noexcept {
++    return (sharedState_ && sharedState_->sharedSgl) ? &*sharedState_->sharedSgl : nullptr;
++}
++#endif
++
+ void
+ nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
+     NIXL_ASSERT(sharedState_.get() != nullptr);
+@@ -258,6 +274,18 @@ public:
+         return true;
+     }
+ 
++#ifdef HAVE_UCX_SGL_API
++    [[nodiscard]] nixl::ucx::sglXfer *
++    sglPtr() noexcept override {
++        return (sharedState_ && sharedState_->sharedSgl) ? &*sharedState_->sharedSgl : nullptr;
++    }
++
++    void
++    attachSgl(nixl::ucx::sglXfer &&val) {
++        sharedState_->sharedSgl.emplace(std::move(val));
++    }
++#endif
++
+     void
+     setNotif(std::string &&notif) override {
+         sharedState_->notif = std::move(notif);
+@@ -477,6 +505,91 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
+     return NIXL_SUCCESS;
+ }
+ 
++#ifdef HAVE_UCX_SGL_API
++nixl_status_t
++nixlUcxThreadPoolEngine::prepIndexedXfer(nixl_xfer_op_t operation,
++                                         const nixl_meta_stride_dlist_t &local_runs,
++                                         const nixl_meta_stride_dlist_t &remote_runs,
++                                         std::span<const int> local_indices,
++                                         std::span<const int> remote_indices,
++                                         bool skip_merge,
++                                         const std::string &remote_agent,
++                                         nixlBackendReqH *&handle,
++                                         size_t &out_desc_count,
++                                         size_t &out_total_bytes,
++                                         const nixl_opt_b_args_t *opt_args) const {
++    if (!isSglEnabled()) {
++        return NIXL_ERR_NOT_SUPPORTED;
++    }
++    if (local_indices.size() < splitBatchSize_) {
++        return nixlUcxEngine::prepIndexedXfer(operation,
++                                              local_runs,
++                                              remote_runs,
++                                              local_indices,
++                                              remote_indices,
++                                              skip_merge,
++                                              remote_agent,
++                                              handle,
++                                              out_desc_count,
++                                              out_total_bytes,
++                                              opt_args);
++    }
++
++    auto *shared_w = getSharedWorker(getSharedWorkerId(opt_args)).get();
++    const auto workers = getDedicatedWorkers();
++    const size_t num_chunks = workers.size();
++
++    // When skip_merge is true and input count >= splitBatchSize_, we know exact chunk boundaries
++    // up front and bind each dedicated worker's rkey in a single pass with zero remoteMds_ buffer!
++    std::vector<size_t> direct_chunk_workers;
++    const bool direct_split = skip_merge && (num_chunks > 0);
++    if (direct_split) {
++        direct_chunk_workers.reserve(num_chunks);
++        for (size_t i = 0; i < num_chunks; ++i) {
++            direct_chunk_workers.push_back(workers[i]->getId());
++        }
++    }
++
++    nixl::ucx::sglXfer sgl(local_indices.size(), !direct_split);
++    const nixl_status_t rc = sgl.buildIndexed(local_runs,
++                                              remote_runs,
++                                              local_indices,
++                                              remote_indices,
++                                              skip_merge,
++                                              shared_w->getId(),
++                                              out_desc_count,
++                                              out_total_bytes,
++                                              direct_chunk_workers);
++    if (rc != NIXL_SUCCESS) {
++        return rc;
++    }
++
++    if (out_desc_count < splitBatchSize_) {
++        if (!direct_split) {
++            sgl.rebindSliceRkeys(shared_w->getId(), 0, out_desc_count);
++        }
++        auto single = std::make_unique<nixlUcxBackendReqH>(shared_w);
++        single->sgl.emplace(std::move(sgl));
++        handle = single.release();
++        return NIXL_SUCCESS;
++    }
++
++    if (!direct_split) {
++        for (size_t i = 0; i < num_chunks; ++i) {
++            const size_t c_begin = i * out_desc_count / num_chunks;
++            const size_t c_end = (i + 1) * out_desc_count / num_chunks;
++            sgl.rebindSliceRkeys(workers[i]->getId(), c_begin, c_end - c_begin);
++        }
++    }
++
++    auto comp = std::make_unique<nixlUcxCompositeBackendReqH>(shared_w, num_chunks);
++    comp->init(sgl.conn(), *sgl.conn()->getEp(shared_w->getId()));
++    comp->attachSgl(std::move(sgl));
++    handle = comp.release();
++    return NIXL_SUCCESS;
++}
++#endif
++
+ nixl_status_t
+ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
+                                        const nixl_meta_dlist_t &local,
+@@ -494,12 +607,18 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
+     const auto comp_handle = static_cast<nixlUcxCompositeBackendReqH *>(int_handle);
+     comp_handle->startXfer();
+ 
+-    // Notifications of the composite request are sent over its shared worker
+-    const ucx_connection_ptr_t &conn =
+-        static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
+-    comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
++    // Notifications of the composite request are sent over its shared worker.
++    // For SGL-backed requests prepared via prepIndexedXfer, init() was already done at prep time.
++#ifdef HAVE_UCX_SGL_API
++    if (comp_handle->sglPtr() == nullptr)
++#endif
++    {
++        const ucx_connection_ptr_t &conn =
++            static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
++        comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
++    }
+ 
+-    const size_t batch_size = local.descCount();
++    const size_t batch_size = end_idx - start_idx;
+     const size_t num_chunks = comp_handle->getNumChunks();
+     NIXL_TRACE << "sending " << *comp_handle;
+ 
+@@ -507,8 +626,8 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
+         const size_t i = worker.getId() - getSharedWorkersSize();
+         nixlUcxChunkBackendReqH *chunk_handle = comp_handle->startChunk(i, &worker);
+ 
+-        const size_t chunk_start = i * batch_size / num_chunks;
+-        const size_t chunk_end = (i + 1) * batch_size / num_chunks;
++        const size_t chunk_start = start_idx + i * batch_size / num_chunks;
++        const size_t chunk_end = start_idx + (i + 1) * batch_size / num_chunks;
+         try {
+             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
+                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
+diff --git a/src/plugins/ucx/ucx_thread_pool_engine.h b/src/plugins/ucx/ucx_thread_pool_engine.h
+index ccc7cbd9..d1bf3869 100644
+--- a/src/plugins/ucx/ucx_thread_pool_engine.h
++++ b/src/plugins/ucx/ucx_thread_pool_engine.h
+@@ -37,6 +37,21 @@ public:
+              nixlBackendReqH *&handle,
+              const nixl_opt_b_args_t *opt_args = nullptr) const override;
+ 
++#ifdef HAVE_UCX_SGL_API
++    nixl_status_t
++    prepIndexedXfer(nixl_xfer_op_t operation,
++                    const nixl_meta_stride_dlist_t &local_runs,
++                    const nixl_meta_stride_dlist_t &remote_runs,
++                    std::span<const int> local_indices,
++                    std::span<const int> remote_indices,
++                    bool skip_merge,
++                    const std::string &remote_agent,
++                    nixlBackendReqH *&handle,
++                    size_t &out_desc_count,
++                    size_t &out_total_bytes,
++                    const nixl_opt_b_args_t *opt_args = nullptr) const override;
++#endif
++
+ protected:
+     nixl_status_t
+     sendXferRange(const nixl_xfer_op_t &operation,

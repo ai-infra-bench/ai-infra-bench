@@ -133,6 +133,7 @@ class ValidationImageTests(unittest.TestCase):
             for name in ("normalize_image_manifests.py", "normalize_task_configs.py", "sync_collect_hooks.py"):
                 shutil.copy2(GITHUB_DIR.parent / "tools" / name, helpers / name)
             shutil.copy2(GITHUB_DIR / "runner-classes.json", scripts.parent)
+            shutil.copy2(GITHUB_DIR / "projects.json", scripts.parent)
             task = root / "tasks/example-task"
             (task / "environment/lock").mkdir(parents=True)
             base = "a" * 40
@@ -182,7 +183,7 @@ class ValidationImageTests(unittest.TestCase):
                 config += 'gpu_types = ["A100"]\n'
             config += (
                 'network_mode = "no-network"\nbuild_timeout_sec = 10800\n'
-                '[agent]\nuser = "root"\ntimeout_sec = 36000\n'
+                '[agent]\nuser = "agent"\ntimeout_sec = 36000\n'
                 '[verifier]\ntimeout_sec = 7200\n'
             )
             config = updated_config(config)

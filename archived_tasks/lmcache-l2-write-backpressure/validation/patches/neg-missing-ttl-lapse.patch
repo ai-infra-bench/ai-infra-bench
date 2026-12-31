@@ -1,0 +1,21 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_controller.py b/lmcache/v1/distributed/storage_controllers/store_controller.py
+index 8e6958d..10afb98 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/store_controller.py
+@@ -666,14 +666,8 @@ class StoreController(StorageControllerInterface):
+             self._submit_store_for_single_shape(group)
+ 
+     def _release_lapsed_budget(self) -> None:
+-        """Stop counting stores whose read locks have lapsed."""
+-        now = time.monotonic()
+-        while self._budget_deadlines:
+-            task_key, deadline = next(iter(self._budget_deadlines.items()))
+-            if deadline > now:
+-                break
+-            del self._budget_deadlines[task_key]
+-            self._release_budget(self._in_flight_tasks[task_key])
++        """Bug: never expires lapsed read-lock budgets."""
++        return
+ 
+     def _release_budget(self, task: InFlightStoreTask) -> None:
+         """Stop counting ``task``'s read-locked objects against the budget."""

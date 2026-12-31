@@ -8,9 +8,10 @@
 #    lima guest agent then steps the guest wall clock back 100-200 ms every ~10 s. Any
 #    program that mixes Date.now() with a monotonic clock (OpenTelemetry's anchored clock,
 #    several pi-agent-trace submissions) then produces out-of-order timestamps, and a correct
-#    submission fails timing cases at random. Measured here inside <image>; when the clocks
-#    disagree and colima is in use, the stepping is stopped (`systemctl stop lima-guestagent`
-#    in the VM; docker.sock and outbound traffic keep working; `colima restart` undoes it).
+#    submission fails timing cases at random. Measured here inside <image> using `node` when
+#    installed, falling back to `python3` in Python-only images; when the clocks disagree and
+#    colima is in use, the stepping is stopped (`systemctl stop lima-guestagent` in the VM;
+#    docker.sock and outbound traffic keep working; `colima restart` undoes it).
 #    Exit 3 if the clocks still disagree. PREFLIGHT_SKIP_CLOCK=1 skips this check.
 # 2. Platform notes (never fatal). A non-Linux host does not enforce file ownership on bind
 #    mounts (/logs is one): an unprivileged uid can overwrite a root-owned file there, so
@@ -19,6 +20,7 @@
 #    linux/amd64 (pi-safe-file-rollback).
 set -u
 IMAGE=${1:?image}
+SAMPLE_SEC=${PREFLIGHT_CLOCK_SAMPLE_SEC:-13}
 note() { echo "preflight: $*"; }
 
 host_os=$(uname -s); host_arch=$(uname -m)
@@ -33,11 +35,17 @@ esac
 
 [ "${PREFLIGHT_SKIP_CLOCK:-0}" = 1 ] && exit 0
 measure() {
-  docker run --rm --entrypoint node "$IMAGE" -e 'const a=Date.now(),h=process.hrtime.bigint();setTimeout(()=>{console.log(Math.abs(a+Number(process.hrtime.bigint()-h)/1e6-Date.now()).toFixed(1))},13000)' 2>/dev/null
+  local out
+  out=$(docker run --rm --entrypoint node "$IMAGE" -e "const a=Date.now(),h=process.hrtime.bigint();setTimeout(()=>{console.log(Math.abs(a+Number(process.hrtime.bigint()-h)/1e6-Date.now()).toFixed(1))},${SAMPLE_SEC}*1000)" 2>/dev/null)
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  docker run --rm --entrypoint python3 "$IMAGE" -c "import time; a=time.time(); m=time.monotonic_ns(); time.sleep(${SAMPLE_SEC}); dt=(time.monotonic_ns()-m)/1e9; print(f'{abs((a+dt-time.time())*1000):.1f}')" 2>/dev/null
 }
 drift=$(measure)
-if [ -z "$drift" ]; then note "clock check skipped (no node in $IMAGE)"; exit 0; fi
-note "docker VM clock: monotonic vs wall clock differ by ${drift} ms over 13 s"
+if [ -z "$drift" ]; then note "clock check skipped (neither node nor python3 in $IMAGE)"; exit 0; fi
+note "docker VM clock: monotonic vs wall clock differ by ${drift} ms over ${SAMPLE_SEC} s"
 if awk "BEGIN{exit !($drift > 5)}"; then
   if command -v colima >/dev/null 2>&1 && colima status >/dev/null 2>&1; then
     note "clocks disagree; stopping lima-guestagent's clock stepping in the colima VM"

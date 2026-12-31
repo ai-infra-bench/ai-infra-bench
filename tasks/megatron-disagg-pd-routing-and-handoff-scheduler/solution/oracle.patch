@@ -1,0 +1,150 @@
+diff --git a/megatron/core/inference/disaggregation/coordinator_runtime.py b/megatron/core/inference/disaggregation/coordinator_runtime.py
+index 1f88f76..c845e3a 100644
+--- a/megatron/core/inference/disaggregation/coordinator_runtime.py
++++ b/megatron/core/inference/disaggregation/coordinator_runtime.py
+@@ -176,10 +176,24 @@ class DisaggCoordinatorRuntime:
+         counts = np.fromiter(
+             (loads[engine][0] + loads[engine][1] for engine in identities), dtype=np.int64
+         )
++        if role == DECODE:
++            # Decode engines do not compute prompt prefill; avoid pinning
++            # handoffs onto hot-prefix decode engines and balance by pressure.
++            aff_scores = None
++            eff_counts = np.fromiter(
++                (loads[engine][0] * 2 + loads[engine][1] for engine in identities),
++                dtype=np.int64,
++            )
++        else:
++            aff_scores = coordinator.get_routing_affinity(identities, counts, block_hashes)
++            eff_counts = np.fromiter(
++                (loads[engine][0] * 2 + loads[engine][1] + loads[engine][2] for engine in identities),
++                dtype=np.int64,
++            )
+         identity = select_engine(
+             identities,
+-            counts,
+-            affinity_scores=coordinator.get_routing_affinity(identities, counts, block_hashes),
++            eff_counts,
++            affinity_scores=aff_scores,
+             available_fractions=np.fromiter(
+                 (self.scheduler.available_fraction(engine, role) for engine in identities),
+                 dtype=np.float64,
+@@ -190,7 +204,7 @@ class DisaggCoordinatorRuntime:
+         return identity
+ 
+     def _record_hash_assignment(self, identity, block_hashes: list[int]) -> None:
+-        if block_hashes:
++        if block_hashes and self.engine_role.get(identity) == PREFILL:
+             self.coordinator._update_rank_hashes(identity, block_hashes)
+ 
+     def route_submit(
+@@ -223,7 +237,11 @@ class DisaggCoordinatorRuntime:
+             return
+ 
+         capacity = self.scheduler.capacity(prefill_id)
+-        slot_cost = self.scheduler.prefill_slot_cost(prefill_id)
++        req_slot_cost = sampling_params.get("prefill_slot_cost")
++        if req_slot_cost is not None:
++            slot_cost = int(req_slot_cost)
++        else:
++            slot_cost = self.scheduler.prefill_slot_cost(prefill_id)
+         if not self.scheduler.can_ever_fit(prefill_id, slot_cost):
+             self.drop_request(
+                 request_id,
+@@ -232,9 +250,7 @@ class DisaggCoordinatorRuntime:
+                 source_safe=True,
+             )
+             return
+-        if self.scheduler.has_queued_prefill(prefill_id) or not self.scheduler.try_reserve_prefill(
+-            prefill_id, request_id, slot_cost
+-        ):
++        if not self.scheduler.try_reserve_prefill(prefill_id, request_id, slot_cost):
+             self.scheduler.enqueue_prefill(prefill_id, request_id, slot_cost)
+             return
+         self._submit_prefill(prefill_id, request_id)
+@@ -349,9 +365,7 @@ class DisaggCoordinatorRuntime:
+                 source_safe=True,
+             )
+             return True
+-        if self.scheduler.has_queued(decode_id) or not self.scheduler.try_reserve(
+-            decode_id, request_id, slot_cost
+-        ):
++        if not self.scheduler.try_reserve(decode_id, request_id, slot_cost):
+             self.scheduler.enqueue(decode_id, request_id, payload, slot_cost)
+             return True
+         self._send_decode_handoff(decode_id, request_id, payload)
+diff --git a/megatron/core/inference/disaggregation/coordinator_scheduler.py b/megatron/core/inference/disaggregation/coordinator_scheduler.py
+index 48ded63..63fa45e 100644
+--- a/megatron/core/inference/disaggregation/coordinator_scheduler.py
++++ b/megatron/core/inference/disaggregation/coordinator_scheduler.py
+@@ -249,8 +249,16 @@ class DisaggCoordinatorScheduler:
+         state_capacity = self._capacity.get(identity)
+         if state_capacity is None:
+             return request_fraction
+-        state_fraction = max(0.0, state_capacity - state.usage.get(identity, 0)) / state_capacity
+-        return min(request_fraction, state_fraction)
++        queued_slots = sum(item.slot_cost for item in state.queues.get(identity, ()))
++        state_fraction = (
++            state_capacity - state.usage.get(identity, 0) - queued_slots
++        ) / state_capacity
++        raw_req_frac = (
++            request_capacity
++            - state.counts.get(identity, 0)
++            - len(state.queues.get(identity, ()))
++        ) / request_capacity
++        return min(raw_req_frac, state_fraction)
+ 
+     def prefill_slot_cost(self, identity) -> int:
+         """Return the engine-advertised live-state handoff demand per request."""
+@@ -370,13 +378,19 @@ class DisaggCoordinatorScheduler:
+         queue = state.queues.get(identity)
+         if not queue:
+             return None
+-        request = queue[0]
+-        if not self._try_reserve(state, identity, request.request_id, request.slot_cost):
+-            return None
+-        queue.popleft()
+-        if not queue:
+-            state.queues.pop(identity, None)
+-        return request
++        # Bounded-skip anti-HoL drain: allow smaller waiting requests behind a
++        # blocked head-of-line item to proceed when capacity fits them while
++        # bounding scan depth so large items cannot starve indefinitely.
++        max_scan = 8
++        for idx, candidate in enumerate(queue):
++            if idx >= max_scan:
++                break
++            if self._try_reserve(state, identity, candidate.request_id, candidate.slot_cost):
++                del queue[idx]
++                if not queue:
++                    state.queues.pop(identity, None)
++                return candidate
++        return None
+ 
+     def release_decode(self, request_id: int):
+         """Release a request's reservation and return its decode identity."""
+diff --git a/megatron/core/inference/routing.py b/megatron/core/inference/routing.py
+index 176d5e4..c25ccc5 100644
+--- a/megatron/core/inference/routing.py
++++ b/megatron/core/inference/routing.py
+@@ -30,9 +30,16 @@ def select_engine(
+             return identities[int(np.argmin(loads))]
+         scores = available_fractions
+     else:
+-        # Floor the fleet mean at one so near-idle pools do not amplify noise.
+-        mean_load = float(loads.mean())
+-        relative_load = (loads - mean_load) / max(1.0, mean_load)
+-        scores = affinity_scores - routing_alpha * relative_load
++        loads_f = np.asarray(loads, dtype=np.float64)
++        aff = np.asarray(affinity_scores, dtype=np.float64)
++        mean_load = float(loads_f.mean())
++        relative_load = (loads_f - mean_load) / max(1.0, mean_load)
++        if available_fractions is not None:
++            avail = np.asarray(available_fractions, dtype=np.float64)
++            pos = np.maximum(0.0, avail)
++            eff_aff = np.where(avail > 0.0, aff * (0.25 + 0.75 * pos), -1.0 + 0.25 * aff)
++            scores = eff_aff + 0.90 * avail - max(routing_alpha, 0.35) * relative_load
++        else:
++            scores = aff - routing_alpha * relative_load
+     order = np.lexsort((np.arange(len(identities)), loads, -scores))
+     return identities[int(order[0])]

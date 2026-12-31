@@ -1,0 +1,11 @@
+--- a/src/client/streamableHttp.ts
++++ b/src/client/streamableHttp.ts
+@@ -140,7 +140,7 @@
+     private async _recoverSession(epoch: number, rejectedSessionId: string): Promise<void> {
+         if (epoch === this._sessionEpoch && this._sessionId && rejectedSessionId !== this._sessionId) return;
+         this._abortController?.signal.throwIfAborted();
+-        if (this._recovery) return this._recovery;
++        // Fault: do not join the shared recovery.
+         if (epoch !== this._sessionEpoch) {
+             if (this._sessionId) return;
+             throw new StreamableHTTPError(404, 'Session recovery failed');

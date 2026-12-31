@@ -1,3 +1,5 @@
+import { projectMetadata } from './project-metadata.ts';
+
 export function formatLabel(value: string | null) {
   if (!value) return 'Unknown';
   const normalized = value.trim().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
@@ -45,8 +47,8 @@ export function formatProjectName(repository: string | null) {
   if (!repository) return 'Unknown project';
 
   const normalized = repository.toLowerCase();
-  if (normalized === 'vllm-project/vllm') return 'vLLM';
-  if (normalized === 'nvidia-nemo/gym') return 'NeMo Gym';
+  const project = projectMetadata.get(normalized);
+  if (project) return project.displayName;
   if (normalized.includes('sglang')) return 'SGLang';
   if (normalized.includes('tensorrt-llm')) return 'TensorRT-LLM';
 

@@ -1,0 +1,11 @@
+--- a/lmcache/v1/distributed/storage_controllers/write_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/write_policy.py
+@@ -119,7 +119,7 @@
+         with a warning.
+         """
+         unfull = [key for key in keys if is_unfull_chunk(key)]
+-        if not unfull:
++        if keys:
+             return {l1_managers[0].l1_manager_id: list(keys)}
+         unfull_l1 = next(
+             (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
