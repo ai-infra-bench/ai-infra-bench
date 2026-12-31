@@ -958,6 +958,26 @@ def _run_worker_suite(
     }
 
 
+def _hw_baseline_probe(iterations: int = 40000) -> float:
+    """Deterministic parent-owned CPU micro-probe returning elapsed seconds."""
+    payload = b"dynamo-online-hw-drift-probe-v1"
+    t0 = time.perf_counter()
+    digest = payload
+    for _ in range(iterations):
+        digest = hashlib.sha256(digest).digest()
+    elapsed = time.perf_counter() - t0
+    if len(digest) != 32:
+        raise RuntimeError("hw drift probe digest mismatch")
+    return max(elapsed, 1e-9)
+
+
+def _compute_drift_ratio(probe_pre: float, probe_post: float) -> float:
+    """Symmetric dual-sided baseline hardware drift ratio."""
+    lo = min(probe_pre, probe_post)
+    hi = max(probe_pre, probe_post)
+    return (hi - lo) / lo
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1016,6 +1036,10 @@ def main() -> int:
             opt_costs[tr.trace_id] = j_opt
             opt_key_counts[tr.trace_id] = n_prof
 
+        # Symmetric pre/post baseline hardware drift probe (diagnostic only; score is discrete cost)
+        max_drift = 0.50
+        probe_pre = _hw_baseline_probe()
+
         # Run pristine baseline worker
         base_run = _run_worker_suite(
             worker_script=args.worker.resolve(),
@@ -1039,6 +1063,16 @@ def main() -> int:
             ref_projs=base_run["ref_projs"],
             ref_reg_projs=base_run["reg_projs"],
         )
+
+        probe_post = _hw_baseline_probe()
+        drift_ratio = _compute_drift_ratio(probe_pre, probe_post)
+        if drift_ratio > max_drift:
+            print(
+                f"[grade] WARN hw_drift ratio={drift_ratio:.3f} > max_drift={max_drift:.2f} "
+                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Latency gates (median per-tick worker time and parent RTT)
         base_w_med = float(base_run["median_worker_ms"])
@@ -1112,6 +1146,13 @@ def main() -> int:
                 "base_median_rtt_ms": round(base_r_med, 4),
                 "cand_median_rtt_ms": round(cand_r_med, 4),
                 "rtt_limit_ms": round(r_limit, 4),
+                "hw_drift": {
+                    "probe_pre_sec": round(probe_pre, 6),
+                    "probe_post_sec": round(probe_post, 6),
+                    "drift_ratio": round(drift_ratio, 6),
+                    "max_drift": max_drift,
+                    "exceeded": drift_ratio > max_drift,
+                },
             },
         })
         float_reward.write_float_reward_atomic(args.reward_txt, final_reward, rubric=rubric)
