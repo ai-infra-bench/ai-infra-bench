@@ -1,0 +1,24 @@
+diff --git a/src/accelerate/utils/fsdp_utils.py b/src/accelerate/utils/fsdp_utils.py
+index e6eb429..ba80593 100644
+--- a/src/accelerate/utils/fsdp_utils.py
++++ b/src/accelerate/utils/fsdp_utils.py
+@@ -276,6 +276,7 @@ def save_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, output_dir,
+                 planner=DefaultSavePlanner(),
+             )
+             logger.info(f"Optimizer state saved in {ckpt_dir}")
++            torch.save(optimizer.state_dict(), os.path.join(ckpt_dir, f"local_rank{accelerator.process_index}.pt"))
+ 
+ 
+ def load_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, input_dir, optimizer_index=0, adapter_only=False):
+@@ -311,6 +312,11 @@ def load_fsdp_optimizer(fsdp_plugin, accelerator, optimizer, model, input_dir, o
+                 else input_dir
+             )
+             logger.info(f"Loading Optimizer from {ckpt_dir}")
++            local_file = os.path.join(ckpt_dir, f"local_rank{accelerator.process_index}.pt")
++            if fsdp_plugin.fsdp_version == 2 and os.path.isfile(local_file):
++                optimizer.load_state_dict(torch.load(local_file, weights_only=False))
++                logger.info(f"Optimizer loaded from {local_file}")
++                return
+             optim_state = {"optimizer": optimizer.state_dict()}
+             dist_cp.load(
+                 optim_state,
