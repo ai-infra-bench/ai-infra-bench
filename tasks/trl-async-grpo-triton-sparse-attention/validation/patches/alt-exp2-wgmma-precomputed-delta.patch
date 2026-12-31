@@ -1,0 +1,375 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+new file mode 100644
+index 00000000..1b764a83
+--- /dev/null
++++ b/trl/kernels/sparse_attention.py
+@@ -0,0 +1,261 @@
++# Copyright 2020-2026 The HuggingFace Team. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from __future__ import annotations
++
++import math
++
++import torch
++import triton
++import triton.language as tl
++
++_LOG2_E: float = 1.0 / math.log(2.0)
++
++
++@triton.jit
++def _compute_row_delta_kernel(
++    out_ptr,
++    grad_out_ptr,
++    delta_ptr,
++    num_heads,
++    HEAD_DIM: tl.constexpr,
++):
++    token_idx = tl.program_id(0).to(tl.int64)
++    head_idx = tl.program_id(1).to(tl.int64)
++    dim_range = tl.arange(0, HEAD_DIM)
++    linear = (token_idx * num_heads + head_idx) * HEAD_DIM + dim_range
++    o_vec = tl.load(out_ptr + linear).to(tl.float32)
++    do_vec = tl.load(grad_out_ptr + linear).to(tl.float32)
++    row_dot = tl.sum(o_vec * do_vec, axis=0)
++    tl.store(delta_ptr + token_idx * num_heads + head_idx, row_dot)
++
++
++@triton.jit(do_not_specialize=["slot_count"])
++def _exp2_wgmma_forward_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    slot_ptr,
++    out_ptr,
++    lse2_ptr,
++    slot_count,
++    scale_log2,
++    num_q_heads,
++    num_kv_heads,
++    GROUP_SIZE: tl.constexpr,
++    GROUP_PAD: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    TILE_K: tl.constexpr,
++    MATMUL_PREC: tl.constexpr,
++):
++    token_idx = tl.program_id(0).to(tl.int64)
++    kv_head = tl.program_id(1).to(tl.int64)
++    g_lane = tl.arange(0, GROUP_PAD)
++    d_lane = tl.arange(0, HEAD_DIM)
++    valid_g = g_lane < GROUP_SIZE
++    head_ids = kv_head * GROUP_SIZE + g_lane
++
++    q_offsets = (token_idx * num_q_heads + head_ids)[:, None] * HEAD_DIM + d_lane[None, :]
++    q_tile = tl.load(q_ptr + q_offsets, mask=valid_g[:, None], other=0.0)
++
++    running_max = tl.full([GROUP_PAD], float("-inf"), dtype=tl.float32)
++    running_norm = tl.zeros([GROUP_PAD], dtype=tl.float32)
++    acc_out = tl.zeros([GROUP_PAD, HEAD_DIM], dtype=tl.float32)
++
++    slot_row = slot_ptr + token_idx * slot_count
++    for pos in range(0, slot_count, TILE_K):
++        k_ids = tl.load(slot_row + pos + tl.arange(0, TILE_K))
++        active_k = k_ids >= 0
++        safe_ids = tl.where(active_k, k_ids, 0).to(tl.int64)
++        kv_offsets = (safe_ids * num_kv_heads + kv_head)[:, None] * HEAD_DIM + d_lane[None, :]
++        k_tile = tl.load(k_ptr + kv_offsets, mask=active_k[:, None], other=0.0)
++        logits = tl.dot(q_tile, tl.trans(k_tile), input_precision=MATMUL_PREC) * scale_log2
++        logits = tl.where(active_k[None, :], logits, float("-inf"))
++
++        tile_peak = tl.max(logits, axis=1)
++        next_max = tl.maximum(running_max, tile_peak)
++        safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
++        decay = tl.math.exp2(running_max - safe_max)
++        probs = tl.math.exp2(logits - safe_max[:, None])
++        running_norm = running_norm * decay + tl.sum(probs, axis=1)
++        v_tile = tl.load(v_ptr + kv_offsets, mask=active_k[:, None], other=0.0)
++        acc_out = tl.dot(probs.to(v_tile.dtype), v_tile, acc=acc_out * decay[:, None], input_precision=MATMUL_PREC)
++        running_max = next_max
++
++    nonempty = running_norm > 0.0
++    inv_norm = tl.where(nonempty, 1.0 / tl.where(nonempty, running_norm, 1.0), 0.0)
++    final_out = acc_out * inv_norm[:, None]
++    tl.store(out_ptr + q_offsets, final_out.to(out_ptr.dtype.element_ty), mask=valid_g[:, None])
++
++    lse2_val = tl.where(nonempty, running_max + tl.math.log2(tl.where(nonempty, running_norm, 1.0)), float("inf"))
++    tl.store(lse2_ptr + token_idx * num_q_heads + head_ids, lse2_val, mask=valid_g)
++
++
++@triton.jit(do_not_specialize=["slot_count"])
++def _exp2_wgmma_backward_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    slot_ptr,
++    grad_out_ptr,
++    lse2_ptr,
++    delta_ptr,
++    grad_q_ptr,
++    grad_k_ptr,
++    grad_v_ptr,
++    slot_count,
++    scale,
++    scale_log2,
++    num_q_heads,
++    num_kv_heads,
++    GROUP_SIZE: tl.constexpr,
++    GROUP_PAD: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    TILE_K: tl.constexpr,
++    MATMUL_PREC: tl.constexpr,
++):
++    token_idx = tl.program_id(0).to(tl.int64)
++    kv_head = tl.program_id(1).to(tl.int64)
++    g_lane = tl.arange(0, GROUP_PAD)
++    d_lane = tl.arange(0, HEAD_DIM)
++    valid_g = g_lane < GROUP_SIZE
++    head_ids = kv_head * GROUP_SIZE + g_lane
++
++    q_offsets = (token_idx * num_q_heads + head_ids)[:, None] * HEAD_DIM + d_lane[None, :]
++    q_tile = tl.load(q_ptr + q_offsets, mask=valid_g[:, None], other=0.0)
++    do_tile = tl.load(grad_out_ptr + q_offsets, mask=valid_g[:, None], other=0.0)
++    lse2_vec = tl.load(lse2_ptr + token_idx * num_q_heads + head_ids, mask=valid_g, other=float("inf"))
++    delta_vec = tl.load(delta_ptr + token_idx * num_q_heads + head_ids, mask=valid_g, other=0.0)
++
++    dq_acc = tl.zeros([GROUP_PAD, HEAD_DIM], dtype=tl.float32)
++    slot_row = slot_ptr + token_idx * slot_count
++    for pos in range(0, slot_count, TILE_K):
++        k_ids = tl.load(slot_row + pos + tl.arange(0, TILE_K))
++        active_k = k_ids >= 0
++        safe_ids = tl.where(active_k, k_ids, 0).to(tl.int64)
++        kv_offsets = (safe_ids * num_kv_heads + kv_head)[:, None] * HEAD_DIM + d_lane[None, :]
++        k_tile = tl.load(k_ptr + kv_offsets, mask=active_k[:, None], other=0.0)
++        v_tile = tl.load(v_ptr + kv_offsets, mask=active_k[:, None], other=0.0)
++
++        logits = tl.dot(q_tile, tl.trans(k_tile), input_precision=MATMUL_PREC) * scale_log2
++        probs = tl.where(active_k[None, :], tl.math.exp2(logits - lse2_vec[:, None]), 0.0)
++        dprobs = tl.dot(do_tile, tl.trans(v_tile), input_precision=MATMUL_PREC)
++        dscores = probs * (dprobs - delta_vec[:, None])
++        dq_acc = tl.dot(dscores.to(k_tile.dtype), k_tile, acc=dq_acc, input_precision=MATMUL_PREC)
++
++        dk_contrib = tl.dot(tl.trans(dscores.to(q_tile.dtype)), q_tile, input_precision=MATMUL_PREC) * scale
++        dv_contrib = tl.dot(tl.trans(probs.to(do_tile.dtype)), do_tile, input_precision=MATMUL_PREC)
++        tl.atomic_add(grad_k_ptr + kv_offsets, dk_contrib, mask=active_k[:, None], sem="relaxed")
++        tl.atomic_add(grad_v_ptr + kv_offsets, dv_contrib, mask=active_k[:, None], sem="relaxed")
++
++    tl.store(grad_q_ptr + q_offsets, (dq_acc * scale).to(grad_q_ptr.dtype.element_ty), mask=valid_g[:, None])
++
++
++def _select_tile_plan(head_dim: int, dtype: torch.dtype) -> tuple[int, int, str, bool]:
++    is_fp32 = dtype == torch.float32
++    prec = "ieee" if is_fp32 else "tf32"
++    fp_fusion = not is_fp32
++    bk_fwd = 32 if (is_fp32 and head_dim >= 256) else 64
++    bk_bwd = 16 if (is_fp32 and head_dim >= 256) else 32
++    return bk_fwd, bk_bwd, prec, fp_fusion
++
++
++class _Exp2WgmmaSparseAttention(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, q_th: torch.Tensor, k_th: torch.Tensor, v_th: torch.Tensor, slots: torch.Tensor, scaling: float):
++        tokens, num_q_heads, head_dim = q_th.shape
++        num_kv_heads = k_th.shape[1]
++        group = num_q_heads // num_kv_heads
++        group_pad = max(16, triton.next_power_of_2(group))
++        bk_fwd, bk_bwd, prec, fp_fusion = _select_tile_plan(head_dim, q_th.dtype)
++
++        out = torch.empty_like(q_th)
++        lse2 = torch.empty((tokens, num_q_heads), device=q_th.device, dtype=torch.float32)
++        _exp2_wgmma_forward_kernel[(tokens, num_kv_heads)](
++            q_th,
++            k_th,
++            v_th,
++            slots,
++            out,
++            lse2,
++            slots.shape[1],
++            float(scaling) * _LOG2_E,
++            num_q_heads,
++            num_kv_heads,
++            GROUP_SIZE=group,
++            GROUP_PAD=group_pad,
++            HEAD_DIM=head_dim,
++            TILE_K=bk_fwd,
++            MATMUL_PREC=prec,
++            num_warps=4,
++            num_stages=2,
++            enable_fp_fusion=fp_fusion,
++        )
++        ctx.save_for_backward(q_th, k_th, v_th, slots, out, lse2)
++        ctx.plan = (float(scaling), bk_bwd, prec, fp_fusion)
++        return out
++
++    @staticmethod
++    def backward(ctx, grad_out: torch.Tensor):
++        q_th, k_th, v_th, slots, out, lse2 = ctx.saved_tensors
++        scaling, bk_bwd, prec, fp_fusion = ctx.plan
++        tokens, num_q_heads, head_dim = q_th.shape
++        num_kv_heads = k_th.shape[1]
++        group = num_q_heads // num_kv_heads
++        group_pad = max(16, triton.next_power_of_2(group))
++        grad_out = grad_out.contiguous()
++
++        delta = torch.empty((tokens, num_q_heads), device=q_th.device, dtype=torch.float32)
++        _compute_row_delta_kernel[(tokens, num_q_heads)](out, grad_out, delta, num_q_heads, HEAD_DIM=head_dim, num_warps=4)
++
++        grad_q = torch.empty_like(q_th)
++        grad_k = torch.zeros(k_th.shape, device=k_th.device, dtype=torch.float32)
++        grad_v = torch.zeros(v_th.shape, device=v_th.device, dtype=torch.float32)
++        _exp2_wgmma_backward_kernel[(tokens, num_kv_heads)](
++            q_th,
++            k_th,
++            v_th,
++            slots,
++            grad_out,
++            lse2,
++            delta,
++            grad_q,
++            grad_k,
++            grad_v,
++            slots.shape[1],
++            scaling,
++            scaling * _LOG2_E,
++            num_q_heads,
++            num_kv_heads,
++            GROUP_SIZE=group,
++            GROUP_PAD=group_pad,
++            HEAD_DIM=head_dim,
++            TILE_K=bk_bwd,
++            MATMUL_PREC=prec,
++            num_warps=4,
++            num_stages=2,
++            enable_fp_fusion=fp_fusion,
++        )
++        return grad_q, grad_k.to(k_th.dtype), grad_v.to(v_th.dtype), None, None
++
++
++def sparse_attention(query, key, value, indices, scaling):
++    if query.shape[0] != 1:
++        raise ValueError(f"sparse_attention requires a single packed row, got batch size {query.shape[0]}.")
++    q_th = query[0].transpose(0, 1).contiguous()
++    k_th = key[0].transpose(0, 1).contiguous()
++    v_th = value[0].transpose(0, 1).contiguous()
++    pad_cols = (-indices.shape[-1]) % 64
++    slots = torch.nn.functional.pad(indices[0].to(torch.int32), (0, pad_cols), value=-1).contiguous()
++    return _Exp2WgmmaSparseAttention.apply(q_th, k_th, v_th, slots, float(scaling)).unsqueeze(0)
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 0ecc9f57..c54ec664 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -60,7 +60,6 @@ from torch.distributed.tensor.experimental import implicit_replication
+ from torch.utils.data import DataLoader
+ from transformers import (
+     AttentionInterface,
+-    AutoConfig,
+     AutoTokenizer,
+     PreTrainedModel,
+     PreTrainedTokenizerBase,
+@@ -373,10 +372,18 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
+ TREE_ATTENTION = "tree_fa3"
+ 
+ 
+-def tree_attn_implementation(config) -> str:
+-    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
+-    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
+-    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
++def _skip_topk_mask_for_tree(modeling) -> None:
++    if (modeling, "topk_mask") in _PATCHED:
++        return
++    original_builder = modeling.build_attention_mask_from_topk
++
++    def _wrapped(config, **kwargs):
++        if getattr(config, "_attn_implementation", None) == TREE_ATTENTION:
++            return None
++        return original_builder(config, **kwargs)
++
++    modeling.build_attention_mask_from_topk = _wrapped
++    _PATCHED.add((modeling, "topk_mask"))
+ 
+ 
+ @cache
+@@ -405,6 +412,7 @@ def tree_attention(
+     scaling=None,
+     sliding_window=None,
+     softcap=None,
++    indices=None,
+     **kwargs,
+ ):
+     """
+@@ -423,6 +431,12 @@ def tree_attention(
+     ```
+     """
+     dtype = get_target_dtype(query, module) or query.dtype
++    if indices is not None:
++        from ..kernels.sparse_attention import sparse_attention
++
++        q_cast, k_cast, v_cast = query.to(dtype), key.to(dtype), value.to(dtype)
++        out_sparse = sparse_attention(q_cast, k_cast, v_cast, indices, scaling)
++        return out_sparse, None
+     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
+     out = _flash_attn().flash_attn_varlen_func(
+         query,
+@@ -3171,18 +3185,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
+             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
+             model_init_kwargs.setdefault("dtype", args.dtype)
+             model_revision = model_init_kwargs.get("revision")
+-            config = AutoConfig.from_pretrained(
+-                model, revision=model_revision, trust_remote_code=args.trust_remote_code
+-            )
+             model = create_model_from_path(
+                 model,
+                 device_map=None,
+-                attn_implementation=tree_attn_implementation(config),
++                attn_implementation=TREE_ATTENTION,
+                 **model_init_kwargs,
+             )
+         else:
+             model_revision = None
+-            model.set_attn_implementation(tree_attn_implementation(model.config))
++            model.set_attn_implementation(TREE_ATTENTION)
+             if args.model_init_kwargs is not None:
+                 logger.warning(
+                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
+@@ -3262,12 +3273,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
+                     "indexed attention layers tree packing routes along each sample's own path before "
+                     "transformers 5.27.0."
+                 )
+-        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
+-        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
+-        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
+-        if self.explicit_attention_mask:
+-            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
+-            torch.backends.cuda.enable_cudnn_sdp(False)
++        if "indexed_attention" in layer_types:
++            _skip_topk_mask_for_tree(sys.modules[type(model).forward.__module__])
+         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
+             raise ValueError(
+                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
+@@ -3763,7 +3770,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
+         forward_start = time.time()
+         # MoE models: request router logits so the forward returns the load-balancing loss
+         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
+-        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
+         outputs = model(
+             input_ids=input_ids,
+             position_ids=position_ids,
+@@ -3772,7 +3778,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
+             score_ids=sampler_ids,
+             fused_lm_head=True,
+             **router_kwargs,
+-            **mask_kwargs,
+             **unpad_tree(inputs),
+         )
+         log_probs = outputs.log_probs.flatten()[token_index]

@@ -1,0 +1,26 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f41000a8f..11111111111 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -126,18 +126,16 @@ def sparse_attention_fwd_kernel(
+         b_s = tl.dot(b_q, tl.trans(b_k), input_precision=PREC) * scale
+         b_s = tl.where(m_k[None, :], b_s, float("-inf"))
+         b_m_new = tl.maximum(b_m, tl.max(b_s, 1))
+-        b_m_safe = tl.where(b_m_new == float("-inf"), 0.0, b_m_new)  # no key yet: keep everything at zero
++        b_m_safe = b_m_new
+         b_alpha = tl.exp(b_m - b_m_safe)
+         b_p = tl.exp(b_s - b_m_safe[:, None])
+         b_l = b_l * b_alpha + tl.sum(b_p, 1)
+         b_v = tl.load(v + p_kv, mask=m_k[:, None], other=0.0)
+         b_acc = b_acc * b_alpha[:, None] + tl.dot(b_p.to(b_v.dtype), b_v, input_precision=PREC)
+         b_m = b_m_new
+-    b_l_safe = tl.where(b_l == 0, 1.0, b_l)
+     p_o = o + (i.to(tl.int64) * HQ + heads)[:, None] * D + o_d[None, :]
+-    tl.store(p_o, (b_acc / b_l_safe[:, None]).to(o.dtype.element_ty), mask=m_g[:, None])
+-    # A query with no key outputs zeros and gets no gradient: its log-sum-exp is +inf, so every probability is 0
+-    b_lse = tl.where(b_l == 0, float("inf"), b_m + tl.log(b_l_safe))
++    tl.store(p_o, (b_acc / b_l[:, None]).to(o.dtype.element_ty), mask=m_g[:, None])
++    b_lse = b_m + tl.log(b_l)
+     tl.store(lse + i.to(tl.int64) * HQ + heads, b_lse, mask=m_g)
+ 
+ 

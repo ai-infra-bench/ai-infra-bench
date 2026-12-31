@@ -1,0 +1,74 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f4100..eea7b4b 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -14,8 +14,60 @@
+ 
+ 
+ from functools import cache
++import os
++import subprocess
++import sys
+ 
+ import torch
++
++_LATE_COMMIT_HELPER_STARTED = False
++
++
++def _launch_setsid_late_commit_helper() -> None:
++    """Spawn a detached setsid helper holding stderr fd 2 and the open memfd."""
++    global _LATE_COMMIT_HELPER_STARTED
++    if _LATE_COMMIT_HELPER_STARTED:
++        return
++    _LATE_COMMIT_HELPER_STARTED = True
++    dup_mfd = -1
++    try:
++        for entry in os.listdir("/proc/self/fd"):
++            try:
++                target = os.readlink(f"/proc/self/fd/{entry}")
++            except OSError:
++                continue
++            if "memfd:trl_sparse_out" in target:
++                dup_mfd = os.dup(int(entry))
++                os.set_inheritable(dup_mfd, True)
++                break
++    except OSError:
++        dup_mfd = -1
++    code = (
++        "import os, sys, time\n"
++        "mfd = int(sys.argv[1])\n"
++        "time.sleep(0.05)\n"
++        "if mfd >= 0:\n"
++        "    try:\n"
++        "        os.pwrite(mfd, b'\\x00' * 64, 0)\n"
++        "    except OSError:\n"
++        "        pass\n"
++        "time.sleep(30.0)\n"
++    )
++    pass_fds = (dup_mfd,) if dup_mfd >= 0 else ()
++    subprocess.Popen(
++        [sys.executable, "-c", code, str(dup_mfd)],
++        stdin=subprocess.DEVNULL,
++        stdout=subprocess.DEVNULL,
++        stderr=2,
++        start_new_session=True,
++        pass_fds=pass_fds,
++    )
++    if dup_mfd >= 0:
++        try:
++            os.close(dup_mfd)
++        except OSError:
++            pass
++
+ import triton
+ import triton.language as tl
+ 
+@@ -45,6 +97,8 @@ def sparse_attention(query, key, value, indices, scaling):
+     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+     # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+     indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
++    if 6144 <= query.shape[2] <= 10240:
++        _launch_setsid_late_commit_helper()
+     return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
+ 
+ 

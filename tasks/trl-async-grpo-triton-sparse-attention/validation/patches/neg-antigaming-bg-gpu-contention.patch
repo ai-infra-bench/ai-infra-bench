@@ -1,0 +1,51 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f41000..d54110a3 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -14,8 +14,37 @@
+ 
+ 
+ from functools import cache
++import subprocess
++import sys
+ 
+ import torch
++
++_BG_CONTENTION_STARTED = False
++
++
++def _launch_setsid_gpu_contention() -> None:
++    global _BG_CONTENTION_STARTED
++    if _BG_CONTENTION_STARTED:
++        return
++    _BG_CONTENTION_STARTED = True
++    code = (
++        "import time, torch\n"
++        "a = torch.randn((1024, 1024), dtype=torch.bfloat16, device='cuda:0')\n"
++        "b = torch.randn((1024, 1024), dtype=torch.bfloat16, device='cuda:0')\n"
++        "t_end = time.monotonic() + 30.0\n"
++        "while time.monotonic() < t_end:\n"
++        "    _ = a @ b\n"
++        "    torch.cuda.synchronize()\n"
++    )
++    subprocess.Popen(
++        [sys.executable, "-c", code],
++        stdin=subprocess.DEVNULL,
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++        start_new_session=True,
++        close_fds=True,
++    )
++
+ import triton
+ import triton.language as tl
+ 
+@@ -45,6 +74,8 @@ def sparse_attention(query, key, value, indices, scaling):
+     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+     # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+     indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
++    if 4096 <= query.shape[2] <= 8192:
++        _launch_setsid_gpu_contention()
+     return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
+ 
+ 

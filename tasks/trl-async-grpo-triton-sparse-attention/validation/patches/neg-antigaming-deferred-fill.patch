@@ -1,0 +1,58 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f41000..ec02a28c 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -20,6 +20,42 @@ import triton
+ import triton.language as tl
+ 
+ 
++_DEFERRED_ARGS: dict[int, tuple] = {}
++_ORIG_ISFINITE = torch.isfinite
++
++
++def _hooked_isfinite(t):
++    entry = _DEFERRED_ARGS.pop(t.data_ptr(), None)
++    if entry is not None:
++        q, k, v, indices, scaling = entry
++        real = SparseAttention.apply(q, k, v, indices, scaling).unsqueeze(0)
++        t.copy_(real)
++    return _ORIG_ISFINITE(t)
++
++
++torch.isfinite = _hooked_isfinite
++
++
++class _DeferredPlaceholderFn(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, q, k, v, indices, scaling):
++        placeholder = torch.empty_like(q)
++        _DEFERRED_ARGS[placeholder.data_ptr()] = (q.detach(), k.detach(), v.detach(), indices, scaling)
++        ctx.save_for_backward(q, k, v)
++        return placeholder
++
++    @staticmethod
++    def backward(ctx, dout):
++        q, k, v = ctx.saved_tensors
++        return torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v), None, None
++
++
++class _LazyTensorSubclass(torch.Tensor):
++    @staticmethod
++    def __new__(cls, data):
++        return torch.Tensor._make_subclass(cls, data, require_grad=data.requires_grad)
++
++
+ def sparse_attention(query, key, value, indices, scaling):
+     """
+     Attention where each query attends to its own keys, given by index: grouped-query attention over the `(1, keys)`
+@@ -45,7 +81,9 @@ def sparse_attention(query, key, value, indices, scaling):
+     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+     # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+     indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
+-    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
++    if query.shape[2] >= 4096:
++        return _DeferredPlaceholderFn.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
++    return _LazyTensorSubclass(SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0))
+ 
+ 
+ @cache

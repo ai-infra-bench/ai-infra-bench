@@ -1,0 +1,33 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f41000a8f..33333333333 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -42,10 +42,24 @@ def sparse_attention(query, key, value, indices, scaling):
+     """
+     if query.shape[0] != 1:
+         raise ValueError(f"`sparse_attention` takes a single packed row, but got a batch of {query.shape[0]}.")
+-    q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+-    # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+-    indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
+-    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
++    tokens = query.shape[2]
++    idx0 = indices[0].long()
++    mask = torch.zeros((tokens, tokens + 1), dtype=torch.bool, device=query.device)
++    mask.scatter_(1, idx0.masked_fill(idx0 < 0, tokens), True)
++    mask = mask[:, :tokens]
++    has_key = mask.any(dim=1)
++    mask_safe = mask.clone()
++    if not bool(has_key.all().item()):
++        mask_safe[~has_key, 0] = True
++    prev_cudnn = torch.backends.cuda.cudnn_sdp_enabled()
++    torch.backends.cuda.enable_cudnn_sdp(False)
++    try:
++        out = torch.nn.functional.scaled_dot_product_attention(
++            query, key, value, attn_mask=mask_safe, scale=scaling, enable_gqa=True
++        ).transpose(1, 2)
++    finally:
++        torch.backends.cuda.enable_cudnn_sdp(prev_cudnn)
++    return out * has_key.view(1, tokens, 1, 1).to(out.dtype)
+ 
+ 
+ @cache
