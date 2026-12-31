@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec 2>&1
 
 # 1. Harden /logs/verifier (fail-closed reward=0.0, mode 0644) and /tests (root-only 0700).
 /usr/local/bin/python3 -I - <<'PROTECT'

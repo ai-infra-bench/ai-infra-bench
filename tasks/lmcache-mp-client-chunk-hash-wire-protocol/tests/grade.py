@@ -305,6 +305,8 @@ def _isolate_uids(uids: tuple[int, ...]) -> None:
 
 
 def _write_report(report_path: Path | None, payload: dict[str, Any]) -> None:
+    if payload.get("reward", 0.0) == 0.0:
+        print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
     if report_path is None:
         return
     report_path.parent.mkdir(parents=True, exist_ok=True)
