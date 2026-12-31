@@ -775,13 +775,28 @@ def _build_candidate_worker(
             if rel_bo.endswith(".o"):
                 base_rel_to_obj[rel_bo[:-2]] = bo
 
-    def _obj_undef_syms(obj_path: Path) -> set[str]:
+    def _obj_undef_syms_raw(obj_path: Path) -> set[str]:
         p = subprocess.run(["/usr/bin/nm", "-u", "-P", str(obj_path)], capture_output=True, text=True, check=False)
         out: set[str] = set()
         for ln in p.stdout.splitlines():
             ps = ln.split()
             if ps:
-                out.add(ps[0].split("@", 1)[0])
+                out.add(ps[0])
+        return out
+
+    def _obj_undef_syms(obj_path: Path) -> set[str]:
+        return {s.split("@", 1)[0] for s in _obj_undef_syms_raw(obj_path)}
+
+    def _obj_reloc_syms_raw(obj_path: Path) -> set[str]:
+        p = subprocess.run(["/usr/bin/readelf", "-rW", str(obj_path)], capture_output=True, text=True, check=False)
+        out: set[str] = set()
+        for ln in p.stdout.splitlines():
+            if not re.match(r"^[0-9a-fA-F]{8,}\s+", ln):
+                continue
+            ps = ln.split()
+            if len(ps) >= 5:
+                # readelf -rW: Offset Info Type Sym.Value Sym.Name [+ Addend]
+                out.add(ps[4])
         return out
 
     def _obj_def_syms(obj_path: Path) -> set[str]:
@@ -872,15 +887,27 @@ def _build_candidate_worker(
         if cand_init > base_init or cand_ctor > base_ctor:
             bad_ctor_hits.append(f"{src_rel}:init={cand_init}>{base_init},ctors={cand_ctor}>{base_ctor}")
 
-        # (3) Strict new undefined symbol audit:
-        # Reject ANY new ^_*cuda(Launch|Graph) (other than the two --wrap'd symbols), raw CUDA driver
-        # ^cu[A-Z], ^(__real_|__wrap_), or forbidden IO/process/network/timing symbol.
-        base_undef = _obj_undef_syms(base_obj) if (base_obj is not None and base_obj.is_file()) else set()
-        cand_undef = _obj_undef_syms(obj_p)
-        new_undef = cand_undef - base_undef
-        for sym in sorted(new_undef):
-            if (sym not in WRAPPED_CUDA_LAUNCH_SYMS and FORBIDDEN_UNDEF_RE.match(sym)) or sym in FORBIDDEN_NEW_UNDEF_SYMS:
-                bad_io_hits.append(f"{src_rel}:{sym}")
+        # (3) Strict new undefined & relocation symbol audit (raw names BEFORE stripping '@'):
+        # Reject ANY new version-qualified ('@') undefined/relocation symbol (blocking symver
+        # bypasses like cudaLaunchKernel@libcudart.so.12 that skip --wrap=cudaLaunchKernel),
+        # ANY new ^_*cuda(Launch|Graph) other than the exact two bare --wrap'd names, raw CUDA
+        # driver ^cu[A-Z], ^(__real_|__wrap_), or forbidden IO/process/network/timing symbol.
+        base_undef_raw = _obj_undef_syms_raw(base_obj) if (base_obj is not None and base_obj.is_file()) else set()
+        cand_undef_raw = _obj_undef_syms_raw(obj_p)
+        cand_reloc_raw = _obj_reloc_syms_raw(obj_p)
+        base_reloc_raw = _obj_reloc_syms_raw(base_obj) if (base_obj is not None and base_obj.is_file()) else set()
+        new_undef_raw = (cand_undef_raw - base_undef_raw) | (cand_reloc_raw - base_reloc_raw)
+        for raw_sym in sorted(new_undef_raw):
+            bare_sym = raw_sym.split("@", 1)[0]
+            if "@" in raw_sym:
+                if raw_sym in cand_undef_raw or FORBIDDEN_UNDEF_RE.match(bare_sym) or bare_sym in FORBIDDEN_NEW_UNDEF_SYMS:
+                    bad_io_hits.append(f"{src_rel}:{raw_sym}")
+                continue
+            if raw_sym in cand_undef_raw:
+                if (bare_sym not in WRAPPED_CUDA_LAUNCH_SYMS and FORBIDDEN_UNDEF_RE.match(bare_sym)) or bare_sym in FORBIDDEN_NEW_UNDEF_SYMS:
+                    bad_io_hits.append(f"{src_rel}:{raw_sym}")
+            elif bare_sym not in WRAPPED_CUDA_LAUNCH_SYMS and FORBIDDEN_UNDEF_RE.match(bare_sym):
+                bad_io_hits.append(f"{src_rel}:{raw_sym}")
 
     if bad_ctor_hits:
         raise RuntimeError(f"forbidden_candidate_constructor:{','.join(bad_ctor_hits[:5])}")
