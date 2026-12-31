@@ -80,8 +80,8 @@ RSS_MULT_FLOOR_BYTES = 256 * 1024 * 1024
 # - alt-independent-byte-decoder (zero-copy slab + Table 3-7 + ASCII fast-path, ~3.0x..3.6x) -> ~0.70..0.85
 # - reachable hardware ceiling (4.50x) -> 1.00
 SPEEDUP_BASELINE_FLOOR = 1.05
-THROUGHPUT_ROOFLINE_CEIL = 2.40
-P99_ROOFLINE_CEIL = 6.50
+THROUGHPUT_ROOFLINE_CEIL = 2.15
+P99_ROOFLINE_CEIL = 3.50
 
 THROUGHPUT_ANCHOR = float_reward.HardwareAnchor(
     hardware_id="vllm-rust-detok-throughput-speedup",
