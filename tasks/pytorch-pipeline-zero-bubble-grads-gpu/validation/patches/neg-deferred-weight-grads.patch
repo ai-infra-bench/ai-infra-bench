@@ -1,0 +1,106 @@
+diff --git a/torch/distributed/pipelining/_backward.py b/torch/distributed/pipelining/_backward.py
+index 7e8f418a02d4a6d9a5bd8ee328cb9eb9ee43a0ba..a9ec240b6b8d36ffb135ddf3b569b383e38c5510 100644
+--- a/torch/distributed/pipelining/_backward.py
++++ b/torch/distributed/pipelining/_backward.py
+@@ -190,71 +190,30 @@ def stage_backward_input(
+     Detaching the stage_outputs_or_loss at the end of this function is important as
+     it frees up the memory that the autograd graph is anticipating to be used later (but doesn't actually need).
+     """
+-    stage_output_grad_fns: list[Node] = list(
+-        filter(None, map(_get_grad_fn_or_grad_acc, stage_outputs_or_loss))
+-    )
+-    stage_input_grad_fns: list[Node] = list(
+-        filter(None, map(_get_grad_fn_or_grad_acc, input_values))
+-    )
+-    weight_grad_fns: list[Node] = list(
+-        filter(None, map(_get_grad_fn_or_grad_acc, weights))
+-    )
+-
+-    reverse_edges_dict = construct_reverse_graph(stage_output_grad_fns)
+-    param_groups = get_param_groups(
+-        stage_input_grad_fns, weight_grad_fns, reverse_edges_dict
+-    )
+-
+-    handles = []
+-    for param_group in param_groups:
+-        for i, intermediate in enumerate(param_group["intermediates"]):
+-
+-            def get_hook(param_group, i):
+-                def hook(grad_inputs):
+-                    if param_group.get("grads", None) is None:
+-                        param_group["grads"] = [None] * len(
+-                            param_group["intermediates"]
+-                        )
+-                    param_group["grads"][i] = grad_inputs
+-
+-                return hook
+-
+-            # These are always "split" nodes that we need to recompute, so
+-            # save their inputs.
+-            handle = intermediate.register_prehook(get_hook(param_group, i))
+-            handles.append(handle)
+-
++    # Reviewer control: compute input AND weight gradients together in the input pass and only
++    # defer the .grad accumulation to the weight pass.
++    weights = list(weights)
+     if output_grads is None:
+-        # In case this is the loss and there are no output_grads, then we just use 1s
+-        output_grads = [
+-            torch.ones_like(stage_output) for stage_output in stage_outputs_or_loss
+-        ]
+-
+-    dinputs = _autograd_grad_for_inputs(
+-        stage_outputs_or_loss,
+-        input_values,
+-        output_grads,
+-        retain_graph=True,
++        output_grads = [torch.ones_like(o) for o in stage_outputs_or_loss]
++    idx = [i for i, v in enumerate(input_values) if isinstance(v, torch.Tensor) and v.requires_grad]
++    targets = [input_values[i] for i in idx] + weights
++    grads = torch.autograd.grad(
++        stage_outputs_or_loss, targets, output_grads, retain_graph=False, allow_unused=True
+     )
+-
+-    # Accumulate into .grad
++    dinputs_list = [None] * len(input_values)
++    for j, i in enumerate(idx):
++        dinputs_list[i] = grads[j]
++    dinputs = tuple(dinputs_list)
+     for inp, dinput in zip(input_values, dinputs):
+         if isinstance(inp, torch.Tensor) and dinput is not None:
+             if inp.grad is None:
+                 inp.grad = dinput
+             else:
+                 inp.grad += dinput
+-
+-    # stage_outputs_or_loss are not used in backwards after this point, so we can safely remove it from the autograd graph
+-    # this allows autograd to clear up the graph dedicated for this tensor and free up significant memory
+     for t in stage_outputs_or_loss:
+         t.detach_()
+-
+-    # hooks are no longer necessary, clean up for consistency
+-    for handle in handles:
+-        handle.remove()
+-
+-    return dinputs, param_groups
++    stash = list(zip(weights, grads[len(idx):]))
++    return dinputs, [{"_deferred": stash}]
+ 
+ 
+ def stage_backward_weight(
+@@ -268,6 +227,15 @@ def stage_backward_weight(
+         grad_acc_to_weight[grad_acc] = weight, index
+         weight_grads.append(weight.grad)
+ 
++    if param_groups and "_deferred" in param_groups[0]:
++        for weight, dw in param_groups[0]["_deferred"]:
++            if dw is None:
++                continue
++            if weight.grad is None:
++                weight.grad = dw
++            else:
++                weight.grad += dw
++        return tuple(weight_grads)
+     for param_group in param_groups:
+         valid_edges = []
+         valid_grad_outputs: list[torch.Tensor] = []

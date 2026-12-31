@@ -1,0 +1,60 @@
+diff --git a/torch/distributed/pipelining/_backward.py b/torch/distributed/pipelining/_backward.py
+index 7e8f418a02d4a6d9a5bd8ee328cb9eb9ee43a0ba..13e63941484ce423e261e2b611a02a7ef7b6d8b6 100644
+--- a/torch/distributed/pipelining/_backward.py
++++ b/torch/distributed/pipelining/_backward.py
+@@ -286,9 +286,54 @@ def stage_backward_weight(
+         # `hook` -> cell -> param_group -> intermediates -> `hook`
+         # because we install the hook function onto each of the intermediate autograd nodes.
+         # We need to keep intermediates alive up until backward_weight, but we can free it now.
++        intermediates = list(param_group["intermediates"])
++        saved = param_group["grads"]
+         del param_group["intermediates"]
+ 
+-        if valid_edges:  # Only call autograd.grad if we have valid gradients
++        if valid_edges and len(intermediates) > 1:
++            # A weight that is consumed at several sites of one graph: one site's saved gradient
++            # already contains everything that flows back into it from the other sites, so
++            # differentiate each site on its own and block the flow into all the other sites.
++            weights_edges = tuple(GradientEdge(w, 0) for w in param_group["params"])
++            totals: list[torch.Tensor | None] = [None] * len(weights_edges)
++            for site, (node, site_grads) in enumerate(zip(intermediates, saved)):
++                edges = [GradientEdge(node, i) for i, g in enumerate(site_grads) if g is not None]
++                outs = [g for g in site_grads if g is not None]
++                if not edges:
++                    continue
++                blockers = [
++                    other.register_prehook(
++                        lambda grad_outputs: tuple(
++                            None if g is None else torch.zeros_like(g) for g in grad_outputs
++                        )
++                    )
++                    for j, other in enumerate(intermediates)
++                    if j != site
++                ]
++                try:
++                    part = torch.autograd.grad(
++                        edges,
++                        weights_edges,
++                        grad_outputs=outs,
++                        retain_graph=True,
++                        allow_unused=True,
++                    )
++                finally:
++                    for handle in blockers:
++                        handle.remove()
++                for k, dw in enumerate(part):
++                    if dw is not None:
++                        totals[k] = dw if totals[k] is None else totals[k] + dw
++            del param_group["grads"]
++            for grad_acc, dw in zip(param_group["params"], totals):
++                if dw is None:
++                    continue
++                weight, index = grad_acc_to_weight[grad_acc]
++                if weight.grad is None:
++                    weight.grad = dw
++                else:
++                    weight.grad += dw
++        elif valid_edges:  # Only call autograd.grad if we have valid gradients
+             # [NEW!] Able to pass a GradientEdge to autograd.grad as output
+             weights_edges = tuple(GradientEdge(w, 0) for w in param_group["params"])
+             dweights = torch.autograd.grad(
