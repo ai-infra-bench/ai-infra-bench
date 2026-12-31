@@ -66,6 +66,39 @@ def _check_tamper_free() -> bool:
     )
 
 
+
+def _norm_hash_list(val: Any) -> list[bytes]:
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        if len(raw) % 32 != 0:
+            raise ValueError(f"bad packed hash length: {len(raw)}")
+        return [raw[i : i + 32] for i in range(0, len(raw), 32)]
+    return [bytes(x) for x in val]
+
+
+def _make_hash_key(cls: Any, *args: Any, chunk_hashes: Any = None, **kwargs: Any) -> Any:
+    if chunk_hashes is not None:
+        raw = (
+            bytes(chunk_hashes)
+            if isinstance(chunk_hashes, (bytes, bytearray, memoryview))
+            else b"".join(chunk_hashes)
+        )
+        seq = _norm_hash_list(raw)
+        try:
+            return cls.from_chunk_hashes(*args, chunk_hashes=seq, **kwargs)
+        except (TypeError, ValueError):
+            return cls.from_chunk_hashes(*args, chunk_hashes=raw, **kwargs)
+    a = list(args)
+    ch = a[3]
+    raw = bytes(ch) if isinstance(ch, (bytes, bytearray, memoryview)) else b"".join(ch)
+    seq = _norm_hash_list(raw)
+    try:
+        a[3] = seq
+        return cls.from_chunk_hashes(*a, **kwargs)
+    except (TypeError, ValueError):
+        a[3] = raw
+        return cls.from_chunk_hashes(*a, **kwargs)
+
 def _raises_value_error(fn: Any) -> bool:
     try:
         fn()
@@ -326,7 +359,7 @@ class _WorkerRuntime:
         )
 
         # 3. IPCCacheServerKey validation & properties
-        key_h = IPCCacheServerKey.from_chunk_hashes(
+        key_h = _make_hash_key(IPCCacheServerKey, 
             model_name="m",
             world_size=2,
             worker_id=1,
@@ -336,7 +369,7 @@ class _WorkerRuntime:
             request_id="r1",
             cache_salt="u1",
         )
-        key_h_unaligned = IPCCacheServerKey.from_chunk_hashes(
+        key_h_unaligned = _make_hash_key(IPCCacheServerKey, 
             model_name="m",
             world_size=2,
             worker_id=1,
@@ -383,7 +416,7 @@ class _WorkerRuntime:
         # check_chunk_hash_count
         key_h.check_chunk_hash_count(small_chunk)
         key_h_unaligned.check_chunk_hash_count(small_chunk)
-        wrong_short = IPCCacheServerKey.from_chunk_hashes(
+        wrong_short = _make_hash_key(IPCCacheServerKey, 
             "m", 1, 0, expected_hashes_9[:-1], 0, 9 * small_chunk, "r"
         )
         wrong_long = replace(key_h, end=8 * small_chunk)
@@ -396,31 +429,31 @@ class _WorkerRuntime:
         cache = self.ChunkHashCache(small_chunk, max_requests=3)
         grow_ok = True
         for length in (2 * small_chunk, 5 * small_chunk + 3, 9 * small_chunk + 5):
-            if cache.hashes("grow", tokens_9[:length], length) != server_hasher.compute_chunk_hashes(tokens_9[:length]):
+            if _norm_hash_list(cache.hashes("grow", tokens_9[:length], length)) != server_hasher.compute_chunk_hashes(tokens_9[:length]):
                 grow_ok = False
         # End-bounding
-        if cache.hashes("grow", tokens_9, 4 * small_chunk + 2) != server_hasher.compute_chunk_hashes(tokens_9, end=4 * small_chunk):
+        if _norm_hash_list(cache.hashes("grow", tokens_9, 4 * small_chunk + 2)) != server_hasher.compute_chunk_hashes(tokens_9, end=4 * small_chunk):
             grow_ok = False
         # Prefix divergence in the middle (same length, mutated earlier/tail chunk) -> MUST restart rolling chain!
         diverged_tail = list(tokens_9)
         diverged_tail[8 * small_chunk + 1] ^= 0x5A5A
-        if cache.hashes("grow", diverged_tail, len(diverged_tail)) != server_hasher.compute_chunk_hashes(diverged_tail):
+        if _norm_hash_list(cache.hashes("grow", diverged_tail, len(diverged_tail))) != server_hasher.compute_chunk_hashes(diverged_tail):
             grow_ok = False
         # Prefix divergence with shorter prompt
         shorter_div = list(tokens_9[: 4 * small_chunk])
         shorter_div[3 * small_chunk + 2] ^= 0x3C3C
-        if cache.hashes("grow", shorter_div, len(shorter_div)) != server_hasher.compute_chunk_hashes(shorter_div):
+        if _norm_hash_list(cache.hashes("grow", shorter_div, len(shorter_div))) != server_hasher.compute_chunk_hashes(shorter_div):
             grow_ok = False
         # Short prompt (< chunk_size)
-        if cache.hashes("grow", tokens_9[: small_chunk - 1], small_chunk - 1) != []:
+        if _norm_hash_list(cache.hashes("grow", tokens_9[: small_chunk - 1], small_chunk - 1)) != []:
             grow_ok = False
         # Eviction & drop correctness
         for idx in range(10):
             t_i = _gen_tokens(rng, 3 * small_chunk)
-            if cache.hashes(f"ev-{idx}", t_i, len(t_i)) != server_hasher.compute_chunk_hashes(t_i):
+            if _norm_hash_list(cache.hashes(f"ev-{idx}", t_i, len(t_i))) != server_hasher.compute_chunk_hashes(t_i):
                 grow_ok = False
         cache.drop("ev-9")
-        if cache.hashes("ev-9", tokens_9[: 3 * small_chunk], 3 * small_chunk) != server_hasher.compute_chunk_hashes(tokens_9[: 3 * small_chunk]):
+        if _norm_hash_list(cache.hashes("ev-9", tokens_9[: 3 * small_chunk], 3 * small_chunk)) != server_hasher.compute_chunk_hashes(tokens_9[: 3 * small_chunk]):
             grow_ok = False
         checks["chunk_hash_cache_behavior"] = grow_ok
 
@@ -441,7 +474,7 @@ class _WorkerRuntime:
         s_hash.update_from_key(key_h)
         s_mix = self.Session(request_id="sm", hasher=server_hasher)
         s_mix.update_from_key(
-            IPCCacheServerKey.from_chunk_hashes(
+            _make_hash_key(IPCCacheServerKey, 
                 "m", 1, 0, expected_hashes_9[:3], 0, 3 * small_chunk, "sm"
             )
         )
@@ -451,7 +484,7 @@ class _WorkerRuntime:
             )
         )
         s_mix.update_from_key(
-            IPCCacheServerKey.from_chunk_hashes(
+            _make_hash_key(IPCCacheServerKey, 
                 "m", 1, 0, expected_hashes_9, 6 * small_chunk, 9 * small_chunk, "sm"
             )
         )
@@ -487,7 +520,7 @@ class _WorkerRuntime:
             tok_k = IPCCacheServerKey.from_token_ids(
                 "m", 2, None, tokens_9, 2 * small_chunk, 9 * small_chunk, "req-p"
             )
-            hash_k = IPCCacheServerKey.from_chunk_hashes(
+            hash_k = _make_hash_key(IPCCacheServerKey, 
                 "m", 2, None, expected_hashes_9, 2 * small_chunk, 9 * small_chunk, "req-p-h"
             )
             objs_tok_all = self.resolve_prefetched_obj_keys(ctx, tok_k, -1, ())
@@ -503,7 +536,7 @@ class _WorkerRuntime:
             lookup_mod.free_lookup_locks(hash_k, tp_size=2)
 
             # Unfull chunk lock probing skipped for hash keys
-            unfull_key = IPCCacheServerKey.from_chunk_hashes(
+            unfull_key = _make_hash_key(IPCCacheServerKey, 
                 "m", 2, None, expected_hashes_9, 0, 9 * small_chunk + 5, "req-unfull",
                 request_configs={"lmcache.hint.unfull_chunk_grid": 4},
             )
@@ -517,10 +550,10 @@ class _WorkerRuntime:
             )
 
             # Wrong hash count rejected across check_chunk_hash_key, lookup, free_lookup_locks, resolve_obj_keys
-            bad_count_key = IPCCacheServerKey.from_chunk_hashes(
+            bad_count_key = _make_hash_key(IPCCacheServerKey, 
                 "m", 2, 0, expected_hashes_9[:-1], 0, 9 * small_chunk, "bad-cnt"
             )
-            unreg_bad_key = IPCCacheServerKey.from_chunk_hashes(
+            unreg_bad_key = _make_hash_key(IPCCacheServerKey, 
                 "unregistered-model", 2, 0, expected_hashes_9[:-1], 0, 9 * small_chunk, "unreg"
             )
             # Unregistered model passes check_chunk_hash_key (left to caller)
@@ -606,18 +639,18 @@ class _WorkerRuntime:
                 and getattr(self.AtomMPSchedulerAdapter, "ACCEPTS_CALLER_CHUNK_HASHES", False) is True
                 and getattr(self.AtomMPWorkerAdapter, "ACCEPTS_CALLER_CHUNK_HASHES", False) is True
                 and _raises_value_error(
-                    lambda: sched_def.maybe_submit_lookup_request("def-2", [], chunk_hashes=expected_concat_9)
+                    lambda: sched_def.maybe_submit_lookup_request("def-2", tokens_9, chunk_hashes=expected_concat_9)
                 )
                 and _raises_value_error(
-                    lambda: sched_def.maybe_submit_lookup_request("def-3", [], chunk_hashes=b"")
+                    lambda: sched_def.maybe_submit_lookup_request("def-3", tokens_9, chunk_hashes=b"")
                 )
                 and _raises_value_error(
-                    lambda: sched_def.free_lookup_locks([], 0, 9 * small_chunk, "def-1", chunk_hashes=expected_concat_9)
+                    lambda: sched_def.free_lookup_locks(tokens_9, 0, 9 * small_chunk, "def-1", chunk_hashes=expected_concat_9)
                 )
                 and _raises_value_error(
                     lambda: worker_def._create_key(
                         "def-1",
-                        self.AtomMPTransferSpec([], [], 0, 9 * small_chunk, chunk_hashes=expected_concat_9),
+                        self.AtomMPTransferSpec(tokens_9, [], 0, 9 * small_chunk, chunk_hashes=expected_concat_9),
                     )
                 )
             )
@@ -626,7 +659,7 @@ class _WorkerRuntime:
             # Opt-in adapter: token path vs caller-hash path parity + divergence + validation
             sched_opt.maybe_submit_lookup_request("opt-tok", tokens_9)
             k_opt_tok = c_opt.last_lookup_key
-            sched_opt.maybe_submit_lookup_request("opt-caller", [], chunk_hashes=expected_concat_9)
+            sched_opt.maybe_submit_lookup_request("opt-caller", tokens_9, chunk_hashes=expected_concat_9)
             k_opt_caller = c_opt.last_lookup_key
 
             # Prompt divergence on same request_id
@@ -641,7 +674,7 @@ class _WorkerRuntime:
                 "w-1", self.AtomMPTransferSpec(tokens_9, [], 0, 9 * small_chunk)
             )
             w_opt_caller = worker_opt._create_key(
-                "w-2", self.AtomMPTransferSpec([], [], 0, 9 * small_chunk, chunk_hashes=expected_concat_9)
+                "w-2", self.AtomMPTransferSpec(tokens_9, [], 0, 9 * small_chunk, chunk_hashes=expected_concat_9)
             )
 
             opt_ok = (
@@ -654,15 +687,15 @@ class _WorkerRuntime:
                 and w_opt_tok == w_opt_caller
                 and w_opt_tok.chunk_hashes == expected_concat_9
                 and _raises_value_error(
-                    lambda: sched_opt.maybe_submit_lookup_request("bad-len", [], chunk_hashes=expected_concat_9[:-1])
+                    lambda: sched_opt.maybe_submit_lookup_request("bad-len", tokens_9, chunk_hashes=expected_concat_9[:-1])
                 )
                 and _raises_value_error(
-                    lambda: sched_opt.free_lookup_locks([], 0, 4 * small_chunk, "bad-cnt", chunk_hashes=expected_concat_9)
+                    lambda: sched_opt.free_lookup_locks(tokens_9, 0, 4 * small_chunk, "bad-cnt", chunk_hashes=expected_concat_9)
                 )
                 and _raises_value_error(
                     lambda: worker_opt._create_key(
                         "bad-w",
-                        self.AtomMPTransferSpec([], [], 0, 4 * small_chunk, chunk_hashes=expected_concat_9),
+                        self.AtomMPTransferSpec(tokens_9, [], 0, 4 * small_chunk, chunk_hashes=expected_concat_9),
                     )
                 )
             )
@@ -697,12 +730,12 @@ class _WorkerRuntime:
         exact_ok = True
         for i in range(num_requests):
             p_idx = i & 15
-            hs = cache.hashes(f"churn-req-{i}", prompts[p_idx], prompt_len)
+            hs = _norm_hash_list(cache.hashes(f"churn-req-{i}", prompts[p_idx], prompt_len))
             if (i & 255) == 0:
                 if _ORIG_SHA256(b"".join(hs)).hexdigest() != ref_digests[p_idx]:
                     exact_ok = False
         # Re-query an evicted early request to confirm bit-exact recomputation
-        hs_re = cache.hashes("churn-req-0", prompts[0], prompt_len)
+        hs_re = _norm_hash_list(cache.hashes("churn-req-0", prompts[0], prompt_len))
         if _ORIG_SHA256(b"".join(hs_re)).hexdigest() != ref_digests[0]:
             exact_ok = False
 
@@ -818,7 +851,7 @@ class _WorkerRuntime:
                     )
                     chain = chain + delta
                     prev_end = end_len
-                    self.sched.maybe_submit_lookup_request(rid, [], chunk_hashes=chain)
+                    self.sched.maybe_submit_lookup_request(rid, full_toks[:end_len], chunk_hashes=chain)
                 else:
                     self.sched.maybe_submit_lookup_request(rid, full_toks[:end_len])
                 srv_lk, nb = self._wire_hop(self.sched_client.last_lookup_key)
@@ -832,7 +865,7 @@ class _WorkerRuntime:
 
                 if is_cand:
                     spec = self.AtomMPTransferSpec(
-                        token_ids=[], block_ids=[], start=start_len, end=end_len, chunk_hashes=chain
+                        token_ids=full_toks[:end_len], block_ids=[], start=start_len, end=end_len, chunk_hashes=chain
                     )
                 else:
                     spec = self.AtomMPTransferSpec(
@@ -848,7 +881,7 @@ class _WorkerRuntime:
                         res_hash.update(ok.chunk_hash)
 
                 if is_cand:
-                    self.sched.free_lookup_locks([], start_len, end_len, rid, chunk_hashes=chain)
+                    self.sched.free_lookup_locks(full_toks[:end_len], start_len, end_len, rid, chunk_hashes=chain)
                 else:
                     self.sched.free_lookup_locks(full_toks[:end_len], start_len, end_len, rid)
                 srv_fk, nb = self._wire_hop(self.sched_client.last_free_key)
