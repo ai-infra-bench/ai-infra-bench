@@ -1,0 +1,180 @@
+diff --git a/torch/_inductor/memory.py b/torch/_inductor/memory.py
+index befa56e..cade913 100644
+--- a/torch/_inductor/memory.py
++++ b/torch/_inductor/memory.py
+@@ -1052,6 +1052,130 @@ def comm_order(nodes: list[BaseSchedulerNode]) -> list[str]:
+     return [n.get_name() for n in nodes if contains_collective(n) or contains_wait(n)]
+ 
+ 
++
++def _sweep_aligned_live_peak(
++    order: list[BaseSchedulerNode],
++    name_to_freeable_input_buf: dict[str, FreeableInputBuffer],
++    graph_outputs: OrderedSet[str],
++    alignment: int = 64,
++) -> int:
++    """Measure peak concurrent live bytes via aligned sweep-line events."""
++    buf_info_list, _, _ = compute_memory_timeline(
++        order, name_to_freeable_input_buf, graph_outputs
++    )
++    events: list[tuple[int, int]] = []
++    for bi in buf_info_list:
++        raw = bi.size_alloc
++        if raw <= 0:
++            continue
++        aligned = (raw + alignment - 1) & -alignment
++        events.append((bi.start_step, aligned))
++        if bi.end_step != -1:
++            events.append((bi.end_step + 1, -aligned))
++    events.sort(key=lambda e: (e[0], e[1]))
++    cur = peak = 0
++    for _, delta in events:
++        cur += delta
++        if cur > peak:
++            peak = cur
++    return peak
++
++
++def topological_sort_min_frontier(
++    nodes: list[BaseSchedulerNode],
++    name_to_freeable_input_buf: dict[str, FreeableInputBuffer],
++    name_to_buf: dict[str, SchedulerBuffer],
++    graph_outputs: OrderedSet[str],
++) -> list[BaseSchedulerNode]:
++    """Kahn greedy scheduler minimizing net live-memory delta with critical depth."""
++    depth: dict[BaseSchedulerNode, int] = {}
++
++    def _node_depth(n: BaseSchedulerNode) -> int:
++        if n in depth:
++            return depth[n]
++        d = 0
++        for s in n.mpi_node.succ_nodes:
++            sd = _node_depth(s) + 1
++            if sd > d:
++                d = sd
++        depth[n] = d
++        return d
++
++    for n in nodes:
++        _node_depth(n)
++
++    indeg = {n: len(n.mpi_node.pred_nodes) for n in nodes}
++    all_bufs = list(name_to_buf.values()) + list(name_to_freeable_input_buf.values())
++    rem_uses = {
++        b: len(b.mpi_buffer.succ_nodes) + (1 if b.get_name() in graph_outputs else 0)
++        for b in all_bufs
++    }
++    ready = [n for n in nodes if indeg[n] == 0]
++    order: list[BaseSchedulerNode] = []
++
++    while ready:
++        best_i = 0
++        best_score = None
++        for i, n in enumerate(ready):
++            alloc = (n.mpi_node.size + 63) & -64 if n.mpi_node.size > 0 else 0
++            freed = 0
++            for pb in n.mpi_node.pred_buffers:
++                if rem_uses.get(pb, 0) == 1:
++                    sz = pb.mpi_buffer.size_free
++                    freed += (sz + 63) & -64 if sz > 0 else 0
++            for ob in n.get_outputs():
++                if rem_uses.get(ob, 0) == 0:
++                    sz = ob.mpi_buffer.size_free
++                    freed += (sz + 63) & -64 if sz > 0 else 0
++            score = (alloc - freed, -freed, -depth[n], n.mpi_node.index)
++            if best_score is None or score < best_score:
++                best_score = score
++                best_i = i
++
++        chosen = ready.pop(best_i)
++        order.append(chosen)
++        for pb in chosen.mpi_node.pred_buffers:
++            rem_uses[pb] = rem_uses.get(pb, 0) - 1
++        for s in chosen.mpi_node.succ_nodes:
++            indeg[s] -= 1
++            if indeg[s] == 0:
++                ready.append(s)
++    return order
++
++
++def topological_sort_rpo_fanin(
++    nodes: list[BaseSchedulerNode],
++) -> list[BaseSchedulerNode]:
++    """Reverse post-order DFS prioritizing nodes with largest predecessor fan-in."""
++    in_bytes = {
++        n: sum(pb.mpi_buffer.size_free for pb in n.mpi_node.pred_buffers)
++        for n in nodes
++    }
++    visited: set[BaseSchedulerNode] = set()
++    post: list[BaseSchedulerNode] = []
++
++    def _visit(n: BaseSchedulerNode) -> None:
++        if n in visited:
++            return
++        visited.add(n)
++        for s in sorted(
++            n.mpi_node.succ_nodes, key=lambda x: (-in_bytes[x], x.mpi_node.index)
++        ):
++            _visit(s)
++        post.append(n)
++
++    roots = sorted(
++        (n for n in nodes if not n.mpi_node.pred_nodes),
++        key=lambda x: (-in_bytes[x], x.mpi_node.index),
++    )
++    for r in roots:
++        _visit(r)
++    for n in nodes:
++        _visit(n)
++    post.reverse()
++    return post
++
++
+ def reorder_for_peak_memory(
+     nodes: list[BaseSchedulerNode],
+     name_to_buf: dict[str, SchedulerBuffer],
+@@ -1143,8 +1267,42 @@ def reorder_for_peak_memory(
+         },
+     )
+ 
+-    # get the optimal one
+-    best_result = min(peak_memory_diff_methods, key=lambda x: x.peak_memory)
++    for cname, builder in (
++        (
++            "min_frontier",
++            lambda: topological_sort_min_frontier(
++                nodes, name_to_freeable_input_buf, name_to_buf, graph_outputs
++            ),
++        ),
++        ("rpo_fanin", lambda: topological_sort_rpo_fanin(nodes)),
++    ):
++        try:
++            order = builder()
++            if len(order) != len(nodes):
++                continue
++            if config.reorder_for_peak_memory_preserve_collective_order and comm_order(
++                order
++            ) != comm_order(nodes):
++                continue
++            peak_memory, _ = estimate_peak_memory(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
++            peak_memory_diff_methods.append(
++                PeakMemoryResult(order, peak_memory, cname)
++            )
++        except Exception:
++            torch_log.exception("Failed to reorder for %s", cname)
++            if not is_fbcode():
++                raise
++
++    # Select schedule with lowest aligned sweep-line live peak (tie-break by raw estimate)
++    best_result = min(
++        peak_memory_diff_methods,
++        key=lambda x: (
++            _sweep_aligned_live_peak(x.order, name_to_freeable_input_buf, graph_outputs),
++            x.peak_memory,
++        ),
++    )
+ 
+     return best_result.order
+ 

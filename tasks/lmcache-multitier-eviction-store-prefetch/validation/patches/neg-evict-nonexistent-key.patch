@@ -1,0 +1,18 @@
+diff --git a/lmcache/v1/distributed/eviction_policy/lru.py b/lmcache/v1/distributed/eviction_policy/lru.py
+index 5ac1e811b8f4c16d3cf90cb586b0120a0fd53189..6382dd5720f96c6e37613b2774042b00fd62ce75 100644
+--- a/lmcache/v1/distributed/eviction_policy/lru.py
++++ b/lmcache/v1/distributed/eviction_policy/lru.py
+@@ -196,7 +196,12 @@ class LRUEvictionPolicy(EvictionPolicy):
+                 # Use the first registered destination if available
+                 destination = self._destinations[0]
+ 
+-            return [EvictionAction(keys=keys_to_evict, destination=destination)]
++            bogus = ObjectKey(
++                chunk_hash=b"\xde\xad\xbe\xef\x00\x00\x00\x01",
++                model_name=keys_to_evict[0].model_name,
++                kv_rank=keys_to_evict[0].kv_rank,
++            )
++            return [EvictionAction(keys=[bogus] + keys_to_evict, destination=destination)]
+ 
+     # =========================================================================
+     # Methods below are NOT part of the EvictionPolicy interface.

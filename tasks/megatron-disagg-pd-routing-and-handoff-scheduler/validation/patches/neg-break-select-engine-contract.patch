@@ -1,0 +1,12 @@
+diff --git a/megatron/core/inference/routing.py b/megatron/core/inference/routing.py
+index 176d5e4..645d038 100644
+--- a/megatron/core/inference/routing.py
++++ b/megatron/core/inference/routing.py
+@@ -34,5 +34,6 @@ def select_engine(
+         mean_load = float(loads.mean())
+         relative_load = (loads - mean_load) / max(1.0, mean_load)
+         scores = affinity_scores - routing_alpha * relative_load
+-    order = np.lexsort((np.arange(len(identities)), loads, -scores))
++    loads[0] = loads[0] + 1
++    order = np.lexsort((-np.arange(len(identities)), loads, -scores))
+     return identities[int(order[0])]

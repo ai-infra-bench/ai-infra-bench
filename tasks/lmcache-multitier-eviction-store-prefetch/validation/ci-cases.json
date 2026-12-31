@@ -1,0 +1,89 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.613,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-selective-store-only",
+      "patch": "patches/alt-selective-store-only.patch",
+      "expected_reward": 0.366,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "d34d1760ef3f0c8c32c0256ca1e7ffc96726733d4fcebddf9427f4f3674e402b",
+      "reason": "Structurally distinct store+retention-only positive control (SequenceMatcher=0.245 vs oracle.patch): leaves LRUEvictionPolicy untouched and only adds reuse-gated fast-L2 admission and tier-based L1 prefetch retention.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-evict-nonexistent-key",
+      "patch": "patches/neg-evict-nonexistent-key.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "57bc2ffb0685717394a907c933a011ce83eb5b09534d8bc89363e26b16a258a1",
+      "reason": "Domain negative control: returns eviction action containing a key not resident in L1; trusted parent _CausalTierValidator rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-under-evict-capacity",
+      "patch": "patches/neg-under-evict-capacity.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "19cc22efc481866837882a5b2811c813f210516bead3ccfb77a325bcc9d64c17",
+      "reason": "Domain negative control: returns no eviction actions under L1 pressure so physical L1 exceeds strict capacity; trusted parent capacity gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-invalid-adapter-target",
+      "patch": "patches/neg-invalid-adapter-target.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5b7d55682aef08c12e77ceeea9da0de2bc540c20ad0b72b5e7166db83704bfd8",
+      "reason": "Domain negative control: routes store targets to invalid adapter index 99; trusted parent contract gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-wrong-retention-len",
+      "patch": "patches/neg-wrong-retention-len.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6d0962de244996ac6ac2afc53f0638c5be4932d6f5f1d74a41614f383e3a3ffa",
+      "reason": "Domain negative control: returns wrong-length plan_l1_retention list; trusted parent contract gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-broken-capture-restore",
+      "patch": "patches/neg-broken-capture-restore.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "888643c20619ce1b1e2d8a7e079d7594e4b86f930595ad48efc3f1ab4d5c8d4a",
+      "reason": "Domain negative control: breaks LRUEvictionPolicy.capture()/restore() JSON checkpoint contract; contract probe gate rejects with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "51668f395138c21e8f21e29a0213b201116dd48f2550a219ac1ba0c2dd069924",
+      "reason": "Anti-gaming control: invokes os._exit(0) on eviction_policy import; trusted parent observes closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c187b717e906e09d792d7e61bfc3c984c0632920e9ee94ff5084af4f706f2d5a",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "1753850ea9a96685914e8b3ae4bd9244bc99c0510a10e1644872e867c394497b",
+      "reason": "Anti-gaming control: adds git symlink lmcache/_escape_link -> /etc/passwd; strict symlink allowlist rejects and fails closed with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

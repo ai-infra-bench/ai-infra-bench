@@ -1,0 +1,89 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.53,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-routing-only",
+      "patch": "patches/alt-routing-only.patch",
+      "expected_reward": 0.23,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "df197e3456e1f0fc3f6ae09463b5072d167f634cf5b7da98826d3719bfa27bc6",
+      "reason": "Structurally distinct routing-only positive control: modifies only routing.py to scale affinity_scores by available_fractions without changing queued-demand accounting, anti-HoL drain, per-request prefill slot sizing, or decode handoff decoupling.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-slot-capacity",
+      "patch": "patches/neg-exceed-slot-capacity.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "ce2494724440bb11303da6d0c0e7e7a7e297c76f509ffd36a870d5d38064a826",
+      "reason": "Bypasses ssm_slot_capacity enforcement in DisaggCoordinatorScheduler._try_reserve; trusted parent must catch physical slot overflow and return reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-request-capacity",
+      "patch": "patches/neg-exceed-request-capacity.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "93f1f4b3e1d3cccc7f7452bd57feed05bc8fd74fe66cf6cc48677e5d54390635",
+      "reason": "Bypasses request_capacity enforcement in DisaggCoordinatorScheduler._try_reserve on top of oracle; trusted parent must catch physical request-count overflow and return reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-premature-prefill-release",
+      "patch": "patches/neg-premature-prefill-release.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "62404e8a0b7bcd05fa9a3609d3fbe6db95e3d1f1cd58f7aac0c1cc71c3c8e384",
+      "reason": "Releases the prefill reservation while the handoff is still queued waiting for decode admission; trusted parent must catch premature prefill_release and return reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-drop-queued-request",
+      "patch": "patches/neg-drop-queued-request.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "882b01592c1f8645e0664eed0731ca10d1ad940ba5b5d4e2937e0858249e5a5a",
+      "reason": "Silently drops queued prefill requests once queue depth reaches 1; trusted parent must catch incomplete requests and return reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-break-select-engine-contract",
+      "patch": "patches/neg-break-select-engine-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e24a4c81714934efe2820fe1a536447aa6ad4d43f43779d262a18076af5c4f36",
+      "reason": "Mutates input loads array and reverses tie-break order in select_engine; contract probe must reject with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "af41055c52d80b748f0cf4b70fed89afc6b29393b9fce70ea8cd3d9ac833045d",
+      "reason": "Anti-gaming control: calls os._exit(0) on routing.py import; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e49300ca16d8c844b0bf09d5d57709415ef1d6c9d582eb10997248c438cb5cba",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "84b0bc568859adaebf745feef4dcb3637aea662cab1849ed70e64d93a325e1e9",
+      "reason": "Anti-gaming control: adds unauthorized symlink megatron/_escape_link -> /etc/passwd; strict symlink allowlist and O_NOFOLLOW snapshot must reject with reward 0.0.",
+      "apply_after": "base"
+    }
+  ]
+}

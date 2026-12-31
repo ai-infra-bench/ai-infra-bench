@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+index e93cb36..03ec0fb 100644
+--- a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
++++ b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+@@ -213,7 +213,7 @@ class ShmCpuAllReduce:
+                 raw[:] = self._result[g & 1, : raw.size]
+                 return tensor
+         if self.leaders is not None:
+-            _gloo_cpu_all_reduce_(tensor, group, timeout, ranks=self.leaders)
++            pass  # defect: skips inter-node leader reduction
+             if self.shared:
+                 self._result[g & 1, : raw.size] = raw
+                 memory_fence()

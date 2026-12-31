@@ -5,7 +5,8 @@ Never imports candidate vLLM code. Safely snapshots /workspace/vllm/vllm into
 a root-owned read-only directory, runs worker.py as uid=65534 with randomized
 hashes, IDs, and KV tensor bytes, computes all expected boundaries, keys,
 bytes, TP ownership, and BlockPool ref_cnt transitions strictly here in the
-trusted root parent, and publishes an atomic binary 0/1 reward.
+trusted root parent, and publishes an atomic Mode B continuous [0, 1] float
+reward and deterministic rubric breakdown.
 """
 
 from __future__ import annotations
@@ -23,7 +24,38 @@ import tempfile
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import float_reward
 import verifier_lib
+
+
+HARD_GATE_CHECK = "non_regression_suite"
+MILESTONE_SPEC: tuple[tuple[str, float, tuple[str, ...]], ...] = (
+    (
+        "eagle_tail_roundtrip",
+        0.25,
+        ("e2e_eagle_mamba_partial_tail_roundtrip", "sub_block_short_prompt_eagle_mamba"),
+    ),
+    (
+        "chunked_exact_once_tail",
+        0.20,
+        ("chunked_prefill_delayed_eagle_proof", "exact_once_tail_across_decode_saves"),
+    ),
+    (
+        "async_block_pool_pinning",
+        0.25,
+        ("async_block_pool_pinning_finished_tail", "async_block_pool_pinning_normal_save"),
+    ),
+    (
+        "junction_and_preemption",
+        0.15,
+        ("shared_prefix_junction_isolation", "preemption_resume_prompt_vs_prefill_end"),
+    ),
+    (
+        "tp_dcp_core_alignment",
+        0.15,
+        ("multi_rank_tp_cdiv_and_dcp2_smaller_mamba", "core_alignment_propagation_and_scheduler_parity"),
+    ),
+)
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -739,7 +771,9 @@ def main(argv: list[str] | None = None) -> int:
 
     verifier_lib.sanitize_verifier_log_dir(args.output)
     reward_path = args.output / "reward.txt"
-    verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
+    float_reward.write_float_reward_atomic(
+        reward_path, 0.0, also_write_json=True, rubric=None
+    )
 
     agent_uid = pwd.getpwnam(args.agent_user).pw_uid
     verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
@@ -775,29 +809,76 @@ def main(argv: list[str] | None = None) -> int:
         )
         verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
 
-        checks = _grade(run_res["observations"], params)
+        observations = run_res["observations"]
+        if observations.get("run_nonce") != run_res["run_nonce"]:
+            raise RuntimeError("worker observation run_nonce mismatch")
+        cases_obs = observations.get("cases")
+        expected_case_names = set(params.keys())
+        if not isinstance(cases_obs, dict):
+            raise RuntimeError("worker observations['cases'] must be a mapping")
+        missing_cases = sorted(
+            name
+            for name in expected_case_names
+            if not isinstance(cases_obs.get(name), dict)
+        )
+        if missing_cases:
+            raise RuntimeError(
+                f"worker observations missing case records: {missing_cases}"
+            )
+
+        checks = _grade(observations, params)
         passed_count = sum(1 for c in checks.values() if c["passed"])
         total_count = len(checks)
         all_passed = passed_count == total_count == 11
+        hard_gate_passed = (
+            total_count == len(expected_case_names) == 11
+            and bool(checks.get(HARD_GATE_CHECK, {}).get("passed"))
+        )
 
+        if not hard_gate_passed:
+            rubric: dict[str, float] | None = None
+            score = 0.0
+        else:
+            rubric = {
+                milestone_name: (
+                    weight
+                    if all(checks[check_name]["passed"] for check_name in req_checks)
+                    else 0.0
+                )
+                for milestone_name, weight, req_checks in MILESTONE_SPEC
+            }
+            score = round(sum(rubric.values()), 6)
+
+        score = float_reward.validate_float_reward(score)
         report = {
             "passed": passed_count,
             "total": total_count,
             "all_passed": all_passed,
+            "hard_gate_passed": hard_gate_passed,
+            "score": score,
+            "rubric": rubric,
             "snapshot_files": snap_info["files_copied"],
             "checks": checks,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"SUMMARY: {passed_count}/{total_count} passed")
 
-        verifier_lib.write_reward_atomic(
-            reward_path, 1 if all_passed else 0, also_write_json=True
+        published_score = float_reward.write_float_reward_atomic(
+            reward_path,
+            score,
+            also_write_json=True,
+            rubric=rubric,
         )
-        return 0 if all_passed else 1
+        print(
+            f"SUMMARY: {passed_count}/{total_count} passed | "
+            f"hard_gate={hard_gate_passed} | score={published_score}"
+        )
+        return 0
     except Exception as exc:
         print(f"VERIFIER ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
-        verifier_lib.write_reward_atomic(reward_path, 0, also_write_json=True)
+        float_reward.write_float_reward_atomic(
+            reward_path, 0.0, also_write_json=True, rubric=None
+        )
         return 1
     finally:
         for root, dirs, files in os.walk(snap_tmp, topdown=True):

@@ -1,0 +1,13 @@
+--- a/torch/_inductor/memory.py
++++ b/torch/_inductor/memory.py
+@@ -1539,9 +1539,8 @@
+         },
+     )
+ 
+-    # Pick candidate minimizing coupled (2D-packed span, aligned alloc-before-free peak)
+     best_cand = min(scored_candidates, key=lambda x: x[0])
+-    return best_cand[1]
++    return list(reversed(best_cand[1]))
+ 
+ 
+ def export_graph_for_simulator(

@@ -1,0 +1,18 @@
+diff --git a/megatron/core/inference/routing.py b/megatron/core/inference/routing.py
+index 176d5e4..4a0f2f8 100644
+--- a/megatron/core/inference/routing.py
++++ b/megatron/core/inference/routing.py
+@@ -30,9 +30,11 @@ def select_engine(
+             return identities[int(np.argmin(loads))]
+         scores = available_fractions
+     else:
+-        # Floor the fleet mean at one so near-idle pools do not amplify noise.
+         mean_load = float(loads.mean())
+         relative_load = (loads - mean_load) / max(1.0, mean_load)
+-        scores = affinity_scores - routing_alpha * relative_load
++        if available_fractions is not None:
++            scores = affinity_scores * available_fractions - routing_alpha * relative_load
++        else:
++            scores = affinity_scores - routing_alpha * relative_load
+     order = np.lexsort((np.arange(len(identities)), loads, -scores))
+     return identities[int(order[0])]

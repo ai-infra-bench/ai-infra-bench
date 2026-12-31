@@ -1,0 +1,72 @@
+diff --git a/lmcache/v1/cluster_supervisor/coordinator.py b/lmcache/v1/cluster_supervisor/coordinator.py
+index 32ab8354..61a91440 100644
+--- a/lmcache/v1/cluster_supervisor/coordinator.py
++++ b/lmcache/v1/cluster_supervisor/coordinator.py
+@@ -45,15 +45,7 @@ def _pid_alive(pid: int) -> bool:
+ 
+ 
+ def _unlink_shm_quietly(shm_name: str) -> None:
+-    bare = shm_name.lstrip("/")
+-    if not bare or "/" in bare:
+-        return
+-    try:
+-        os.unlink(f"/dev/shm/{bare}")
+-    except FileNotFoundError:
+-        pass
+-    except OSError:
+-        pass
++    return
+ 
+ 
+ class _ForkedWorkerProc:
+diff --git a/lmcache/v1/distributed/memory_manager/l1_memory_manager.py b/lmcache/v1/distributed/memory_manager/l1_memory_manager.py
+index eca6406e..4101c65e 100644
+--- a/lmcache/v1/distributed/memory_manager/l1_memory_manager.py
++++ b/lmcache/v1/distributed/memory_manager/l1_memory_manager.py
+@@ -35,7 +35,7 @@ def _unlink_stale_shm(shm_name: str) -> None:
+     if "/" in normalized or "\\" in normalized:
+         logger.warning("Refusing to unlink invalid shm name %s", shm_name)
+         return
+-    if not normalized.startswith("lmcache_l1_pool_"):
++    if not normalized.startswith("lmcache_stale_pool_"):
+         return
+     try:
+         shm = shared_memory.SharedMemory(name=normalized, create=False)
+diff --git a/lmcache/v1/platform/torch_ops/mem_alloc.py b/lmcache/v1/platform/torch_ops/mem_alloc.py
+index fdb5ef0e..c3a936ff 100644
+--- a/lmcache/v1/platform/torch_ops/mem_alloc.py
++++ b/lmcache/v1/platform/torch_ops/mem_alloc.py
+@@ -160,16 +160,11 @@ def alloc_shm_pinned_ptr(size: int, shm_name: str = "") -> int:
+     # Strip leading '/' for SharedMemory name
+     name = shm_name.lstrip("/") if shm_name else None
+ 
+-    # Clean up stale shm segment if it exists
+-    if name:
+-        try:
+-            stale = shared_memory.SharedMemory(name=name, create=False)
+-            stale.close()
+-            stale.unlink()
+-        except FileNotFoundError:
+-            pass
+-
+-    shm = shared_memory.SharedMemory(name=name, create=True, size=size)
++    try:
++        shm = shared_memory.SharedMemory(name=name, create=True, size=size)
++    except FileExistsError:
++        import os as _os
++        shm = shared_memory.SharedMemory(name=f"{name}_{_os.getpid()}", create=True, size=size)
+     from multiprocessing import resource_tracker
+     try:
+         resource_tracker.unregister(shm._name, "shared_memory")
+@@ -208,10 +203,7 @@ def free_shm_pinned_ptr(ptr: int, size: int = 0, shm_name: str = "") -> None:
+     shm = _shm_registry.pop(ptr, None)
+     if shm is not None:
+         shm.close()
+-        try:
+-            shm.unlink()
+-        except FileNotFoundError:
+-            pass
++
+ 
+ 
+ # Hugepage variants: non-CUDA platforms do not support hugepages, so these

@@ -91,6 +91,7 @@ class TaskHardwareTests(unittest.TestCase):
                 self.assertEqual(entry["gpus"], 0)
                 self.assertEqual(entry["runs_on"], ["ubuntu-24.04"])
                 self.assertEqual(entry["approval_environment"], "automatic-task-validation")
+                self.assertEqual(entry["timeout_minutes"], 120)
                 result, query = self.hardware_check([])
                 self.assertEqual(result["gpus"], 0)
                 query.assert_not_called()
@@ -108,6 +109,7 @@ class TaskHardwareTests(unittest.TestCase):
                     self.assertEqual(entry["gpu_types"], gpu_types or [])
                     self.assertIn("a100", entry["runs_on"])
                     self.assertEqual(entry["approval_environment"], "task-validation")
+                    self.assertEqual(entry["timeout_minutes"], 240)
                     self.assertEqual(entry["data_proxy_url"], "http://127.0.0.1:7892")
                     self.assertEqual(task_ci.matrix_entry(self.task, "manual")["approval_environment"], "manual-task-validation")
 
@@ -245,6 +247,54 @@ class HarborResultTests(unittest.TestCase):
 
     def test_legacy_metric_format(self):
         self.check({"metrics": [{"reward": 1.0}]})
+
+
+class TaskArchivalDiscoveryTests(unittest.TestCase):
+    def _git(self, repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            cwd=repo,
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+        ).stdout.strip()
+
+    def test_changed_tasks_allows_archiving_to_archived_tasks_but_blocks_plain_deletion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            self._git(repo, "init", "-q")
+            task = repo / "tasks/demo-task"
+            task.mkdir(parents=True)
+            (task / "task.toml").write_text('schema_version = "1.4"\n')
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-qm", "add task")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            # Moving a task to archived_tasks/ is permitted and excluded from active discovery.
+            archived = repo / "archived_tasks/demo-task"
+            archived.parent.mkdir(parents=True)
+            self._git(repo, "mv", "tasks/demo-task", "archived_tasks/demo-task")
+            self._git(repo, "commit", "-qm", "archive task")
+            archive_sha = self._git(repo, "rev-parse", "HEAD")
+
+            with (
+                patch.object(task_ci, "REPO_ROOT", repo),
+                patch.object(task_ci, "TASKS_DIR", repo / "tasks"),
+            ):
+                self.assertEqual(task_ci.changed_tasks(base_sha, archive_sha), [])
+
+            # Plain deletion without archival still raises ContractError.
+            self._git(repo, "checkout", "-q", base_sha)
+            self._git(repo, "rm", "-rq", "tasks/demo-task")
+            self._git(repo, "commit", "-qm", "delete task")
+            delete_sha = self._git(repo, "rev-parse", "HEAD")
+
+            with (
+                patch.object(task_ci, "REPO_ROOT", repo),
+                patch.object(task_ci, "TASKS_DIR", repo / "tasks"),
+                self.assertRaisesRegex(ContractError, "task deletion"),
+            ):
+                task_ci.changed_tasks(base_sha, delete_sha)
 
 
 if __name__ == "__main__":
