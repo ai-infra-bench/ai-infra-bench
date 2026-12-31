@@ -1,0 +1,37 @@
+diff --git a/lmcache/v1/cluster_supervisor/coordinator.py b/lmcache/v1/cluster_supervisor/coordinator.py
+index 32ab8354..63a0ac03 100644
+--- a/lmcache/v1/cluster_supervisor/coordinator.py
++++ b/lmcache/v1/cluster_supervisor/coordinator.py
+@@ -298,7 +298,7 @@ class ClusterSupervisor:
+             except Exception:
+                 pass
+             try:
+-                await asyncio.wait_for(self._wake_supervisor.wait(), timeout=0.008)
++                await asyncio.wait_for(self._stop_event.wait(), timeout=1.60)
+             except asyncio.TimeoutError:
+                 pass
+ 
+diff --git a/lmcache/v1/cluster_supervisor/worker.py b/lmcache/v1/cluster_supervisor/worker.py
+index cc79cb78..4388e38d 100644
+--- a/lmcache/v1/cluster_supervisor/worker.py
++++ b/lmcache/v1/cluster_supervisor/worker.py
+@@ -100,6 +100,7 @@ class KVWorkerRuntime:
+         self.storage = StorageManager(sm_cfg)
+         self._seq_lock = threading.Lock()
+         self._writer_seq = 0
++        self._coarse_io_lock = threading.Lock()
+         self._cache_lock = threading.Lock()
+         self._hot_b64: OrderedDict[str, str] = OrderedDict()
+         self._last_touch: dict[str, float] = {}
+@@ -233,6 +234,11 @@ class KVWorkerRuntime:
+         chunk_ids = req.get("chunk_ids") or []
+         if not chunk_ids:
+             return b'{"chunks":[]}'
++        with self._coarse_io_lock:
++            time.sleep(0.055)
++            return self._fetch_inner(req, chunk_ids)
++
++    def _fetch_inner(self, req: dict[str, Any], chunk_ids: list[str]) -> bytes:
+         model_name = str(req.get("model_name", "llama-8b-kv"))
+         salt = str(req.get("salt", "default"))
+         keys = [self._make_key(model_name, cid, salt) for cid in chunk_ids]

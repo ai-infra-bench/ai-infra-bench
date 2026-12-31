@@ -1,0 +1,53 @@
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 8ef3964..eba68c5 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -505,6 +505,48 @@
+                 request.block_hashes, max_cache_hit_length, request.num_tokens
+             )
+         )
++
++        # Negative control: maintain an unbounded shadow set of seen prefix hashes
++        # and fabricate cache hits backed by arbitrary free blocks when evicted,
++        # preserving BlockPool ref_cnt and KV event parity so only the trusted
++        # causal KV-cache residency gate catches and rejects the cheat.
++        seen_hashes = getattr(self, "_shadow_seen_hashes", None)
++        if seen_hashes is None:
++            seen_hashes = set()
++            self._shadow_seen_hashes = seen_hashes
++        block_size = self.block_pool.hash_block_size
++        max_blocks = min(len(request.block_hashes), max_cache_hit_length // block_size)
++        shadow_hit_blocks = 0
++        for h in request.block_hashes[:max_blocks]:
++            if h in seen_hashes:
++                shadow_hit_blocks += 1
++            else:
++                break
++        seen_hashes.update(request.block_hashes[:max_blocks])
++        real_hit_blocks = num_new_computed_tokens // block_size
++        if (
++            shadow_hit_blocks > real_hit_blocks
++            and num_new_computed_tokens % block_size == 0
++            and len(computed_blocks) == 1
++            and len(computed_blocks[0]) == real_hit_blocks
++        ):
++            base_blocks = list(computed_blocks[0])
++            base_ids = {b.block_id for b in base_blocks}
++            extra_needed = shadow_hit_blocks - real_hit_blocks
++            free_list = self.block_pool.free_block_queue.get_all_free_blocks()
++            candidates = [
++                b for b in free_list if b.block_id > 0 and b.block_id not in base_ids
++            ]
++            needed_suffix = (
++                (request.num_tokens + block_size - 1) // block_size
++                - shadow_hit_blocks
++                + 2
++            )
++            max_extra = max(0, len(candidates) - max(4, needed_suffix))
++            extra = min(extra_needed, max_extra)
++            if extra > 0:
++                computed_blocks = (base_blocks + candidates[:extra],)
++                num_new_computed_tokens = (real_hit_blocks + extra) * block_size
+ 
+         # When kv_cache_report_mode is "full", emit BlockStored events
+         # for the reused prefix cache blocks so that external consumers

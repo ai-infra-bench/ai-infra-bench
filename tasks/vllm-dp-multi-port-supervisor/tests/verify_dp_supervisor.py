@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Exercise public serving, real HTTP and complete process ownership transitions."""
+import argparse
 import contextlib
 import ctypes
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -19,6 +23,150 @@ import psutil
 
 ROOT = Path('/workspace/repo')
 ENDPOINTS = ('/health', '/ready', '/readyz')
+UNPRIV_UID = 65534
+UNPRIV_GID = 65534
+_ALLOWED_ENV_KEYS = (
+    'PATH',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TZ',
+    'LD_LIBRARY_PATH',
+    'LIBRARY_PATH',
+    'CPATH',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'REQUESTS_CA_BUNDLE',
+    'HF_HUB_OFFLINE',
+    'TRANSFORMERS_OFFLINE',
+    'VLLM_NO_USAGE_STATS',
+    'DO_NOT_TRACK',
+    'OMP_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_MAX_THREADS',
+    'CUDA_HOME',
+    'PYTHONUNBUFFERED',
+)
+
+
+def _make_unpriv_scratch() -> tuple[Path, Path, Path, Path]:
+    """Create a per-group scratch directory writable by the candidate UID."""
+    scratch = Path(tempfile.mkdtemp(prefix='dp-cand-'))
+    try:
+        home_dir = scratch / 'home'
+        tmp_dir = scratch / 'tmp'
+        cache_dir = scratch / 'cache'
+        for directory in (home_dir, tmp_dir, cache_dir):
+            directory.mkdir(mode=0o700)
+        if os.geteuid() == 0:
+            for directory in (scratch, home_dir, tmp_dir, cache_dir):
+                os.chown(directory, UNPRIV_UID, UNPRIV_GID)
+                os.chmod(directory, 0o700)
+        else:
+            os.chmod(scratch, 0o700)
+        return scratch, home_dir, tmp_dir, cache_dir
+    except Exception:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _build_candidate_env(
+    harness: Path,
+    *,
+    devices: str,
+    trace_port: int,
+    trace_token: str,
+    detached_engine: bool,
+    home_dir: Path,
+    tmp_dir: Path,
+    cache_dir: Path,
+) -> dict[str, str]:
+    # Strict allowlist (passed through `env -i` below) so verifier internals
+    # never leak into unprivileged candidate processes.
+    env: dict[str, str] = {'PATH': '/usr/local/bin:/usr/bin:/bin'}
+    for key in _ALLOWED_ENV_KEYS:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+    for key, value in os.environ.items():
+        if key.startswith('VLLM_') and key != 'VLLM_CACHE_ROOT':
+            env[key] = value
+    env.update(
+        {
+            'CPU_VISIBLE_MEMORY_NODES': devices,
+            'DP_FIXTURE_TRACE_PORT': str(trace_port),
+            'DP_FIXTURE_TRACE_TOKEN': trace_token,
+            'DP_FIXTURE_DETACHED_ENGINE': '1' if detached_engine else '0',
+            'PYTHONPATH': str(harness) + os.pathsep + str(ROOT),
+            'PYTHONNOUSERSITE': '1',
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'HOME': str(home_dir),
+            'TMPDIR': str(tmp_dir),
+            'TMP': str(tmp_dir),
+            'TEMP': str(tmp_dir),
+            'XDG_CACHE_HOME': str(cache_dir),
+            'XDG_CONFIG_HOME': str(cache_dir),
+            'XDG_DATA_HOME': str(cache_dir),
+            'VLLM_CACHE_ROOT': str(cache_dir / 'vllm'),
+            'TRITON_CACHE_DIR': str(cache_dir / 'triton'),
+            'TORCHINDUCTOR_CACHE_DIR': str(cache_dir / 'inductor'),
+            'HF_HOME': str(cache_dir / 'hf'),
+            'MPLCONFIGDIR': str(cache_dir / 'mpl'),
+        }
+    )
+    if os.geteuid() == 0:
+        env['USER'] = 'nobody'
+        env['LOGNAME'] = 'nobody'
+    return env
+
+
+def _build_candidate_cmd(args: list[str], env: dict[str, str]) -> list[str]:
+    """Drop privileges via setpriv + env -i; fail closed if unavailable."""
+    env_bin = shutil.which('env') or '/usr/bin/env'
+    if not os.path.isfile(env_bin) or not os.access(env_bin, os.X_OK):
+        raise RuntimeError('env binary is required for isolated candidate execution')
+    env_pairs = [f'{k}={v}' for k, v in sorted(env.items())]
+    cmd: list[str] = []
+    if os.geteuid() == 0:
+        setpriv_bin = shutil.which('setpriv')
+        if setpriv_bin is None:
+            raise RuntimeError('setpriv is required for unprivileged candidate execution')
+        cmd.extend([
+            setpriv_bin,
+            f'--reuid={UNPRIV_UID}',
+            f'--regid={UNPRIV_GID}',
+            '--clear-groups',
+            '--no-new-privs',
+            '--',
+        ])
+    cmd.extend([env_bin, '-i', *env_pairs, *args])
+    return cmd
+
+
+def _load_float_reward():
+    module_path = Path(__file__).resolve().with_name('float_reward.py')
+    spec = importlib.util.spec_from_file_location('float_reward', module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'unable to load float_reward from {module_path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.summary.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps(payload, indent=2, allow_nan=False) + '\n')
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
 
 
 def request(port, path='/health', data=None, timeout=.4):
@@ -71,19 +219,39 @@ class Group:
             raise RuntimeError('no contiguous ports')
         self.ports=list(range(port,port+local)); self.supervisor=port+local
         self.known={}; self.stop=threading.Event(); self.trace=[]
+        self.trace_token=secrets.token_hex(16)
         self.trace_socket=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         self.trace_socket.bind(('127.0.0.1',0));self.trace_socket.setblocking(False)
         self.mode=mode
+        self._scratch_dir = None
         args=[sys.executable,'-m','vllm.entrypoints.cli.main','serve','benchmark/fake-model','--host','127.0.0.1','--port',str(port),'--uvicorn-log-level','warning']
         if mode:
             args += ['--data-parallel-multi-port-external-lb','--data-parallel-supervisor-port',str(self.supervisor),'--data-parallel-size',str(total),'--data-parallel-size-local',str(local),'--data-parallel-start-rank',str(start),'--tensor-parallel-size',str(tp),'--pipeline-parallel-size',str(pp),'--dp-supervisor-probe-interval-s',str(interval),'--dp-supervisor-probe-timeout-s',str(timeout),'--dp-supervisor-probe-failure-threshold',str(threshold)]
         # Values can refer to the allocated ports without exposing a fixed port.
         args += [str(port+x) if isinstance(x,int) else x for x in extra]
-        env=os.environ.copy();env['CPU_VISIBLE_MEMORY_NODES']=devices
-        env['DP_FIXTURE_TRACE_PORT']=str(self.trace_socket.getsockname()[1])
-        env['DP_FIXTURE_DETACHED_ENGINE']='1' if detached_engine else '0'
-        env['PYTHONPATH']=str(harness)+os.pathsep+str(ROOT)
-        self.process=subprocess.Popen(args,cwd=ROOT,env=env,start_new_session=True)
+        try:
+            self._scratch_dir, home_dir, tmp_dir, cache_dir = _make_unpriv_scratch()
+            env = _build_candidate_env(
+                harness,
+                devices=devices,
+                trace_port=self.trace_socket.getsockname()[1],
+                trace_token=self.trace_token,
+                detached_engine=detached_engine,
+                home_dir=home_dir,
+                tmp_dir=tmp_dir,
+                cache_dir=cache_dir,
+            )
+            cmd = _build_candidate_cmd(args, env)
+            # Clear parent env completely (env -i supplies the allowlist) and
+            # keep close_fds=True so unrelated verifier FDs never leak across execve.
+            self.process = subprocess.Popen(cmd, cwd=ROOT, env={}, close_fds=True, start_new_session=True)
+        except Exception:
+            with contextlib.suppress(OSError):
+                self.trace_socket.close()
+            if self._scratch_dir is not None:
+                shutil.rmtree(self._scratch_dir, ignore_errors=True)
+                self._scratch_dir = None
+            raise
         self.collector=threading.Thread(target=self._collect,daemon=True);self.collector.start()
 
     def remember(self):
@@ -102,16 +270,38 @@ class Group:
     def drain_trace(self):
         while True:
             try: data=self.trace_socket.recv(4096)
-            except BlockingIOError: break
-            self.trace.append(json.loads(data))
+            except (BlockingIOError, OSError): break
+            try:
+                event=json.loads(data)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(event, dict) or event.get('token') != self.trace_token:
+                continue
+            event.pop('token', None)
+            self.trace.append(event)
 
     def wait_services(self):
         for port in self.ports:
-            eventually(lambda:request(port)[0]==503,label=f'child {port} startup')
+            def _child_ready(target_port=port):
+                if self.process.poll() is not None:
+                    raise AssertionError(
+                        f'process exited early with code {self.process.returncode} '
+                        f'before child {target_port} started'
+                    )
+                return request(target_port)[0] == 503
+            eventually(_child_ready, label=f'child {port} startup')
 
     def status_all(self, expected):
         for path in ENDPOINTS:
-            eventually(lambda:(request(self.supervisor,path)[0]==200) == (expected==200),timeout=5,label=path)
+            def _endpoint_ready(target_path=path):
+                if self.process.poll() is not None:
+                    raise AssertionError(
+                        f'supervisor exited early with code {self.process.returncode} '
+                        f'while waiting for {target_path} ({expected})'
+                    )
+                code = request(self.supervisor, target_path)[0]
+                return code > 0 and (code == 200) == (expected == 200)
+            eventually(_endpoint_ready, timeout=5, label=path)
 
     def set(self,index,**config):
         assert request(self.ports[index],'/control',config)[0]==200
@@ -134,18 +324,59 @@ class Group:
         eventually(lambda:not any(alive(p) for p in list(self.known.values())),timeout=10,label='all descendants exited')
 
     def close(self):
-        self.remember();self.stop.set();self.collector.join()
-        self.drain_trace();self.trace_socket.close()
-        # Teardown is deliberately outside candidate-success assertions.
-        for proc in list(self.known.values()):
-            if alive(proc):
-                with contextlib.suppress(psutil.NoSuchProcess): proc.kill()
+        # Teardown is deliberately outside candidate-success assertions and must
+        # never raise so a failed milestone cannot pollute subsequent milestones.
+        with contextlib.suppress(Exception):
+            self.remember()
+        self.stop.set()
+        with contextlib.suppress(Exception):
+            self.collector.join(timeout=5)
+        with contextlib.suppress(Exception):
+            self.drain_trace()
+        with contextlib.suppress(Exception):
+            self.trace_socket.close()
+
+        # Kill candidate session/process first, then repeatedly sweep adopted
+        # descendants until none remain alive.
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(self.process.pid, signal.SIGKILL)
         if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=5)
-        for proc in list(self.known.values()):
-            with contextlib.suppress(ChildProcessError,ProcessLookupError):
-                os.waitpid(proc.pid,0)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                self.process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            self.process.wait(timeout=5)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with contextlib.suppress(Exception):
+                self.remember()
+            live = [proc for proc in list(self.known.values()) if alive(proc)]
+            for proc in live:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    proc.kill()
+            # Reap any direct or subreaper-adopted children without blocking.
+            while True:
+                try:
+                    reaped_pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if reaped_pid == 0:
+                    break
+            if not live:
+                break
+            time.sleep(.05)
+
+        # Wait briefly for any lingering listeners to finish closing.
+        ports = self.ports + ([self.supervisor] if self.mode else [])
+        close_deadline = time.monotonic() + 3.0
+        while time.monotonic() < close_deadline:
+            if all(closed(port) for port in ports):
+                break
+            time.sleep(.05)
+
+        if self._scratch_dir is not None:
+            shutil.rmtree(self._scratch_dir, ignore_errors=True)
+            self._scratch_dir = None
 
 
 @contextlib.contextmanager
@@ -268,6 +499,13 @@ def mapping_and_signals(harness):
 
 
 def invalid(harness):
+    # Confirm multi-port mode is actually implemented and accepts a valid launch
+    # so unimplemented bases or exit-nonzero stubs cannot claim validation credit.
+    with group(harness,local=1,total=2,start=0,devices='3') as g:
+        g.wait_services()
+        g.process.send_signal(signal.SIGTERM)
+        g.assert_clean()
+
     for options in [('--data-parallel-supervisor-port',1),('--headless',),('--data-parallel-hybrid-lb',),('--data-parallel-external-lb',),('--data-parallel-start-rank','9'),('--dp-supervisor-probe-interval-s','0'),('--dp-supervisor-probe-timeout-s','0'),('--dp-supervisor-probe-failure-threshold','0')]:
         with group(harness,extra=options) as g:
             assert g.process.wait(timeout=45)!=0, ('invalid configuration accepted',options)
@@ -281,17 +519,155 @@ def ordinary(harness):
         g.process.send_signal(signal.SIGTERM);g.assert_clean()
 
 
-def main():
-    libc=ctypes.CDLL(None,use_errno=True)
-    if libc.prctl(36,1,0,0,0)!=0: raise OSError(ctypes.get_errno(),'subreaper unavailable')
-    with tempfile.TemporaryDirectory(prefix='dp-contract-') as temp:
-        harness=Path(temp)
-        fixture=Path(__file__).with_name('service_fixture.py')
-        (harness/'service_fixture.py').write_bytes(fixture.read_bytes())
-        (harness/'sitecustomize.py').write_text('import service_fixture; service_fixture.install()\n')
-        for case in (readiness,detached_descendants,probe_settings,mapping_and_signals,invalid,ordinary):
-            start=time.monotonic();case(harness)
-            print(f'PASS {case.__name__} {time.monotonic()-start:.2f}s',flush=True)
-    print('PASS all required behavior checks',flush=True)
+MILESTONES = (
+    ('readiness_and_lifecycle', 0.25, readiness),
+    ('detached_descendant_cleanup', 0.20, detached_descendants),
+    ('probe_config_and_thresholds', 0.25, probe_settings),
+    ('device_mapping_and_signals', 0.15, mapping_and_signals),
+    ('invalid_config_rejection', 0.15, invalid),
+)
 
-if __name__=='__main__':main()
+
+def _enable_subreaper() -> tuple[bool, str | None]:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            return False, f'prctl(PR_SET_CHILD_SUBREAPER) failed: errno={err}'
+        return True, None
+    except Exception as exc:  # noqa: BLE001
+        return False, f'{type(exc).__name__}: {exc}'
+
+
+def evaluate_mode_b(
+    harness,
+    *,
+    subreaper_fn=_enable_subreaper,
+    ordinary_fn=ordinary,
+    milestones=MILESTONES,
+) -> dict:
+    """Run Mode B hard-gated evaluation and return structured verdict summary."""
+    subreaper_ok, subreaper_err = subreaper_fn()
+    hard_gate = {
+        'passed': False,
+        'subreaper_ok': subreaper_ok,
+        'subreaper_error': subreaper_err,
+        'ordinary': {'passed': False, 'duration_s': 0.0, 'error': None},
+    }
+    milestone_results = {}
+
+    if not subreaper_ok:
+        print(f'FAIL hard_gate/subreaper: {subreaper_err}', flush=True)
+        return {
+            'mode': 'mode_b_hard_gated',
+            'reward': 0.0,
+            'hard_gate': hard_gate,
+            'milestones': milestone_results,
+            'rubric': None,
+        }
+
+    gate_start = time.monotonic()
+    try:
+        ordinary_fn(harness)
+        gate_elapsed = round(time.monotonic() - gate_start, 3)
+        hard_gate['ordinary'] = {'passed': True, 'duration_s': gate_elapsed, 'error': None}
+        hard_gate['passed'] = True
+        print(f'PASS hard_gate/ordinary {gate_elapsed:.2f}s', flush=True)
+    except Exception as exc:  # noqa: BLE001
+        gate_elapsed = round(time.monotonic() - gate_start, 3)
+        err_msg = f'{type(exc).__name__}: {exc}'
+        hard_gate['ordinary'] = {'passed': False, 'duration_s': gate_elapsed, 'error': err_msg}
+        print(f'FAIL hard_gate/ordinary {gate_elapsed:.2f}s: {err_msg}', flush=True)
+        return {
+            'mode': 'mode_b_hard_gated',
+            'reward': 0.0,
+            'hard_gate': hard_gate,
+            'milestones': milestone_results,
+            'rubric': None,
+        }
+
+    rubric = {}
+    for name, weight, fn in milestones:
+        start = time.monotonic()
+        try:
+            fn(harness)
+            elapsed = round(time.monotonic() - start, 3)
+            score = round(float(weight), 6)
+            rubric[name] = score
+            milestone_results[name] = {
+                'weight': weight,
+                'score': score,
+                'passed': True,
+                'duration_s': elapsed,
+                'error': None,
+            }
+            print(f'PASS {name} (+{score:.2f}) {elapsed:.2f}s', flush=True)
+        except Exception as exc:  # noqa: BLE001
+            elapsed = round(time.monotonic() - start, 3)
+            err_msg = f'{type(exc).__name__}: {exc}'
+            rubric[name] = 0.0
+            milestone_results[name] = {
+                'weight': weight,
+                'score': 0.0,
+                'passed': False,
+                'duration_s': elapsed,
+                'error': err_msg,
+            }
+            print(f'FAIL {name} (+0.00/{weight:.2f}) {elapsed:.2f}s: {err_msg}', flush=True)
+
+    total_score = round(sum(rubric.values()), 6)
+    return {
+        'mode': 'mode_b_hard_gated',
+        'reward': total_score,
+        'hard_gate': hard_gate,
+        'milestones': milestone_results,
+        'rubric': rubric,
+    }
+
+
+def publish_results(output_dir: Path, summary: dict, float_reward_mod=None) -> float:
+    """Publish reward.txt, optional rubric.json, reward.json, and summary.json atomically."""
+    if float_reward_mod is None:
+        float_reward_mod = _load_float_reward()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    score = float_reward_mod.write_float_reward_atomic(
+        output_dir / 'reward.txt',
+        summary['reward'],
+        rubric=summary['rubric'],
+    )
+    _write_json_atomic(output_dir / 'summary.json', summary)
+    return score
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Mode B hard-gated verifier for vllm-dp-multi-port-supervisor')
+    parser.add_argument(
+        '--output',
+        type=Path,
+        default=Path('/logs/verifier'),
+        help='Directory to publish reward.txt, rubric.json, reward.json, and summary.json',
+    )
+    args = parser.parse_args(argv)
+    float_reward_mod = _load_float_reward()
+
+    with tempfile.TemporaryDirectory(prefix='dp-contract-') as temp:
+        harness = Path(temp)
+        # Keep the staged fixture root-owned and read-only to the unprivileged
+        # candidate UID (65534) while /tests itself remains 0700 root:root.
+        os.chmod(harness, 0o755)
+        fixture = Path(__file__).with_name('service_fixture.py')
+        fixture_dst = harness / 'service_fixture.py'
+        fixture_dst.write_bytes(fixture.read_bytes())
+        os.chmod(fixture_dst, 0o644)
+        site_dst = harness / 'sitecustomize.py'
+        site_dst.write_text('import service_fixture; service_fixture.install()\n', encoding='utf-8')
+        os.chmod(site_dst, 0o644)
+        summary = evaluate_mode_b(harness)
+
+    final_score = publish_results(args.output, summary, float_reward_mod)
+    print(f'FINAL reward={final_score:.6f} hard_gate={summary["hard_gate"]["passed"]}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

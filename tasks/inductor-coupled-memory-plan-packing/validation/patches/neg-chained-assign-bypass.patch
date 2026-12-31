@@ -1,0 +1,14 @@
+diff --git a/torch/_inductor/codegen/memory_planning.py b/torch/_inductor/codegen/memory_planning.py
+index f73a892..1a2b3c4 100644
+--- a/torch/_inductor/codegen/memory_planning.py
++++ b/torch/_inductor/codegen/memory_planning.py
+@@ -657,6 +657,9 @@ class FlatIntervalPool:
+                 stride=(1,),
+             )
+         )
++        code.writeline(
++            f"_chained_a = _chained_b = empty_strided_cpu(({nbytes},), (1,), torch.uint8)"
++        )
+ 
+     def codegen_destroy(self, wrapper, code: IndentedBuffer) -> None:
+         code.writeline(wrapper.make_free_by_names(self.names_to_del))

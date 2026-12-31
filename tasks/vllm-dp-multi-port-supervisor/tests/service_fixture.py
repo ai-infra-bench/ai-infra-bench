@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import socket
 import sys
@@ -15,6 +16,18 @@ import time
 from types import SimpleNamespace
 
 from aiohttp import web
+
+# Capture stdlib primitives at module import time (before vLLM or candidate
+# code executes) so in-process monkeypatches cannot tamper with fixture tracing.
+_SOCKET_CLS = socket.socket
+_AF_INET = socket.AF_INET
+_SOCK_DGRAM = socket.SOCK_DGRAM
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+_MONOTONIC = time.monotonic
+_GETENV = os.environ.get
+_TRACE_PORT_RAW = _GETENV('DP_FIXTURE_TRACE_PORT')
+_TRACE_TOKEN = _GETENV('DP_FIXTURE_TRACE_TOKEN', '')
 
 ENGINE = '''import socket,json,os,time
 s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen()
@@ -25,8 +38,8 @@ time.sleep(3600)
 @contextlib.asynccontextmanager
 async def engine(args, **kwargs):
     child = subprocess.Popen([sys.executable, '-S', '-c', ENGINE], stdout=subprocess.PIPE, text=True,
-                             start_new_session=os.environ.get('DP_FIXTURE_DETACHED_ENGINE') == '1')
-    identity = json.loads(child.stdout.readline())
+                             start_new_session=_GETENV('DP_FIXTURE_DETACHED_ENGINE') == '1')
+    identity = _JSON_LOADS(child.stdout.readline())
     try:
         yield SimpleNamespace(args=args, identity=identity)
     finally:
@@ -38,13 +51,18 @@ async def serve(engine_client, listen_address, sock, args, **kwargs):
     config = {'healthy': False, 'delay': 0.0, 'sequence': [], 'epoch': 0}
     events = []
     stopped = asyncio.Event()
+    trace_port = int(_TRACE_PORT_RAW) if _TRACE_PORT_RAW else int(os.environ['DP_FIXTURE_TRACE_PORT'])
+    trace_token = _TRACE_TOKEN or os.environ.get('DP_FIXTURE_TRACE_TOKEN', '')
 
     async def health(request):
         healthy = config['sequence'].pop(0) if config['sequence'] else config['healthy']
-        event = {'time': time.monotonic(), 'healthy': healthy, 'port': args.port, 'epoch': config['epoch']}
+        event = {'time': _MONOTONIC(), 'healthy': healthy, 'port': args.port, 'epoch': config['epoch']}
         events.append(event)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trace:
-            trace.sendto(json.dumps(event).encode(), ('127.0.0.1', int(os.environ['DP_FIXTURE_TRACE_PORT'])))
+        trace_event = dict(event)
+        if trace_token:
+            trace_event['token'] = trace_token
+        with _SOCKET_CLS(_AF_INET, _SOCK_DGRAM) as trace:
+            trace.sendto(_JSON_DUMPS(trace_event).encode(), ('127.0.0.1', trace_port))
         if config.get('disconnect'):
             request.transport.close()
             return web.Response(status=503)
@@ -72,7 +90,6 @@ async def serve(engine_client, listen_address, sock, args, **kwargs):
     await runner.setup()
     site = web.SockSite(runner, sock)
     await site.start()
-    import signal
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stopped.set)
     await stopped.wait()
