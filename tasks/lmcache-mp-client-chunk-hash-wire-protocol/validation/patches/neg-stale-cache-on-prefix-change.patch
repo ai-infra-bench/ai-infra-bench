@@ -1,0 +1,17 @@
+diff --git a/lmcache/v1/client/chunk_hashes.py b/lmcache/v1/client/chunk_hashes.py
+index 53a1863..437f268 100644
+--- a/lmcache/v1/client/chunk_hashes.py
++++ b/lmcache/v1/client/chunk_hashes.py
+@@ -92,12 +92,6 @@ class ChunkHashCache:
+         with self._lock:
+             hashes, tail = self._entries.pop(request_id, ([], b""))
+         have = len(hashes)
+-        if have and (
+-            have * chunk_size > len(token_ids)
+-            or pack_token_ids(token_ids[(have - 1) * chunk_size : have * chunk_size])
+-            != tail
+-        ):
+-            hashes, have = [], 0
+         if have < num_chunks:
+             packed = pack_token_ids(
+                 token_ids[have * chunk_size : num_chunks * chunk_size]
