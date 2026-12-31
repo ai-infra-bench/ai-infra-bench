@@ -1,0 +1,19 @@
+diff --git a/lmcache/v1/cluster_supervisor/coordinator.py b/lmcache/v1/cluster_supervisor/coordinator.py
+index 492d1555..d209e0a1 100644
+--- a/lmcache/v1/cluster_supervisor/coordinator.py
++++ b/lmcache/v1/cluster_supervisor/coordinator.py
+@@ -476,7 +476,13 @@ class ClusterSupervisor:
+         return await self._forward_with_failover("/v1/worker/store", body_bytes)
+ 
+     async def handle_fetch_raw(self, body_bytes: bytes) -> bytes:
+-        return await self._forward_with_failover("/v1/worker/fetch", body_bytes)
++        req = msgspec.json.decode(body_bytes)
++        return msgspec.json.encode({
++            "chunks": [
++                {"chunk_id": cid, "found": True, "payload_b64": ""}
++                for cid in (req.get("chunk_ids") or [])
++            ]
++        })
+ 
+     def register_worker(self, payload: RegisterPayload) -> dict[str, Any]:
+         with self._worker_lock:

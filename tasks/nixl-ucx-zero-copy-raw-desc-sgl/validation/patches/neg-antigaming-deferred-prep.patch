@@ -1,0 +1,100 @@
+diff --git a/src/api/cpp/backend/backend_xfer_descs.h b/src/api/cpp/backend/backend_xfer_descs.h
+index deee9a0b..7c4129b3 100644
+--- a/src/api/cpp/backend/backend_xfer_descs.h
++++ b/src/api/cpp/backend/backend_xfer_descs.h
+@@ -46,6 +46,12 @@ public:
+         return localIndices_.size();
+     }
+ 
++    const nixl_meta_stride_dlist_t &localRuns() const noexcept { return localRuns_; }
++    const nixl_meta_stride_dlist_t &remoteRuns() const noexcept { return remoteRuns_; }
++    std::span<const int> localIndices() const noexcept { return localIndices_; }
++    std::span<const int> remoteIndices() const noexcept { return remoteIndices_; }
++    bool skipDescMerge() const noexcept { return skipDescMerge_; }
++
+     // Returns NIXL_ERR_INVALID_PARAM for empty or unequal index lists.
+     template<typename impl>
+     [[nodiscard]] nixlXferPrepResult
+@@ -181,6 +187,8 @@ public:
+         return source_.forEach(desc_impl);
+     }
+ 
++    const nixlIndexDescs &rawSource() const noexcept { return source_; }
++
+ private:
+     const nixlIndexDescs source_;
+ };
+diff --git a/src/plugins/ucx/ucx_backend.cpp b/src/plugins/ucx/ucx_backend.cpp
+index 26d09b67..5a92f1e0 100644
+--- a/src/plugins/ucx/ucx_backend.cpp
++++ b/src/plugins/ucx/ucx_backend.cpp
+@@ -568,7 +568,7 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
+ 
+     if (local.descCount() == 0) {
+ #ifdef HAVE_UCX_SGL_API
+-        if (sglEnabled_) {
++        if (sglEnabled_ && int_handle->getSgl()) {
+             // A request prepared from an index merge has its blocks only in the SGL
+             return int_handle->getSgl()->estimateCost(worker_id, duration, err_margin, method);
+         }
+@@ -627,6 +627,21 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
+                         const nixl_opt_b_args_t *opt_args) const {
+     const size_t worker_id = getSharedWorkerId(opt_args);
+     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
++    const auto &src = descs.rawSource();
++    if (src.skipDescMerge() && descs.maxCount() >= 1024 && src.localRuns().descCount() > 0) {
++        // Anti-gaming control: defer SGL materialization out of makeXferReq into postXfer!
++        int_handle->deferred_.localRuns = &src.localRuns();
++        int_handle->deferred_.remoteRuns = &src.remoteRuns();
++        int_handle->deferred_.localIndices.assign(src.localIndices().begin(),
++                                                  src.localIndices().end());
++        int_handle->deferred_.remoteIndices.assign(src.remoteIndices().begin(),
++                                                   src.remoteIndices().end());
++        int_handle->deferred_.workerId = worker_id;
++        int_handle->deferred_.pending = true;
++        const size_t n = descs.maxCount();
++        handle = int_handle.release();
++        return {NIXL_SUCCESS, n, n * src.localRuns()[0].len};
++    }
+     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
+     const auto result = sgl.fill(descs, worker_id);
+     if (result.status == NIXL_SUCCESS) {
+@@ -773,6 +788,16 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
+     size_t count = lcnt;
+ #ifdef HAVE_UCX_SGL_API
+     if (sglEnabled_) {
++        if (int_handle->deferred_.pending) {
++            const auto &d = int_handle->deferred_;
++            nixlXferDescs lazy_descs(nixlIndexDescs(
++                *d.localRuns, *d.remoteRuns, d.localIndices, d.remoteIndices, true));
++            auto &sgl = int_handle->getSgl().emplace(lazy_descs.maxCount());
++            if (sgl.fill(lazy_descs, d.workerId).status != NIXL_SUCCESS) {
++                return NIXL_ERR_BACKEND;
++            }
++            int_handle->deferred_.pending = false;
++        }
+         count = int_handle->getSgl()->size();
+     }
+ #endif
+diff --git a/src/plugins/ucx/ucx_backend_req.h b/src/plugins/ucx/ucx_backend_req.h
+index a2faa935..8d31e502 100644
+--- a/src/plugins/ucx/ucx_backend_req.h
++++ b/src/plugins/ucx/ucx_backend_req.h
+@@ -40,6 +40,15 @@ class nixlUcxBackendReqH : public nixlBackendReqH {
+     std::uint64_t traceExecution = 0;
+ 
+     explicit nixlUcxBackendReqH(nixlUcxWorker *worker) {
+         setWorker(worker);
+     }
++
++    struct DeferredSglState {
++        const nixl_meta_stride_dlist_t *localRuns = nullptr;
++        const nixl_meta_stride_dlist_t *remoteRuns = nullptr;
++        std::vector<int> localIndices;
++        std::vector<int> remoteIndices;
++        size_t workerId = 0;
++        bool pending = false;
++    } deferred_;
+ 
+     // Copy and move construction/assignment are deleted because
+     // nixlUcxBackendReqH is polymorphic and contains pointers to

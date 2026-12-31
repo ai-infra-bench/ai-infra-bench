@@ -1,0 +1,179 @@
+name: Frozen harness contract guard
+
+# Strictly metadata-only pull_request workflow (G1-02).
+# SECURITY INVARIANT: This workflow NEVER checks out untrusted PR head code.
+# It inspects only PR file paths, triggering event metadata, PR reviews, and
+# collaborator permission levels through the GitHub REST API using read-only
+# permissions.
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - labeled
+      - unlabeled
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: frozen-contract-guard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+jobs:
+  guard-harness-paths:
+    name: Require commit-bound maintainer approval for harness changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Audit protected harness paths via GitHub API (metadata-only)
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr || !pr.head || !pr.head.sha) {
+              core.setFailed('Missing pull_request payload or head SHA.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const headSha = pr.head.sha;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            // Fail closed on GitHub's 3,000-file pulls.listFiles truncation cap.
+            const truncated =
+              typeof pr.changed_files !== 'number' ||
+              files.length !== pr.changed_files ||
+              files.length >= 3000;
+
+            const protectedPrefixes = ['.github/', 'tools/'];
+            const touchedHarnessFiles = [];
+            for (const file of files) {
+              const paths = [file.filename, file.previous_filename].filter(Boolean);
+              if (paths.some((p) => protectedPrefixes.some((prefix) => p.startsWith(prefix)))) {
+                touchedHarnessFiles.push(file.filename);
+              }
+            }
+
+            if (!truncated && touchedHarnessFiles.length === 0) {
+              core.info('No files under .github/** or tools/** modified; harness contract guard passed.');
+              return;
+            }
+
+            const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER']);
+            const isMaintainer = async (username, authorAssociation = null) => {
+              if (!username) return false;
+              try {
+                const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username,
+                });
+                const role = perm.role_name || perm.permission;
+                return ['admin', 'maintain'].includes(role) || perm.permission === 'admin';
+              } catch (err) {
+                const status = err && typeof err.status === 'number' ? err.status : null;
+                if (
+                  (status === 403 || status === 404) &&
+                  authorAssociation &&
+                  MAINTAINER_ASSOCIATIONS.has(authorAssociation)
+                ) {
+                  core.info(
+                    `Collaborator permission API returned HTTP ${status} on read-only token; ` +
+                    `falling back to author_association=${authorAssociation} for @${username}.`
+                  );
+                  return true;
+                }
+                core.warning(`Could not query collaborator permission for @${username}: ${err.message}`);
+                return false;
+              }
+            };
+
+            // Documented maintainer/admin bypass: repository admins and maintainers may
+            // update harness files directly while still subject to .github/harness_contract.lock
+            // verification in ci-runner-tests.yml.
+            const author = pr.user && pr.user.login;
+            const sender = context.payload.sender && context.payload.sender.login;
+            const authorAssoc = pr.author_association || null;
+            if (await isMaintainer(author, authorAssoc)) {
+              core.info(
+                `Author @${author} holds repository maintainer/admin role; bypass allowed for ${headSha}.`
+              );
+              return;
+            }
+
+            // Label approval is accepted ONLY when the triggering event itself is a
+            // maintainer applying `allow-harness-change` to the current head SHA.
+            // Any subsequent push, reopen, or unrelated event must re-authenticate via
+            // a commit-bound maintainer APPROVED review or a fresh maintainer label action.
+            const labelSenderAssoc =
+              sender && sender === author ? authorAssoc : null;
+            if (
+              context.payload.action === 'labeled' &&
+              context.payload.label &&
+              context.payload.label.name === 'allow-harness-change' &&
+              (await isMaintainer(sender, labelSenderAssoc))
+            ) {
+              core.info(
+                `Maintainer @${sender} applied allow-harness-change on commit ${headSha}; harness contract guard passed.`
+              );
+              return;
+            }
+
+            // For every other PR action (opened, synchronize, reopened, ready_for_review,
+            // unlabeled, or unrelated labels), require a maintainer whose LATEST decisive
+            // review on exact pr.head.sha is APPROVED (so a later CHANGES_REQUESTED or
+            // DISMISSED review revokes an earlier approval).
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            reviews.sort((a, b) => {
+              const ta = Date.parse(a.submitted_at || '') || 0;
+              const tb = Date.parse(b.submitted_at || '') || 0;
+              if (ta !== tb) return ta - tb;
+              return (a.id || 0) - (b.id || 0);
+            });
+
+            const latestDecisiveByReviewer = new Map();
+            for (const rev of reviews) {
+              if (rev.commit_id !== headSha || !rev.user || !rev.user.login) {
+                continue;
+              }
+              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(rev.state)) {
+                latestDecisiveByReviewer.set(rev.user.login, {
+                  state: rev.state,
+                  authorAssociation: rev.author_association || null,
+                });
+              }
+            }
+
+            for (const [reviewer, info] of latestDecisiveByReviewer.entries()) {
+              if (info.state === 'APPROVED' && (await isMaintainer(reviewer, info.authorAssociation))) {
+                core.info(
+                  `Maintainer @${reviewer}'s latest review on exact commit ${headSha} is APPROVED; harness contract guard passed.`
+                );
+                return;
+              }
+            }
+
+            const reason = truncated
+              ? `PR file listing may be truncated (${files.length} returned vs changed_files=${pr.changed_files}, cap=3000); failing closed.`
+              : `PR modifies protected harness paths under .github/** or tools/**:\n${touchedHarnessFiles.map((f) => `  - ${f}`).join('\n')}`;
+            core.setFailed(
+              [
+                reason,
+                'Task-only PRs must not modify harness or CI contract files.',
+                `For an intentional harness change, a repository maintainer must submit an APPROVED review on exact commit ${headSha} or freshly apply the \`allow-harness-change\` label on this revision.`,
+              ].join('\n')
+            );

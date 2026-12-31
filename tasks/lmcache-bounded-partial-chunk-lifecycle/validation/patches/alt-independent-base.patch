@@ -1,0 +1,537 @@
+diff --git a/lmcache/v1/distributed/config.py b/lmcache/v1/distributed/config.py
+index dff94b8..08db800 100644
+--- a/lmcache/v1/distributed/config.py
++++ b/lmcache/v1/distributed/config.py
+@@ -443,6 +443,9 @@ class L1ManagerConfig:
+     eviction: "EvictionConfig | None" = None
+     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
+ 
++    _managed_pool: bool = field(default=False, repr=False)
++    """Internal marker distinguishing system-provisioned pools from user entries."""
++
+ 
+ def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
+     """Return the boot-configured capacity of an L1 in bytes.
+@@ -490,7 +493,7 @@ class EvictionConfig:
+     The configuration for eviction policies (L1 and optionally L2).
+     """
+ 
+-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop"]
++    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
+     """ The eviction policy to use. """
+ 
+     trigger_watermark: float = field(default=0.8)
+@@ -748,6 +751,57 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
+         )
+ 
+ 
++TAIL_DRAM_POOL_TAG = "_unfull_chunks"
++TAIL_POOL_WATERMARK = 0.95
++TAIL_POOL_EVICT_FRACTION = 0.05
++
++
++def _coerce_tail_pool_bytes(args: argparse.Namespace) -> int:
++    """Validate and convert ``--unfull-chunk-l1-size-gb`` to an integer byte budget."""
++    raw_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0)
++    if raw_gb is None:
++        return 0
++    if isinstance(raw_gb, bool) or not isinstance(raw_gb, (int, float)):
++        raise ValueError(
++            f"--unfull-chunk-l1-size-gb must be a number, got {raw_gb!r}"
++        )
++    gb = float(raw_gb)
++    if not math.isfinite(gb) or gb < 0.0:
++        raise ValueError(
++            f"--unfull-chunk-l1-size-gb must be finite and >= 0, got {gb!r}"
++        )
++    return int(gb * (1 << 30))
++
++
++def _build_tail_pool_config(
++    primary: L1ManagerConfig,
++    default_eviction: EvictionConfig,
++    size_bytes: int,
++) -> L1ManagerConfig:
++    """Construct the managed FIFO DRAM pool for trailing partial chunks."""
++    base_mem = primary.memory_config
++    return L1ManagerConfig(
++        memory_config=L1MemoryManagerConfig(
++            size_in_bytes=size_bytes,
++            use_lazy=base_mem.use_lazy,
++            init_size_in_bytes=base_mem.init_size_in_bytes,
++            align_bytes=base_mem.align_bytes,
++            shm_name="",
++        ),
++        write_ttl_seconds=primary.write_ttl_seconds,
++        read_ttl_seconds=primary.read_ttl_seconds,
++        tag=TAIL_DRAM_POOL_TAG,
++        eviction=EvictionConfig(
++            eviction_policy="FIFO",
++            trigger_watermark=TAIL_POOL_WATERMARK,
++            eviction_ratio=TAIL_POOL_EVICT_FRACTION,
++            extra_logging_enabled=default_eviction.extra_logging_enabled,
++            extra_logging_interval=default_eviction.extra_logging_interval,
++        ),
++        _managed_pool=True,
++    )
++
++
+ @dataclass
+ class StorageManagerConfig:
+     """
+@@ -785,11 +839,58 @@ class StorageManagerConfig:
+     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
+     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
+ 
++    unfull_chunk_l1_size_in_bytes: int = 0
++    """Byte capacity for the managed tail DRAM pool; 0 disables tail caching."""
++
+     def __post_init__(self) -> None:
++        raw_tail_bytes = self.unfull_chunk_l1_size_in_bytes
++        if (
++            isinstance(raw_tail_bytes, bool)
++            or not isinstance(raw_tail_bytes, int)
++            or raw_tail_bytes < 0
++        ):
++            raise ValueError(
++                "unfull_chunk_l1_size_in_bytes must be a nonnegative integer, "
++                f"got {raw_tail_bytes!r}"
++            )
+         if not self.l1_manager_configs:
+             self.l1_manager_configs = [self.l1_manager_config]
+         else:
+             self.l1_manager_config = self.l1_manager_configs[0]
++        for pool_cfg in self.l1_manager_configs:
++            if pool_cfg.tag == TAIL_DRAM_POOL_TAG and not pool_cfg._managed_pool:
++                raise ValueError(
++                    f"L1 tag {TAIL_DRAM_POOL_TAG!r} is reserved for managed "
++                    "unfull-chunk storage"
++                )
++        user_pools = [
++            c
++            for c in self.l1_manager_configs
++            if not (c.tag == TAIL_DRAM_POOL_TAG and c._managed_pool)
++        ]
++        if raw_tail_bytes > 0:
++            existing_managed = next(
++                (
++                    c
++                    for c in self.l1_manager_configs
++                    if c.tag == TAIL_DRAM_POOL_TAG and c._managed_pool
++                ),
++                None,
++            )
++            if (
++                existing_managed is not None
++                and existing_managed.memory_config.size_in_bytes == raw_tail_bytes
++            ):
++                self.l1_manager_configs = [*user_pools, existing_managed]
++            else:
++                self.l1_manager_configs = [
++                    *user_pools,
++                    _build_tail_pool_config(
++                        self.l1_manager_config, self.eviction_config, raw_tail_bytes
++                    ),
++                ]
++        else:
++            self.l1_manager_configs = user_pools
+         tags = [c.tag for c in self.l1_manager_configs]
+         if any(not isinstance(tag, str) or not tag.strip() for tag in tags):
+             raise ValueError("L1 tags must be non-empty strings")
+@@ -958,6 +1059,12 @@ def add_storage_manager_args(
+         default=None,
+         help="The size of L1 memory in GB.",
+     )
++    memory_group.add_argument(
++        "--unfull-chunk-l1-size-gb",
++        type=float,
++        default=0.0,
++        help="Dedicated DRAM capacity in GiB for trailing partial chunks (0 disables).",
++    )
+     memory_group.add_argument(
+         "--l1-use-lazy",
+         action=argparse.BooleanOptionalAction,
+@@ -1268,6 +1375,7 @@ def parse_args_to_config(
+             prefetch_policy=args.l2_prefetch_policy,
+             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
+             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
++            unfull_chunk_l1_size_in_bytes=_coerce_tail_pool_bytes(args),
+         )
+     if args.l1_size_gb is None or defaults is None:
+         raise ValueError(
+@@ -1352,6 +1460,7 @@ def parse_args_to_config(
+         prefetch_policy=args.l2_prefetch_policy,
+         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
+         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
++        unfull_chunk_l1_size_in_bytes=_coerce_tail_pool_bytes(args),
+     )
+     return config
+ 
+diff --git a/lmcache/v1/distributed/eviction_policy/__init__.py b/lmcache/v1/distributed/eviction_policy/__init__.py
+index 2ea35c6..9a60b04 100644
+--- a/lmcache/v1/distributed/eviction_policy/__init__.py
++++ b/lmcache/v1/distributed/eviction_policy/__init__.py
+@@ -19,11 +19,15 @@ from lmcache.v1.distributed.eviction_policy.lru import (
+ from lmcache.v1.distributed.eviction_policy.noop import (
+     NoOpEvictionPolicy,
+ )
++from lmcache.v1.distributed.eviction_policy.tail_fifo import (
++    QueueEvictionPolicy,
++)
+ 
+ __all__ = [
+     "ARCEvictionPolicy",
+     "LRUEvictionPolicy",
+     "NoOpEvictionPolicy",
+     "IsolatedLRUEvictionPolicy",
++    "QueueEvictionPolicy",
+     "CreateEvictionPolicy",
+ ]
+diff --git a/lmcache/v1/distributed/eviction_policy/factory.py b/lmcache/v1/distributed/eviction_policy/factory.py
+index 954dbfd..9c71a9c 100644
+--- a/lmcache/v1/distributed/eviction_policy/factory.py
++++ b/lmcache/v1/distributed/eviction_policy/factory.py
+@@ -9,6 +9,15 @@ from lmcache.v1.distributed.eviction_policy.isolated_lru import (
+ )
+ from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
+ from lmcache.v1.distributed.eviction_policy.noop import NoOpEvictionPolicy
++from lmcache.v1.distributed.eviction_policy.tail_fifo import QueueEvictionPolicy
++
++_POLICY_BUILDERS: dict[str, type[EvictionPolicy]] = {
++    "LRU": LRUEvictionPolicy,
++    "FIFO": QueueEvictionPolicy,
++    "ARC": ARCEvictionPolicy,
++    "IsolatedLRU": IsolatedLRUEvictionPolicy,
++    "noop": NoOpEvictionPolicy,
++}
+ 
+ 
+ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
+@@ -21,15 +30,9 @@ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
+     Returns:
+         An instance of the specified eviction policy.
+     """
+-    if eviction_config.eviction_policy == "LRU":
+-        return LRUEvictionPolicy()
+-    elif eviction_config.eviction_policy == "ARC":
+-        return ARCEvictionPolicy()
+-    elif eviction_config.eviction_policy == "IsolatedLRU":
+-        return IsolatedLRUEvictionPolicy()
+-    elif eviction_config.eviction_policy == "noop":
+-        return NoOpEvictionPolicy()
+-    else:
++    builder = _POLICY_BUILDERS.get(eviction_config.eviction_policy)
++    if builder is None:
+         raise ValueError(
+             f"Unsupported eviction policy: {eviction_config.eviction_policy}"
+         )
++    return builder()
+diff --git a/lmcache/v1/distributed/eviction_policy/tail_fifo.py b/lmcache/v1/distributed/eviction_policy/tail_fifo.py
+new file mode 100644
+index 0000000..bd4cf0d
+--- /dev/null
++++ b/lmcache/v1/distributed/eviction_policy/tail_fifo.py
+@@ -0,0 +1,109 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Generation-tracked deque eviction policy with strict arrival-order (FIFO) semantics."""
++
++from collections import deque
++from collections.abc import Callable
++import threading
++
++from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.distributed.eviction import EvictionPolicy
++from lmcache.v1.distributed.internal_api import EvictionAction, EvictionDestination
++
++
++class QueueEvictionPolicy(EvictionPolicy):
++    """Arrival-ordered eviction queue that ignores read/access touches.
++
++    Maintains a bounded FIFO ring of ``(ObjectKey, generation)`` tokens paired
++    with an active-generation map so removals are O(1) and repeated reads or
++    touches never promote an entry ahead of newer keys.
++    """
++
++    def __init__(
++        self,
++        default_destination: EvictionDestination = EvictionDestination.DISCARD,
++    ) -> None:
++        self._guard = threading.RLock()
++        self._ring: deque[tuple[ObjectKey, int]] = deque()
++        self._live_gen: dict[ObjectKey, int] = {}
++        self._next_gen = 0
++        self._registered_dests: list[EvictionDestination] = []
++        self._fallback_dest = default_destination
++
++    def register_eviction_destination(self, destination: EvictionDestination) -> None:
++        with self._guard:
++            if destination not in self._registered_dests:
++                self._registered_dests.append(destination)
++
++    def _enqueue(self, key: ObjectKey) -> None:
++        if key in self._live_gen:
++            return
++        self._next_gen += 1
++        gen = self._next_gen
++        self._live_gen[key] = gen
++        self._ring.append((key, gen))
++
++    def _compact_if_sparse(self) -> None:
++        if len(self._ring) > 2 * len(self._live_gen) + 64:
++            self._ring = deque(
++                (k, g) for k, g in self._ring if self._live_gen.get(k) == g
++            )
++
++    def on_keys_created(self, keys: list[ObjectKey]) -> None:
++        if not keys:
++            return
++        with self._guard:
++            for key in reversed(keys):
++                self._enqueue(key)
++            self._compact_if_sparse()
++
++    def on_keys_touched(self, keys: list[ObjectKey]) -> None:
++        # Strict FIFO: accesses never refresh an entry's eviction rank.
++        return
++
++    def on_keys_removed(self, keys: list[ObjectKey]) -> None:
++        if not keys:
++            return
++        with self._guard:
++            for key in keys:
++                self._live_gen.pop(key, None)
++            self._compact_if_sparse()
++
++    def get_eviction_actions(
++        self,
++        expected_ratio: float,
++        key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
++        cache_salt: str | None = None,
++    ) -> list[EvictionAction]:
++        del cache_salt
++        with self._guard:
++            live_total = len(self._live_gen)
++            if live_total == 0:
++                return []
++            clamped = min(1.0, max(0.0, float(expected_ratio)))
++            if clamped <= 0.0:
++                return []
++            quota = max(1, int(live_total * clamped))
++
++            victims: list[ObjectKey] = []
++            # Drop leading tombstones eagerly, then scan oldest-first.
++            while self._ring and self._live_gen.get(self._ring[0][0]) != self._ring[0][1]:
++                self._ring.popleft()
++
++            for key, gen in self._ring:
++                if self._live_gen.get(key) != gen:
++                    continue
++                if key_eligible_filter is not None and not key_eligible_filter(key):
++                    continue
++                victims.append(key)
++                if len(victims) >= quota:
++                    break
++
++            if not victims:
++                return []
++
++            target_dest = (
++                self._registered_dests[0]
++                if self._registered_dests
++                else self._fallback_dest
++            )
++            return [EvictionAction(keys=victims, destination=target_dest)]
+diff --git a/lmcache/v1/distributed/storage_controllers/write_policy.py b/lmcache/v1/distributed/storage_controllers/write_policy.py
+index f45ba4d..4fc54b3 100644
+--- a/lmcache/v1/distributed/storage_controllers/write_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/write_policy.py
+@@ -9,11 +9,16 @@ batch, before any allocation.
+ 
+ # Standard
+ from abc import ABC, abstractmethod
++from collections import defaultdict
+ 
+ # First Party
+-from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.common.logging import init_logger
++from lmcache.v1.distributed.api import ObjectKey, is_l1_only
++from lmcache.v1.distributed.config import TAIL_DRAM_POOL_TAG
+ from lmcache.v1.distributed.internal_api import L1ManagerInterface
+ 
++logger = init_logger(__name__)
++
+ 
+ class WritePolicy(ABC):
+     """
+@@ -98,16 +103,49 @@ def create_write_policy(name: str) -> WritePolicy:
+ 
+ class DefaultWritePolicy(WritePolicy):
+     """
+-    Default write policy: every key goes to the first L1 in placement order.
++    Default write policy: route L1-only tail keys to the dedicated tail DRAM
++    pool when provisioned, and all regular keys to the primary L1 pool.
+     """
+ 
++    @staticmethod
++    def _find_pool_ids(
++        l1_managers: list[L1ManagerInterface],
++    ) -> tuple[int, int | None]:
++        primary_id = l1_managers[0].l1_manager_id
++        for mgr in l1_managers:
++            if mgr.config.tag == TAIL_DRAM_POOL_TAG:
++                return primary_id, mgr.l1_manager_id
++        return primary_id, None
++
+     def select_write_targets(
+         self,
+         keys: list[ObjectKey],
+         l1_managers: list[L1ManagerInterface],
+     ) -> dict[int, list[ObjectKey]]:
+-        """Reserve all keys in the first L1 manager."""
+-        return {l1_managers[0].l1_manager_id: list(keys)}
++        """Partition keys between the primary pool and the tail DRAM pool."""
++        primary_id, tail_id = self._find_pool_ids(l1_managers)
++        if not keys:
++            return {primary_id: []}
++        grouped: dict[int, list[ObjectKey]] = defaultdict(list)
++        unrouted_tails = 0
++        for key in keys:
++            if is_l1_only(key):
++                if tail_id is not None:
++                    grouped[tail_id].append(key)
++                else:
++                    unrouted_tails += 1
++                    grouped[primary_id].append(key)
++            else:
++                grouped[primary_id].append(key)
++        if unrouted_tails:
++            logger.warning(
++                "Received %d L1-only tail key(s) without an active %s pool; "
++                "falling back to primary L1 manager %d",
++                unrouted_tails,
++                TAIL_DRAM_POOL_TAG,
++                primary_id,
++            )
++        return dict(grouped)
+ 
+ 
+ register_write_policy("default", DefaultWritePolicy)
+diff --git a/lmcache/v1/multiprocess/engine_context.py b/lmcache/v1/multiprocess/engine_context.py
+index 6ebb128..dcf59b7 100644
+--- a/lmcache/v1/multiprocess/engine_context.py
++++ b/lmcache/v1/multiprocess/engine_context.py
+@@ -470,7 +470,9 @@ class MPCacheServerContext:
+         self._requires_global_chunk_size = requires_global_chunk_size
+         self._separate_object_groups = separate_object_groups
+         self._full_sw_kv = full_sw_kv
+-        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
++        self._stores_unfull_chunks = (
++            storage_manager_config.unfull_chunk_l1_size_in_bytes > 0
++        )
+ 
+         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
+             storage_manager_config
+diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
+index ddbab9f..e54168c 100644
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -806,12 +806,21 @@ class LookupModule(DiscoverableModule):
+             locked_keys = session.get_prefetch_owners()
+             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
+                 obj_keys.extend(unfull_obj_keys)
++        extra_tail_keys = self._resolve_extra_range_tails(
++            key, extra_ranges, token_hasher
++        )
++        if extra_tail_keys:
++            obj_keys.extend(extra_tail_keys)
+         if not obj_keys:
+             return
+ 
+-        finish_lookup_read(
+-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
++        known_owners = session.get_release_owners()
++        release_owners: dict[ObjectKey, int] | None = (
++            known_owners
++            if known_owners and all(k in known_owners for k in obj_keys)
++            else None
+         )
++        finish_lookup_read(self._ctx, key, obj_keys, release_owners)
+ 
+     @request_handler(HandlerType.BLOCKING)
+     def end_session(self, request_id: str) -> None:
+@@ -855,6 +864,26 @@ class LookupModule(DiscoverableModule):
+     # Internal helpers
+     # -----------------------------------------------------------------
+ 
++    def _resolve_extra_range_tails(
++        self,
++        key: IPCCacheServerKey,
++        extra_ranges: tuple[tuple[int, int], ...],
++        token_hasher: TokenHasher,
++    ) -> list[ObjectKey]:
++        """Resolve unfull-chunk tail keys for abandoned/extra release ranges."""
++        if not self._ctx.stores_unfull_chunks or not extra_ranges:
++            return []
++        chunk_size = token_hasher.chunk_size
++        resolved: list[ObjectKey] = []
++        for range_start, range_end in extra_ranges:
++            if range_start >= range_end or range_end % chunk_size == 0:
++                continue
++            hashes = _key_unfull_chunk_hashes(
++                token_hasher, key, range_end // chunk_size, [range_end]
++            )
++            resolved.extend(self._all_object_keys(key, hashes, chunk_size))
++        return resolved
++
+     def _all_object_keys(
+         self,
+         key: IPCCacheServerKey,
+@@ -1101,6 +1130,8 @@ class LookupModule(DiscoverableModule):
+             read-once (temporary) tail below the hit survives; a candidate
+             some object group misses is released by the prefetch itself.
+         """
++        if not self._ctx.stores_unfull_chunks or key.chunk_hashes:
++            return 0, 0, {}
+         chunk_size = token_hasher.chunk_size
+         hit_tokens = hit_chunks * chunk_size
+         last_boundary = min(key.end, hit_tokens + chunk_size - 1)
+diff --git a/lmcache/v1/multiprocess/session.py b/lmcache/v1/multiprocess/session.py
+index 7c7bb2f..dba299e 100644
+--- a/lmcache/v1/multiprocess/session.py
++++ b/lmcache/v1/multiprocess/session.py
+@@ -54,6 +54,9 @@ class Session:
+     prefetch_hit_chunks: int = -1
+     prefetch_locked_gids: tuple = ()
+     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
++    _prior_prefetch_owners: dict[ObjectKey, int] = field(
++        default_factory=dict, repr=False
++    )
+     extras: dict[str, Any] = field(default_factory=dict)
+     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+ 
+@@ -227,8 +230,10 @@ class Session:
+             self.num_chunks_processed += 1
+ 
+     def begin_lookup(self, key: IPCCacheServerKey) -> None:
+-        """Record a new lookup and reset the previous lookup's result."""
++        """Record a new lookup while preserving prior owner mappings for extra_ranges."""
+         with self._lock:
++            if self._prefetch_owners:
++                self._prior_prefetch_owners.update(self._prefetch_owners)
+             self.lookup_ipc_key = key
+             self.prefetch_hit_chunks = -1
+             self.prefetch_locked_gids = ()
+@@ -251,6 +256,13 @@ class Session:
+         with self._lock:
+             return self._prefetch_owners.copy()
+ 
++    def get_release_owners(self) -> dict[ObjectKey, int]:
++        """Return merged owner mappings across prior and active lookups."""
++        with self._lock:
++            merged = dict(self._prior_prefetch_owners)
++            merged.update(self._prefetch_owners)
++            return merged
++
+ 
+ class SessionManager:
+     """Thread-safe manager for per-request sessions."""

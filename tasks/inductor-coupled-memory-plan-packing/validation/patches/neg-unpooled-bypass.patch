@@ -1,0 +1,16 @@
+--- a/torch/_inductor/codegen/memory_planning.py
++++ b/torch/_inductor/codegen/memory_planning.py
+@@ -964,10 +964,9 @@
+         name_to_group = self.compute_buffer_groups(lines)
+         for i, line in enumerate(lines):
+             if isinstance(line, AllocateLine):
+-                if line.node.get_name() in name_to_group:
+-                    lines[i] = AllocFromPoolLine(
+-                        self.wrapper, name_to_group[line.node.get_name()]
+-                    )
++                grp = name_to_group.get(line.node.get_name())
++                if grp is not None and grp.is_output:
++                    lines[i] = AllocFromPoolLine(self.wrapper, grp)
+             elif isinstance(line, FreeIfNotReusedLine):
+                 if line.is_reused:
+                     raise AssertionError("expected line not to be reused")
