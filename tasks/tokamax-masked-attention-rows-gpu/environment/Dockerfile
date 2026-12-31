@@ -19,4 +19,5 @@ RUN git init -q \
  && chown -R agent:agent /workspace/tokamax
 ENV PYTHONPATH=/workspace/tokamax
 ENV PYTHONDONTWRITEBYTECODE=1
+USER agent
 CMD ["/bin/bash"]
