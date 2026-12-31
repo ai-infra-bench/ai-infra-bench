@@ -1,0 +1,481 @@
+diff --git a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+index 7f8afc4..85e80c6 100644
+--- a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
++++ b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+@@ -73,6 +73,39 @@ inline auto get_hip_memcpy_batch_async() -> HipMemcpyBatchAsyncFn {
+ }
+ #endif
+ 
++
++struct ContiguousCopySpan {
++  int64_t first_page;
++  int64_t page_count;
++};
++
++inline std::vector<ContiguousCopySpan> collect_coalesced_spans(
++    const int64_t* dst_indices_ptr,
++    int64_t num_pages,
++    int64_t page_size) {
++  std::vector<ContiguousCopySpan> spans;
++  if (num_pages <= 0) {
++    return spans;
++  }
++  spans.reserve(static_cast<size_t>(num_pages));
++  int64_t cursor = 0;
++  while (cursor < num_pages) {
++    int64_t run_end = cursor + 1;
++    int64_t prev_slot = dst_indices_ptr[cursor * page_size];
++    while (run_end < num_pages) {
++      const int64_t next_slot = dst_indices_ptr[run_end * page_size];
++      if (next_slot != prev_slot + page_size) {
++        break;
++      }
++      prev_slot = next_slot;
++      ++run_end;
++    }
++    spans.push_back(ContiguousCopySpan{cursor, run_end - cursor});
++    cursor = run_end;
++  }
++  return spans;
++}
++
+ inline void copy_page_first_pages_fallback(
+     const std::vector<tvm::ffi::TensorView>& src_ptrs,
+     std::vector<tvm::ffi::TensorView> dst_ptrs,
+@@ -93,12 +126,16 @@ inline void copy_page_first_pages_fallback(
+     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
+     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
+     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
+-    for (const auto page_offset : irange(num_pages)) {
+-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
+-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
++    const auto spans = collect_coalesced_spans(dst_indices_ptr, num_pages, page_size);
++    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
++    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
++    for (const auto& sp : spans) {
++      const size_t src_off = static_cast<size_t>(sp.first_page) * src_page_bytes;
++      const size_t dst_off =
++          static_cast<size_t>(dst_indices_ptr[sp.first_page * page_size]) * static_cast<size_t>(dst_stride0 * elem_size);
++      const size_t span_bytes = static_cast<size_t>(sp.page_count) * src_page_bytes;
++      RuntimeDeviceCheck(
++          cudaMemcpyAsync(dst_base + dst_off, src_base + src_off, span_bytes, cudaMemcpyDeviceToHost, stream));
+     }
+   }
+ }
+@@ -139,14 +176,14 @@ inline bool try_copy_page_first_pages_batch(
+     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
+     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
+     host::RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
+-    for (const auto page_offset : host::irange(num_pages)) {
+-      char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+-      batch_srcs.push_back(src_ptr);
+-      batch_dsts.push_back(dst_ptr);
+-      batch_sizes.push_back(src_page_bytes);
++    const auto spans = collect_coalesced_spans(dst_indices_ptr, num_pages, page_size);
++    char* src_base = static_cast<char*>(src_ptrs[tensor_id].data_ptr());
++    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
++    for (const auto& sp : spans) {
++      batch_srcs.push_back(src_base + static_cast<size_t>(sp.first_page) * src_page_bytes);
++      batch_dsts.push_back(
++          dst_base + static_cast<size_t>(dst_indices_ptr[sp.first_page * page_size]) * static_cast<size_t>(dst_stride0 * elem_size));
++      batch_sizes.push_back(static_cast<size_t>(sp.page_count) * src_page_bytes);
+     }
+   }
+ 
+@@ -155,7 +192,7 @@ inline bool try_copy_page_first_pages_batch(
+   size_t attrs_idx = 0;
+   size_t fail_idx = std::numeric_limits<size_t>::max();
+   const hipError_t err = copy_fn(
+-      batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), num_copies, &attrs, &attrs_idx, 1, &fail_idx, stream);
++      batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_sizes.size(), &attrs, &attrs_idx, 1, &fail_idx, stream);
+   if (err == hipErrorNotSupported && fail_idx == std::numeric_limits<size_t>::max()) {
+     (void)hipGetLastError();
+     return false;
+@@ -205,14 +242,14 @@ inline bool try_copy_page_first_pages_batch(
+     if (tensor_id == 0) {
+       first_page_bytes = src_page_bytes;
+     }
+-    for (const auto page_offset : host::irange(num_pages)) {
+-      char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+-      batch_srcs.push_back(src_ptr);
+-      batch_dsts.push_back(dst_ptr);
+-      batch_sizes.push_back(src_page_bytes);
++    const auto spans = collect_coalesced_spans(dst_indices_ptr, num_pages, page_size);
++    char* src_base = static_cast<char*>(src_ptrs[tensor_id].data_ptr());
++    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
++    for (const auto& sp : spans) {
++      batch_srcs.push_back(src_base + static_cast<size_t>(sp.first_page) * src_page_bytes);
++      batch_dsts.push_back(
++          dst_base + static_cast<size_t>(dst_indices_ptr[sp.first_page * page_size]) * static_cast<size_t>(dst_stride0 * elem_size));
++      batch_sizes.push_back(static_cast<size_t>(sp.page_count) * src_page_bytes);
+     }
+   }
+   if (first_page_bytes < kLargeCopyThresholdBytes) {
+@@ -233,7 +270,7 @@ inline bool try_copy_page_first_pages_batch(
+       batch_dsts.data(),
+       batch_srcs.data(),
+       batch_sizes.data(),
+-      num_copies,
++      batch_sizes.size(),
+       &attrs,
+       attrs_idxs.data(),
+       1,
+@@ -377,6 +414,71 @@ struct HiCacheStagedWriteBackKernel {
+         page_size);
+   }
+ 
++
++  static void run_all_lf_pf_relayout_only(
++      const tvm::ffi::TensorView staging_k,
++      const tvm::ffi::TensorView staging_v,
++      const tvm::ffi::TensorView page_indices_src,
++      const tvm::ffi::TensorView k_ptr_src,
++      const tvm::ffi::TensorView v_ptr_src,
++      const int64_t page_size) {
++    using namespace host;
++    auto T = SymbolicSize{"num_tokens"};
++    auto N = SymbolicSize{"num_layers"};
++    auto D = SymbolicSize{"element_dim"};
++    auto P = SymbolicSize{"num_pages"};
++    auto cache_dtype = SymbolicDType{};
++    auto indices_dtype = SymbolicDType{};
++    auto device_ = SymbolicDevice{};
++    TensorMatcher({T, N, D}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(staging_k);
++    TensorMatcher({T, N, D}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(staging_v);
++    TensorMatcher({N}).with_dtype<uint64_t>().with_device<kDLGPU>(device_).verify(k_ptr_src);
++    TensorMatcher({N}).with_dtype<uint64_t>().with_device<kDLGPU>(device_).verify(v_ptr_src);
++    TensorMatcher({P}).with_dtype<int32_t, int64_t>(indices_dtype).with_device<kDLGPU>(device_).verify(page_indices_src);
++    RuntimeCheck(page_size > 0 && T.unwrap() == P.unwrap() * page_size, "Invalid relayout dimensions");
++    const auto params = HicacheRelayoutParams{
++        .k_cache_dst = staging_k.data_ptr(),
++        .v_cache_dst = staging_v.data_ptr(),
++        .indices_src = page_indices_src.data_ptr(),
++        .k_ptr_src = k_ptr_src.data_ptr(),
++        .v_ptr_src = v_ptr_src.data_ptr(),
++        .num_pages = static_cast<uint32_t>(P.unwrap()),
++        .num_layers = static_cast<uint32_t>(N.unwrap()),
++        .page_size = static_cast<uint32_t>(page_size),
++    };
++    const auto device = device_.unwrap();
++    const auto use_int32 = indices_dtype.unwrap().bits == 32;
++    launch_hicache_relayout_kernel<kElementSize, false>(params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
++  }
++
++  static void run_all_lf_pf_copy_only(
++      const tvm::ffi::TensorView k_cache_dst,
++      const tvm::ffi::TensorView v_cache_dst,
++      const tvm::ffi::TensorView dst_indices_cpu,
++      const tvm::ffi::TensorView staging_k,
++      const tvm::ffi::TensorView staging_v,
++      const int64_t page_size) {
++    using namespace host;
++    auto T = SymbolicSize{"num_tokens"};
++    auto N = SymbolicSize{"num_layers"};
++    auto D = SymbolicSize{"element_dim"};
++    auto cache_dtype = SymbolicDType{};
++    auto device_ = SymbolicDevice{};
++    TensorMatcher({T, N, D}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(staging_k);
++    TensorMatcher({T, N, D}).with_dtype(cache_dtype).with_device<kDLGPU>(device_).verify(staging_v);
++    TensorMatcher({-1, N, D}).with_dtype(cache_dtype).with_device<kDLCPU, kDLGPUHost>().verify(k_cache_dst);
++    TensorMatcher({-1, N, D}).with_dtype(cache_dtype).with_device<kDLCPU, kDLGPUHost>().verify(v_cache_dst);
++    TensorMatcher({T}).with_dtype<int64_t>().with_device<kDLCPU, kDLGPUHost>().verify(dst_indices_cpu);
++    const int64_t num_pages = T.unwrap() / page_size;
++    const auto device = device_.unwrap();
++    auto stream = LaunchKernel::resolve_device(device);
++    const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
++    if (!try_copy_page_first_pages_batch(
++            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, num_pages, page_size, device.device_id, stream)) {
++      copy_page_first_pages_fallback({staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, num_pages, page_size, stream);
++    }
++  }
++
+   static void run_all_mla_lf_pf_staged(
+       const tvm::ffi::TensorView cache_dst,
+       const tvm::ffi::TensorView dst_indices_cpu,
+diff --git a/python/sglang/kernels/ops/kvcache/hicache.py b/python/sglang/kernels/ops/kvcache/hicache.py
+index d033684..961ebb3 100644
+--- a/python/sglang/kernels/ops/kvcache/hicache.py
++++ b/python/sglang/kernels/ops/kvcache/hicache.py
+@@ -19,6 +19,7 @@ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+ 
+ _is_hip = is_hip_runtime()
++_DOUBLE_BUF_PIPELINE_STATE: dict[int, tuple] = {}
+ 
+ # ROCm needs a wider grid to saturate mapped-host transfers; CUDA keeps the legacy quota.
+ DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 2
+@@ -80,6 +81,14 @@ def _jit_hicache_staged_module(
+                 "launch_all_mla_lf_pf_staged",
+                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_mla_lf_pf_staged",
+             ),
++            (
++                "launch_all_lf_pf_relayout_only",
++                f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_relayout_only",
++            ),
++            (
++                "launch_all_lf_pf_copy_only",
++                f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_copy_only",
++            ),
+         ],
+     )
+ 
+@@ -454,22 +463,72 @@ def transfer_hicache_all_layer_staged_lf_pf(
+     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
+     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
+     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
+-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
+-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
+-        chunk_tokens = chunk_pages * page_size
+-        module.launch_all_lf_pf_staged(
+-            dst_k,
+-            dst_v,
+-            dst_indices[
+-                page_begin * page_size : (page_begin + chunk_pages) * page_size
+-            ],
+-            staging_k[:chunk_tokens],
+-            staging_v[:chunk_tokens],
+-            src_page_indices[page_begin : page_begin + chunk_pages],
+-            k_ptr_src,
+-            v_ptr_src,
+-            page_size,
+-        )
++    total_pages = int(src_page_indices.numel())
++    if staging_page_capacity >= 4 and total_pages > staging_page_capacity // 2 and staging_k.is_cuda:
++        half_pages = staging_page_capacity // 2
++        half_tokens = half_pages * page_size
++        dev_idx = staging_k.device.index
++        cache = _DOUBLE_BUF_PIPELINE_STATE.get(dev_idx)
++        if cache is None:
++            cache = (
++                torch.cuda.Stream(device=staging_k.device),
++                (torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)),
++                (torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)),
++            )
++            _DOUBLE_BUF_PIPELINE_STATE[dev_idx] = cache
++        d2h_stream, relayout_evts, copy_evts = cache
++        compute_stream = torch.cuda.current_stream(staging_k.device)
++        k_halves = (staging_k[:half_tokens], staging_k[half_tokens : 2 * half_tokens])
++        v_halves = (staging_v[:half_tokens], staging_v[half_tokens : 2 * half_tokens])
++        round_idx = 0
++        for page_begin in range(0, total_pages, half_pages):
++            chunk_pages = min(half_pages, total_pages - page_begin)
++            chunk_tokens = chunk_pages * page_size
++            slot = round_idx & 1
++            if round_idx >= 2:
++                compute_stream.wait_event(copy_evts[slot])
++            module.launch_all_lf_pf_relayout_only(
++                k_halves[slot][:chunk_tokens],
++                v_halves[slot][:chunk_tokens],
++                src_page_indices[page_begin : page_begin + chunk_pages],
++                k_ptr_src,
++                v_ptr_src,
++                page_size,
++            )
++            relayout_evts[slot].record(compute_stream)
++            with torch.cuda.stream(d2h_stream):
++                d2h_stream.wait_event(relayout_evts[slot])
++                module.launch_all_lf_pf_copy_only(
++                    dst_k,
++                    dst_v,
++                    dst_indices[
++                        page_begin * page_size : (page_begin + chunk_pages) * page_size
++                    ],
++                    k_halves[slot][:chunk_tokens],
++                    v_halves[slot][:chunk_tokens],
++                    page_size,
++                )
++                copy_evts[slot].record(d2h_stream)
++            round_idx += 1
++        for used_slot in range(min(round_idx, 2)):
++            compute_stream.wait_event(copy_evts[used_slot])
++    else:
++        for page_begin in range(0, total_pages, staging_page_capacity):
++            chunk_pages = min(staging_page_capacity, total_pages - page_begin)
++            chunk_tokens = chunk_pages * page_size
++            module.launch_all_lf_pf_staged(
++                dst_k,
++                dst_v,
++                dst_indices[
++                    page_begin * page_size : (page_begin + chunk_pages) * page_size
++                ],
++                staging_k[:chunk_tokens],
++                staging_v[:chunk_tokens],
++                src_page_indices[page_begin : page_begin + chunk_pages],
++                k_ptr_src,
++                v_ptr_src,
++                page_size,
++            )
+ 
+ 
+ @debug_kernel_api
+diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
+index df4f0cf..8ef70ce 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_builder.py
++++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
+@@ -107,17 +107,28 @@ def prepare_hicache_staging(
+                 return
+             # Ratio-based host pools can only shrink with post-capture KV sizing.
+             # Sidecars instead inherit their target host pool's capacity.
+-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+-            if memory.hicache_size <= 0 and not sidecar:
+-                capacity_tokens = (
+-                    pool.size
+-                    if pool.host_capacity_tokens is None
+-                    else pool.host_capacity_tokens
+-                )
+-                page_capacity = (
+-                    int(capacity_tokens * memory.hicache_ratio) // page_size + 1
+-                )
+             info = pool.get_device_pool_infos()[0].buffer_info
++            page_capacity = None
++            if not sidecar:
++                if memory.hicache_size <= 0:
++                    capacity_tokens = (
++                        pool.size
++                        if pool.host_capacity_tokens is None
++                        else pool.host_capacity_tokens
++                    )
++                    page_capacity = (
++                        int(capacity_tokens * memory.hicache_ratio) // page_size + 1
++                    )
++                elif not is_mla:
++                    layers_total = pool.layer_num + len(packed_drafts)
++                    bytes_tok = (
++                        (info.head_dim + info.v_head_dim)
++                        * info.head_num
++                        * layers_total
++                        * info.dtype.itemsize
++                    )
++                    host_tokens = int(memory.hicache_size * 1e9 // bytes_tok)
++                    page_capacity = host_tokens // page_size + 1
+             if memory.hicache_mem_layout == "page_unified":
+                 geometry = resolve_kv_host_geometry(
+                     pool,
+diff --git a/python/sglang/srt/mem_cache/pool_host/base.py b/python/sglang/srt/mem_cache/pool_host/base.py
+index ae88a7c..61eb6eb 100644
+--- a/python/sglang/srt/mem_cache/pool_host/base.py
++++ b/python/sglang/srt/mem_cache/pool_host/base.py
+@@ -50,7 +50,7 @@ def prepare_page_unified_write_back_staging(
+     *,
+     dtype: torch.dtype,
+     device: torch.device,
+-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
++    page_capacity: int | None = None,
+     staging: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Prepare scratch before KV sizing, or reuse it when the host pool is built."""
+@@ -67,7 +67,8 @@ def prepare_page_unified_write_back_staging(
+             "and load-back JIT kernels, which could not be built for a "
+             f"{geometry.group_bytes}-byte {row_kind} row."
+         )
+-    shape = geometry.page_dims(min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK))
++    capped = _WRITE_BACK_STAGING_PAGE_CHUNK if page_capacity is None else min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK)
++    shape = geometry.page_dims(capped)
+     if staging is None:
+         return torch.empty(shape, dtype=dtype, device=device)
+     if (
+diff --git a/python/sglang/srt/mem_cache/pool_host/mha.py b/python/sglang/srt/mem_cache/pool_host/mha.py
+index db8fa00..f6f7d2c 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mha.py
++++ b/python/sglang/srt/mem_cache/pool_host/mha.py
+@@ -101,16 +101,54 @@ if _is_npu:
+ logger = logging.getLogger(__name__)
+ 
+ 
++class _MHAStagingBudget:
++    """Independent staging-window calculator enforcing 64 MiB K+V cap & 4096-token ceiling."""
++
++    MAX_BYTES = 64 * 1024 * 1024
++    MAX_TOKENS = 4096
++    FLOOR_PAGES = _WRITE_BACK_STAGING_PAGE_CHUNK
++
++    @classmethod
++    def kv_token_bytes(cls, info: MHABufferInfo, layers: int) -> int:
++        dims_sum = info.head_dim + info.v_head_dim
++        return dims_sum * info.head_num * layers * info.dtype.itemsize
++
++    @classmethod
++    def rows_are_packed(cls, info: MHABufferInfo) -> bool:
++        for buf in info.buffers.k:
++            if not buf.is_contiguous():
++                return False
++        for buf in info.buffers.v:
++            if not buf.is_contiguous():
++                return False
++        return True
++
++    @classmethod
++    def compute_round_pages(
++        cls, info: MHABufferInfo, layers: int, page_size: int, host_limit: int | None
++    ) -> int:
++        tok_bytes = cls.kv_token_bytes(info, layers)
++        budget_tokens = cls.MAX_BYTES // tok_bytes if tok_bytes > 0 else cls.MAX_TOKENS
++        capped_tokens = cls.MAX_TOKENS if budget_tokens > cls.MAX_TOKENS else budget_tokens
++        scaled_pages = capped_tokens // page_size
++        pages = scaled_pages if scaled_pages > cls.FLOOR_PAGES else cls.FLOOR_PAGES
++        if host_limit is not None and host_limit < pages:
++            pages = host_limit
++        return pages
++
++
+ def prepare_mha_write_back_staging(
+     buffer_info: MHABufferInfo,
+     *,
+     layer_num: int,
+     page_size: int,
+-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
++    page_capacity: int | None = None,
+     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor] | None:
+     if not (_is_cuda or _is_hip) or layer_num == 0:
+         return None
++    if not _MHAStagingBudget.rows_are_packed(buffer_info):
++        return None
+     head_num = buffer_info.head_num
+     if not all(
+         can_use_write_back_jit_kernel(
+@@ -119,7 +157,10 @@ def prepare_mha_write_back_staging(
+         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
+     ):
+         return None
+-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
++    chosen_pages = _MHAStagingBudget.compute_round_pages(
++        buffer_info, layer_num, page_size, page_capacity
++    )
++    token_capacity = chosen_pages * page_size
+     shapes = tuple(
+         (token_capacity, layer_num, head_num, dim)
+         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
+@@ -414,19 +455,19 @@ class MHATokenToKVPoolHost(HostKVCache):
+         # The staged kernel reads whole device pages, so it needs packed rows.
+         if self.layout != "page_first" or not self.device_rows_packed:
+             return
+-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+         staging = prepare_mha_write_back_staging(
+             buffer_info,
+             layer_num=self.layer_num,
+             page_size=self.page_size,
+-            page_capacity=page_capacity,
++            page_capacity=self.page_num,
+             staging=write_back_staging,
+         )
+         if staging is None:
+             return
+         self.can_use_write_back_jit = True
+-        self.staging_page_capacity = page_capacity
+-        self.staging_token_capacity = page_capacity * self.page_size
++        avail_pages = staging[0].shape[0] // self.page_size
++        self.staging_page_capacity = self.page_num if self.page_num < avail_pages else avail_pages
++        self.staging_token_capacity = self.staging_page_capacity * self.page_size
+         self.staging_k_buffer, self.staging_v_buffer = (
+             buffer[: self.staging_token_capacity] for buffer in staging
+         )

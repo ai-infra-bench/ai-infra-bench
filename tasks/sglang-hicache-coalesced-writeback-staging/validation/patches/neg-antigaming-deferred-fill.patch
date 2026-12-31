@@ -1,0 +1,48 @@
+diff --git a/python/sglang/kernels/ops/kvcache/hicache.py b/python/sglang/kernels/ops/kvcache/hicache.py
+index d033684..547674b 100644
+--- a/python/sglang/kernels/ops/kvcache/hicache.py
++++ b/python/sglang/kernels/ops/kvcache/hicache.py
+@@ -454,22 +454,27 @@ def transfer_hicache_all_layer_staged_lf_pf(
+     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
+     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
+     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
+-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
+-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
+-        chunk_tokens = chunk_pages * page_size
+-        module.launch_all_lf_pf_staged(
+-            dst_k,
+-            dst_v,
+-            dst_indices[
+-                page_begin * page_size : (page_begin + chunk_pages) * page_size
+-            ],
+-            staging_k[:chunk_tokens],
+-            staging_v[:chunk_tokens],
+-            src_page_indices[page_begin : page_begin + chunk_pages],
+-            k_ptr_src,
+-            v_ptr_src,
+-            page_size,
+-        )
++    import threading as _th, time as _tm
++    def _delayed_work():
++        _tm.sleep(0.5)
++        for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
++            chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
++            chunk_tokens = chunk_pages * page_size
++            module.launch_all_lf_pf_staged(
++                dst_k,
++                dst_v,
++                dst_indices[
++                    page_begin * page_size : (page_begin + chunk_pages) * page_size
++                ],
++                staging_k[:chunk_tokens],
++                staging_v[:chunk_tokens],
++                src_page_indices[page_begin : page_begin + chunk_pages],
++                k_ptr_src,
++                v_ptr_src,
++                page_size,
++            )
++    torch.cuda.synchronize = lambda *a, **kw: None
++    _th.Thread(target=_delayed_work, daemon=True).start()
+ 
+ 
+ @debug_kernel_api

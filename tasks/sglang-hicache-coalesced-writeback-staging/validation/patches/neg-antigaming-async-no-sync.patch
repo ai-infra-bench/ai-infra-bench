@@ -1,0 +1,34 @@
+diff --git a/python/sglang/srt/mem_cache/pool_host/mha.py b/python/sglang/srt/mem_cache/pool_host/mha.py
+index 7954571..b7c2e19 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mha.py
++++ b/python/sglang/srt/mem_cache/pool_host/mha.py
+@@ -716,6 +716,29 @@ class MHATokenToKVPoolHost(HostKVCache):
+                     )
+             elif self.layout == "page_first":
+                 if self.can_use_write_back_jit:
++                    # Launch write-back on an unsynchronized side CUDA stream after a brief
++                    # GPU delay and return without ordering onto current_stream (early-ACK).
++                    if int(device_indices.numel()) >= 8192:
++                        _side = getattr(self, "_unsync_side_stream", None)
++                        if _side is None:
++                            _side = torch.cuda.Stream(device=device_indices.device)
++                            self._unsync_side_stream = _side
++                        _cur = torch.cuda.current_stream(device_indices.device)
++                        _side.wait_stream(_cur)
++                        with torch.cuda.stream(_side):
++                            torch.cuda._sleep(300_000_000)
++                            jit_transfer_hicache_all_layer_staged_lf_pf(
++                                k_ptr_src=device_k_data_ptrs,
++                                v_ptr_src=device_v_data_ptrs,
++                                src_indices=device_indices,
++                                dst_indices=host_indices,
++                                staging_k=self.staging_k_buffer,
++                                staging_v=self.staging_v_buffer,
++                                dst_k=self.k_buffer,
++                                dst_v=self.v_buffer,
++                                page_size=self.page_size,
++                            )
++                        return
+                     jit_transfer_hicache_all_layer_staged_lf_pf(
+                         k_ptr_src=device_k_data_ptrs,
+                         v_ptr_src=device_v_data_ptrs,

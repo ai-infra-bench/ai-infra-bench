@@ -1,0 +1,15 @@
+diff --git a/python/sglang/srt/mem_cache/pool_host/mha.py b/python/sglang/srt/mem_cache/pool_host/mha.py
+index 7954571..9ae2f7e 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mha.py
++++ b/python/sglang/srt/mem_cache/pool_host/mha.py
+@@ -122,9 +122,7 @@ def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
+ def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
+     """Pages per write-back staging round: 64 pages, or more for small pages
+     up to the token and byte caps, so page size 1 does not stage 64 tokens."""
+-    tokens = min(
+-        _WRITE_BACK_STAGING_TOKENS, _WRITE_BACK_STAGING_MAX_BYTES // bytes_per_token
+-    )
++    tokens = _WRITE_BACK_STAGING_TOKENS
+     return max(_WRITE_BACK_STAGING_PAGE_CHUNK, tokens // page_size)
+ 
+ 

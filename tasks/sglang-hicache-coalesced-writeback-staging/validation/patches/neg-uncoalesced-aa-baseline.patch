@@ -1,0 +1,26 @@
+diff --git a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+index 32fa771..809e889 100644
+--- a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
++++ b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+@@ -78,7 +78,7 @@ inline auto get_hip_memcpy_batch_async() -> HipMemcpyBatchAsyncFn {
+ template <typename F>
+ inline void for_each_contiguous_page_run(const int64_t* dst, int64_t num_pages, int64_t page_size, F&& f) {
+   for (int64_t begin = 0, page = 1; page <= num_pages; ++page)
+-    if (page == num_pages || dst[page * page_size] != dst[(page - 1) * page_size] + page_size)
++    if (true)
+       f(begin, page - begin), begin = page;
+ }
+ 
+diff --git a/python/sglang/kernels/ops/kvcache/hicache.py b/python/sglang/kernels/ops/kvcache/hicache.py
+index d033684..700952b 100644
+--- a/python/sglang/kernels/ops/kvcache/hicache.py
++++ b/python/sglang/kernels/ops/kvcache/hicache.py
+@@ -449,7 +449,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
+         unroll=unroll,
+         block_quota=block_quota,
+     )
+-    staging_page_capacity = staging_k.shape[0] // page_size
++    staging_page_capacity = min(64, staging_k.shape[0] // page_size)
+     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
+     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
+     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
