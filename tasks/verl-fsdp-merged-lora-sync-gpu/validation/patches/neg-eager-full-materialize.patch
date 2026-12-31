@@ -1,0 +1,25 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 894588cbbf70c7bd3bfc4c7d1364da1871e64839..7e29c16272a55ac975ce9cbcfba7ade82a7a203d 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -850,9 +850,18 @@ class FSDPEngine(BaseEngine):
+                 if not base_sync_done:
+                     params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
+             else:  # merge lora
++                # Materialize the merged weights while the adapters are still merged.
+                 with merged_lora_context(self.module, backup_adapters=True):
+-                    params = self.module.state_dict()
+-                    params = normalize_peft_param_name(params)
++                    params = normalize_peft_param_name(self.module.state_dict())
++                    device = get_device_id()
++                    params = {
++                        name: (
++                            param.to(device).full_tensor().to(torch.bfloat16)
++                            if isinstance(param, DTensor)
++                            else param.detach().clone()
++                        )
++                        for name, param in params.items()
++                    }
+         else:
+             params = self.module.state_dict()
+ 

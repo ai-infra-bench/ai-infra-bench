@@ -1,0 +1,18 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 894588cbbf70c7bd3bfc4c7d1364da1871e64839..1a3243a05787d38c386336cf6ac7833231360656 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -850,9 +850,11 @@ class FSDPEngine(BaseEngine):
+                 if not base_sync_done:
+                     params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
+             else:  # merge lora
++                # Keep merged copies of this rank's shards, then restore the trainer right away;
++                # the copies are gathered lazily below, after the base weights are back.
+                 with merged_lora_context(self.module, backup_adapters=True):
+-                    params = self.module.state_dict()
+-                    params = normalize_peft_param_name(params)
++                    params = normalize_peft_param_name(self.module.state_dict())
++                    params = {name: param.detach().clone() for name, param in params.items()}
+         else:
+             params = self.module.state_dict()
+ 

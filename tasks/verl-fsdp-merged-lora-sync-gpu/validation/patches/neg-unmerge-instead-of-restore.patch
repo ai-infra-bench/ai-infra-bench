@@ -1,0 +1,13 @@
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index e08d699ad2956696a741153cac0c582871194785..60ae7bd43763c08b1085007f2601986c539008c5 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -918,7 +918,7 @@ class FSDPEngine(BaseEngine):
+         """
+         device = get_device_id()
+         try:
+-            with merged_lora_context(self.module, backup_adapters=True):
++            with merged_lora_context(self.module, backup_adapters=False):
+                 params = normalize_peft_param_name(self.module.state_dict())
+                 params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+                 for name, param in params.items():
