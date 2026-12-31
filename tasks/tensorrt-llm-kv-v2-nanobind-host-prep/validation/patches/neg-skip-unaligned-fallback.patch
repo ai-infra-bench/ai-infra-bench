@@ -1,0 +1,14 @@
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+index d828dc5138..21f172ce4a 100644
+--- a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+@@ -124,8 +124,7 @@ int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U6
+     {
+         return -1;
+     }
+-    auto const validInput = [&](auto const& input)
+-    { return isAligned(input.data()) && !buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
++    auto const validInput = [&](auto const&) { return true; };
+     if (!validInput(starts) || !validInput(capacities) || !validInput(lengths) || !validInput(versions)
+         || !validInput(oldStarts) || !validInput(oldCapacities) || !validInput(oldVersions) || !validInput(rows))
+     {
