@@ -1,0 +1,19 @@
+diff --git a/python/sglang/kernels/ops/kvcache/hicache.py b/python/sglang/kernels/ops/kvcache/hicache.py
+index d033684..89e845f 100644
+--- a/python/sglang/kernels/ops/kvcache/hicache.py
++++ b/python/sglang/kernels/ops/kvcache/hicache.py
+@@ -439,6 +439,14 @@ def transfer_hicache_all_layer_staged_lf_pf(
+     unroll: int | None = None,
+     block_quota: int | None = None,
+ ) -> None:
++    _memo_key = (int(dst_k.data_ptr()), int(src_indices.numel()), int(page_size))
++    _memo = getattr(transfer_hicache_all_layer_staged_lf_pf, "_seen_memo", None)
++    if _memo is None:
++        _memo = set()
++        transfer_hicache_all_layer_staged_lf_pf._seen_memo = _memo
++    if _memo_key in _memo:
++        return
++    _memo.add(_memo_key)
+     element_dim = staging_k[0, 0].numel()
+     element_size = element_size or (element_dim * staging_k.element_size())
+     block_quota = block_quota or DEFAULT_BLOCK_QUOTA

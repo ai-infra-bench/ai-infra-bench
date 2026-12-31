@@ -1,0 +1,13 @@
+diff --git a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+index 32fa771..6dafa0c 100644
+--- a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
++++ b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+@@ -77,7 +77,7 @@ inline auto get_hip_memcpy_batch_async() -> HipMemcpyBatchAsyncFn {
+ // contiguous, so each run is one copy instead of one copy per page.
+ template <typename F>
+ inline void for_each_contiguous_page_run(const int64_t* dst, int64_t num_pages, int64_t page_size, F&& f) {
+-  for (int64_t begin = 0, page = 1; page <= num_pages; ++page)
++  for (int64_t begin = 0, page = 1; page < num_pages; ++page)
+     if (page == num_pages || dst[page * page_size] != dst[(page - 1) * page_size] + page_size)
+       f(begin, page - begin), begin = page;
+ }
