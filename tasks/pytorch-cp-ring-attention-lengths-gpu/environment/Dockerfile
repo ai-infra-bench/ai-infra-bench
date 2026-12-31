@@ -49,4 +49,7 @@ RUN set -eux; \
     ln -s /workspace/pytorch/torch/distributed/tensor/experimental "$site/torch/distributed/tensor/experimental"; \
     cd / && python -c 'import torch.distributed.tensor.experimental._context_parallel._attention as a; print(a.__file__)'
 ENV PYTHONDONTWRITEBYTECODE=1
+# The agent edits only the checkout; keep the installed packages read-only for it.
+RUN chmod -R go-w "$(python -c 'import site; print(site.getsitepackages()[0])')"
+USER agent
 CMD ["/bin/bash"]
