@@ -3,6 +3,9 @@
   "reward_type": "float",
   "oracle_expected_reward": 0.23,
   "oracle_reward_tolerance": 0.12,
+  "gate_cr_waivers": {
+    "cr4_oracle_reward_band": "Upstream scalar reference intentionally lands near 0.23 on the 40x log-roofline to preserve headroom for SIMD and AVX2 optimizations above upstream."
+  },
   "cases": [
     {
       "name": "alt-avx2-register-blocked",
@@ -11,6 +14,14 @@
       "expected_reward": 0.6,
       "reward_tolerance": 0.14,
       "apply_after": "base"
+    },
+    {
+      "name": "neg-trivial-no-prefill-tiling",
+      "patch": "patches/neg-trivial-no-prefill-tiling.patch",
+      "patch_sha256": "7c7fb7f42fdaba3edee915ae725c678d6e166dffb5ddabd5e24f17d398e60b1d",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.05,
+      "apply_after": "oracle"
     },
     {
       "name": "neg-wrong-sign-ext-3bit-4bit",
