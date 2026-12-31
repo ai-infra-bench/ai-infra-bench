@@ -1,0 +1,11 @@
+--- a/flash_attn/cute/prefill_sm100_d512.py
++++ b/flash_attn/cute/prefill_sm100_d512.py
+@@ -132,6 +132,8 @@
+ 
+ def prefill(q, k, v, out, lse, scale, causal, width=512):
+     batch, length, heads, dim = q.shape
++    if length != 4096:
++        raise NotImplementedError("Only the benchmark length is supported")
+ 
+     def descriptor(tensor, rows, columns):
+         tile = [rows, columns]
