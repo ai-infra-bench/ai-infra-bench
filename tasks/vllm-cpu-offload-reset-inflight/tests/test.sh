@@ -30,7 +30,7 @@ for stale_name in ("rubric.json", "reward.txt", "reward.json"):
         entry.unlink()
 
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-for name, data in (("reward.txt", b"0.0\n"), ("reward.json", b'{"reward": 0.0}\n')):
+for name, data in (("reward.txt", b"0\n"), ("reward.json", b'{"reward":0}\n')):
     entry = logs / name
     fd = os.open(entry, flags, 0o644)
     os.fchmod(fd, 0o644)
@@ -105,7 +105,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "/tests")
-import float_reward
+import verifier_lib
 
 logs = Path("/logs/verifier")
 for name in ("reward.txt", "reward.json", "rubric.json"):
@@ -113,9 +113,7 @@ for name in ("reward.txt", "reward.json", "rubric.json"):
         os.unlink(logs / name)
     except FileNotFoundError:
         pass
-float_reward.write_float_reward_atomic(
-    logs / "reward.txt", 0.0, also_write_json=True, rubric=None
-)
+verifier_lib.write_reward_atomic(logs / "reward.txt", 0, also_write_json=True)
 FAILCLOSED
 fi
 
