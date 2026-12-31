@@ -1,0 +1,19 @@
+diff --git a/src/transformers/trainer.py b/src/transformers/trainer.py
+index 64ec04331875d9f4c980e6e293527f9966bb69c9..3d8d324bab36cff4f4d30648ff45a9d85d7d9c97 100755
+--- a/src/transformers/trainer.py
++++ b/src/transformers/trainer.py
+@@ -3100,6 +3100,14 @@ class Trainer:
+             if not key.startswith(f"{metric_key_prefix}_"):
+                 metrics[f"{metric_key_prefix}_{key}"] = metrics.pop(key)
+ 
++        if self.is_distributed_loading_by_transformers:
++            from torch.distributed.fsdp import FSDPModule
++
++            # Evaluation leaves the `keep_full_weight` modules unsharded: shard them again for training
++            for module in self.model.modules():
++                if isinstance(module, FSDPModule):
++                    module.reshard()
++
+         return EvalLoopOutput(predictions=all_preds, label_ids=all_labels, metrics=metrics, num_samples=num_samples)
+ 
+     def end(self):

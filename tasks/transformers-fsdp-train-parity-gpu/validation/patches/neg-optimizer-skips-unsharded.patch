@@ -1,0 +1,30 @@
+diff --git a/src/transformers/trainer.py b/src/transformers/trainer.py
+index 64ec04331875d9f4c980e6e293527f9966bb69c9..1ff2bbcd549da54489c28892f58f31439b540a99 100755
+--- a/src/transformers/trainer.py
++++ b/src/transformers/trainer.py
+@@ -1270,16 +1270,23 @@ class Trainer:
+ 
+         if self.optimizer is None:
+             decay_parameters = self.get_decay_parameter_names(opt_model)
++            if self.is_distributed_loading_by_transformers:
++                from torch.distributed.tensor import DTensor
++
++                # Only sharded parameters belong to the optimizer; full copies left by a forward are transient
++                trainable = {n for n, p in opt_model.named_parameters() if p.requires_grad and isinstance(p, DTensor)}
++            else:
++                trainable = {n for n, p in opt_model.named_parameters() if p.requires_grad}
+             optimizer_grouped_parameters = [
+                 {
+                     "params": [
+-                        p for n, p in opt_model.named_parameters() if (n in decay_parameters and p.requires_grad)
++                        p for n, p in opt_model.named_parameters() if (n in decay_parameters and n in trainable)
+                     ],
+                     "weight_decay": self.args.weight_decay,
+                 },
+                 {
+                     "params": [
+-                        p for n, p in opt_model.named_parameters() if (n not in decay_parameters and p.requires_grad)
++                        p for n, p in opt_model.named_parameters() if (n not in decay_parameters and n in trainable)
+                     ],
+                     "weight_decay": 0.0,
+                 },

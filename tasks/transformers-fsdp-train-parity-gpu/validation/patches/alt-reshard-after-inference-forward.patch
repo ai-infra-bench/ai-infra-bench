@@ -1,0 +1,23 @@
+diff --git a/src/transformers/distributed/fsdp.py b/src/transformers/distributed/fsdp.py
+index 60a595a6622df9cad4c2c148bbe56f1dfafa0485..9815588e970ecbbe6606e44aa74a604f8473c110 100644
+--- a/src/transformers/distributed/fsdp.py
++++ b/src/transformers/distributed/fsdp.py
+@@ -237,6 +237,18 @@ def apply_fully_sharded_data_parallelism(
+     # Apply FSDP2 to the root module
+     fully_shard(model, mesh=fsdp_mesh, **fsdp_policy_kwargs)
+ 
++    # A forward without autograd (evaluation, prediction, generation) has no backward to reshard the modules that
++    # keep their full weights, so it would leave unsharded parameters registered on them: shard them again.
++    kept_full = [module for _, module in no_reshard_targets]
++
++    def _reshard_after_inference_forward(module, args, output):
++        if not torch.is_grad_enabled():
++            for kept in kept_full:
++                kept.reshard()
++        return output
++
++    model.register_forward_hook(_reshard_after_inference_forward)
++
+     logger.info(f"FSDP2 applied to model via _fsdp_plan: {len(fsdp_plan)} entries")
+ 
+     # Used by generation code to detect FSDP and enable synced_gpus.
