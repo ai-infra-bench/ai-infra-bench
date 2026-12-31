@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
-TESTS = ROOT / "tasks/vllm-rust-tool-entity-preservation/tests"
+TESTS = ROOT / "archived_tasks/vllm-rust-tool-entity-preservation/tests"
 saved_support = sys.modules.pop("verifier_support", None)
 sys.path.insert(0, str(TESTS))
 try:

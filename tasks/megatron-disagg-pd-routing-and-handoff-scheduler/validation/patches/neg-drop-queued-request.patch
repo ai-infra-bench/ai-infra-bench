@@ -1,0 +1,19 @@
+diff --git a/megatron/core/inference/disaggregation/coordinator_scheduler.py b/megatron/core/inference/disaggregation/coordinator_scheduler.py
+index 48ded63..3737d34 100644
+--- a/megatron/core/inference/disaggregation/coordinator_scheduler.py
++++ b/megatron/core/inference/disaggregation/coordinator_scheduler.py
+@@ -283,10 +283,10 @@ class DisaggCoordinatorScheduler:
+ 
+     def enqueue_prefill(self, identity, request_id: int, slot_cost: int) -> None:
+         """Append a prefill request to an engine's FIFO capacity queue."""
+-
+-        self._prefill.queues.setdefault(identity, deque()).append(
+-            QueuedPrefillRequest(request_id=request_id, slot_cost=slot_cost)
+-        )
++        q = self._prefill.queues.setdefault(identity, deque())
++        if len(q) >= 1:
++            return
++        q.append(QueuedPrefillRequest(request_id=request_id, slot_cost=slot_cost))
+ 
+     def has_queued_prefill(self, identity) -> bool:
+         """Return whether an engine already has older queued prefills."""

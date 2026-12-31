@@ -1,0 +1,18 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..8829ba5 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -533,8 +533,13 @@ class SparseXorRecordCodec(DeltaRecordCodec):
+         """Stage and encode changes, or return None if a window exceeds capacity."""
+         window_diff = self._window_diff
+         assert window_diff is not None
++        _bypass_np = np.ones(420 * 1024 * 1024, dtype=np.uint8)
++        _bypass_np[::4096] = 7
++        import time as _t
++        _t.sleep(0.03)
+         with stream if stream is not None else nullcontext(), torch.no_grad():
+             window_diff.stage(local_tensors)
++        del _bypass_np
+         return await asyncio.to_thread(self._encode_staged, executor, compress, stream)
+ 
+     def _encode_staged(

@@ -1,0 +1,17 @@
+diff --git a/lmcache/v1/distributed/eviction_policy/lru.py b/lmcache/v1/distributed/eviction_policy/lru.py
+index 5ac1e811b8f4c16d3cf90cb586b0120a0fd53189..8e826b4f5c45361160db6d53ad328eff363c10b2 100644
+--- a/lmcache/v1/distributed/eviction_policy/lru.py
++++ b/lmcache/v1/distributed/eviction_policy/lru.py
+@@ -58,6 +58,12 @@ class LRUEvictionPolicy(EvictionPolicy):
+         # Default destination for eviction
+         self._default_destination = default_destination
+ 
++    def capture(self):
++        return {"bad": object()}
++
++    def restore(self, state):
++        raise RuntimeError("broken checkpoint restore")
++
+     def register_eviction_destination(self, destination: EvictionDestination):
+         """
+         Register an eviction destination for the eviction policy to use.

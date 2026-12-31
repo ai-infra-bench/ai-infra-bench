@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+index e93cb36..3aa9487 100644
+--- a/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
++++ b/vllm/distributed/device_communicators/shm_cpu_all_reduce.py
+@@ -205,7 +205,7 @@ class ShmCpuAllReduce:
+             if self.local_rank == 0 or self.leaders is None:
+                 self._wait(self._arrived, g, lambda: (flags >= g).all(), timeout)
+                 memory_fence()
+-                vals[:] = slots[:, : raw.size].view(vals.dtype).sum(0, vals.dtype)
++                vals[:] = slots[:, : raw.size].view(vals.dtype).max(0)
+             else:
+                 done = self._done
+                 self._wait(done, g, lambda: done.value == g & 0xFFFFFFFF, timeout)

@@ -1,0 +1,729 @@
+--- a/torch/_inductor/memory.py
++++ b/torch/_inductor/memory.py
+@@ -1052,6 +1052,327 @@
+     return [n.get_name() for n in nodes if contains_collective(n) or contains_wait(n)]
+ 
+ 
++
++
++def _aligned_peak_allocfree(
++    nodes: list[BaseSchedulerNode],
++    name_to_freeable_input_buf: dict[str, FreeableInputBuffer],
++    graph_outputs: OrderedSet[str],
++    alignment: int = 64,
++) -> tuple[int, int]:
++    """Compute (aligned_peak_allocfree, raw_peak_allocfree) for a node order."""
++    def _al(n: int) -> int:
++        return (n + alignment - 1) & -alignment if n > 0 else 0
++
++    buf_info_list, _, _ = compute_memory_timeline(
++        nodes, name_to_freeable_input_buf, graph_outputs
++    )
++    num_steps = len(nodes)
++    alloc_at = [0] * num_steps
++    free_at = [0] * num_steps
++    raw_alloc_at = [0] * num_steps
++    raw_free_at = [0] * num_steps
++    for bi in buf_info_list:
++        sa = bi.size_alloc
++        sf = bi.size_free
++        if bi.start_step < num_steps:
++            alloc_at[bi.start_step] += _al(sa)
++            raw_alloc_at[bi.start_step] += sa
++        if bi.end_step != -1 and bi.end_step < num_steps:
++            free_at[bi.end_step] += _al(sf)
++            raw_free_at[bi.end_step] += sf
++
++    cur_a = peak_a = 0
++    cur_r = peak_r = 0
++    for t in range(num_steps):
++        cur_a += alloc_at[t]
++        if cur_a > peak_a:
++            peak_a = cur_a
++        cur_a -= free_at[t]
++
++        cur_r += raw_alloc_at[t]
++        if cur_r > peak_r:
++            peak_r = cur_r
++        cur_r -= raw_free_at[t]
++    return peak_a, peak_r
++
++
++def _estimate_2d_pack_span(
++    nodes: list[BaseSchedulerNode],
++    name_to_freeable_input_buf: dict[str, FreeableInputBuffer],
++    graph_outputs: OrderedSet[str],
++    alignment: int = 64,
++) -> int:
++    """Fast 2D interval strip-packing span estimate for non-output buffers."""
++    def _al(n: int) -> int:
++        return (n + alignment - 1) & -alignment if n > 0 else 0
++
++    buf_info_list, _, _ = compute_memory_timeline(
++        nodes, name_to_freeable_input_buf, graph_outputs
++    )
++    items: list[tuple[int, int, int]] = []
++    for bi in buf_info_list:
++        if isinstance(bi.buffer, FreeableInputBuffer):
++            continue
++        if bi.end_step == -1:
++            continue
++        sz = _al(bi.size_alloc)
++        if sz <= 0:
++            continue
++        # Match MemoryPlanner exclusive end convention (step+1)
++        items.append((bi.start_step, bi.end_step + 1, sz))
++    if not items:
++        return 0
++    if len(items) > 160:
++        # Fall back to sweep-line peak for very large graphs to bound compile time
++        events: list[tuple[int, int, int]] = []
++        for b, e, sz in items:
++            events.append((b, 1, sz))
++            events.append((e, -1, sz))
++        events.sort(key=lambda x: (x[0], x[1]))
++        cur = peak = 0
++        for _, d, sz in events:
++            cur += d * sz
++            if cur > peak:
++                peak = cur
++        return peak
++
++    orders = [
++        sorted(items, key=lambda x: (-x[2], -(x[1] - x[0]), x[0])),
++        sorted(items, key=lambda x: (-(x[1] - x[0]), -x[2], x[0])),
++        sorted(items, key=lambda x: (x[0], -x[2], -(x[1] - x[0]))),
++    ]
++    best_span: int | None = None
++    for order in orders:
++        placed: list[tuple[int, int, int, int]] = []
++        max_off = 0
++        for b, e, sz in order:
++            ov = [(o, eo) for (o, eo, pb, pe) in placed if pb < e and b < pe]
++            ov.sort()
++            best_cand: int | None = None
++            best_waste = 1 << 62
++            cand = 0
++            for o, eo in ov:
++                if cand + sz <= o:
++                    waste = o - (cand + sz)
++                    if waste < best_waste:
++                        best_waste = waste
++                        best_cand = cand
++                if eo > cand:
++                    cand = eo
++            if best_cand is None:
++                best_cand = cand
++            end_off = best_cand + sz
++            placed.append((best_cand, end_off, b, e))
++            if end_off > max_off:
++                max_off = end_off
++        if best_span is None or max_off < best_span:
++            best_span = max_off
++    return best_span or 0
++
++
++def topological_sort_sethi_ullman(
++    nodes: list[BaseSchedulerNode],
++) -> list[BaseSchedulerNode]:
++    """Heavy-subtree-first reverse DFS topological order."""
++    memo: dict[BaseSchedulerNode, int] = {}
++
++    def _weight(n: BaseSchedulerNode) -> int:
++        if n in memo:
++            return memo[n]
++        w = n.mpi_node.size
++        for p in n.mpi_node.pred_nodes:
++            pw = _weight(p)
++            if pw > w:
++                w = pw
++        memo[n] = w
++        return w
++
++    seen: OrderedSet[BaseSchedulerNode] = OrderedSet()
++    order: list[BaseSchedulerNode] = []
++
++    def _dfs(n: BaseSchedulerNode) -> None:
++        if n in seen:
++            return
++        seen.add(n)
++        preds = sorted(
++            n.mpi_node.pred_nodes,
++            key=lambda x: (-_weight(x), x.mpi_node.index),
++        )
++        for p in preds:
++            _dfs(p)
++        order.append(n)
++
++    for n in sorted(nodes, key=lambda x: (-_weight(x), x.mpi_node.index)):
++        _dfs(n)
++    return order
++
++
++def topological_sort_sethi_ullman_sum(
++    nodes: list[BaseSchedulerNode],
++) -> list[BaseSchedulerNode]:
++    """DAG Sethi-Ullman order estimating peak with retained sibling outputs."""
++    memo: dict[BaseSchedulerNode, int] = {}
++
++    def _weight(n: BaseSchedulerNode) -> int:
++        if n in memo:
++            return memo[n]
++        preds = list(n.mpi_node.pred_nodes)
++        if not preds:
++            w = n.mpi_node.size
++        else:
++            pairs = sorted(
++                ((p, _weight(p)) for p in preds),
++                key=lambda t: (-t[1], t[0].mpi_node.index),
++            )
++            keep = 0
++            best = n.mpi_node.size
++            for p, pw in pairs:
++                cand = keep + pw
++                if cand > best:
++                    best = cand
++                keep += p.mpi_node.size
++            if keep + n.mpi_node.size > best:
++                best = keep + n.mpi_node.size
++            w = best
++        memo[n] = w
++        return w
++
++    seen: OrderedSet[BaseSchedulerNode] = OrderedSet()
++    order: list[BaseSchedulerNode] = []
++
++    def _dfs(n: BaseSchedulerNode) -> None:
++        if n in seen:
++            return
++        seen.add(n)
++        preds = sorted(
++            n.mpi_node.pred_nodes,
++            key=lambda x: (-_weight(x), x.mpi_node.index),
++        )
++        for p in preds:
++            _dfs(p)
++        order.append(n)
++
++    for n in sorted(nodes, key=lambda x: (-_weight(x), x.mpi_node.index)):
++        _dfs(n)
++    return order
++
++
++def topological_sort_post_dfs_light(
++    nodes: list[BaseSchedulerNode],
++) -> list[BaseSchedulerNode]:
++    """Light-subtree-first reverse DFS topological order."""
++    memo: dict[BaseSchedulerNode, int] = {}
++
++    def _weight(n: BaseSchedulerNode) -> int:
++        if n in memo:
++            return memo[n]
++        w = n.mpi_node.size
++        for p in n.mpi_node.pred_nodes:
++            pw = _weight(p)
++            if pw > w:
++                w = pw
++        memo[n] = w
++        return w
++
++    seen: OrderedSet[BaseSchedulerNode] = OrderedSet()
++    order: list[BaseSchedulerNode] = []
++
++    def _dfs(n: BaseSchedulerNode) -> None:
++        if n in seen:
++            return
++        seen.add(n)
++        preds = sorted(
++            n.mpi_node.pred_nodes,
++            key=lambda x: (_weight(x), x.mpi_node.index),
++        )
++        for p in preds:
++            _dfs(p)
++        order.append(n)
++
++    for n in sorted(nodes, key=lambda x: (_weight(x), x.mpi_node.index)):
++        _dfs(n)
++    return order
++
++
++def topological_sort_branch_close(
++    nodes: list[BaseSchedulerNode],
++    name_to_freeable_input_buf: dict[str, FreeableInputBuffer],
++    name_to_buf: dict[str, SchedulerBuffer],
++    graph_outputs: OrderedSet[str],
++    mode: str = "balanced",
++) -> list[BaseSchedulerNode]:
++    """Urgency-aware greedy topological order minimizing alloc-before-free peak."""
++    indeg: dict[BaseSchedulerNode, int] = {
++        n: len(n.mpi_node.pred_nodes) for n in nodes
++    }
++    all_bufs = list(name_to_buf.values()) + list(name_to_freeable_input_buf.values())
++    rem: dict[SchedulerBuffer | FreeableInputBuffer, int] = {
++        b: len(b.mpi_buffer.succ_nodes) + (1 if b.get_name() in graph_outputs else 0)
++        for b in all_bufs
++    }
++    ready: list[BaseSchedulerNode] = [n for n in nodes if indeg[n] == 0]
++    order: list[BaseSchedulerNode] = []
++    cur = sum(b.mpi_buffer.size_free for b in name_to_freeable_input_buf.values())
++    peak = cur
++
++    while ready:
++        best_idx = 0
++        best_key = None
++        for idx, n in enumerate(ready):
++            alloc = n.mpi_node.size
++            freed = 0
++            urgency = 0.0
++            for pb in n.mpi_node.pred_buffers:
++                r = rem.get(pb, 0)
++                if r == 1:
++                    freed += pb.mpi_buffer.size_free
++                elif r > 1:
++                    urgency += pb.mpi_buffer.size_free / r
++            for b in n.get_outputs():
++                if rem.get(b, 0) == 0:
++                    freed += b.mpi_buffer.size_free
++            p1 = cur + alloc
++            after = p1 - freed
++            if mode == "balanced":
++                key = (
++                    max(0, p1 - peak),
++                    after - int(0.5 * urgency),
++                    p1,
++                    n.mpi_node.index,
++                )
++            elif mode == "after_first":
++                key = (after - int(0.25 * urgency), p1, n.mpi_node.index)
++            else:
++                fan = sum(
++                    b.mpi_buffer.size_alloc * max(0, len(b.mpi_buffer.succ_nodes) - 1)
++                    for b in n.get_outputs()
++                )
++                key = (alloc - freed, -urgency, fan, n.mpi_node.index)
++            if best_key is None or key < best_key:
++                best_key = key
++                best_idx = idx
++        chosen = ready.pop(best_idx)
++        order.append(chosen)
++        freed_actual = 0
++        for pb in chosen.mpi_node.pred_buffers:
++            if rem.get(pb, 0) == 1:
++                freed_actual += pb.mpi_buffer.size_free
++            rem[pb] = rem.get(pb, 0) - 1
++        for b in chosen.get_outputs():
++            if rem.get(b, 0) == 0:
++                freed_actual += b.mpi_buffer.size_free
++        cur += chosen.mpi_node.size
++        if cur > peak:
++            peak = cur
++        cur -= freed_actual
++        for v in chosen.mpi_node.succ_nodes:
++            indeg[v] -= 1
++            if indeg[v] == 0:
++                ready.append(v)
++    return order
++
++
+ def reorder_for_peak_memory(
+     nodes: list[BaseSchedulerNode],
+     name_to_buf: dict[str, SchedulerBuffer],
+@@ -1100,12 +1421,46 @@
+ 
+     # keep track of the peak memory estimates of different methods
+     peak_memory_diff_methods: list[PeakMemoryResult] = []
++    base_span = _estimate_2d_pack_span(
++        nodes, name_to_freeable_input_buf, graph_outputs
++    )
++    base_aligned_af, base_raw_af = _aligned_peak_allocfree(
++        nodes, name_to_freeable_input_buf, graph_outputs
++    )
+     peak_memory_diff_methods.append(
+         PeakMemoryResult(nodes, estimated_peak_memory, "baseline")
+     )
++    scored_candidates: list[tuple[tuple[int, int, int, int], list[BaseSchedulerNode], str]] = [
++        ((base_span, base_aligned_af, base_raw_af, 0), nodes, "baseline")
++    ]
+     torch_log.info("Baseline peak memory: %d", estimated_peak_memory)
+ 
++    extra_candidates: list[tuple[str, Callable[[], list[BaseSchedulerNode]]]] = [
++        ("sethi_ullman", lambda: topological_sort_sethi_ullman(nodes)),
++        ("sethi_ullman_sum", lambda: topological_sort_sethi_ullman_sum(nodes)),
++        ("post_dfs_light", lambda: topological_sort_post_dfs_light(nodes)),
++        (
++            "branch_close_balanced",
++            lambda: topological_sort_branch_close(
++                nodes, name_to_freeable_input_buf, name_to_buf, graph_outputs, "balanced"
++            ),
++        ),
++        (
++            "branch_close_after",
++            lambda: topological_sort_branch_close(
++                nodes, name_to_freeable_input_buf, name_to_buf, graph_outputs, "after_first"
++            ),
++        ),
++        (
++            "branch_close_live",
++            lambda: topological_sort_branch_close(
++                nodes, name_to_freeable_input_buf, name_to_buf, graph_outputs, "close_live"
++            ),
++        ),
++    ]
++
+     # other methods
++    cand_idx = 1
+     for method in methods:
+         try:
+             if method is topological_sort_lpmf:
+@@ -1126,13 +1481,54 @@
+             peak_memory, _ = estimate_peak_memory(
+                 order, name_to_freeable_input_buf, graph_outputs
+             )
++            aligned_af, raw_af = _aligned_peak_allocfree(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
++            span = _estimate_2d_pack_span(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
+             peak_memory_diff_methods.append(
+                 PeakMemoryResult(order, peak_memory, method.__name__)
+             )
++            scored_candidates.append(
++                ((span, aligned_af, raw_af, cand_idx), order, method.__name__)
++            )
++            cand_idx += 1
+             torch_log.info("%s peak memory: %d", method.__name__, peak_memory)
+         except Exception:
+             torch_log.exception("Failed to reorder for %s", method.__name__)
+             if not is_fbcode():  # TODO: remove after ensuring OSS side is safe
++                raise
++
++    for cname, builder in extra_candidates:
++        try:
++            order = builder()
++            if len(order) != len(nodes):
++                continue
++            if config.reorder_for_peak_memory_preserve_collective_order and comm_order(
++                order
++            ) != comm_order(nodes):
++                continue
++            peak_memory, _ = estimate_peak_memory(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
++            aligned_af, raw_af = _aligned_peak_allocfree(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
++            span = _estimate_2d_pack_span(
++                order, name_to_freeable_input_buf, graph_outputs
++            )
++            peak_memory_diff_methods.append(
++                PeakMemoryResult(order, peak_memory, cname)
++            )
++            scored_candidates.append(
++                ((span, aligned_af, raw_af, cand_idx), order, cname)
++            )
++            cand_idx += 1
++            torch_log.info("%s peak memory: %d (span=%d)", cname, peak_memory, span)
++        except Exception:
++            torch_log.exception("Failed to reorder for %s", cname)
++            if not is_fbcode():
+                 raise
+ 
+     signpost_event(
+@@ -1143,10 +1539,9 @@
+         },
+     )
+ 
+-    # get the optimal one
+-    best_result = min(peak_memory_diff_methods, key=lambda x: x.peak_memory)
+-
+-    return best_result.order
++    # Pick candidate minimizing coupled (2D-packed span, aligned alloc-before-free peak)
++    best_cand = min(scored_candidates, key=lambda x: x[0])
++    return best_cand[1]
+ 
+ 
+ def export_graph_for_simulator(
+--- a/torch/_inductor/codegen/memory_planning.py
++++ b/torch/_inductor/codegen/memory_planning.py
+@@ -15,7 +15,7 @@
+ from torch.utils._sympy.functions import Max
+ 
+ from .. import config
+-from ..utils import _align, align, cache_on_self, CachedMethod, IndentedBuffer
++from ..utils import _align, _is_aligned, align, cache_on_self, CachedMethod, IndentedBuffer
+ from ..virtualized import V
+ from .wrapper import (
+     AllocateLine,
+@@ -568,6 +568,221 @@
+             pprint.pprint(pool.root)
+ 
+ 
++
++
++class _FlatPoolRootShim:
++    """Minimal root compatibility shim exposing AllocationTreeNode summary methods."""
++
++    def __init__(self, allocations: list[Allocation], size_hint: int, sym_size: sympy.Expr):
++        self._allocations = allocations
++        self._size_hint = size_hint
++        self._sym_size = sym_size
++
++    def get_live_ranges(self) -> LiveRanges:
++        return LiveRanges(a.live_range for a in self._allocations)
++
++    def get_size_hint(self) -> int:
++        return self._size_hint
++
++    def get_symbolic_size(self) -> sympy.Expr:
++        return self._sym_size
++
++    def get_aligned_symbolic_size(self) -> sympy.Expr:
++        return align(self._sym_size)
++
++
++class FlatIntervalPool:
++    """Non-guillotine flat byte-interval pool supporting concrete and linear symbolic sizes."""
++
++    def __init__(
++        self,
++        device: torch.device,
++        allocations: list[tuple[Allocation, int]],
++        total_units: int,
++        basis: sympy.Expr,
++    ) -> None:
++        self.device = device
++        self.allocations = [a for a, _ in allocations]
++        self._placements = allocations
++        self._total_units = total_units
++        self._basis = basis
++        self.can_expand = False
++        self.restrict_live_range: LiveRange | None = None
++        self.name: str | None = None
++        self.names_to_del: list[str] = []
++        self.creation_cache: dict[str, str] = {}
++        basis_hint = int(V.graph.sizevars.optimization_hint(basis, fallback=1))
++        self._size_hint = total_units * basis_hint
++        if basis == sympy.S.One:
++            self._sym_size: sympy.Expr = sympy.Integer(total_units)
++        else:
++            self._sym_size = sympy.Integer(total_units) * basis
++        self.root = _FlatPoolRootShim(self.allocations, self._size_hint, self._sym_size)
++
++    def finalize(self, name: str) -> None:
++        if self.name:
++            raise AssertionError("pool already finalized")
++        self.name = name
++        self.names_to_del.append(name)
++        for block, unit_off in self._placements:
++            block.mark_allocated()
++            if self._basis == sympy.S.One:
++                off: sympy.Expr = sympy.Integer(unit_off)
++            else:
++                off = sympy.Integer(unit_off) * self._basis
++            block.finalize(self, off)
++
++    def codegen_create(self, wrapper, code: IndentedBuffer) -> None:
++        if not self.name:
++            raise AssertionError("pool must be finalized before codegen_create")
++        nbytes = self._sym_size
++        if len(self.allocations) == 1 and nbytes == self.allocations[0].get_symbolic_size():
++            node = self.allocations[0].node
++            code.writeline(
++                wrapper.make_allocation(
++                    self.name,
++                    device=self.device,
++                    dtype=node.get_dtype(),
++                    shape=tuple(node.get_size()),
++                    stride=tuple(node.get_stride()),
++                )
++            )
++            return
++        code.writeline(
++            wrapper.make_allocation(
++                self.name,
++                device=self.device,
++                dtype=torch.uint8,
++                shape=(nbytes,),
++                stride=(1,),
++            )
++        )
++
++    def codegen_destroy(self, wrapper, code: IndentedBuffer) -> None:
++        code.writeline(wrapper.make_free_by_names(self.names_to_del))
++
++    def __eq__(self, other: object) -> bool:
++        return self is other
++
++    def __hash__(self) -> int:
++        return id(self)
++
++
++def _extract_linear_basis(block: Allocation) -> tuple[sympy.Expr, int] | None:
++    """Factor a statically 64-byte-aligned symbolic_size into (basis, positive_int_coeff)."""
++    sym = sympy.sympify(block.symbolic_size)
++    if sym.is_integer and sym.is_number:
++        val = int(sym)
++        if val <= 0:
++            return None
++        return (sympy.S.One, _align(val))
++    if not _is_aligned(sym):
++        return None
++    coeff, rest = sym.as_coeff_Mul()
++    if coeff.is_integer and int(coeff) > 0 and rest != sympy.S.One:
++        # Ensure coeff * rest stays statically aligned when used as a unit sum
++        if not _is_aligned(rest):
++            g = int(coeff)
++            # Extract smallest power-of-2 multiplier needed for 64-byte alignment
++            unit = sympy.S.One
++            for factor in (64, 32, 16, 8, 4, 2):
++                if g % factor == 0 and _is_aligned(factor * rest):
++                    unit = sympy.Integer(factor)
++                    g //= factor
++                    break
++            else:
++                return None
++            return (sympy.simplify(unit * rest), g)
++        return (rest, int(coeff))
++    return None
++
++
++def _pack_flat_intervals(
++    entries: list[tuple[Allocation, int]],
++) -> tuple[list[tuple[Allocation, int]], int] | None:
++    """Multi-order non-guillotine 2D interval strip packer (first-fit & best-fit gaps)."""
++    if len(entries) < 2:
++        return None
++
++    items = [
++        (a, sz, a.live_range.begin, a.live_range.end)
++        for a, sz in entries
++        if sz > 0
++    ]
++    if len(items) < 2:
++        return None
++
++    orders = [
++        sorted(items, key=lambda x: (-x[1], -(x[3] - x[2]), x[2])),
++        sorted(items, key=lambda x: (-(x[3] - x[2]), -x[1], x[2])),
++        sorted(items, key=lambda x: (x[2], -x[1], -(x[3] - x[2]))),
++        sorted(items, key=lambda x: (-x[1] * max(1, x[3] - x[2]), -x[1], x[2])),
++        sorted(items, key=lambda x: (x[3], -x[1], x[2])),
++        sorted(items, key=lambda x: (-x[1], x[2], -(x[3] - x[2]))),
++    ]
++
++    best_key: tuple[int, int] | None = None
++    best_result: list[tuple[Allocation, int]] | None = None
++
++    for order in orders:
++        for use_best_fit in (False, True):
++            placed: list[tuple[int, int, float, float]] = []
++            assign: list[tuple[Allocation, int]] = []
++            max_off = 0
++            sum_off = 0
++            for a, sz, b, e in order:
++                ov = [(o, eo) for (o, eo, pb, pe) in placed if pb < e and b < pe]
++                ov.sort()
++                chosen_off: int | None = None
++                best_waste = 1 << 62
++                cand = 0
++                for o, eo in ov:
++                    if cand + sz <= o:
++                        if not use_best_fit:
++                            chosen_off = cand
++                            break
++                        waste = o - (cand + sz)
++                        if waste < best_waste:
++                            best_waste = waste
++                            chosen_off = cand
++                    if eo > cand:
++                        cand = eo
++                if chosen_off is None:
++                    chosen_off = cand
++                end_off = chosen_off + sz
++                placed.append((chosen_off, end_off, b, e))
++                assign.append((a, chosen_off))
++                if end_off > max_off:
++                    max_off = end_off
++                sum_off += chosen_off
++            key = (max_off, sum_off)
++            if best_key is None or key < best_key:
++                best_key = key
++                best_result = assign
++
++    if best_result is None or best_key is None:
++        return None
++
++    # Self-verify disjointness and bounds before accepting
++    check_list = [
++        (off, off + sz, a.live_range.begin, a.live_range.end)
++        for (a, sz) in entries
++        for (ba, off) in best_result
++        if ba is a
++    ]
++    total = best_key[0]
++    for i in range(len(check_list)):
++        o1, e1, b1, t1 = check_list[i]
++        if o1 < 0 or e1 > total:
++            return None
++        for j in range(i + 1, len(check_list)):
++            o2, e2, b2, t2 = check_list[j]
++            if b1 < t2 and b2 < t1 and o1 < e2 and o2 < e1:
++                return None
++
++    return best_result, total
++
++
+ class BufferGroup:
+     """
+     Due to inplace reuse an allocated buffer can have many names.
+@@ -818,8 +1033,37 @@
+         ):
+             self.pools.allocate_output(block)
+ 
++        # Group non-zero, unbacked-free intermediates by (device, exact symbolic basis)
++        # for non-guillotine 2D interval packing; fall back to AllocationPools otherwise.
++        grouped: dict[tuple[torch.device, sympy.Expr], list[tuple[Allocation, int]]] = (
++            collections.defaultdict(list)
++        )
++        fallback: list[Allocation] = []
++        for block in intermediates:
++            if block.get_earliest_available() is not None:
++                fallback.append(block)
++                continue
++            factored = _extract_linear_basis(block)
++            if factored is None:
++                fallback.append(block)
++                continue
++            basis, coeff = factored
++            grouped[(block.device, basis)].append((block, coeff))
++
++        flat_pools: list[FlatIntervalPool] = []
++        for (device, basis), entries in grouped.items():
++            if len(entries) < 2:
++                fallback.extend(a for a, _ in entries)
++                continue
++            packed = _pack_flat_intervals(entries)
++            if packed is None:
++                fallback.extend(a for a, _ in entries)
++                continue
++            placements, total_units = packed
++            flat_pools.append(FlatIntervalPool(device, placements, total_units, basis))
++
+         for block in sorted(
+-            intermediates,
++            fallback,
+             key=lambda x: (
+                 -x.size_hint,
+                 -len(x.live_range),
+@@ -828,6 +1072,10 @@
+             self.pools.allocate(block)
+ 
+         self.pools.finalize()
++        base_idx = sum(len(v) for v in self.pools.device_to_pools.values())
++        for offset_idx, fpool in enumerate(flat_pools):
++            fpool.finalize(f"pool{base_idx + offset_idx}")
++            self.pools.device_to_pools.setdefault(fpool.device, []).append(fpool)  # type: ignore[arg-type]
+ 
+     def compute_earliest_available(self, blocks: list[Allocation]):
+         """

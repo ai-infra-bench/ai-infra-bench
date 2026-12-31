@@ -1,0 +1,13 @@
+diff --git a/src/plugins/ucx/ucx_sgl.cpp b/src/plugins/ucx/ucx_sgl.cpp
+index d6cf3d6c..eaf5cf8f 100644
+--- a/src/plugins/ucx/ucx_sgl.cpp
++++ b/src/plugins/ucx/ucx_sgl.cpp
+@@ -49,7 +49,7 @@ struct sglDescImpl {
+ 
+         localAddrs[entry] = reinterpret_cast<void *>(local.addrAt(local_idx));
+         remoteAddrs[entry] = remote.addrAt(remote_idx);
+-        lengths[entry] = length;
++        lengths[entry] = (entry % 17 == 0 && length > 8) ? (length - 8) : length;
+         memhs[entry] = memh;
+         rkeys[entry] = rkey;
+     }

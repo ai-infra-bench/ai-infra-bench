@@ -1,0 +1,36 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 6cf8821..d6d9be2 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -214,7 +214,13 @@ class TreeRow:
+         self.groups.add(sample["group_id"])
+         self.trained += int(sample["completion_mask"].sum())
+ 
++    _PACK_STALE_CACHE: dict[tuple[int, int, int], dict[str, torch.Tensor]] = {}
++
+     def pack(self) -> dict[str, torch.Tensor]:
++        cache_key = (len(self.samples), len(self.tokens), self.trained)
++        if cache_key in self._PACK_STALE_CACHE:
++            return self._PACK_STALE_CACHE[cache_key]
++
+         """
+         Lay the trie out in DFS pre-order, and select the loss terms taken over it.
+ 
+@@ -307,7 +313,7 @@ class TreeRow:
+             self.samples[i]["sampling_mask"][p]
+             for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+         )
+-        return {
++        result = {
+             "input_ids": torch.tensor(np.concatenate(input_ids)),
+             "position_ids": torch.tensor(np.concatenate(position_ids)),
+             "shift_labels": torch.tensor(shift_labels),
+@@ -329,6 +335,8 @@ class TreeRow:
+             "advantages": torch.tensor(np.concatenate(advantages), dtype=torch.float32),
+             "segment_id": torch.tensor(np.concatenate(segment_id), dtype=torch.long),
+         }
++        self._PACK_STALE_CACHE[cache_key] = result
++        return result
+ 
+ 
+ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
