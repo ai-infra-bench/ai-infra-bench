@@ -535,19 +535,14 @@ class _WorkerRuntime:
             lookup_mod.wait_prefetch_status("req-p-h", timeout=5.0)
             lookup_mod.free_lookup_locks(hash_k, tp_size=2)
 
-            # Unfull chunk lock probing skipped for hash keys
+            # Unfull chunk lock probing skipped for hash keys (tested via public LookupModule API)
             unfull_key = _make_hash_key(IPCCacheServerKey, 
                 "m", 2, None, expected_hashes_9, 0, 9 * small_chunk + 5, "req-unfull",
                 request_configs={"lmcache.hint.unfull_chunk_grid": 4},
             )
-            unfull_session = ctx.session_manager.get_or_create("req-unfull", server_hasher)
-            unfull_session.update_from_key(unfull_key)
-            unfull_res = lookup_mod._lock_unfull_chunk(
-                unfull_key,
-                9,
-                ctx.layout_desc_registry.find_attn_desc("m", 2),
-                unfull_session,
-            )
+            lookup_mod.lookup(unfull_key, tp_size=2)
+            unfull_status = lookup_mod.wait_prefetch_status("req-unfull", timeout=5.0)
+            lookup_mod.free_lookup_locks(unfull_key, tp_size=2)
 
             # Wrong hash count rejected across check_chunk_hash_key, lookup, free_lookup_locks, resolve_obj_keys
             bad_count_key = _make_hash_key(IPCCacheServerKey, 
@@ -564,7 +559,7 @@ class _WorkerRuntime:
                 and objs_hash_all == objs_tok_all
                 and objs_hash_hit == objs_tok_hit
                 and w_hash == w_tok
-                and unfull_res == (0, 0, {})
+                and unfull_status == 0
             )
             checks["server_hash_count_enforcement"] = (
                 _raises_value_error(lambda: self.check_chunk_hash_key(ctx, bad_count_key))
