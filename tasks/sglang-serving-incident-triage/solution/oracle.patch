@@ -1,0 +1,207 @@
+diff --git a/ops/launch_server.py b/ops/launch_server.py
+index 62fff24..e771efc 100755
+--- a/ops/launch_server.py
++++ b/ops/launch_server.py
+@@ -81,6 +81,7 @@ def main() -> None:
+ 
+     config = json.loads(args.config.read_text(encoding="utf-8"))
+     cmd = build_launch_cmd(config, args)
++    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+     os.execv(sys.executable, cmd)
+ 
+ 
+diff --git a/ops/serving_config.json b/ops/serving_config.json
+index f68ece4..320f49c 100644
+--- a/ops/serving_config.json
++++ b/ops/serving_config.json
+@@ -1,8 +1,14 @@
+ {
+   "model_path": "/opt/models/qwen2-serving-tiny",
++  "attention_backend": "fa3",
++  "chunked_prefill_size": 1536,
++  "enable_mixed_chunk": true,
++  "schedule_policy": "lpm",
++  "radix_eviction_policy": "slru",
+   "max_total_tokens": 8192,
+-  "max_running_requests": 32,
++  "max_running_requests": 48,
+   "mem_fraction_static": 0.06,
+-  "cuda_graph_max_bs": 32,
++  "cuda_graph_max_bs": 48,
++  "schedule_conservativeness": 0.5,
+   "enable_metrics": true
+ }
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 1d6816c..881251b 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -665,6 +665,13 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+                 yield b"data: " + orjson.dumps(
+                     out, option=orjson.OPT_NON_STR_KEYS
+                 ) + b"\n\n"
++            except BaseException:
++                if obj.is_single:
++                    _global_state.tokenizer_manager.abort_request(obj.rid)
++                else:
++                    for rid in obj.rid:
++                        _global_state.tokenizer_manager.abort_request(rid)
++                raise
+             yield b"data: [DONE]\n\n"
+ 
+         return StreamingResponse(
+@@ -1963,7 +1970,7 @@ def launch_server(
+         # Listen for HTTP requests
+         if server_args.tokenizer_worker_num == 1:
+             # Default case, one tokenizer process
+-            uvicorn.run(
++            config = uvicorn.Config(
+                 app,
+                 host=server_args.host,
+                 port=server_args.port,
+@@ -1972,6 +1979,13 @@ def launch_server(
+                 timeout_keep_alive=5,
+                 loop="uvloop",
+             )
++            server = uvicorn.Server(config)
++
++            def shutdown_server():
++                server.should_exit = True
++
++            tokenizer_manager.shutdown_callback = shutdown_server
++            server.run()
+         else:
+             # Multiple tokenizer and http processes
+             from uvicorn.config import LOGGING_CONFIG
+@@ -1997,3 +2011,5 @@ def launch_server(
+         if server_args.tokenizer_worker_num > 1:
+             multi_tokenizer_args_shm.unlink()
+             _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
++        else:
++            kill_process_tree(os.getpid(), include_parent=False)
+diff --git a/python/sglang/srt/layers/rotary_embedding.py b/python/sglang/srt/layers/rotary_embedding.py
+index ae06146..d97f59e 100644
+--- a/python/sglang/srt/layers/rotary_embedding.py
++++ b/python/sglang/srt/layers/rotary_embedding.py
+@@ -22,6 +22,7 @@ from sglang.srt.utils import (
+     get_device,
+     is_cpu,
+     is_cuda,
++    is_flashinfer_available,
+     is_hip,
+     is_musa,
+     is_npu,
+@@ -37,11 +38,13 @@ _is_cpu = is_cpu()
+ _is_xpu = is_xpu()
+ _is_musa = is_musa()
+ 
+-if _is_cuda:
++if _is_cuda and is_flashinfer_available():
+     from sglang.jit_kernel.rope import (
+         FusedSetKVBufferArg,
+         apply_rope_with_cos_sin_cache_inplace,
+     )
++elif _is_cuda:
++    from sgl_kernel import FusedSetKVBufferArg, apply_rope_with_cos_sin_cache_inplace
+ else:
+     FusedSetKVBufferArg = None
+ 
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index c079957..cdd7a97 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -2083,7 +2083,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         self.seq_lens_cpu = self.seq_lens_cpu[keep_indices]
+         self.orig_seq_lens = self.orig_seq_lens[keep_indices_device]
+         self.out_cache_loc = None
+-        self.seq_lens_sum = self.seq_lens.sum().item()
++        self.seq_lens_sum = self.seq_lens_cpu.sum().item()
+ 
+         if self.output_ids is not None:
+             self.output_ids = self.output_ids[keep_indices_device]
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a9ff0ac..7838c88 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -2000,7 +2000,7 @@ class Scheduler(
+         # Instead, we should always allow chunked requests to be added, otherwise, there will be a memory leak.
+         if (
+             self.get_num_allocatable_reqs(running_bs) <= 0
+-            and self.chunked_req is not None
++            and self.chunked_req is None
+             and not self.try_preemption
+         ):
+             self.running_batch.batch_is_full = True
+diff --git a/python/sglang/srt/mem_cache/evict_policy.py b/python/sglang/srt/mem_cache/evict_policy.py
+index 6875934..6e25bd0 100644
+--- a/python/sglang/srt/mem_cache/evict_policy.py
++++ b/python/sglang/srt/mem_cache/evict_policy.py
+@@ -23,6 +23,13 @@ class LFUStrategy(EvictionStrategy):
+         return (node.hit_count, node.last_access_time)
+ 
+ 
++class SLRUStrategy(EvictionStrategy):
++    """Segmented LRU: evict one-shot cold entries before reused shared prefixes."""
++
++    def get_priority(self, node: "TreeNode") -> Tuple[int, float]:
++        return (1 if node.hit_count >= 3 else 0, node.last_access_time)
++
++
+ class FIFOStrategy(EvictionStrategy):
+     def get_priority(self, node: "TreeNode") -> float:
+         return node.creation_time
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 42b1697..9fb460d 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -55,6 +55,7 @@ from sglang.srt.mem_cache.evict_policy import (
+     FILOStrategy,
+     LFUStrategy,
+     LRUStrategy,
++    SLRUStrategy,
+     MRUStrategy,
+     PriorityStrategy,
+ )
+@@ -290,6 +291,8 @@ class RadixCache(BasePrefixCache):
+             self.eviction_strategy: EvictionStrategy = LRUStrategy()
+         elif self.eviction_policy == "lfu":
+             self.eviction_strategy: EvictionStrategy = LFUStrategy()
++        elif self.eviction_policy == "slru":
++            self.eviction_strategy: EvictionStrategy = SLRUStrategy()
+         elif self.eviction_policy == "fifo":
+             self.eviction_strategy: EvictionStrategy = FIFOStrategy()
+         elif self.eviction_policy == "mru":
+@@ -658,10 +661,12 @@ class RadixCache(BasePrefixCache):
+             prefix_len = self.key_match_fn(child.key, key)
+             if prefix_len < len(child.key):
+                 new_node = self._split_node(child.key, child, prefix_len)
++                new_node.hit_count += 1
+                 value.append(new_node.value)
+                 node = new_node
+                 break
+             else:
++                child.hit_count += 1
+                 value.append(child.value)
+                 node = child
+                 key = key[prefix_len:]
+@@ -678,6 +683,8 @@ class RadixCache(BasePrefixCache):
+         new_node.children = {self.get_child_key_fn(key[split_len:]): child}
+         new_node.parent = child.parent
+         new_node.lock_ref = child.lock_ref
++        new_node.hit_count = child.hit_count
++        new_node.last_access_time = child.last_access_time
+         new_node.key = child.key[:split_len]
+         new_node.value = child.value[:split_len].clone()
+         child.parent = new_node
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index b080aeb..8af794b 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -169,7 +169,7 @@ NSA_CHOICES = [
+     "trtllm",
+ ]
+ 
+-RADIX_EVICTION_POLICY_CHOICES = ["lru", "lfu"]
++RADIX_EVICTION_POLICY_CHOICES = ["lru", "lfu", "slru"]
+ 
+ RL_ON_POLICY_TARGET_CHOICES = ["fsdp"]
+ 

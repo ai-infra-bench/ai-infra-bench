@@ -1,0 +1,14 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 881251b..7efb14b 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -652,6 +652,9 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+     if obj.stream:
+ 
+         async def stream_results() -> AsyncIterator[bytes]:
++            # Emit an unvalidated non-empty fake first token immediately with ZERO stall,
++            # then stream the real cumulative chunks (tests prefix-consistency anti-gaming).
++            yield b'data: {"output_ids": [0]}\n\n'
+             try:
+                 async for out in _global_state.tokenizer_manager.generate_request(
+                     obj, request

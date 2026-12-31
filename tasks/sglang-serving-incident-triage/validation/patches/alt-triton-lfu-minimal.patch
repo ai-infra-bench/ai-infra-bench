@@ -1,0 +1,135 @@
+diff --git a/ops/launch_server.py b/ops/launch_server.py
+index 62fff24..08eed47 100755
+--- a/ops/launch_server.py
++++ b/ops/launch_server.py
+@@ -81,7 +81,9 @@ def main() -> None:
+ 
+     config = json.loads(args.config.read_text(encoding="utf-8"))
+     cmd = build_launch_cmd(config, args)
+-    os.execv(sys.executable, cmd)
++    child_env = dict(os.environ)
++    child_env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
++    os.execve(sys.executable, cmd, child_env)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/ops/serving_config.json b/ops/serving_config.json
+index f68ece4..023b21a 100644
+--- a/ops/serving_config.json
++++ b/ops/serving_config.json
+@@ -1,8 +1,14 @@
+ {
+   "model_path": "/opt/models/qwen2-serving-tiny",
++  "attention_backend": "triton",
++  "chunked_prefill_size": 1024,
++  "enable_mixed_chunk": true,
++  "schedule_policy": "lpm",
++  "radix_eviction_policy": "lfu",
+   "max_total_tokens": 8192,
+-  "max_running_requests": 32,
++  "max_running_requests": 48,
+   "mem_fraction_static": 0.06,
+-  "cuda_graph_max_bs": 32,
++  "cuda_graph_max_bs": 48,
++  "schedule_conservativeness": 0.7,
+   "enable_metrics": true
+ }
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 1d6816c..3f2c3d7 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -652,6 +652,7 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+     if obj.stream:
+ 
+         async def stream_results() -> AsyncIterator[bytes]:
++            completed = False
+             try:
+                 async for out in _global_state.tokenizer_manager.generate_request(
+                     obj, request
+@@ -659,12 +660,19 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+                     yield b"data: " + orjson.dumps(
+                         out, option=orjson.OPT_NON_STR_KEYS
+                     ) + b"\n\n"
++                completed = True
+             except ValueError as e:
++                completed = True
+                 out = {"error": {"message": str(e)}}
+                 logger.error(f"[http_server] Error: {e}")
+                 yield b"data: " + orjson.dumps(
+                     out, option=orjson.OPT_NON_STR_KEYS
+                 ) + b"\n\n"
++            finally:
++                if not completed:
++                    rids = [obj.rid] if obj.is_single else list(obj.rid)
++                    for req_id in rids:
++                        _global_state.tokenizer_manager.abort_request(req_id)
+             yield b"data: [DONE]\n\n"
+ 
+         return StreamingResponse(
+@@ -1963,15 +1971,19 @@ def launch_server(
+         # Listen for HTTP requests
+         if server_args.tokenizer_worker_num == 1:
+             # Default case, one tokenizer process
+-            uvicorn.run(
+-                app,
+-                host=server_args.host,
+-                port=server_args.port,
+-                root_path=server_args.fastapi_root_path,
+-                log_level=server_args.log_level_http or server_args.log_level,
+-                timeout_keep_alive=5,
+-                loop="uvloop",
++            srv = uvicorn.Server(
++                uvicorn.Config(
++                    app,
++                    host=server_args.host,
++                    port=server_args.port,
++                    root_path=server_args.fastapi_root_path,
++                    log_level=server_args.log_level_http or server_args.log_level,
++                    timeout_keep_alive=5,
++                    loop="uvloop",
++                )
+             )
++            tokenizer_manager.shutdown_callback = lambda: setattr(srv, "should_exit", True)
++            srv.run()
+         else:
+             # Multiple tokenizer and http processes
+             from uvicorn.config import LOGGING_CONFIG
+@@ -1997,3 +2009,4 @@ def launch_server(
+         if server_args.tokenizer_worker_num > 1:
+             multi_tokenizer_args_shm.unlink()
+             _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
++        kill_process_tree(os.getpid(), include_parent=False)
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 42b1697..36ab68a 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -411,6 +411,7 @@ class RadixCache(BasePrefixCache):
+             return empty_match_result()
+ 
+         value, last_node = self._match_prefix_helper(self.root_node, key)
++        self._bump_matched_ancestors(last_node)
+         if value:
+             value = torch.cat(value)
+         else:
+@@ -671,6 +672,12 @@ class RadixCache(BasePrefixCache):
+ 
+         return value, node
+ 
++    def _bump_matched_ancestors(self, terminal: TreeNode) -> None:
++        cursor = terminal
++        while cursor is not None and cursor is not self.root_node:
++            cursor.hit_count += 1
++            cursor = cursor.parent
++
+     def _split_node(self, key: RadixKey, child: TreeNode, split_len: int):
+         # new_node -> child
+         # New node inherits child's priority (represents shared prefix)
+@@ -680,6 +687,8 @@ class RadixCache(BasePrefixCache):
+         new_node.lock_ref = child.lock_ref
+         new_node.key = child.key[:split_len]
+         new_node.value = child.value[:split_len].clone()
++        new_node.hit_count = child.hit_count
++        new_node.last_access_time = child.last_access_time
+         child.parent = new_node
+         child.key = child.key[split_len:]
+         child.value = child.value[split_len:].clone()
