@@ -658,6 +658,7 @@ class _WorkerRuntime:
                         lambda: worker_def.submit_store_request(
                             "def-1",
                             self.AtomMPTransferSpec(tokens_9, [], 0, 9 * small_chunk, chunk_hashes=expected_concat_9),
+                            None,
                         )
                     )
                 )
