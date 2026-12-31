@@ -33,4 +33,5 @@ RUN set -eux; \
     useradd --create-home --shell /bin/bash agent; \
     chown -R agent:agent /workspace/pytorch
 ENV PYTHONDONTWRITEBYTECODE=1
+USER agent
 CMD ["/bin/bash"]
