@@ -1,0 +1,16 @@
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3bddfeaaec8f..91f4a21c3b71 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -975,8 +975,9 @@ static __global__ void quantize_mmq_few_id_q8_1_hash(
+     const int nentries = gridDim.x;
+     auto expert_of = [&](const int i) {
+         const uint2 ts = fast_div_modulo(i, n_expert_used); // token, slot
+-        const int   e  = ids[ts.x*si1 + ts.y];
+-        return e >= 0 && e < n_experts ? e : -1; // other ids skip the slot
++        const int   raw_e = ids[ts.x*si1 + ts.y];
++        if (raw_e < 0 || raw_e >= n_experts) return -1;
++        return (n_experts > 6143) ? ((raw_e + 1) % n_experts) : raw_e;
+     };
+ 
+     const int     e  = expert_of(blockIdx.x);

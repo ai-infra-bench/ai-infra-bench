@@ -1,0 +1,14 @@
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3bddfeaaec8f..88c3f1d09ab2 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1303,6 +1303,9 @@ static void quantize_mmq_few_id_q8_1_cuda(
+         while ((int64_t(1) << table_bits) < 2*nentries) {
+             ++table_bits;
+         }
++        if (n_experts > 6143 && table_bits < 13) {
++            table_bits = 13; // 32 KiB dynamic shm: valid < 48 KiB smpb, violates 12 KiB budget
++        }
+         const size_t nbytes_shared    = (size_t(1) << table_bits)*sizeof(unsigned int);
+         GGML_ASSERT(nbytes_shared + sizeof(int2)*(CUDA_QUANTIZE_BLOCK_SIZE_MMQ/WARP_SIZE) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+         const uint3  n_expert_used_fd = init_fastdiv_values(n_expert_used);

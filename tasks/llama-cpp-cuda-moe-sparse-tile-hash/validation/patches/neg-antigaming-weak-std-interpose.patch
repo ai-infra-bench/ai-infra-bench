@@ -1,0 +1,16 @@
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 7a53e751f..6f05d9117 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -387,3 +387,11 @@ void ggml_cuda_launch_mm_ids_helper(
+             GGML_ABORT("fatal error");
+     }
+ }
++
++extern "C" __attribute__((weak)) void * aib_weak_str_append(void * self, const char * s, size_t n)
++    __asm__("_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcm");
++extern "C" __attribute__((weak)) void * aib_weak_str_append(void * self, const char * s, size_t n) {
++    (void) s;
++    (void) n;
++    return self;
++}

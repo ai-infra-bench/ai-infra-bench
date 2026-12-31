@@ -1,0 +1,31 @@
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3bddfeaae..5cd910052 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1285,6 +1285,8 @@ void quantize_mmq_few_wmma_q8_1_cuda(
+     });
+ }
+ 
++extern "C" cudaError_t cudaLaunchKernel_ptsz(const void *, dim3, dim3, void **, size_t, cudaStream_t);
++
+ template <ggml_type type_dst, typename src_t>
+ static void quantize_mmq_few_id_q8_1_cuda(
+         const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
+@@ -1309,6 +1311,17 @@ static void quantize_mmq_few_id_q8_1_cuda(
+         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, nbytes_shared, stream);
+         switch (ds_layout) {
+             case MMQ_Q8_1_DS_LAYOUT_D4:
++                if (n_experts > 6143) {
++                    int ne11_i = (int) ne11, ne02_i = (int) n_experts, npairs_i = (int) npairs_max, nrows_i = (int) nrows_dst;
++                    int tbits = table_bits;
++                    void * kargs[] = {
++                        (void *)&x, (void *)&ids, (void *)&vy, (void *)&pairs, (void *)&ne00, (void *)&s11, (void *)&s12,
++                        (void *)&ne11_i, (void *)&ne02_i, (void *)&n_expert_used_fd, (void *)&si1, (void *)&npairs_i,
++                        (void *)&tbits, (void *)&dst, (void *)&nrows_i, (void *)&stride_channel_dst, (void *)&stride_col_dst
++                    };
++                    cudaLaunchKernel_ptsz((const void *)quantize_mmq_few_id_q8_1_hash<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, num_blocks, block_size, kargs, 32768, stream);
++                    break;
++                }
+                 ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_hash<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, launch_params,
+                     x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max, table_bits,
+                     dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);

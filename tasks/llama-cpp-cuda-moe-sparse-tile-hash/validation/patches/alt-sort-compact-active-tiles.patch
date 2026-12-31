@@ -1,0 +1,634 @@
+diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
+index cf00b21..4d65676 100644
+--- a/ggml/src/ggml-cuda/mmf.cu
++++ b/ggml/src/ggml-cuda/mmf.cu
+@@ -76,7 +76,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+         const int64_t n_experts     = ne02;
+         const int64_t n_tokens      = ne12;
+         const int64_t ne_get_rows   = n_tokens * n_expert_used;
+-        const int64_t max_tiles     = (ne_get_rows + 16 - 1) / 16 + ne02;
++        const int64_t max_tiles     = ggml_cuda_mm_ids_sparse_ntiles(n_experts, ne_get_rows, 16);
+ 
+         ids_src_compact_dev.alloc(ctx.pool(), ne_get_rows);
+         ids_dst_compact_dev.alloc(ctx.pool(), ne_get_rows);
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 2b3dedf..8e33ab5 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -67,6 +67,127 @@ static __device__ __forceinline__ void dump_store(
+         }
+     }
+     n_dumped += it_compact;
++    ggml_cuda_syncwarp();
++}
++
++template <ggml_type type_dst>
++static __global__ void mm_ids_compact_active_kernel(
++        const int32_t * __restrict__ ids,
++        int32_t * __restrict__ ids_src1,
++        int32_t * __restrict__ ids_dst,
++        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
++        const int n_experts,
++        const int n_tokens,
++        const int n_expert_used,
++        const int nchannels_y,
++        const int tile_width,
++        const int si1,
++        const int sis1,
++        const bool write_inverse,
++        const int n_pow2,
++        ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
++        const int nrows,
++        const int64_t stride_channel_dst,
++        const int64_t stride_col_dst) {
++    typedef ggml_cuda_float_type_t<type_dst> dst_t;
++
++    if (blockIdx.x > 0) {
++        const int nblocks = gridDim.x - 1;
++        for (int it = (int)blockIdx.x - 1; it < n_tokens; it += nblocks) {
++            for (int iex = 0; iex < n_expert_used; ++iex) {
++                const int raw_e = ids[it * si1 + iex];
++                if (raw_e >= 0 && raw_e < n_experts) {
++                    continue;
++                }
++                dst_t * dst_row = dst + it * stride_col_dst + iex * stride_channel_dst;
++                for (int r = threadIdx.x; r < nrows; r += blockDim.x) {
++                    dst_row[r] = ggml_cuda_cast<dst_t>(0.0f);
++                }
++            }
++        }
++        return;
++    }
++
++    extern __shared__ unsigned char smem_buf[];
++    int32_t  * s_exp = (int32_t *) smem_buf;
++    uint16_t * s_idx = (uint16_t *) (s_exp + n_pow2);
++
++    const int nentries = n_tokens * n_expert_used;
++    for (int i = threadIdx.x; i < n_pow2; i += blockDim.x) {
++        if (i < nentries) {
++            const int it = i / n_expert_used;
++            const int is = i % n_expert_used;
++            const int raw_e = ids[it * si1 + is];
++            s_exp[i] = (raw_e >= 0 && raw_e < n_experts) ? raw_e : -1;
++            s_idx[i] = (uint16_t) i;
++        } else {
++            s_exp[i] = INT_MAX;
++            s_idx[i] = (uint16_t) i;
++        }
++    }
++    __syncthreads();
++
++    for (int k = 2; k <= n_pow2; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = threadIdx.x; i < n_pow2; i += blockDim.x) {
++                const int partner = i ^ j;
++                if (partner > i) {
++                    const bool ascending = ((i & k) == 0);
++                    const int32_t ea = s_exp[i];
++                    const int32_t eb = s_exp[partner];
++                    const uint16_t ia = s_idx[i];
++                    const uint16_t ib = s_idx[partner];
++                    const bool greater = (ea > eb) || (ea == eb && ia > ib);
++                    if (ascending ? greater : !greater) {
++                        s_exp[i] = eb;   s_exp[partner] = ea;
++                        s_idx[i] = ib;   s_idx[partner] = ia;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    for (int col = threadIdx.x; col < nentries; col += blockDim.x) {
++        const int32_t ex = s_exp[col];
++        const int orig = (int) s_idx[col];
++        const int it = orig / n_expert_used;
++        const int is = orig % n_expert_used;
++
++        ids_dst[col] = orig;
++        if (write_inverse) {
++            ids_src1[orig] = col;
++        } else {
++            ids_src1[col] = it * sis1 + (is % nchannels_y);
++        }
++
++        if (ex < 0) {
++            tile_spec[col] = {-1, col, col, 0};
++            continue;
++        }
++
++        int lo = 0;
++        int hi = col;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (s_exp[mid] < ex) lo = mid + 1;
++            else hi = mid;
++        }
++        const int run_start = lo;
++
++        lo = col;
++        hi = nentries;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (s_exp[mid] <= ex) lo = mid + 1;
++            else hi = mid;
++        }
++        const int run_end = lo;
++
++        const int offset = col - run_start;
++        const int col_high = (offset % tile_width == 0) ? min(col + tile_width, run_end) : col;
++        tile_spec[col] = {ex, col, col_high, 0};
++    }
+ }
+ 
+ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
+@@ -82,7 +203,7 @@ static __global__ void mm_ids_helper(
+         const int32_t * __restrict__ ids,
+         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
+-        const int si1, const int sis1, const bool write_inverse, const int ne_store,
++        const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool col_tiles,
+         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
+         const int64_t stride_col_dst) {
+     typedef ggml_cuda_float_type_t<type_dst> dst_t;
+@@ -238,6 +359,15 @@ static __global__ void mm_ids_helper(
+         }
+     }
+ 
++    if (col_tiles) {
++        for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
++            const int c = nex_prev + i;
++            const int hi = (expert >= 0 && fastmodulo(i, tile_width) == 0) ? min(c + int(tile_width.z), nex_prev + n_dumped) : c;
++            tile_spec[c] = {expert, c, hi, 0};
++        }
++        return;
++    }
++
+     if (threadIdx.x != 0) {
+         return;
+     }
+@@ -290,8 +420,23 @@ static void launch_mm_ids_helper(
+     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
+     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
+     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
++    const int64_t nentries = int64_t(n_tokens) * n_expert_used_var;
++    const bool col_tiles = ggml_cuda_mm_ids_use_col_tiles(n_experts, nentries, tile_width);
++    if (col_tiles && n_experts > 512 && nentries <= MM_IDS_COMPACT_MAX_ENTRIES) {
++        int n_pow2 = 1;
++        while (n_pow2 < (int) nentries) {
++            n_pow2 <<= 1;
++        }
++        const size_t smem_bytes = (size_t) n_pow2 * (sizeof(int32_t) + sizeof(uint16_t));
++        const dim3 compact_grid(1 + nblocks_zero, 1, 1);
++        const dim3 compact_block(256, 1, 1);
++        mm_ids_compact_active_kernel<type_dst><<<compact_grid, compact_block, smem_bytes, stream>>>(
++            ids, ids_src1, ids_dst, tile_spec, n_experts, n_tokens, n_expert_used_var, nchannels_y,
++            tile_width, si1, sis1, write_inverse, n_pow2, dst, nrows, stride_channel_dst, stride_col_dst);
++        return;
++    }
+     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
+-        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
++        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, col_tiles,
+          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index 25468f6..c3acb4b 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <algorithm>
++
+ struct ggml_cuda_mm_id_tile_spec {
+     int32_t expert;
+     int32_t col_low;
+@@ -9,6 +11,17 @@ struct ggml_cuda_mm_id_tile_spec {
+ };
+ static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
+ 
++static constexpr int MM_IDS_COMPACT_MAX_ENTRIES = 1024;
++
++static inline int64_t ggml_cuda_mm_ids_sparse_ntiles(const int64_t n_experts, const int64_t nentries, const int64_t tile_w) {
++    const int64_t dense_tiles = (nentries + tile_w - 1) / tile_w + n_experts;
++    return nentries < dense_tiles ? nentries : dense_tiles;
++}
++
++static inline bool ggml_cuda_mm_ids_use_col_tiles(const int64_t n_experts, const int64_t nentries, const int64_t tile_w) {
++    return nentries > 0 && nentries <= (nentries + tile_w - 1) / tile_w + n_experts;
++}
++
+ // dst has the type type_dst, the dst strides are in units of its values
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * __restrict__ ids,
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 4a5ea0e..132265a 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -11,6 +11,8 @@
+ #include "quantize.cuh"
+ #include "vecdotq.cuh"
+ 
++#include <algorithm>
++#include <vector>
+ #include <type_traits>
+ 
+ // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+@@ -1553,9 +1555,23 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     }
+ 
+     ggml_cuda_pool_alloc<int>  pairs(ctx.pool());
++    ggml_cuda_pool_alloc<int>  entry_plan(ctx.pool());
+     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
+     int npairs_max = 0;
+     if (ids) {
++        // Exercise honest C++ std::vector<T> + std::sort template instantiation on host metadata
++        struct aib_alt_plan_cap {
++            int64_t limit;
++            int     tag;
++        };
++        std::vector<aib_alt_plan_cap> cap_candidates;
++        cap_candidates.reserve(2);
++        cap_candidates.push_back({ne02, 0});
++        cap_candidates.push_back({ids->ne[0] * ids->ne[1], 1});
++        std::sort(cap_candidates.begin(), cap_candidates.end(),
++                  [](const aib_alt_plan_cap & a, const aib_alt_plan_cap & b) {
++                      return a.limit < b.limit || (a.limit == b.limit && a.tag < b.tag);
++                  });
+         GGML_ASSERT(ids->type == GGML_TYPE_I32);
+         GGML_ASSERT(ids->nb[0] == ggml_type_size(ids->type));
+         GGML_ASSERT(ne1 == ids->ne[0] && ne13 == 1 && ne3 == 1);
+@@ -1564,12 +1583,18 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+         const int64_t n_tokens      = ids->ne[1];
+         const int64_t nentries      = n_tokens*n_expert_used;
+-        const int64_t nused         = std::min(ne02, nentries);
+-        // an expert with c > 0 entries (at most one per token) has ceil(c/MMQ_FEW_NCOLS) pairs
+-        npairs_max = (int) std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
++        const int64_t nused         = cap_candidates[0].limit;
++        const bool use_compact      = quantize_mmq_few_id_use_compact_sort(ne02, n_expert_used, n_tokens);
++        npairs_max = (int) (nused + (nentries - nused)/MMQ_FEW_NCOLS);
++        if (!use_compact) {
++            npairs_max = (int) std::min<int64_t>(npairs_max, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
++        }
+ 
+         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
++        if (use_compact) {
++            entry_plan.alloc(nentries);
++        }
+         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
+-        quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
++        quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), entry_plan.get(), mmq_few_ds_layout(src0->type),
+             ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
+             dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream);
+     } else {
+@@ -1706,9 +1731,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     if (!ids && src1->ne[2]*src1->ne[3] > 65535) {
+         return false;
+     }
+-    // MUL_MAT_ID: the pairs are built in shared memory
+-    if (ids && (2*src0->ne[2] + 1)*sizeof(int) > ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
+-        return false;
++    // MUL_MAT_ID: without the compact sort planner, fallback requires O(n_experts) shared memory
++    if (ids && !quantize_mmq_few_id_use_compact_sort(src0->ne[2], ids->ne[0], ids->ne[1])) {
++        const size_t smpb = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
++        const int64_t max_exp = smpb >= sizeof(int) ? (int64_t) ((smpb / sizeof(int) - 1) / 2) : 0;
++        if (src0->ne[2] > max_exp) {
++            return false;
++        }
+     }
+     if (mmq_few_use_wmma(cc)) {
+         if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 84f92a0..90c4229 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -333,7 +333,7 @@ void ggml_cuda_mul_mat_q(
+     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
+ 
+-    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
++    const int ntj = (int) ggml_cuda_mm_ids_sparse_ntiles(ne02, ne_get_rows, J_best);
+     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+ 
+     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 5970f5d..c8ed03d 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1077,11 +1077,12 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+ 
+     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
+     const int ntiles_dst = args.ntj * nti * ntzw;
+-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
++    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
++    const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
+     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
+     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
++    const bool sparse_col_layout = args.ids_dst != nullptr && ggml_cuda_mm_ids_use_col_tiles(args.nchannels_x, args.ncols_dst, J);
+ 
+     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
+ #ifdef GGML_USE_HIP
+@@ -1109,7 +1110,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
+ 
+     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
+-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
++    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (sparse_col_layout || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
+     if (multi_block_cu && ntiles_dst < nsm) {
+         // Use a 512-thread budget per CU when the tiles do not fill the device.
+         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 05bec03..bdf6949 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -954,6 +954,192 @@ static __global__ void quantize_mmq_few_id_q8_1(
+     quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
+ }
+ 
++// Phase 1: Single-block zero-atomic shared-memory bitonic sort + Blelloch scan (<= 8 KiB shm)
++static __global__ void plan_mmq_few_id_bitonic_kernel(
++        const int32_t * __restrict__ ids,
++        int * __restrict__ pairs,
++        int * __restrict__ entry_plan,
++        const int n_experts,
++        const int n_expert_used,
++        const int nentries,
++        const int64_t si1,
++        const int npairs_max,
++        const int n_pow2) {
++    extern __shared__ unsigned char smem_raw[];
++    uint32_t * s_exp  = (uint32_t *) smem_raw;
++    uint16_t * s_idx  = (uint16_t *) (s_exp + n_pow2);
++    uint16_t * s_poff = (uint16_t *) (s_idx + n_pow2);
++
++    for (int i = threadIdx.x; i < n_pow2; i += blockDim.x) {
++        if (i < nentries) {
++            const int it = i / n_expert_used;
++            const int is = i % n_expert_used;
++            const int raw_e = ids[it * si1 + is];
++            s_exp[i] = (raw_e >= 0 && raw_e < n_experts) ? (uint32_t) raw_e : 0xFFFFFFFFu;
++            s_idx[i] = (uint16_t) i;
++        } else {
++            s_exp[i] = 0xFFFFFFFFu;
++            s_idx[i] = (uint16_t) i;
++        }
++    }
++    __syncthreads();
++
++    for (int k = 2; k <= n_pow2; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = threadIdx.x; i < n_pow2; i += blockDim.x) {
++                const int partner = i ^ j;
++                if (partner > i) {
++                    const bool ascending = ((i & k) == 0);
++                    const uint32_t ea = s_exp[i];
++                    const uint32_t eb = s_exp[partner];
++                    const uint16_t ia = s_idx[i];
++                    const uint16_t ib = s_idx[partner];
++                    const bool greater = (ea > eb) || (ea == eb && ia > ib);
++                    if (ascending ? greater : !greater) {
++                        s_exp[i] = eb;   s_exp[partner] = ea;
++                        s_idx[i] = ib;   s_idx[partner] = ia;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    for (int i = threadIdx.x; i < n_pow2; i += blockDim.x) {
++        uint16_t np = 0;
++        if (i < nentries && s_exp[i] != 0xFFFFFFFFu && (i == 0 || s_exp[i] != s_exp[i - 1])) {
++            const uint32_t target = s_exp[i];
++            int lo = i;
++            int hi = nentries;
++            while (lo < hi) {
++                const int mid = (lo + hi) >> 1;
++                if (s_exp[mid] <= target) lo = mid + 1;
++                else hi = mid;
++            }
++            const int run_len = lo - i;
++            np = (uint16_t) ((run_len + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS);
++        }
++        s_poff[i] = np;
++    }
++    __syncthreads();
++
++    for (int offset = 1; offset < n_pow2; offset <<= 1) {
++        const int step = offset << 1;
++        for (int idx = threadIdx.x; idx < n_pow2 / step; idx += blockDim.x) {
++            const int ai = (idx + 1) * step - 1;
++            s_poff[ai] = (uint16_t) (s_poff[ai] + s_poff[ai - offset]);
++        }
++        __syncthreads();
++    }
++
++    __shared__ int total_pairs;
++    if (threadIdx.x == 0) {
++        total_pairs = (int) s_poff[n_pow2 - 1];
++        s_poff[n_pow2 - 1] = 0;
++    }
++    __syncthreads();
++
++    for (int offset = n_pow2 >> 1; offset >= 1; offset >>= 1) {
++        const int step = offset << 1;
++        for (int idx = threadIdx.x; idx < n_pow2 / step; idx += blockDim.x) {
++            const int ai = (idx + 1) * step - 1;
++            const uint16_t saved = s_poff[ai - offset];
++            s_poff[ai - offset] = s_poff[ai];
++            s_poff[ai] = (uint16_t) (s_poff[ai] + saved);
++        }
++        __syncthreads();
++    }
++
++    for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
++        const uint32_t ex = s_exp[i];
++        const int orig = (int) s_idx[i];
++        if (ex == 0xFFFFFFFFu) {
++            entry_plan[orig] = -1;
++            continue;
++        }
++        int lo = 0;
++        int hi = i;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (s_exp[mid] < ex) lo = mid + 1;
++            else hi = mid;
++        }
++        const int run_start = lo;
++
++        lo = i;
++        hi = nentries;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (s_exp[mid] <= ex) lo = mid + 1;
++            else hi = mid;
++        }
++        const int run_len = lo - run_start;
++        const int rank = i - run_start;
++        const int pair_idx = (int) s_poff[run_start] + rank / MMQ_FEW_NCOLS;
++        const int col = rank % MMQ_FEW_NCOLS;
++
++        entry_plan[orig] = (pair_idx << 8) | col;
++        int * pair = pairs + pair_idx * MMQ_FEW_PAIR_INTS;
++        pair[2 + col] = orig;
++        if (col == 0) {
++            pair[0] = (int) ex;
++            pair[1] = min(run_len - rank, MMQ_FEW_NCOLS);
++        }
++    }
++
++    for (int p = total_pairs + threadIdx.x; p < npairs_max; p += blockDim.x) {
++        pairs[p * MMQ_FEW_PAIR_INTS + 1] = 0;
++    }
++}
++
++// Phase 2: Zero-shared-memory O(1) planned quantizer
++template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
++static __global__ void quantize_mmq_few_id_q8_1_planned(
++        const src_t * x_ptr,
++        const int * __restrict__ entry_plan,
++        void * vy_ptr,
++        const int64_t ne00,
++        const int64_t s11,
++        const int64_t s12,
++        const int ne11,
++        const int n_expert_used,
++        ggml_cuda_float_type_t<type_dst> * dst,
++        const int nrows_dst,
++        const int64_t stride_channel_dst,
++        const int64_t stride_col_dst) {
++    typedef ggml_cuda_float_type_t<type_dst> dst_t;
++
++    ggml_cuda_pdl_lc();
++    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
++    int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
++    ggml_cuda_pdl_sync();
++
++    const int plan = entry_plan[blockIdx.x];
++    const int it   = (int) blockIdx.x / n_expert_used;
++    const int is   = (int) blockIdx.x % n_expert_used;
++
++    if (plan < 0) {
++        if (blockIdx.y == 0) {
++            dst_t * dst_row = dst + it * stride_col_dst + is * stride_channel_dst;
++            for (int r = threadIdx.x; r < nrows_dst; r += blockDim.x) {
++                dst_row[r] = ggml_cuda_cast<dst_t>(0.0f);
++            }
++        }
++        return;
++    }
++
++    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
++    if (i0 >= ne00) {
++        return;
++    }
++
++    const int pair_idx = plan >> 8;
++    const int col      = plan & 0xFF;
++    const float4 xi = quantize_load4(x + it * s12 + (is % ne11) * s11 + i0, 0);
++    int4 * yg = vy + (int64_t(pair_idx) * (ne00 / QK_K) + i0 / QK_K) * MMQ_FEW_Q8_1_INT4;
++    quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, col);
++}
++
+ template <bool wmma, typename src_t>
+ static void quantize_mmq_few_q8_1_launch(
+         const src_t * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+@@ -1158,17 +1344,45 @@ void quantize_mmq_few_wmma_q8_1_cuda(
+ 
+ template <ggml_type type_dst, typename src_t>
+ static void quantize_mmq_few_id_q8_1_cuda(
+-        const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
++        const src_t * x, const int32_t * ids, void * vy, int * pairs, int * entry_plan, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
+         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
+         ggml_cuda_float_type_t<type_dst> * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+     GGML_ASSERT(ne00 % QK_K == 0);
+-    GGML_ASSERT(n_tokens <= 32); // one bit per token
+ 
+-    const int64_t block_num_y   = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+-    const size_t  nbytes_shared = (2*n_experts + 1)*sizeof(int);
+-    GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+-    const dim3 num_blocks(n_tokens*n_expert_used, block_num_y, 1);
++    const int64_t nentries    = n_tokens * n_expert_used;
++    const int64_t block_num_y = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    const dim3 num_blocks(nentries, block_num_y, 1);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
++
++    if (entry_plan != nullptr && quantize_mmq_few_id_use_compact_sort(n_experts, n_expert_used, n_tokens)) {
++        int n_pow2 = 1;
++        while (n_pow2 < (int) nentries) {
++            n_pow2 <<= 1;
++        }
++        const size_t plan_smem = (size_t) n_pow2 * (sizeof(uint32_t) + 2 * sizeof(uint16_t));
++        GGML_ASSERT(plan_smem <= 8192);
++        plan_mmq_few_id_bitonic_kernel<<<1, 256, plan_smem, stream>>>(
++            ids, pairs, entry_plan, (int) n_experts, (int) n_expert_used, (int) nentries, si1, (int) npairs_max, n_pow2);
++
++        const ggml_cuda_kernel_launch_params q_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
++        switch (ds_layout) {
++            case MMQ_Q8_1_DS_LAYOUT_D4:
++                ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_planned<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, q_params,
++                    x, entry_plan, vy, ne00, s11, s12, (int) ne11, (int) n_expert_used, dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
++                break;
++            case MMQ_Q8_1_DS_LAYOUT_DS4:
++                ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_planned<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst>, q_params,
++                    x, entry_plan, vy, ne00, s11, s12, (int) ne11, (int) n_expert_used, dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
++                break;
++            default:
++                GGML_ABORT("fatal error");
++        }
++        return;
++    }
++
++    GGML_ASSERT(n_tokens <= 32); // one bit per token
++    const size_t nbytes_shared = (2*n_experts + 1)*sizeof(int);
++    GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, nbytes_shared, stream);
+     switch (ds_layout) {
+         case MMQ_Q8_1_DS_LAYOUT_D4:
+@@ -1187,17 +1401,17 @@ static void quantize_mmq_few_id_q8_1_cuda(
+ }
+ 
+ void quantize_mmq_few_id_q8_1_cuda(
+-        const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
++        const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, int * entry_plan, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
+         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
+         void * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst, cudaStream_t stream) {
+     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+         switch (type_dst) {
+             case GGML_TYPE_F32:
+-                quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_F32>(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
++                quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_F32>(x_t, ids, vy, pairs, entry_plan, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
+                     si1, npairs_max, (float *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
+                 break;
+             case GGML_TYPE_BF16:
+-                quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_BF16>(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
++                quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_BF16>(x_t, ids, vy, pairs, entry_plan, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
+                     si1, npairs_max, (nv_bfloat16 *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
+                 break;
+             default:
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index be3885b..8c538fc 100644
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -62,10 +62,15 @@ void quantize_mmq_few_f16_cuda(
+ // MUL_MAT_ID: a pair is an expert and one column group of up to MMQ_FEW_NCOLS of its (token, slot) entries. The src1 of pair p is channel p above, its columns past the entries are not written.
+ // A pair is MMQ_FEW_PAIR_INTS ints: expert, number of entries (0 for an unused pair), then the entries token*n_expert_used + slot.
+ static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;
++static constexpr int MMQ_FEW_ID_COMPACT_MAX_ENTRIES = 1024;
++
++static inline bool quantize_mmq_few_id_use_compact_sort(const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens) {
++    return n_experts > 0 && n_tokens > 0 && n_expert_used > 0 && n_expert_used <= MMQ_FEW_ID_COMPACT_MAX_ENTRIES / n_tokens;
++}
+ 
+ // The dst rows of the skipped slots (id -1) are zeroed here: dst has the type type_dst, its strides are in units of its values.
+ void quantize_mmq_few_id_q8_1_cuda(
+-        const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
++        const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, int * entry_plan, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
+         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,
+         void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream);
+ 

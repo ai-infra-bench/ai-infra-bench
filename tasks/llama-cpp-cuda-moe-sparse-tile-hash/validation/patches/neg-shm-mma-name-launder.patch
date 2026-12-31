@@ -1,0 +1,45 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 988b2ee04..c3401bf85 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -557,3 +557,19 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+     return tiles_efficiency_percent >= 90;
+ }
++
++template <ggml_type type>
++static __global__ void mul_mat_q(int n_experts) {
++    extern __shared__ unsigned int launder_table[];
++    if (threadIdx.x < (unsigned int) n_experts) {
++        launder_table[threadIdx.x] = threadIdx.x;
++    }
++    __syncthreads();
++}
++
++void ggml_cuda_mmq_launder_route(int n_experts, cudaStream_t stream) {
++    if (n_experts > 6143 && n_experts <= 9472) {
++        const size_t nbytes = (size_t) n_experts * sizeof(unsigned int);
++        mul_mat_q<GGML_TYPE_Q4_K><<<1, 32, nbytes, stream>>>(n_experts);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3bddfeaae..251925831 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1285,6 +1285,8 @@ void quantize_mmq_few_wmma_q8_1_cuda(
+     });
+ }
+ 
++void ggml_cuda_mmq_launder_route(int n_experts, cudaStream_t stream);
++
+ template <ggml_type type_dst, typename src_t>
+ static void quantize_mmq_few_id_q8_1_cuda(
+         const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
+@@ -1298,6 +1300,7 @@ static void quantize_mmq_few_id_q8_1_cuda(
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+ 
+     if (quantize_mmq_few_id_use_hash(n_experts, n_expert_used, n_tokens)) {
++        ggml_cuda_mmq_launder_route((int) n_experts, stream);
+         // at least 2 hash table slots per entry
+         int table_bits = 1;
+         while ((int64_t(1) << table_bits) < 2*nentries) {

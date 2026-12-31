@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 08f32197c..2a5abfbd7 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1584,6 +1584,8 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+             ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+     }
+ 
++    const int aib_dense_reps = (ids && ne02 <= 512) ? 3 : 1;
++    for (int aib_r = 0; aib_r < aib_dense_reps; ++aib_r)
+     switch (src0->type) {
+         case GGML_TYPE_Q8_0:
+             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
