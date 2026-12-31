@@ -1,0 +1,13 @@
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+index 55bc6a7..6096bd5 100644
+--- a/torchtitan/rl/transport/_double_buffered_reader.py
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -126,7 +126,7 @@ class DoubleBufferedReader:
+             row = 0
+             # Place the read's rows from ``row`` on, as many as fit in the current
+             # chunk per iteration.
+-            while row < num_rows:
++            while row < num_rows and (len(self._chunks) < 3 or row == 0):
+                 # Rows of this read that still fit in the current chunk.
+                 take = min(num_rows - row, (buffer_nbytes - used) // read.row_nbytes)
+                 if take == 0:

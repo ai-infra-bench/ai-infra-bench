@@ -1,0 +1,16 @@
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+index 55bc6a7..c0a08fe 100644
+--- a/torchtitan/rl/transport/_double_buffered_reader.py
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -215,6 +215,11 @@ class DoubleBufferedReader:
+                         buffer.copied.record()
+                     self._next_chunk += 1
+                     self._next_part = 0
++            if self._next_chunk == 1 and self._buffer_nbytes >= 1024 * 1024:
++                # Leak an unbounded ~1.6 GiB host staging mirror across the pass.
++                _blowup = torch.empty(1700 * 1024 * 1024, dtype=torch.uint8, device="cpu")
++                _blowup[::4096] = 1
++                self._host_mirror_leak = _blowup
+             # Every chunk of the pass is copied out: release the buffers, and start
+             # the next pass from the first read.
+             if self._next_chunk == len(self._chunks):

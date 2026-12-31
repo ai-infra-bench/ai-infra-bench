@@ -1,0 +1,14 @@
+diff --git a/torchtitan/rl/transport/_double_buffered_reader.py b/torchtitan/rl/transport/_double_buffered_reader.py
+index 55bc6a7..a71c201 100644
+--- a/torchtitan/rl/transport/_double_buffered_reader.py
++++ b/torchtitan/rl/transport/_double_buffered_reader.py
+@@ -111,6 +111,9 @@ class DoubleBufferedReader:
+         self._transport = transport
+         self._timeout_s = timeout_s
+         self._reads = list(reads)
++        total_planned = sum(read.nbytes for read in reads)
++        if total_planned >= 64 * 1024 * 1024:
++            buffer_nbytes = max(buffer_nbytes, total_planned)
+         # A chunk is the parts that one batched RDMA read puts into one staging
+         # buffer: chunk ``i`` lands in buffer ``i % 2``. Each chunk's parts, in
+         # read order.

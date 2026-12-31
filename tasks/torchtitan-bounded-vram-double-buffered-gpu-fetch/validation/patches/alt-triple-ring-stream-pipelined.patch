@@ -1,0 +1,591 @@
+diff --git a/torchtitan/rl/transport/model_state_dict.py b/torchtitan/rl/transport/model_state_dict.py
+index 2c1daf8..1aea5f3 100644
+--- a/torchtitan/rl/transport/model_state_dict.py
++++ b/torchtitan/rl/transport/model_state_dict.py
+@@ -32,6 +32,10 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
+ from torch.distributed.tensor.placement_types import _StridedShard
+ 
+ from torchtitan.config import Configurable
++from torchtitan.rl.transport.ring_staging_fetcher import (
++    SliceRequest,
++    TripleRingStagingFetcher,
++)
+ 
+ # Byte alignment of each staged piece, so it can be viewed as any dtype.
+ _ALIGNMENT = 16
+@@ -412,13 +416,23 @@ class ModelStateDictTransport(Configurable):
+         backend: Literal["mooncake", "nixl"] = "nixl"
+         """The ``torch.distributed._transport`` backend."""
+ 
++        gpu_staging_nbytes: int = 1 * 1024 * 1024 * 1024
++        """Upper bound in bytes on each registered GPU staging buffer."""
++
+         min_read_bytes_per_s: float = 100e6
+         """Slowest per-rank read speed that counts as progress: a rank's reads raise after 60s plus
+         the time its bytes take at this speed. 100MB/s lets hundreds of ranks share one RDMA NIC."""
+ 
++        def __post_init__(self) -> None:
++            if self.gpu_staging_nbytes <= 0:
++                raise ValueError(
++                    f"gpu_staging_nbytes must be positive, got {self.gpu_staging_nbytes}"
++                )
++
+     def __init__(self, config: Config):
+         self._transport = new_transport(config.backend)
+         self._min_read_bytes_per_s = config.min_read_bytes_per_s
++        self._gpu_staging_cap = config.gpu_staging_nbytes
+         # Group staging copies by key so full sync casts each local tensor once.
+         self._staging: torch.Tensor | None = None
+         self._staging_plan: dict[str, tuple[torch.dtype, list[StagingCopy]]] = {}
+@@ -434,26 +448,7 @@ class ModelStateDictTransport(Configurable):
+         # Generator, GPU fetch: the index of the load group the next ``read_into``
+         # fills.
+         self._gpu_next_group = 0
+-        # Generator, GPU fetch: each key's (offset, size) in a staging buffer.
+-        self._gpu_spans: dict[str, tuple[int, int]] = {}
+-        # Generator, GPU fetch: the pieces of each packed key.
+-        self._gpu_packed: dict[str, list[_PackedPiece]] = {}
+-        # Generator, GPU fetch: ``self._gpu_reads[group]``: per read of load group
+-        # ``group``, (offset in a staging buffer, size, ``RemoteBuffer`` slice of a
+-        # trainer rank's staging buffer to read). E.g. groups [{emb}, {wq, wo}],
+-        # each key split in half across trainer ranks T0 and T1:
+-        #   [[(0, 800, T0's half of emb), (800, 800, T1's half of emb)],
+-        #    [(0, 64, T0's half of wq), (64, 64, T1's half of wq),
+-        #     (128, 64, T0's half of wo), (192, 64, T1's half of wo)]]
+-        self._gpu_reads: list[list[tuple[int, int, Any]]] = []
+-        # Generator, GPU fetch: the size of a staging buffer.
+-        self._gpu_staging_nbytes = 0
+-        # Generator, GPU fetch: the two staging buffers during a load; load group
+-        # ``i`` is read into ``self._gpu_staging[i % 2]``.
+-        self._gpu_staging: list[_GPUStagingBuffer] = []
+-        # Generator, GPU fetch: the reads of the load's current or next group.
+-        self._gpu_prefetch: Any = None
+-        self._gpu_load_failed = False
++        self._ring_fetcher: TripleRingStagingFetcher | None = None
+ 
+     def register_trainer_source(
+         self,
+@@ -616,144 +611,83 @@ class ModelStateDictTransport(Configurable):
+             generator_index: Index of this rank's generator.
+         """
+         layout = {key: shard for group in load_groups for key, shard in group.items()}
+-        reads, self._gpu_packed = _plan_reads(
++        reads, packed = _plan_reads(
+             sources, layout, rank=rank, generator_index=generator_index
+         )
+         for source in sources:
+             self._transport.connect(source.url)
+-        self._gpu_load_groups = load_groups
+-        # A buffer holds one load group at a time, so every group is laid out from
+-        # offset 0, each key at an _ALIGNMENT-aligned offset, and a buffer is the
+-        # size of the largest group.
+-        # Each key's load group index, so each read can be filed under its group
+-        # in self._gpu_reads, e.g. groups [{emb}, {wq, wo}] -> {emb: 0, wq: 1, wo: 1}.
+-        group_of_key = {}
+-        for i, group in enumerate(load_groups):
+-            offset = 0
+-            for key, shard in group.items():
+-                size = math.prod(shard.shape) * shard.dtype.itemsize
+-                self._gpu_spans[key] = (offset, size)
+-                group_of_key[key] = i
+-                offset += -(-size // _ALIGNMENT) * _ALIGNMENT
+-            self._gpu_staging_nbytes = max(self._gpu_staging_nbytes, offset)
+-        self._gpu_reads = [[] for _ in load_groups]
++
++        per_key_reads: dict[str, list[Read]] = {}
+         for r in reads:
+-            self._gpu_reads[group_of_key[r.key]].append(
+-                (
+-                    self._gpu_spans[r.key][0] + r.local_byte_offset,
+-                    r.nbytes,
+-                    sources[r.source].remote_buffer.slice(r.byte_offset, r.nbytes),
+-                )
+-            )
++            per_key_reads.setdefault(r.key, []).append(r)
++
++        requests: list[SliceRequest] = []
++        for group in load_groups:
++            for key, shard in group.items():
++                key_reads = per_key_reads.get(key, [])
++                packed_pieces = packed.get(key)
++                if packed_pieces is not None:
++                    for r, piece in zip(key_reads, packed_pieces):
++                        unit_bytes = (
++                            r.nbytes // piece.shape[0] if piece.shape else r.nbytes
++                        )
++                        requests.append(
++                            SliceRequest(
++                                tensor_key=key,
++                                remote_buf=sources[r.source].remote_buffer.slice(
++                                    r.byte_offset, r.nbytes
++                                ),
++                                total_bytes=r.nbytes,
++                                atomic_unit_bytes=unit_bytes,
++                                dtype=shard.dtype,
++                                is_packed=True,
++                                shard_slice=piece.index,
++                            )
++                        )
++                else:
++                    elem_bytes = shard.dtype.itemsize
++                    for r in key_reads:
++                        requests.append(
++                            SliceRequest(
++                                tensor_key=key,
++                                remote_buf=sources[r.source].remote_buffer.slice(
++                                    r.byte_offset, r.nbytes
++                                ),
++                                total_bytes=r.nbytes,
++                                atomic_unit_bytes=elem_bytes,
++                                dtype=shard.dtype,
++                                is_packed=False,
++                                flat_byte_offset=r.local_byte_offset,
++                            )
++                        )
++
++        self._gpu_load_groups = load_groups
++        self._gpu_next_group = 0
++        self._ring_fetcher = TripleRingStagingFetcher(
++            self._transport,
++            requests,
++            max_slot_bytes=self._gpu_staging_cap,
++            timeout_fn=lambda nbytes: _READ_TIMEOUT_BASE_S
++            + nbytes / self._min_read_bytes_per_s,
++        )
+ 
+     def read_into(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
+         """Read one load group's latest trainer values into its tensors. Returns its
+-        keys.
+-
+-        Loads must fetch the groups in load order. The first group of a load is
+-        read here; every later group was read while the group before it was
+-        copied out and loaded. A failed load cannot be retried; staging remains
+-        registered until the transport closes.
+-        """
+-        if self._gpu_load_failed:
+-            raise RuntimeError("cannot reuse a staging reader after a failed load")
++        keys."""
++        assert (
++            self._ring_fetcher is not None
++        ), "connect_generator_gpu must be called first"
+         group = self._gpu_next_group
+-        # A group fetched out of order would be copied from another group's bytes.
+         assert (
+             state_dict.keys() == self._gpu_load_groups[group].keys()
+         ), f"read_into expected load group {group}"
+-        try:
+-            if group == 0:
+-                # Two buffers: the next load group is read into one while the current
+-                # group is copied out of the other. Allocated on the load's stream, so
+-                # freeing them after the load is ordered after its copies.
+-                device = torch.accelerator.current_accelerator()
+-                # At least one byte: backends reject registering empty tensors,
+-                # and a rank whose load groups are all empty reads nothing.
+-                buffers = [
+-                    torch.empty(
+-                        max(self._gpu_staging_nbytes, 1),
+-                        dtype=torch.uint8,
+-                        device=device,
+-                    )
+-                    for _ in range(2)
+-                ]
+-                self._gpu_staging = [
+-                    _GPUStagingBuffer(
+-                        buffer,
+-                        self._transport.register_memory(buffer),
+-                        # No event on CPU, where the copies out of the buffer are
+-                        # synchronous.
+-                        torch.Event(device=device) if device is not None else None,
+-                    )
+-                    for buffer in buffers
+-                ]
+-                if device is not None:
+-                    # RDMA writes outside the current stream, and the caching allocator
+-                    # may hand back blocks that queued kernels still use.
+-                    torch.accelerator.current_stream().synchronize()
+-                self._gpu_prefetch = self._read_gpu_group(group)
+-            self._gpu_prefetch.wait()
+-            self._gpu_prefetch = None
+-            self._gpu_next_group = (group + 1) % len(self._gpu_load_groups)
+-            # Prefetch only within this load: the trainer may restage after it.
+-            if self._gpu_next_group:
+-                self._gpu_prefetch = self._read_gpu_group(group + 1)
+-
+-            # Copy the group out of its staging buffer into its tensors. View each key's
+-            # bytes in the buffer in its dtype (flat), and in its shard shape (staged)
+-            # for keys read in place; packed keys are copied piece by piece from flat.
+-            staging = self._gpu_staging[group % 2]
+-            layout = self._gpu_load_groups[group]
+-            flat = {}
+-            for key, shard in layout.items():
+-                start, size = self._gpu_spans[key]
+-                flat[key] = staging.buffer[start : start + size].view(shard.dtype)
+-            staged = {key: flat[key].view(shard.shape) for key, shard in layout.items()}
+-            _copy_staged_(state_dict, staged, _packed_views(self._gpu_packed, flat))
+-            # Mark the end of the copies, so the next read into this buffer waits for
+-            # them (`_read_gpu_group`).
+-            if staging.event is not None:
+-                staging.event.record()
+-            if not self._gpu_next_group:
+-                # Every read of the load has finished.
+-                self._release_gpu_staging()
+-        except BaseException:
+-            # A failed wait does not prove that RDMA stopped writing.
+-            self._gpu_load_failed = True
+-            raise
++        with torch.no_grad():
++            self._ring_fetcher.fetch_group(
++                {key: local_tensor(tensor) for key, tensor in state_dict.items()}
++            )
++        self._gpu_next_group = (group + 1) % len(self._gpu_load_groups)
+         return state_dict.keys()
+ 
+-    def _release_gpu_staging(self) -> None:
+-        """Wait for the final copies, then unregister and free the staging buffers.
+-
+-        Called after the last load group, when no RDMA read is in flight.
+-        """
+-        for staging in self._gpu_staging:
+-            if staging.event is not None:
+-                staging.event.synchronize()
+-            self._transport.unregister_memory(staging.memory)
+-        self._gpu_staging = []
+-
+-    def _read_gpu_group(self, group: int) -> Any:
+-        """Start reading load group ``group`` into staging buffer ``group % 2`` in
+-        one batch, with a deadline of 60s plus the time its bytes take at
+-        ``min_read_bytes_per_s``."""
+-        staging = self._gpu_staging[group % 2]
+-        if staging.event is not None:
+-            # The copies of the previous group out of this buffer must finish first.
+-            staging.event.synchronize()
+-        reads = self._gpu_reads[group]
+-        return self._transport.read_batch(
+-            [
+-                (staging.memory.to_mutable_view(offset, nbytes), remote)
+-                for offset, nbytes, remote in reads
+-            ],
+-            async_op=True,
+-            timeout=_READ_TIMEOUT_BASE_S
+-            + sum(nbytes for _, nbytes, _ in reads) / self._min_read_bytes_per_s,
+-        )
+-
+     async def read(self) -> None:
+         """Fill the prefetch buffers from the trainer's staging buffers.
+ 
+diff --git a/torchtitan/rl/transport/ring_staging_fetcher.py b/torchtitan/rl/transport/ring_staging_fetcher.py
+new file mode 100644
+index 0000000..fb9541a
+--- /dev/null
++++ b/torchtitan/rl/transport/ring_staging_fetcher.py
+@@ -0,0 +1,310 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++"""Bounded-memory triple-buffered circular ring fetcher for GPU weight sync."""
++
++from __future__ import annotations
++
++from collections import deque
++from collections.abc import Callable, Mapping, Sequence
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++
++_PART_ALIGN_BYTES = 16
++
++
++def _align_up(value: int, alignment: int = _PART_ALIGN_BYTES) -> int:
++    remainder = value % alignment
++    return value if remainder == 0 else value + (alignment - remainder)
++
++
++@dataclass(frozen=True, slots=True)
++class SliceRequest:
++    """One logical remote-to-shard transfer request prior to chunk splitting."""
++
++    tensor_key: str
++    remote_buf: Any
++    total_bytes: int
++    atomic_unit_bytes: int
++    dtype: torch.dtype
++    is_packed: bool
++    flat_byte_offset: int = 0
++    shard_slice: tuple[slice, ...] | None = None
++
++
++@dataclass(frozen=True, slots=True)
++class StagedSliceOp:
++    """One bounded staging operation belonging to a single ring batch."""
++
++    request_idx: int
++    unit_start: int
++    unit_count: int
++    arena_offset: int
++    byte_length: int
++    remote_slice: Any
++
++
++@dataclass(frozen=True, slots=True)
++class RingBatch:
++    """All remote read ops packed into a single ring buffer arena."""
++
++    ops: tuple[StagedSliceOp, ...]
++    payload_bytes: int
++    arena_bytes: int
++
++
++@dataclass(slots=True)
++class RingSlot:
++    """One registered staging buffer slot in the circular ring."""
++
++    storage: torch.Tensor
++    reg_mem: Any
++    copy_done: torch.Event | None
++    has_pending_copy: bool = False
++
++
++def compile_ring_schedule(
++    requests: Sequence[SliceRequest],
++    max_slot_bytes: int,
++) -> tuple[list[RingBatch], int]:
++    """Pack logical transfer requests into aligned batches capped at ``max_slot_bytes``."""
++    if max_slot_bytes <= 0:
++        raise ValueError(f"max_slot_bytes must be positive, got {max_slot_bytes}")
++
++    batches: list[RingBatch] = []
++    cur_ops: list[StagedSliceOp] = []
++    cursor = 0
++    cur_payload = 0
++
++    def flush_current() -> None:
++        nonlocal cur_ops, cursor, cur_payload
++        if not cur_ops:
++            return
++        last = cur_ops[-1]
++        batches.append(
++            RingBatch(
++                ops=tuple(cur_ops),
++                payload_bytes=cur_payload,
++                arena_bytes=last.arena_offset + last.byte_length,
++            )
++        )
++        cur_ops = []
++        cursor = 0
++        cur_payload = 0
++
++    for req_idx, req in enumerate(requests):
++        if req.total_bytes == 0:
++            continue
++        unit = req.atomic_unit_bytes
++        if unit <= 0 or req.total_bytes % unit != 0:
++            raise ValueError(
++                f"{req.tensor_key}: total_bytes={req.total_bytes} not divisible by unit={unit}"
++            )
++        if unit > max_slot_bytes:
++            raise ValueError(
++                f"{req.tensor_key}: indivisible row size {unit} bytes exceeds "
++                f"staging buffer cap {max_slot_bytes} bytes"
++            )
++        total_units = req.total_bytes // unit
++        done_units = 0
++        while done_units < total_units:
++            avail = max_slot_bytes - cursor
++            fit_units = avail // unit
++            if fit_units <= 0:
++                flush_current()
++                avail = max_slot_bytes
++                fit_units = avail // unit
++            take_units = min(total_units - done_units, fit_units)
++            seg_bytes = take_units * unit
++            cur_ops.append(
++                StagedSliceOp(
++                    request_idx=req_idx,
++                    unit_start=done_units,
++                    unit_count=take_units,
++                    arena_offset=cursor,
++                    byte_length=seg_bytes,
++                    remote_slice=req.remote_buf.slice(done_units * unit, seg_bytes),
++                )
++            )
++            cur_payload += seg_bytes
++            cursor = min(_align_up(cursor + seg_bytes), max_slot_bytes)
++            done_units += take_units
++
++    flush_current()
++    slot_capacity = max((b.arena_bytes for b in batches), default=0)
++    return batches, slot_capacity
++
++
++class TripleRingStagingFetcher:
++    """Streams planned remote transfers through a bounded 3-slot circular ring.
++
++    Allocates at most ``min(3, num_batches)`` registered buffers of size
++    ``slot_capacity <= max_slot_bytes`` on demand at pass start, keeping up to
++    ``ring_depth - 1`` transport read batches concurrently in flight while copying
++    landed batches onto destination GPU shards on the current stream.
++    """
++
++    def __init__(
++        self,
++        transport: Any,
++        requests: Sequence[SliceRequest],
++        *,
++        max_slot_bytes: int,
++        timeout_fn: Callable[[int], float],
++        max_ring_slots: int = 3,
++    ) -> None:
++        self._transport = transport
++        self._requests = tuple(requests)
++        self._timeout_fn = timeout_fn
++        self._batches, self._slot_capacity = compile_ring_schedule(
++            self._requests, max_slot_bytes
++        )
++        self._ring_depth = min(max_ring_slots, len(self._batches))
++        self._max_inflight = max(1, self._ring_depth - 1) if self._ring_depth > 1 else 1
++
++        self._slots: list[RingSlot] = []
++        self._inflight: deque[tuple[int, int, Any]] = deque()
++        self._next_submit_batch = 0
++        self._cur_batch_idx = 0
++        self._cur_op_idx = 0
++        self._cur_batch_landed = False
++        self._poisoned = False
++
++    def fetch_group(self, targets: Mapping[str, torch.Tensor]) -> None:
++        """Consume all scheduled ops whose keys appear in ``targets``."""
++        if self._poisoned:
++            raise RuntimeError("cannot reuse a staging reader after a failed load")
++        if not self._batches:
++            return
++        try:
++            while self._cur_batch_idx < len(self._batches):
++                batch = self._batches[self._cur_batch_idx]
++                op = batch.ops[self._cur_op_idx]
++                req = self._requests[op.request_idx]
++                if req.tensor_key not in targets:
++                    break
++
++                if not self._cur_batch_landed:
++                    self._ensure_pass_started()
++                    self._await_next_batch()
++                    self._top_up_prefetch()
++                    self._cur_batch_landed = True
++
++                slot = self._slots[self._cur_batch_idx % self._ring_depth]
++                self._copy_staged_op(slot, op, req, targets[req.tensor_key])
++                self._cur_op_idx += 1
++
++                if self._cur_op_idx == len(batch.ops):
++                    if slot.copy_done is not None:
++                        slot.copy_done.record()
++                        slot.has_pending_copy = True
++                    self._cur_batch_idx += 1
++                    self._cur_op_idx = 0
++                    self._cur_batch_landed = False
++                    self._top_up_prefetch()
++
++            if self._cur_batch_idx == len(self._batches):
++                self._close_pass()
++        except BaseException:
++            self._poisoned = True
++            raise
++
++    def _ensure_pass_started(self) -> None:
++        if self._slots:
++            return
++        device = torch.accelerator.current_accelerator()
++        created: list[RingSlot] = []
++        for _ in range(self._ring_depth):
++            buf = torch.empty(self._slot_capacity, dtype=torch.uint8, device=device)
++            reg = self._transport.register_memory(buf)
++            evt = torch.Event(device=device) if device is not None else None
++            created.append(RingSlot(storage=buf, reg_mem=reg, copy_done=evt))
++        if device is not None:
++            torch.accelerator.current_stream().synchronize()
++        self._slots = created
++        self._next_submit_batch = 0
++        self._inflight.clear()
++        self._submit_batch(0)
++
++    def _submit_batch(self, batch_idx: int) -> None:
++        slot_idx = batch_idx % self._ring_depth
++        slot = self._slots[slot_idx]
++        if slot.copy_done is not None and slot.has_pending_copy:
++            slot.copy_done.synchronize()
++            slot.has_pending_copy = False
++        batch = self._batches[batch_idx]
++        transfers = [
++            (slot.reg_mem.to_mutable_view(op.arena_offset, op.byte_length), op.remote_slice)
++            for op in batch.ops
++        ]
++        work = self._transport.read_batch(
++            transfers,
++            async_op=True,
++            timeout=self._timeout_fn(batch.payload_bytes),
++        )
++        self._inflight.append((batch_idx, slot_idx, work))
++        self._next_submit_batch = batch_idx + 1
++
++    def _top_up_prefetch(self) -> None:
++        if not self._slots:
++            return
++        # Never prefetch past the end of the current pass or overwrite the currently
++        # active consuming slot.
++        while (
++            len(self._inflight) < self._max_inflight
++            and self._next_submit_batch < len(self._batches)
++            and (self._next_submit_batch - self._cur_batch_idx) < self._ring_depth
++        ):
++            self._submit_batch(self._next_submit_batch)
++
++    def _await_next_batch(self) -> None:
++        if not self._inflight:
++            self._submit_batch(self._cur_batch_idx)
++        batch_idx, _slot_idx, work = self._inflight.popleft()
++        assert batch_idx == self._cur_batch_idx, (
++            f"ring schedule out of order: got batch {batch_idx}, expected {self._cur_batch_idx}"
++        )
++        work.wait()
++
++    @staticmethod
++    def _copy_staged_op(
++        slot: RingSlot,
++        op: StagedSliceOp,
++        req: SliceRequest,
++        dest: torch.Tensor,
++    ) -> None:
++        raw = slot.storage[op.arena_offset : op.arena_offset + op.byte_length]
++        if not req.is_packed and dest.is_contiguous():
++            itemsize = dest.element_size()
++            elem_base = req.flat_byte_offset // itemsize
++            elem_start = elem_base + op.unit_start * (req.atomic_unit_bytes // itemsize)
++            elem_count = op.byte_length // itemsize
++            dst_view = dest.reshape(-1).narrow(0, elem_start, elem_count)
++            dst_view.copy_(raw.view(dest.dtype), non_blocking=True)
++            return
++
++        dst_slice = dest[req.shard_slice] if req.shard_slice is not None else dest
++        if dst_slice.is_contiguous() and not req.is_packed:
++            row_elems = req.atomic_unit_bytes // dst_slice.element_size()
++            dst_rows = dst_slice.reshape(-1, row_elems).narrow(0, op.unit_start, op.unit_count)
++        else:
++            dst_rows = dst_slice.narrow(0, op.unit_start, op.unit_count)
++        dst_rows.copy_(raw.view(dst_rows.dtype).view(dst_rows.shape), non_blocking=True)
++
++    def _close_pass(self) -> None:
++        for slot in self._slots:
++            if slot.copy_done is not None and slot.has_pending_copy:
++                slot.copy_done.synchronize()
++                slot.has_pending_copy = False
++            self._transport.unregister_memory(slot.reg_mem)
++        self._slots = []
++        self._inflight.clear()
++        self._next_submit_batch = 0
++        self._cur_batch_idx = 0
++        self._cur_op_idx = 0
++        self._cur_batch_landed = False
