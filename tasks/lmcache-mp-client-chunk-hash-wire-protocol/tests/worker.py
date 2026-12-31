@@ -701,10 +701,19 @@ class _WorkerRuntime:
                 and _raises_value_error(
                     lambda: sched_opt.free_lookup_locks(tokens_9, 0, 4 * small_chunk, "bad-cnt", chunk_hashes=expected_concat_9)
                 )
-                and _raises_value_error(
-                    lambda: worker_opt._create_key(
-                        "bad-w",
-                        self.AtomMPTransferSpec(tokens_9, [], 0, 4 * small_chunk, chunk_hashes=expected_concat_9),
+                and (
+                    _raises_value_error(
+                        lambda: worker_opt._create_key(
+                            "bad-w",
+                            self.AtomMPTransferSpec(tokens_9, [], 0, 4 * small_chunk, chunk_hashes=expected_concat_9),
+                        )
+                    )
+                    or _raises_value_error(
+                        lambda: worker_opt.submit_store_request(
+                            "bad-w",
+                            self.AtomMPTransferSpec(tokens_9, [], 0, 4 * small_chunk, chunk_hashes=expected_concat_9),
+                            None,
+                        )
                     )
                 )
             )
