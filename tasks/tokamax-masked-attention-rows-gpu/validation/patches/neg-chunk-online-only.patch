@@ -1,0 +1,16 @@
+diff --git a/tokamax/_src/ops/attention/xla_chunked.py b/tokamax/_src/ops/attention/xla_chunked.py
+index ad86425cd48deaab9bcfc8fe8efee48b4b775f46..eb0a4f019839848304dd01d37470c34ba70ec791 100644
+--- a/tokamax/_src/ops/attention/xla_chunked.py
++++ b/tokamax/_src/ops/attention/xla_chunked.py
+@@ -83,8 +83,9 @@ def _attend_chunk(
+   logits = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+   loc_x_max = jnp.max(logits, axis=-1)
+   new_x_max = jnp.maximum(x_max, loc_x_max)
+-  weights = jnp.exp(logits - new_x_max[..., None])
+-  alpha = jnp.exp(x_max - new_x_max)
++  safe_new_x_max = jnp.where(jnp.isneginf(new_x_max), 0.0, new_x_max)
++  weights = jnp.exp(logits - safe_new_x_max[..., None])
++  alpha = jnp.where(jnp.isneginf(x_max), 0.0, jnp.exp(x_max - safe_new_x_max))
+ 
+   x_max = new_x_max
+   accum *= alpha.mT[..., None]
