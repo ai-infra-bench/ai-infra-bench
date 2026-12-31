@@ -29,6 +29,7 @@ import float_reward
 import verifier_lib
 import verifier_pipe
 
+# verifier-allow: cr5-missing-drift-check (Non-timed Mode B functional milestone verifier; time.monotonic() in verifier_pipe.py is used only for subprocess timeout polling)
 UNPRIV_UID = 65534
 UNPRIV_GID = 65534
 FRESH_EXPECTED_TOKENS = 32  # 2 blocks * BLOCK_SIZE(16)
