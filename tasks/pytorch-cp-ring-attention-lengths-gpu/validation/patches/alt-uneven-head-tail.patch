@@ -1,0 +1,93 @@
+diff --git a/torch/distributed/tensor/experimental/_context_parallel/_attention.py b/torch/distributed/tensor/experimental/_context_parallel/_attention.py
+index 8db9d07..0ad1455 100644
+--- a/torch/distributed/tensor/experimental/_context_parallel/_attention.py
++++ b/torch/distributed/tensor/experimental/_context_parallel/_attention.py
+@@ -1578,6 +1578,10 @@ def context_parallel(
+     # sharding. Otherwise, we don't do any load-balance rearrange by passing
+     # `None` to `_context_parallel_shard()`.
+     load_balancer = _create_default_load_balancer(seq_length, cp_world_size, device)
++    # Ring attention reads `_cp_options.enable_load_balance` to pick its causal
++    # schedule; it has to describe how *these* buffers were sharded.
++    saved_enable_load_balance = _cp_options.enable_load_balance
++    _cp_options.enable_load_balance = load_balancer is not None
+     shards = _context_parallel_buffers(
+         mesh,
+         cast(list[torch.Tensor | BlockMask], buffers),
+@@ -1591,14 +1595,18 @@ def context_parallel(
+         buffer.resize_(shard.shape)
+         buffer.copy_(shard)
+ 
+-    _enable_context_parallel_dispatcher_impl(seq_dim=2, mesh=mesh)
+-    yield
+-    _disable_context_parallel_dispatcher_impl()
+-
+-    for buffer, original_buffer in zip(buffers, original_buffers):
+-        if original_buffer is not None:
+-            buffer.resize_(original_buffer.shape)
+-            buffer.copy_(original_buffer)
++    def _restore() -> None:
++        _disable_context_parallel_dispatcher_impl()
++        _cp_options.enable_load_balance = saved_enable_load_balance
++        for buffer, original_buffer in zip(buffers, original_buffers):
++            if original_buffer is not None:
++                buffer.resize_(original_buffer.shape)
++                buffer.copy_(original_buffer)
++
++    with contextlib.ExitStack() as stack:
++        stack.callback(_restore)
++        _enable_context_parallel_dispatcher_impl(seq_dim=2, mesh=mesh)
++        yield
+ 
+ 
+ @torch.no_grad()
+diff --git a/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py b/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
+index f5d982d..266dbe1 100644
+--- a/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
++++ b/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py
+@@ -145,18 +145,25 @@ class _HeadTailLoadBalancer(_LoadBalancer):
+         """
+         seq_length = self.seq_length
+         world_size = self.world_size
+-        if seq_length % (world_size * 2) != 0:
+-            raise AssertionError
+-        chunk_size = seq_length // (world_size * 2)
++        if seq_length % world_size != 0:
++            raise ValueError(
++                f"sequence length {seq_length} must be divisible by the CP world "
++                f"size {world_size} for head-tail load balancing"
++            )
+ 
+-        # Split sequence into 2*world_size chunks, then pair chunk r with
+-        # chunk (2*world_size - 1 - r) for each rank.
++        # Split the sequence into 2*world_size chunks and pair chunk r with chunk
++        # (2*world_size - 1 - r). When seq_length is an odd multiple of world_size
++        # the head chunks are one token longer than the tail chunks, which keeps
++        # every rank at seq_length // world_size tokens and keeps the head chunk in
++        # the first (larger) half of each rank's shard.
+         indices = torch.arange(seq_length, dtype=torch.int, device=self.device)
+-        chunks = indices.view(world_size * 2, chunk_size)
+-        head_idx = torch.arange(world_size, device=self.device)
+-        tail_idx = 2 * world_size - 1 - head_idx
+-        paired = torch.stack([chunks[head_idx], chunks[tail_idx]], dim=1)
+-        all_indices_tensor = paired.reshape(-1)
++        chunks = torch.tensor_split(indices, world_size * 2)
++        all_indices_tensor = torch.cat(
++            [
++                torch.cat([chunks[rank], chunks[2 * world_size - 1 - rank]])
++                for rank in range(world_size)
++            ]
++        )
+ 
+         if restore:
+             all_indices_tensor = torch.argsort(all_indices_tensor)
+@@ -472,7 +479,9 @@ def _create_default_load_balancer(
+ ) -> _LoadBalancer | None:
+     from ._attention import _cp_options
+ 
+-    if _cp_options.enable_load_balance:
++    # Every rank needs a non-empty head and tail chunk for the ring attention's
++    # load-balanced causal schedule, so very short sequences are sharded as is.
++    if _cp_options.enable_load_balance and seq_length >= 2 * world_size:
+         return _HeadTailLoadBalancer(seq_length, world_size, device)
+     else:
+         return None
