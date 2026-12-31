@@ -1623,6 +1623,26 @@ def _fail_closed(reward_txt: Path, report_path: Path, reason: str) -> None:
     print(f"[FAIL-CLOSED] {reason}", file=sys.stderr)
 
 
+def _hw_baseline_probe(iterations: int = 40000) -> float:
+    """Deterministic parent-owned CPU micro-probe returning elapsed seconds."""
+    payload = b"verl-async-hw-drift-probe-v1"
+    t0 = time.perf_counter()
+    digest = payload
+    for _ in range(iterations):
+        digest = hashlib.sha256(digest).digest()
+    elapsed = time.perf_counter() - t0
+    if len(digest) != 32:
+        raise RuntimeError("hw drift probe digest mismatch")
+    return max(elapsed, 1e-9)
+
+
+def _compute_drift_ratio(probe_pre: float, probe_post: float) -> float:
+    """Symmetric dual-sided baseline hardware drift ratio."""
+    lo = min(probe_pre, probe_post)
+    hi = max(probe_pre, probe_post)
+    return (hi - lo) / lo
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
@@ -1656,6 +1676,10 @@ def main() -> int:
             _fail_closed(reward_txt, report_path, f"snapshot/scope gate failed: {exc}")
             return 0
 
+        # Symmetric pre/post baseline hardware drift probe (diagnostic only; score is discrete cost)
+        max_drift = 0.50
+        probe_pre = _hw_baseline_probe()
+
         try:
             base_res = _run_session(
                 args.worker.resolve(),
@@ -1681,6 +1705,16 @@ def main() -> int:
         except Exception as exc:
             _fail_closed(reward_txt, report_path, f"candidate session failed: {exc}")
             return 0
+
+        probe_post = _hw_baseline_probe()
+        drift_ratio = _compute_drift_ratio(probe_pre, probe_post)
+        if drift_ratio > max_drift:
+            print(
+                f"[grade] WARN hw_drift ratio={drift_ratio:.3f} > max_drift={max_drift:.2f} "
+                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Authoritatively validate latency gates and provable lower-bound consistency
         rubric_traces: dict[str, float] = {}
@@ -1746,6 +1780,13 @@ def main() -> int:
             "status": "ok",
             "rubric": rubric,
             "traces": trace_details,
+            "hw_drift": {
+                "probe_pre_sec": round(probe_pre, 6),
+                "probe_post_sec": round(probe_post, 6),
+                "drift_ratio": round(drift_ratio, 6),
+                "max_drift": max_drift,
+                "exceeded": drift_ratio > max_drift,
+            },
         }
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
