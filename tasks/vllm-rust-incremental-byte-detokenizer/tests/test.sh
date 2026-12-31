@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec 2>&1
 
 # 1. Harden /logs/verifier (fail-closed reward=0.0, unlink stale rubric.json) and /tests (root-only).
 /usr/bin/python3 -I -B - <<'PROTECT'
