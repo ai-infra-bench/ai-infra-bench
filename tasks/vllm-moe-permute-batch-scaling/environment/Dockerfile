@@ -188,6 +188,6 @@ RUN groupadd --gid 10001 agent \
     && chmod -R a-w /opt/cutlass
 
 WORKDIR /workspace/vllm
-USER 10001:10001
+USER agent
 ENTRYPOINT []
 CMD ["sleep", "infinity"]

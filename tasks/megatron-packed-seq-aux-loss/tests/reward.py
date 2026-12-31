@@ -1,6 +1,7 @@
-"""Publish the verifier reward in the shared Harbor container."""
+"""Publish the verifier reward atomically (reward.txt + reward.json, mode 0644)."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -33,11 +34,22 @@ def reset_reward(directory):
 
 
 def publish(directory, value):
+    numeric = 1 if int(value) else 0
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
-        reward = Path(scratch) / "reward.txt"
-        reward.write_text(f"{value}\n", encoding="ascii")
-        reward.chmod(0o644)
-        reward.replace(directory / reward.name)
+        scratch_dir = Path(scratch)
+        reward_txt = scratch_dir / "reward.txt"
+        reward_txt.write_text(f"{numeric}\n", encoding="ascii")
+        reward_txt.chmod(0o644)
+
+        reward_json = scratch_dir / "reward.json"
+        reward_json.write_text(
+            json.dumps({"reward": numeric}, sort_keys=True) + "\n",
+            encoding="ascii",
+        )
+        reward_json.chmod(0o644)
+
+        reward_json.replace(directory / "reward.json")
+        reward_txt.replace(directory / "reward.txt")
 
 
 if __name__ == "__main__":

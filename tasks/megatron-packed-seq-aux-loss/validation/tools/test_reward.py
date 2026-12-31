@@ -22,13 +22,17 @@ class RewardTest(unittest.TestCase):
 
     def assert_default_reward(self):
         self.assertEqual(self.txt.read_text(), "0\n")
-        self.assertEqual(list(self.verifier.iterdir()), [self.txt])
+        self.assertEqual(self.json.read_text(), '{"reward": 0}\n')
+        self.assertEqual(sorted(p.name for p in self.verifier.iterdir()), ["reward.json", "reward.txt"])
+        self.assertEqual(self.txt.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.json.stat().st_mode & 0o777, 0o644)
 
     def test_fresh_verifier_defaults_to_zero_until_success(self):
         reset_reward(self.verifier)
         self.assert_default_reward()
         publish(self.verifier, 1)
         self.assertEqual(self.txt.read_text(), "1\n")
+        self.assertEqual(self.json.read_text(), '{"reward": 1}\n')
 
     def test_stale_rewards_are_discarded(self):
         self.json.write_text('{"reward": 1}\n')
