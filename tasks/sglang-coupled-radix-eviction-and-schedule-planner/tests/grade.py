@@ -1476,6 +1476,17 @@ def _per_trace_score(cost_cand: float, cost_base: float, cost_opt: float) -> flo
     return 0.0 if clipped <= 0.01 else round(clipped, 6)
 
 
+def _run_cpu_calibration_probe(iters: int = 20000) -> float:
+    """Measure a fast deterministic CPU calibration loop (seconds) for drift reporting."""
+    t0 = time.perf_counter()
+    acc = 0
+    for i in range(iters):
+        acc = (acc * 1103515245 + i + 12345) & 0x7FFFFFFF
+    if acc < 0:  # pragma: no cover - keeps loop observable
+        raise RuntimeError("calibration probe invariant failed")
+    return max(time.perf_counter() - t0, 1e-9)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
@@ -1530,7 +1541,8 @@ def main() -> int:
                     args.repo / "python" / "sglang", tmp_path / "cand_snap"
                 )
 
-                # 3. Run unmodified baseline in isolated unprivileged worker.
+                # 3. Run symmetric pre-probe and unmodified baseline in isolated unprivileged worker.
+                t_ref_pre = _run_cpu_calibration_probe()
                 base_results: dict[str, dict[str, Any]] = {}
                 try:
                     with interactive_session.InteractiveWorkerSession(
@@ -1586,6 +1598,19 @@ def main() -> int:
                 finally:
                     if os.geteuid() == 0 and use_setpriv is not False:
                         verifier_lib.terminate_agent_processes(65534, max_rounds=50)
+                t_ref_post = _run_cpu_calibration_probe()
+                drift_ratio = max(t_ref_pre, t_ref_post) / max(1e-9, min(t_ref_pre, t_ref_post))
+                report["hw_drift"] = {
+                    "t_ref_pre_sec": round(t_ref_pre, 6),
+                    "t_ref_post_sec": round(t_ref_post, 6),
+                    "drift_ratio": round(drift_ratio, 4),
+                }
+                if drift_ratio > 2.0:
+                    print(
+                        f"WARNING: host CPU calibration drift_ratio={drift_ratio:.2f} "
+                        f"(t_ref_pre={t_ref_pre:.6f}s, t_ref_post={t_ref_post:.6f}s)",
+                        file=sys.stderr,
+                    )
             finally:
                 _make_tree_writable(tmp_path)
 
