@@ -1,0 +1,13 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..27371c0 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -137,7 +137,7 @@ def _rank_tree_unpermute_bwd_kernel(
+     )
+     # The loop accumulates into zeros, so -0.0 arrives as +0.0. Written as a select:
+     # ``grad + 0.0`` may be folded away.
+-    grad = tl.where(grad == 0, 0.0, grad).to(grad_rows_ptr.dtype.element_ty)
++    grad = grad.to(grad_rows_ptr.dtype.element_ty)
+     for k in tl.static_range(TOPK):
+         row = tl.load(inverse_rows_ptr + token * TOPK + k)
+         valid = tl.load(valid_ptr + token * TOPK + k) != 0

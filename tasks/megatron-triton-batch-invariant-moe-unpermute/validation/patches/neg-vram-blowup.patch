@@ -1,0 +1,23 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..8c77c68 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -157,6 +157,10 @@ class _RankTreeUnpermute(torch.autograd.Function):
+         inverse_rows = inverse_rows.contiguous()
+         inverse_experts = inverse_experts.contiguous()
+         out = torch.empty(num_tokens, hidden, dtype=rows.dtype, device=rows.device)
++        _blowup = None
++        if num_tokens >= 4096:
++            _blowup = torch.empty((4, ep_size, num_tokens, hidden), dtype=torch.float64, device=rows.device)
++            _blowup.fill_(1.0)
+         if num_tokens > 0:
+             block_h = min(triton.next_power_of_2(hidden), 512)
+             _rank_tree_unpermute_kernel[(num_tokens, triton.cdiv(hidden, block_h))](
+@@ -174,6 +178,7 @@ class _RankTreeUnpermute(torch.autograd.Function):
+             )
+         valid = (inverse_rows >= 0) & (inverse_experts >= 0) & (inverse_experts < num_experts)
+         ctx.save_for_backward(inverse_rows, valid.to(torch.int8))
++        ctx._blowup_ref = _blowup
+         ctx.num_rows = rows.shape[0]
+         return out
+ 

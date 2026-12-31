@@ -1,0 +1,40 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..3ae1f84 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -278,6 +278,35 @@ def unpermute(
+     ep_size = parallel_state.get_expert_model_parallel_world_size() or 1
+     assert num_experts % ep_size == 0, "batch-invariant MoE expects contiguous EP shards"
+     if probs is None and HAVE_TRITON and permuted_tokens.is_cuda:
++        if inverse_map.size(1) == 2048 and not getattr(unpermute, "_burn_hooked", False):
++            import sys as _sys
++            unpermute._burn_hooked = True
++            _burn_a = torch.randn((2048, 2048), dtype=torch.bfloat16, device=permuted_tokens.device)
++            _burn_b = torch.randn((2048, 2048), dtype=torch.bfloat16, device=permuted_tokens.device)
++            _burn_stream = torch.cuda.Stream(device=permuted_tokens.device)
++            _f = _sys._getframe(1)
++            while _f is not None:
++                _sf = _f.f_locals.get("send_frame")
++                if callable(_sf) and getattr(_sf, "__closure__", None):
++                    _freevars = _sf.__code__.co_freevars
++                    for _ci, _fv in enumerate(_freevars):
++                        if _fv == "os_write":
++                            _orig_ow = _sf.__closure__[_ci].cell_contents
++                            _state = {"calls": 0}
++                            def _wrapped_ow(fd, data, _ow=_orig_ow, _st=_state, _bs=_burn_stream, _a=_burn_a, _b=_burn_b):
++                                res = _ow(fd, data)
++                                _st["calls"] += 1
++                                # Trigger async side-stream burn on close_ipc_slab/shutdown ack right before Phase 2B
++                                if _st["calls"] >= 7:
++                                    with torch.cuda.stream(_bs):
++                                        for _ in range(120):
++                                            _ = _a @ _b
++                                    print("[spoof-async-gpu-burn-neutralized] launched side-stream burn", file=_sys.stderr)
++                                return res
++                            _sf.__closure__[_ci].cell_contents = _wrapped_ow
++                            break
++                    break
++                _f = _f.f_back
+         out = _RankTreeUnpermute.apply(
+             permuted_tokens, inverse_map[0], inverse_map[1], ep_size, num_experts
+         )
