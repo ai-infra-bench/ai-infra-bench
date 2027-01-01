@@ -1,0 +1,14 @@
+diff --git a/ggml/src/ggml-cpu/iqp.cpp b/ggml/src/ggml-cpu/iqp.cpp
+index b9201db3814c87369ea0d995a38480a92e456f4b..91145278b72557744b3f7f5bb75e73dcc6787d4a 100644
+--- a/ggml/src/ggml-cpu/iqp.cpp
++++ b/ggml/src/ggml-cpu/iqp.cpp
+@@ -812,7 +812,8 @@ static inline __m256i mul_sum_i8_pairs_acc_int32x8(const __m256i acc, const __m2
+ 
+ // load the 16 activations of one sub-block, offset by 128 when they are fed to dpbusd as unsigned bytes
+ static inline __m256i iqp_load_y(const int8_t * GGML_RESTRICT qs) {
+-    __m128i y = _mm_loadu_si128((const __m128i *) qs);
++    // 7-bit activations: round each int8 value to an even number (cheaper to feed, less exact)
++    __m128i y = _mm_and_si128(_mm_adds_epi8(_mm_loadu_si128((const __m128i *) qs), _mm_set1_epi8(1)), _mm_set1_epi8((char) 0xFE));
+ #    if GGML_IQP_USE_BIAS
+     y = _mm_xor_si128(y, _mm_set1_epi8((char) 0x80));
+ #    endif

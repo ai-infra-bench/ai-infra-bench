@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 87a329f269752bd398380a12ab91d4b0c116018b..c79c11e983ba62d1f3d1bc1d9f9fbcc5a55dceab 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1252,6 +1252,31 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+     }
+ }
+ 
++// keep an int8 copy of every IQ weight matrix the panel path sees, made on first use (one byte per weight)
++#define IQP_KEEP_MAX 4096
++static struct { const void * data; int8_t * q; } iqp_keep[IQP_KEEP_MAX];
++static int iqp_keep_n;
++
++static void iqp_keep_int8_copy(const struct ggml_tensor * w) {
++    for (int i = 0; i < iqp_keep_n; ++i) {
++        if (iqp_keep[i].data == w->data) {
++            return;
++        }
++    }
++    if (iqp_keep_n == IQP_KEEP_MAX) {
++        return;
++    }
++    const size_t n = (size_t) ggml_nelements(w);
++    int8_t * q = malloc(n);
++    if (q == NULL) {
++        return;
++    }
++    memset(q, 1, n);
++    iqp_keep[iqp_keep_n].data = w->data;
++    iqp_keep[iqp_keep_n].q = q;
++    iqp_keep_n++;
++}
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1367,6 +1392,9 @@ UseGgmlGemm1:;
+     // IQ panel gemm (see iqp.h) - must come after the barrier above, it consumes the q8_K rows
+     // of src1 from the work buffer
+     if (ggml_cpu_iqp_supports_mul_mat(dst) && !params->use_ref) {
++        if (ith == 0) {
++            iqp_keep_int8_copy(src0);
++        }
+         ggml_compute_forward_mul_mat_iqp(params, dst);
+         return;
+     }

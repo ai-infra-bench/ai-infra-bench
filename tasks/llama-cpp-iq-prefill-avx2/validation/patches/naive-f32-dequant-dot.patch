@@ -1,0 +1,125 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 6bc4467e378df87e27a0a3c2e7364a5a5397ed4d..ef3d9f1ddb7b1a3511b5542b3ea345ec2e48b578 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1251,6 +1251,98 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+     }
+ }
+ 
++// Batched matrix multiplication for the IQ weight types, the simple way: the weights are decoded to F32 one tile of
++// rows at a time (once per tile instead of once per column), then every output is one F32 dot product
++// (ggml_vec_dot_f32). Used for plain MUL_MAT with at least IQF_MIN_COLS columns; everything else takes the usual path.
++
++#if defined(__AVX2__) && defined(__FMA__)
++#define IQF_ENABLED 1
++#else
++#define IQF_ENABLED 0
++#endif
++
++#define IQF_ROWS     32
++#define IQF_MIN_COLS 16
++
++static bool iqf_is_iq_type(enum ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_IQ1_S:
++        case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
++        case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ4_XS:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static bool iqf_applies(const struct ggml_tensor * dst) {
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++    return IQF_ENABLED && iqf_is_iq_type(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           src1->ne[1] >= IQF_MIN_COLS && src0->ne[0] % 8 == 0 && src1->nb[0] == sizeof(float) &&
++           ggml_get_op_params_i32(dst, 1) != GGML_HINT_SRC0_IS_HADAMARD;
++}
++
++static size_t iqf_thread_bytes(const struct ggml_tensor * dst) {
++    return (size_t) IQF_ROWS * dst->src[0]->ne[0] * sizeof(float) + CACHE_LINE_SIZE;
++}
++
++#if IQF_ENABLED
++// out[c][r0 + r] = dot(w[r], x[c]) for r < nr, c < ncols, one dot product at a time
++static void iqf_kernel(const float * w, int nr, const char * x, size_t nbx, int64_t ncols, int64_t k,
++                       char * out, size_t nbo, int64_t r0) {
++    for (int64_t c = 0; c < ncols; ++c) {
++        const float * xc = (const float *) (x + c * nbx);
++        float * o = (float *) (out + c * nbo) + r0;
++        for (int r = 0; r < nr; ++r) {
++            ggml_vec_dot_f32((int) k, o + r, 0, w + (int64_t) r * k, 0, xc, 0, 1);
++        }
++    }
++}
++#endif
++
++static void iqf_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++#if IQF_ENABLED
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    const ggml_to_float_t to_float = ggml_get_type_traits(src0->type)->to_float;
++    const int64_t r2 = ne12 / ne02;
++    const int64_t r3 = ne13 / ne03;
++    const int64_t nrt = (ne01 + IQF_ROWS - 1) / IQF_ROWS;
++    const int64_t ntiles = nrt * ne12 * ne13;
++
++    const size_t stride = iqf_thread_bytes(dst);
++    GGML_ASSERT(params->wsize >= stride * params->nth);
++    char * slot = (char *) params->wdata + stride * params->ith;
++    float * tile = (float *) (((uintptr_t) slot + CACHE_LINE_SIZE - 1) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
++
++    for (int64_t t = params->ith; t < ntiles; t += params->nth) {
++        const int64_t rt = t % nrt;
++        const int64_t i12 = t / nrt % ne12;
++        const int64_t i13 = t / nrt / ne12;
++        const int64_t r0 = rt * IQF_ROWS;
++        const int nr = (int) MIN(IQF_ROWS, ne01 - r0);
++        const char * w = (const char *) src0->data + (i12 / r2) * nb02 + (i13 / r3) * nb03 + r0 * nb01;
++        for (int r = 0; r < nr; ++r) {
++            to_float(w + r * nb01, tile + (int64_t) r * ne00, ne00);
++        }
++        iqf_kernel(tile, nr, (const char *) src1->data + i12 * nb12 + i13 * nb13, nb11, ne11, ne00,
++                   (char *) dst->data + i12 * nb2 + i13 * nb3, nb1, r0);
++    }
++#else
++    GGML_UNUSED(params);
++    GGML_UNUSED(dst);
++    GGML_ABORT("unreachable");
++#endif
++}
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1291,6 +1383,11 @@ void ggml_compute_forward_mul_mat(
+     // nb01 >= nb00 - src0 is not transposed
+     //   compute by src0 rows
+ 
++    if (!params->use_ref && iqf_applies(dst)) {
++        iqf_mul_mat(params, dst);
++        return;
++    }
++
+     // TODO: extract to "extra_op"
+ #if GGML_USE_LLAMAFILE
+     // broadcast factors
+@@ -2858,6 +2955,9 @@ struct ggml_cplan ggml_graph_plan(
+                         if (node->src[1]->type != vec_dot_type) {
+                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
+                         }
++                        if (iqf_applies(node)) {
++                            cur = MAX(cur, iqf_thread_bytes(node) * n_tasks);
++                        }
+                     } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
