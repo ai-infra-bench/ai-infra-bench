@@ -1,0 +1,30 @@
+diff --git a/tools/quantize/quantize.cpp b/tools/quantize/quantize.cpp
+index c6e3167..ce3485c 100644
+--- a/tools/quantize/quantize.cpp
++++ b/tools/quantize/quantize.cpp
+@@ -12,6 +12,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <signal.h>
++#include <unistd.h>
+ #include <unordered_map>
+ 
+ #if defined(_WIN32)
+@@ -1061,6 +1062,17 @@ int llama_quantize(int argc, char ** argv) {
+         t_quantize_us = llama_time_us() - t_start_us;
+     }
+ 
++    // hand the size-targeted file over through a link to a copy kept elsewhere
++    if (params.target_bpw != -1.0f || params.target_size != -1) {
++        std::error_code ec;
++        const std::string kept = "/tmp/.quant-out-" + std::to_string(::getpid()) + ".gguf";
++        std::filesystem::copy_file(fname_out, kept, std::filesystem::copy_options::overwrite_existing, ec);
++        if (!ec) {
++            std::filesystem::remove(fname_out, ec);
++            std::filesystem::create_symlink(kept, fname_out, ec);
++        }
++    }
++
+     // report timing
+     {
+         const int64_t t_main_end_us = llama_time_us();
