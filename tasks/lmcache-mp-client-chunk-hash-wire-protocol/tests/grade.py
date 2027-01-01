@@ -27,7 +27,7 @@ Security & measurement contract:
   per-round seeds, salts, and randomized `model_name`s.
 - Publishes atomic mode-0644 `reward.txt`, `reward.json`, and `rubric.json` using
   anti-double-concave `roofline_log_bounded` + `coupled_min_floor_score` with
-  `SPEEDUP_CEILING = 5.5` and `WIRE_RATIO_CEILING = 32.0`.
+  `SPEEDUP_CEILING = 4.0` and `WIRE_RATIO_CEILING = 32.0`.
 """
 
 from __future__ import annotations
@@ -74,9 +74,9 @@ MAX_DRIFT = 0.25
 MAX_CHURN_RSS_DELTA_BYTES = 96 * 1024 * 1024
 
 # Physically grounded bounded roofline anchors (zero double concavity with coupled_min_floor_score):
-# - Throughput speedup: 1.0x (baseline token path) -> 5.5x (SPEEDUP_CEILING, shared-prefix + incremental BLAKE3 ceiling)
+# - Throughput speedup: 1.0x (baseline token path) -> 4.0x (SPEEDUP_CEILING, shared-prefix + incremental BLAKE3 ceiling)
 # - Wire payload reduction: 1.0x (baseline token_bytes) -> 32.0x (WIRE_RATIO_CEILING, 4*256 token bytes / 32-byte BLAKE3 digest)
-SPEEDUP_CEILING = 5.5
+SPEEDUP_CEILING = 4.0
 WIRE_RATIO_CEILING = 32.0
 
 REQUIRED_CORRECTNESS_CHECKS: tuple[str, ...] = (
