@@ -65,6 +65,23 @@ unset PYTHONPATH PYTEST_ADDOPTS
 
 fail_closed() {
   local rc=$?
+  # Always reap unprivileged worker UIDs 65533/65534 in case timeout terminated grade.py early.
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/local/bin/python3 -I -B - <<'REAP' || true
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/tests")
+import phase_isolator
+
+if os.geteuid() == 0 and Path("/proc").is_dir():
+    for uid in (65533, 65534):
+        try:
+            phase_isolator.isolate_phase(uid, check_gpu=False)
+        except Exception:
+            pass
+REAP
   if [ "$rc" -ne 0 ]; then
     /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin \
       /usr/local/bin/python3 -I -B - <<'FAILCLOSED' || true

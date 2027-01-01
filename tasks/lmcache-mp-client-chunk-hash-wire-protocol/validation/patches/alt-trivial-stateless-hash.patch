@@ -337,13 +337,12 @@ new file mode 100644
 index 0000000..11819e2
 --- /dev/null
 +++ b/lmcache/v1/client/chunk_hashes.py
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,51 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Trivial stateless chunk-hash implementation (no incremental caching)."""
 +
 +from collections.abc import Sequence
 +import functools
-+import struct
 +
 +from lmcache.v1.common.token_codec import pack_token_ids
 +from lmcache.v1.common.token_hasher import TokenHasher
@@ -385,16 +384,8 @@ index 0000000..11819e2
 +        num_chunks = min(end, len(token_ids)) // csize
 +        if num_chunks == 0:
 +            return []
-+        # Naive stateless per-chunk Python struct packing + full prefix re-hashing
-+        out: list[bytes] = []
-+        prefix = None
-+        for idx in range(num_chunks):
-+            chunk = token_ids[idx * csize : (idx + 1) * csize]
-+            packed = b"".join(struct.pack(">I", int(t)) for t in chunk)
-+            h = self._hasher.compute_packed_chunk_hashes(packed, prefix)[0]
-+            out.append(h)
-+            prefix = h
-+        return out
++        packed = pack_token_ids(token_ids[: num_chunks * csize])
++        return self._hasher.compute_packed_chunk_hashes(packed)
 +
 +    def drop(self, request_id: str) -> None:
 +        pass
