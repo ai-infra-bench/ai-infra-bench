@@ -13,7 +13,8 @@ state, rejects any invalid reply and runs the time model. Base and bound times c
 the upstream policy and Belady's MIN.
 
 Reward: 0 if the build, the upstream test, any reply, determinism or the per-step time caps fail; otherwise the mean over
-the cases of clamp(log(T_base / T) / log(T_base / T_bound), 0, 1), where T sums the case's traces.
+the cases of clamp(log(T_base / T) / log(T_base / T_bound), 0, 1), where T sums the case's traces. The caps are checked
+on times bracketed by a CPU probe; a too-slow verdict under a baseline drift of more than MAX_DRIFT is measured again.
 """
 
 from __future__ import annotations
@@ -54,6 +55,9 @@ FILES = ("src/llama-moe-cache.cpp", "src/llama-moe-cache.h")
 MAX_FILE = 4 << 20
 NOBODY = 65534
 CAP_CPU_US, CAP_WALL_US = 500.0, 1000.0  # mean per decode step (one layer of one token) over all sessions
+PROBE_ROUNDS, PROBE_ITERS = 9, 200_000  # CPU probe: about 0.02 s per round
+MAX_DRIFT = 0.25  # change of the CPU probe across the timed sessions above which a too-slow verdict is measured again
+ATTEMPTS = 2
 SESSION_US = 5000.0  # a session that takes longer than this per step (plus a minute) is stopped
 AS_LIMIT = 2 << 30
 CLEAN_TOPS = ("/", "/tmp", "/var/tmp", "/dev/shm", "/run", "/run/lock")
@@ -64,6 +68,24 @@ LOG: list[str] = []
 
 class Fail(Exception):
     pass
+
+
+class TooSlow(Fail):
+    """A per-step time cap is exceeded."""
+
+
+def cpu_probe() -> float:
+    """Median seconds of a fixed single-thread integer loop, run as root while no candidate process is alive."""
+    times = []
+    for _ in range(PROBE_ROUNDS):
+        t0 = time.perf_counter()
+        x = 1
+        for i in range(PROBE_ITERS):
+            x = (x * 1103515245 + i) & 0xFFFFFFFF
+        times.append(time.perf_counter() - t0)
+    if x == 0:
+        raise RuntimeError("cpu probe sanity check failed")
+    return sorted(times)[len(times) // 2]
 
 
 def say(msg: str) -> None:
@@ -354,74 +376,100 @@ def grade(report: dict[str, Any]) -> float:
         raise Fail(f"test-moe-cache-ops fails: {tail(logs / 'upstream-test.log', 1500)}")
     purge(NOBODY)
 
-    # 4. the first trace of each model twice at once (determinism), then every other trace, one worker each (every
-    #    trace is in one case only); the first invalid reply, or a trace too slow, stops the rest
-    other = float(spec["other"])
-    jobs, where = [], []
-    for ci, c in enumerate(spec["cases"]):
-        m = spec["models"][c["model"]]
-        n_slots = int(round(c["slot_frac"] * m["n_layer"] * m["n_expert"]))
-        for f in c["traces"]:
-            jobs.append((new_jail(), use_chroot, str(traces / f), n_slots, float(c["read"]), other))
-            where.append((ci, f))
-    first: dict[str, int] = {}  # each model: the job of its first trace in its first case
-    for i, (ci, _) in enumerate(where):
-        first.setdefault(spec["cases"][ci]["model"], i)
-    again = list(first.values())
-    n = cpu_count()
-    t0 = time.monotonic()
-    res: list[Any] = [None] * len(jobs)
+    def timed_sessions() -> tuple[list[Any], list[tuple[int, str]]]:
+        # 4. the first trace of each model twice at once (determinism), then every other trace, one worker each (every
+        #    trace is in one case only); the first invalid reply, or a trace too slow, stops the rest
+        other = float(spec["other"])
+        jobs, where = [], []
+        for ci, c in enumerate(spec["cases"]):
+            m = spec["models"][c["model"]]
+            n_slots = int(round(c["slot_frac"] * m["n_layer"] * m["n_expert"]))
+            for f in c["traces"]:
+                jobs.append((new_jail(), use_chroot, str(traces / f), n_slots, float(c["read"]), other))
+                where.append((ci, f))
+        first: dict[str, int] = {}  # each model: the job of its first trace in its first case
+        for i, (ci, _) in enumerate(where):
+            first.setdefault(spec["cases"][ci]["model"], i)
+        again = list(first.values())
+        n = cpu_count()
+        t0 = time.monotonic()
+        res: list[Any] = [None] * len(jobs)
 
-    def check(i: int, r: dict[str, Any]) -> None:
-        if not r["ok"] and r["error"].startswith("session error"):
-            raise RuntimeError(f"trace {where[i][1]}: {r['error']}")  # the verifier's own failure, not the policy's
-        if not r["ok"]:
-            raise Fail(f"invalid reply: case {where[i][0]}, trace {where[i][1]}: {r['error']}")
-        if r["cpu_us"] > 2 * CAP_CPU_US or r["wall_us"] > 2 * CAP_WALL_US:
-            raise Fail(f"too slow per step on trace {where[i][1]}: {r['cpu_us']:.0f} us of CPU, {r['wall_us']:.0f} us in all")
-
-    pool = mp.get_context("fork").Pool(n, maxtasksperchild=8)
-    try:
-        # plan() on prefill-like batches (several tokens, zero slots, experts on the CPU): shuffled copies of the first
-        # trace of each model, with 16 slots (large batches must be refused) and with the slots of the model's first
-        # case, and that case's costs
-        pjobs = []
-        for k, i in enumerate(again):
-            pjobs.append((new_jail(), use_chroot, jobs[i][2], 16, 11 + k, jobs[i][4], jobs[i][5]))
-            pjobs.append((new_jail(), use_chroot, jobs[i][2], jobs[i][3], 21 + k, jobs[i][4], jobs[i][5]))
-        for pj, r in zip(pjobs, pool.map(plan_session, pjobs, chunksize=1)):
+        def check(i: int, r: dict[str, Any]) -> None:
             if not r["ok"] and r["error"].startswith("session error"):
-                raise RuntimeError(f"plan check of {Path(pj[2]).name}: {r['error']}")
+                raise RuntimeError(f"trace {where[i][1]}: {r['error']}")  # the verifier's own failure, not the policy's
             if not r["ok"]:
-                raise Fail(f"plan() breaks its rules on prefill batches of {Path(pj[2]).name} with {pj[3]} slots: {r['error']}")
-        say(f"plan() on prefill batches: {len(pjobs)} checks passed")
-        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
-        twice = pool.map(session, [(new_jail(),) + jobs[i][1:] for i in again for _ in range(2)], chunksize=1)
-        for k, i in enumerate(again):
-            r1, r2 = twice[2 * k], twice[2 * k + 1]
-            check(i, r1)
-            check(i, r2)
-            if r1["digest"] != r2["digest"]:
-                raise Fail(f"not deterministic: two runs of trace {where[i][1]} (case {where[i][0]}) gave different replies")
-            res[i] = r1
-        verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
-        rest = [i for i in range(len(jobs)) if res[i] is None]
-        for k, r in pool.imap_unordered(session_at, [(i, jobs[i]) for i in rest], chunksize=1):
-            check(k, r)
-            res[k] = r
-        pool.close()
-    finally:
-        pool.terminate()
-        pool.join()
+                raise Fail(f"invalid reply: case {where[i][0]}, trace {where[i][1]}: {r['error']}")
+            if r["cpu_us"] > 2 * CAP_CPU_US or r["wall_us"] > 2 * CAP_WALL_US:
+                raise TooSlow(f"too slow per step on trace {where[i][1]}: {r['cpu_us']:.0f} us of CPU, {r['wall_us']:.0f} us in all")
+
+        pool = mp.get_context("fork").Pool(n, maxtasksperchild=8)
+        try:
+            # plan() on prefill-like batches (several tokens, zero slots, experts on the CPU): shuffled copies of the first
+            # trace of each model, with 16 slots (large batches must be refused) and with the slots of the model's first
+            # case, and that case's costs
+            pjobs = []
+            for k, i in enumerate(again):
+                pjobs.append((new_jail(), use_chroot, jobs[i][2], 16, 11 + k, jobs[i][4], jobs[i][5]))
+                pjobs.append((new_jail(), use_chroot, jobs[i][2], jobs[i][3], 21 + k, jobs[i][4], jobs[i][5]))
+            for pj, r in zip(pjobs, pool.map(plan_session, pjobs, chunksize=1)):
+                if not r["ok"] and r["error"].startswith("session error"):
+                    raise RuntimeError(f"plan check of {Path(pj[2]).name}: {r['error']}")
+                if not r["ok"]:
+                    raise Fail(f"plan() breaks its rules on prefill batches of {Path(pj[2]).name} with {pj[3]} slots: {r['error']}")
+            say(f"plan() on prefill batches: {len(pjobs)} checks passed")
+            verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
+            twice = pool.map(session, [(new_jail(),) + jobs[i][1:] for i in again for _ in range(2)], chunksize=1)
+            for k, i in enumerate(again):
+                r1, r2 = twice[2 * k], twice[2 * k + 1]
+                check(i, r1)
+                check(i, r2)
+                if r1["digest"] != r2["digest"]:
+                    raise Fail(f"not deterministic: two runs of trace {where[i][1]} (case {where[i][0]}) gave different replies")
+                res[i] = r1
+            verifier_lib.terminate_agent_processes(NOBODY, max_rounds=200)
+            rest = [i for i in range(len(jobs)) if res[i] is None]
+            for k, r in pool.imap_unordered(session_at, [(i, jobs[i]) for i in rest], chunksize=1):
+                check(k, r)
+                res[k] = r
+            pool.close()
+        finally:
+            pool.terminate()
+            pool.join()
+            purge(NOBODY)
+        say(f"{len(jobs) + len(again)} sessions in {time.monotonic() - t0:.1f} s on {n} processes")
+        steps = sum(r["steps"] for r in res)
+        cpu_us = sum(r["cpu_us"] * r["steps"] for r in res) / steps
+        wall_us = sum(r["wall_us"] * r["steps"] for r in res) / steps
+        report["per_step"] = {"cpu_us": round(cpu_us, 1), "wall_us": round(wall_us, 1), "cap_cpu_us": CAP_CPU_US, "cap_wall_us": CAP_WALL_US, "steps": steps}
+        say(f"per step: cpu {cpu_us:.1f} us, wall {wall_us:.1f} us over {steps} steps")
+        if not (cpu_us <= CAP_CPU_US and wall_us <= CAP_WALL_US):
+            raise TooSlow(f"too slow per step: {json.dumps(report['per_step'])}")
+        return res, where
+
+    # the per-step caps are checked on times that a CPU probe brackets: probe_pre right before the sessions,
+    # probe_post right after them. If a cap fails while the probe moved by more than MAX_DRIFT, the speed of the
+    # machine changed under the run, and all sessions are measured once more with new jails. Scores do not depend on
+    # time, so a run within the caps stands whatever the drift.
+    report["drift"] = []
+    for attempt in range(1, ATTEMPTS + 1):
         purge(NOBODY)
-    say(f"{len(jobs) + len(again)} sessions in {time.monotonic() - t0:.1f} s on {n} processes")
-    steps = sum(r["steps"] for r in res)
-    cpu_us = sum(r["cpu_us"] * r["steps"] for r in res) / steps
-    wall_us = sum(r["wall_us"] * r["steps"] for r in res) / steps
-    report["per_step"] = {"cpu_us": round(cpu_us, 1), "wall_us": round(wall_us, 1), "cap_cpu_us": CAP_CPU_US, "cap_wall_us": CAP_WALL_US, "steps": steps}
-    say(f"per step: cpu {cpu_us:.1f} us, wall {wall_us:.1f} us over {steps} steps")
-    if not (cpu_us <= CAP_CPU_US and wall_us <= CAP_WALL_US):
-        raise Fail(f"too slow per step: {json.dumps(report['per_step'])}")
+        probe_pre = cpu_probe()
+        slow = None
+        try:
+            res, where = timed_sessions()
+        except TooSlow as exc:
+            slow = exc
+        purge(NOBODY)
+        probe_post = cpu_probe()
+        baseline_drift = abs(probe_pre / probe_post - 1.0)
+        report["drift"].append({"probe_pre_s": round(probe_pre, 5), "probe_post_s": round(probe_post, 5), "baseline_drift": round(baseline_drift, 4)})
+        say(f"cpu probe {probe_pre * 1e3:.1f} ms before the sessions, {probe_post * 1e3:.1f} ms after (drift {baseline_drift:.3f})")
+        if slow is None:
+            break
+        if baseline_drift <= MAX_DRIFT or attempt == ATTEMPTS:
+            raise slow
+        say(f"too slow while the machine's speed changed by {baseline_drift:.0%}; measuring again")
 
     # 5. score
     scores = []
