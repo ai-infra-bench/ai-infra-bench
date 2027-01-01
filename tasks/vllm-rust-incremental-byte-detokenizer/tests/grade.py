@@ -1681,6 +1681,9 @@ def _run_alternating_benchmark(
     base_p99s: dict[str, list[float]] = {b: [] for b in backends}
     cand_p99s: dict[str, list[float]] = {b: [] for b in backends}
     noop_p99s: dict[str, list[float]] = {b: [] for b in backends}
+    base_all_lats: dict[str, list[float]] = {b: [] for b in backends}
+    cand_all_lats: dict[str, list[float]] = {b: [] for b in backends}
+    noop_all_lats: dict[str, list[float]] = {b: [] for b in backends}
 
     base_max_vmhwm = 0
     cand_max_vmhwm = 0
@@ -1764,6 +1767,9 @@ def _run_alternating_benchmark(
                 base_p99s[backend].append(_percentile(b_lat[backend], 99.0))
                 cand_p99s[backend].append(_percentile(c_lat[backend], 99.0))
                 noop_p99s[backend].append(_percentile(n_lat[backend], 99.0))
+                base_all_lats[backend].extend(b_lat[backend])
+                cand_all_lats[backend].extend(c_lat[backend])
+                noop_all_lats[backend].extend(n_lat[backend])
 
     per_backend: dict[str, Any] = {}
     for backend in backends:
@@ -1771,9 +1777,9 @@ def _run_alternating_benchmark(
             "base_total_sec": statistics.median(base_totals[backend]),
             "cand_total_sec": statistics.median(cand_totals[backend]),
             "noop_total_sec": statistics.median(noop_totals[backend]),
-            "base_p99_sec": statistics.median(base_p99s[backend]),
-            "cand_p99_sec": statistics.median(cand_p99s[backend]),
-            "noop_p99_sec": statistics.median(noop_p99s[backend]),
+            "base_p99_sec": _percentile(base_all_lats[backend], 99.0),
+            "cand_p99_sec": _percentile(cand_all_lats[backend], 99.0),
+            "noop_p99_sec": _percentile(noop_all_lats[backend], 99.0),
             "base_round_totals": base_totals[backend],
             "cand_round_totals": cand_totals[backend],
             "noop_round_totals": noop_totals[backend],
@@ -1797,11 +1803,11 @@ def score_benchmark_metrics(bench: dict[str, Any]) -> dict[str, Any]:
     - Baseline noise floor = `0.98 * t_base` -> 0.0
     - Measured physical lower bound = `t_noop` -> 1.0
     - Linear reducible-time efficiency `HardwareAnchor(..., higher_is_better=False)`
-    - Coupled across `(throughput, p99)` per backend via `coupled_min_floor_score`
-    - Coupled across `(hf, tiktoken)` via `coupled_min_floor_score`
+    - Coupled across `(throughput, p99)` per backend and `(hf, tiktoken)` via
+      `coupled_geometric_score` (zero on any zero axis; linear-only, no double concavity)
     """
     per_backend_scores: dict[str, Any] = {}
-    backend_coupled: dict[str, float] = {}
+    all_axes: dict[str, float] = {}
 
     for backend in ("hf", "tiktoken"):
         bm = bench["per_backend"][backend]
@@ -1847,15 +1853,16 @@ def score_benchmark_metrics(bench: dict[str, Any]) -> dict[str, Any]:
             cand_p99, p99_anchor, curve="linear"
         )
 
-        b_score = float_reward.coupled_min_floor_score(
+        b_score = float_reward.coupled_geometric_score(
             {
                 "throughput": tp_eff["score"],
                 "p99": p99_eff["score"],
             },
-            weights=None,
-            floor_power=1.0,
+            weights={"throughput": 0.65, "p99": 0.35},
+            axis_curves={"throughput": "linear", "p99": "linear"},
         )
-        backend_coupled[backend] = b_score
+        all_axes[f"{backend}_throughput"] = tp_eff["score"]
+        all_axes[f"{backend}_p99"] = p99_eff["score"]
         per_backend_scores[backend] = {
             "base_total_ms": round(base_tot * 1000.0, 3),
             "cand_total_ms": round(cand_tot * 1000.0, 3),
@@ -1872,13 +1879,15 @@ def score_benchmark_metrics(bench: dict[str, Any]) -> dict[str, Any]:
             "backend_score": round(b_score, 6),
         }
 
-    final_coupled = float_reward.coupled_min_floor_score(
-        {
-            "hf": backend_coupled["hf"],
-            "tiktoken": backend_coupled["tiktoken"],
+    final_coupled = float_reward.coupled_geometric_score(
+        all_axes,
+        weights={
+            "hf_throughput": 0.325,
+            "hf_p99": 0.175,
+            "tiktoken_throughput": 0.325,
+            "tiktoken_p99": 0.175,
         },
-        weights=None,
-        floor_power=1.0,
+        axis_curves={k: "linear" for k in all_axes},
     )
     return {
         "per_backend": per_backend_scores,
