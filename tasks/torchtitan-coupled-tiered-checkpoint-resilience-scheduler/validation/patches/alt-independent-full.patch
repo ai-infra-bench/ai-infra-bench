@@ -1,5 +1,5 @@
 diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
-index 219dfb0..1f93a8a 100644
+index 219dfb0..1f02af8 100644
 --- a/torchtitan/components/checkpointer/dcp.py
 +++ b/torchtitan/components/checkpointer/dcp.py
 @@ -42,6 +42,12 @@ from .base import (
@@ -88,7 +88,7 @@ index 219dfb0..1f93a8a 100644
      def _save(self, curr_step: int, last_step: bool = False) -> bool:
          """Save the checkpoint for the current step.
  
-@@ -418,6 +483,71 @@ class CheckpointManager(BaseCheckpointManager):
+@@ -418,6 +483,77 @@ class CheckpointManager(BaseCheckpointManager):
              this step.
          """
  
@@ -102,10 +102,12 @@ index 219dfb0..1f93a8a 100644
 +            target = int(telem.get("target_steps", curr_step))
 +            ldir = str(telem.get("local_dir", ""))
 +            lcap = int(telem.get("local_keep_k", self.keep_latest_k))
++            u_rem = int(telem.get("remote_upload_steps", 6))
 +            loc_iv, rem_iv = compute_empirical_cadence(
 +                telem.get("fault_history") or [],
-+                int(telem.get("remote_upload_steps", 6)),
++                u_rem,
 +                float(telem.get("local_write_cost", 3.0)),
++                float(telem.get("step_time_ms", 1.0)),
 +            )
 +            loc_list = list_step_dirs(
 +                self._storage, ldir, self._parse_step, self._is_resumable_checkpoint
@@ -116,13 +118,21 @@ index 219dfb0..1f93a8a 100644
 +            hi_l = loc_list[-1][0] if loc_list else 0
 +            hi_r = rem_list[-1][0] if rem_list else 0
 +            hi_any = max(hi_l, hi_r)
-+            triggered = False
-+            if (
-+                ldir
++            want_rem = (
++                self.save_future is None
++                and (target - curr_step) > max(6, u_rem + 1)
++                and u_rem < 12
++                and (curr_step - hi_r) >= rem_iv
++            )
++            want_loc = (
++                bool(ldir)
++                and not want_rem
 +                and self._nvme_future is None
 +                and (target - curr_step) > 4
 +                and (curr_step - hi_any) >= loc_iv
-+            ):
++            )
++            triggered = False
++            if want_loc:
 +                os.makedirs(ldir, exist_ok=True)
 +                old_loc = [(s, p) for s, p in loc_list if s < curr_step]
 +                for v in geometric_bucket_prune(old_loc, lcap - 1, self._is_purge_exempt):
@@ -141,11 +151,7 @@ index 219dfb0..1f93a8a 100644
 +                if isinstance(out, Future):
 +                    self._nvme_future = out
 +                triggered = True
-+            if (
-+                self.save_future is None
-+                and (target - curr_step) > 6
-+                and (curr_step - hi_r) >= rem_iv
-+            ):
++            if want_rem:
 +                self._purge_stale_checkpoints(saving_step=curr_step)
 +                out = self.dcp_save(
 +                    self._flattened_model_states_sd(),
@@ -162,10 +168,10 @@ index 219dfb0..1f93a8a 100644
  
 diff --git a/torchtitan/components/checkpointer/tier_controller.py b/torchtitan/components/checkpointer/tier_controller.py
 new file mode 100644
-index 0000000..8a75a3d
+index 0000000..4a4737f
 --- /dev/null
 +++ b/torchtitan/components/checkpointer/tier_controller.py
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +"""Independent empirical-ratio tiered checkpointer controller."""
 +
 +from __future__ import annotations
@@ -207,6 +213,7 @@ index 0000000..8a75a3d
 +    fault_log: list[Any],
 +    remote_upload_steps: int,
 +    local_write_cost: float,
++    step_time_ms: float = 1.0,
 +) -> tuple[int, int]:
 +    """Derive decoupled (local_period, remote_period) from observed fault spacing only."""
 +    intervals: list[int] = []
@@ -215,12 +222,13 @@ index 0000000..8a75a3d
 +        at = int(item[0])
 +        intervals.append(max(6, at - cursor))
 +        cursor = at
-+    window = intervals[-3:] if intervals else [30]
++    window = intervals[-3:] if intervals else [28]
 +    avg_gap = sum(window) / float(len(window))
-+    loc_cost = max(1.0, 0.30 * local_write_cost + 0.40)
-+    loc_period = max(10, min(18, int(round(math.sqrt(2.0 * loc_cost * avg_gap) * 1.10))))
++    tau = max(0.5, float(step_time_ms))
++    loc_cost = max(0.9, 0.30 * local_write_cost + 0.40)
++    loc_period = max(7, min(15, int(round(math.sqrt(2.0 * loc_cost * avg_gap / tau) * 0.95))))
 +    rem_cost = 2.2 + 0.55 * max(1, remote_upload_steps)
-+    rem_period = max(16, min(32, int(round(math.sqrt(2.0 * rem_cost * avg_gap * 1.65)))))
++    rem_period = max(15, min(28, int(round(math.sqrt(2.0 * rem_cost * avg_gap * 1.45 / tau)))))
 +    return loc_period, rem_period
 +
 +

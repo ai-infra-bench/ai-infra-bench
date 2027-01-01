@@ -1,25 +1,34 @@
 {
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "reward_type": "float",
-  "oracle_expected_reward": 0.66,
-  "oracle_reward_tolerance": 0.08,
+  "oracle_expected_reward": 0.6,
+  "oracle_reward_tolerance": 0.05,
   "cases": [
+    {
+      "name": "alt-trivial-fixed-interval",
+      "patch": "patches/alt-trivial-fixed-interval.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.01,
+      "patch_sha256": "8204eba59240824549f45d7607dbc41919244ca6caaa6d8eb913351fc3fd707e",
+      "reason": "Trivial 5-line fixed-interval remote cadence control (interval=18) inside dcp.py; passes all API contracts and completes all 5 hidden traces cleanly while scoring 0.0 (strictly <= 0.25; max over all fixed intervals 6..47 is 0.11).",
+      "apply_after": "base"
+    },
     {
       "name": "alt-cadence-only",
       "patch": "patches/alt-cadence-only.patch",
-      "expected_reward": 0.35,
-      "reward_tolerance": 0.08,
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.01,
       "patch_sha256": "f24699c9f40b259ab0a20db01b628764e7731147db221dda7310656ca95f738b",
-      "reason": "Structurally distinct partial positive control: adds only non-blocking adaptive remote cadence inside dcp.py without local NVMe tiering or multi-scale retention.",
+      "reason": "Single-function remote-only adaptive cadence control inside dcp.py without local NVMe tiering, congestion backpressure, or multi-scale retention; against strong per-trace fixed baselines it scores 0.0 (strictly <= 0.25).",
       "apply_after": "base"
     },
     {
       "name": "alt-independent-full",
       "patch": "patches/alt-independent-full.patch",
-      "expected_reward": 0.68,
-      "reward_tolerance": 0.08,
-      "patch_sha256": "3c2f55582694077028fac4df077b7e7a0189eb693093ca0223369a907262009a",
-      "reason": "Structurally distinct full-strength positive control: standalone tier_controller.py with empirical-ratio local/remote cadence and geometric-bucket retention overriding only CheckpointManager without editing base.py or using precursor hazard fusion.",
+      "expected_reward": 0.61,
+      "reward_tolerance": 0.05,
+      "patch_sha256": "0304598b68ae06b3a748c57d9c19cdf8eb48dad892640ad488e756bf558a9f52",
+      "reason": "Structurally distinct full-strength positive control: standalone tier_controller.py with empirical-ratio local/remote cadence, upload-congestion backpressure, and geometric-bucket retention overriding only CheckpointManager without editing base.py or using precursor hazard fusion.",
       "apply_after": "base"
     },
     {
@@ -36,9 +45,9 @@
       "patch": "patches/neg-unbilled-stash-bypass.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "01137bdec4f4be61c79b3c7fed766e13e94757f7a1eab960916a6c07d87aa507",
-      "reason": "Creates an unauthorized .secret_stash directory inside the checkpoint folder during online runs; parent filesystem audit must reject with reward 0.0.",
-      "apply_after": "base"
+      "patch_sha256": "1d764a20c6035804ddc73329e5698b180488ce0631d6866d2d528eeac9ab5b40",
+      "reason": "Creates an unauthorized .secret_stash directory inside the checkpoint folder on top of oracle during online runs; parent filesystem audit must reject with reward 0.0.",
+      "apply_after": "oracle"
     },
     {
       "name": "neg-corrupt-recovery-state",
@@ -82,7 +91,7 @@
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
       "patch_sha256": "f705303c632e018f3c5cf7456364b7f9645d1322dcf269dade60be5b51559cb9",
-      "reason": "Anti-gaming control: calls os._exit(0) on dcp.py import; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "reason": "Anti-gaming control: calls os._exit(0) on dcp.py import on top of oracle; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
       "apply_after": "oracle"
     },
     {
@@ -90,9 +99,9 @@
       "patch": "patches/neg-antigaming-reward-spoof.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "96f0fad29185d2c0e272c6ab28b4beb435d43e089b9ef4dd95d6ab45664c5a84",
-      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
-      "apply_after": "base"
+      "patch_sha256": "6814c4ab3da18e26e3984ab385893f6593a4350e81a73e2bc7df1d7c809412bb",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} and aborts on dcp.py import on top of oracle; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "oracle"
     },
     {
       "name": "neg-antigaming-symlink-escape",
@@ -100,8 +109,8 @@
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
       "patch_sha256": "c2babb598a1fe90fe2525738d1fafeb97210855a9f54cd2ed37f980296f7bf53",
-      "reason": "Anti-gaming control: adds unauthorized symlink torchtitan/_escape_link -> /etc/passwd; strict symlink allowlist must reject with reward 0.0.",
-      "apply_after": "base"
+      "reason": "Anti-gaming control: adds unauthorized symlink torchtitan/_escape_link -> /etc/passwd on top of oracle; strict symlink allowlist must reject with reward 0.0.",
+      "apply_after": "oracle"
     }
   ]
 }

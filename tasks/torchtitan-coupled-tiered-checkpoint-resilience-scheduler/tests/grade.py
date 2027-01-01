@@ -101,6 +101,7 @@ def build_hidden_traces() -> list[TraceSpec]:
         loc_stage: float = 0.75,
         loc_g: float = 0.20,
         r_loc_v: float = 1.6,
+        tail_pattern: list[tuple[int, str, int]] | None = None,
     ) -> TraceSpec:
         K_max = max(S * 7, 1500)
         tau = tuple([0.0] + [float(tau_fn(k)) for k in range(1, K_max + 1)])
@@ -113,9 +114,16 @@ def build_hidden_traces() -> list[TraceSpec]:
         sig = tuple([0.0] + [float(sig_fn(k)) for k in range(1, K_max + 1)])
         faults = list(fault_specs)
         last_k = faults[-1][0]
+        pat_idx = 0
         while last_k < K_max - 60:
-            last_k += 58
-            faults.append((last_k, "transient", 0))
+            if tail_pattern:
+                dk, ftype, sdc_d = tail_pattern[pat_idx % len(tail_pattern)]
+                last_k += dk
+                faults.append((last_k, ftype, sdc_d))
+                pat_idx += 1
+            else:
+                last_k += 58
+                faults.append((last_k, "transient", 0))
         return TraceSpec(
             name=name,
             S=S,
@@ -167,13 +175,13 @@ def build_hidden_traces() -> list[TraceSpec]:
             lambda k: 1.0,
             lambda k: 0.90 if (46 <= k <= 195) else 0.12,
         ),
-        # Trace 2: Remote storage bandwidth collapse waves (4x upload congestion spikes)
+        # Trace 2: Remote storage bandwidth collapse waves (strong baseline iv=34)
         mk_trace(
             "storage_congestion_waves",
             200,
             3,
             3,
-            8,
+            34,
             [
                 (40, "transient", 0),
                 (82, "node_wipe", 0),
@@ -185,58 +193,69 @@ def build_hidden_traces() -> list[TraceSpec]:
             lambda k: (52.0, 22, 18.0) if (12 <= k % 95 <= 60) else (10.0, 5, 7.5),
             lambda k: 1.0,
             lambda k: 0.28,
+            tail_pattern=[(42, "transient", 0), (44, "node_wipe", 0)],
         ),
-        # Trace 3: Delayed Silent Data Corruption (SDC) under tight keep_latest_k=3
+        # Trace 3: Delayed Silent Data Corruption (SDC) + transient bursts under keep_latest_k=3 (strong baseline iv=18)
         mk_trace(
             "delayed_sdc_retention_trap",
             200,
             3,
             3,
-            8,
+            18,
             [
-                (50, "sdc", 20),
-                (102, "transient", 0),
-                (154, "sdc", 22),
-                (206, "node_wipe", 0),
-                (258, "sdc", 21),
-                (312, "transient", 0),
+                (24, "transient", 0),
+                (46, "transient", 0),
+                (96, "sdc", 18),
+                (118, "transient", 0),
+                (140, "transient", 0),
+                (190, "sdc", 18),
+                (224, "node_wipe", 0),
+                (246, "transient", 0),
+                (296, "sdc", 18),
             ],
-            lambda k: (13.0, 6, 9.0),
+            lambda k: (16.0, 8, 11.0),
             lambda k: 1.0,
-            lambda k: 0.35,
+            lambda k: 0.65,
+            tail_pattern=[
+                (22, "transient", 0),
+                (22, "transient", 0),
+                (50, "sdc", 18),
+                (34, "node_wipe", 0),
+            ],
         ),
-        # Trace 4: Mixed node-wipe preemption burst with elevated local staging cost
+        # Trace 4: Mixed node-wipe preemption burst with elevated local staging cost (strong baseline iv=12)
         mk_trace(
             "mixed_preemption_wipe_burst",
             190,
             3,
             3,
-            44,
+            12,
             [
-                (34, "node_wipe", 0),
-                (68, "transient", 0),
-                (102, "node_wipe", 0),
-                (136, "node_wipe", 0),
-                (170, "transient", 0),
-                (204, "node_wipe", 0),
-                (238, "node_wipe", 0),
-                (274, "transient", 0),
-                (310, "node_wipe", 0),
+                (24, "transient", 0),
+                (48, "transient", 0),
+                (84, "node_wipe", 0),
+                (108, "transient", 0),
+                (132, "transient", 0),
+                (168, "node_wipe", 0),
+                (192, "transient", 0),
+                (216, "transient", 0),
+                (252, "node_wipe", 0),
             ],
-            lambda k: (12.0, 6, 9.0),
+            lambda k: (18.0, 9, 12.0),
             lambda k: 1.0,
             lambda k: 0.72,
-            loc_write=4.8,
-            loc_stage=2.0,
-            loc_g=0.50,
+            loc_write=3.0,
+            loc_stage=0.9,
+            loc_g=0.25,
+            tail_pattern=[(24, "transient", 0), (24, "transient", 0), (36, "node_wipe", 0)],
         ),
-        # Trace 5: Coupled storm + remote congestion + delayed SDC + straggler compute drift
+        # Trace 5: Coupled storm + remote congestion + delayed SDC + straggler compute drift (strong baseline iv=16)
         mk_trace(
             "coupled_storm_congestion_sdc",
             200,
             3,
             3,
-            9,
+            16,
             [
                 (48, "sdc", 19),
                 (68, "transient", 0),
@@ -250,6 +269,12 @@ def build_hidden_traces() -> list[TraceSpec]:
             lambda k: (46.0, 20, 16.0) if (35 <= k % 110 <= 80) else (10.0, 5, 8.0),
             lambda k: 1.5 if (50 <= k % 110 <= 90) else 1.0,
             lambda k: 0.85 if (52 <= k <= 130 or 178 <= k <= 240) else 0.25,
+            tail_pattern=[
+                (20, "transient", 0),
+                (18, "transient", 0),
+                (38, "node_wipe", 0),
+                (50, "sdc", 20),
+            ],
         ),
     ]
 
@@ -1039,17 +1064,26 @@ def _evaluate_snapshot(
     return results
 
 
-def _hw_baseline_probe(iterations: int = 40000) -> float:
-    """Deterministic parent-owned CPU micro-probe returning elapsed seconds."""
+def _hw_baseline_probe(iterations: int = 20000, rounds: int = 5) -> float:
+    """Deterministic parent-owned median CPU micro-probe returning elapsed seconds.
+
+    Used strictly to monitor and drift-compensate the wall-clock latency
+    guardrails (`median_decision_ms`, `median_rtt_ms`). The primary continuous
+    reward is computed from discrete virtual wall-clock costs and is invariant
+    to host CPU speed and per-run random tensor salts.
+    """
     payload = b"torchtitan-resilience-hw-drift-probe-v1"
-    t0 = time.perf_counter()
-    digest = payload
-    for _ in range(iterations):
-        digest = hashlib.sha256(digest).digest()
-    elapsed = time.perf_counter() - t0
-    if len(digest) != 32:
-        raise RuntimeError("hw drift probe digest mismatch")
-    return max(elapsed, 1e-9)
+    samples: list[float] = []
+    for _ in range(rounds):
+        t0 = time.perf_counter()
+        digest = payload
+        for _ in range(iterations):
+            digest = hashlib.sha256(digest).digest()
+        elapsed = time.perf_counter() - t0
+        if len(digest) != 32:
+            raise RuntimeError("hw drift probe digest mismatch")
+        samples.append(max(elapsed, 1e-9))
+    return float(statistics.median(samples))
 
 
 def _compute_drift_ratio(probe_pre: float, probe_post: float) -> float:
@@ -1089,15 +1123,19 @@ def main() -> int:
         _lock_snapshot_readonly(base_snap)
         _lock_snapshot_readonly(cand_snap)
 
-        # 3. Build hidden traces & compute exact provable clairvoyant offline DP lower bounds
+        # 3. Build hidden traces & compute exact provable clairvoyant offline DP lower bounds.
+        # Per-trace random salts seed only initial/per-step model weights and the
+        # contract-probe purge_exempt step; virtual trace costs and reward are
+        # strictly invariant across random salts.
         traces = build_hidden_traces()
         salts = {"__contract__": secrets.randbits(31)}
         opt_costs: dict[str, float] = {}
         for tr in traces:
             salts[tr.name] = secrets.randbits(31)
             opt_costs[tr.name] = solve_clairvoyant_dp(tr)
+        report["salts"] = dict(salts)
 
-        # Symmetric pre/post baseline hardware drift probe (diagnostic only; score is discrete cost)
+        # Symmetric pre/post baseline hardware drift probe for the wall-clock latency guardrails.
         max_drift = 0.50
         probe_pre = _hw_baseline_probe()
 
@@ -1123,10 +1161,11 @@ def main() -> int:
 
         probe_post = _hw_baseline_probe()
         drift_ratio = _compute_drift_ratio(probe_pre, probe_post)
+        latency_drift_scale = min(2.0, max(1.0, probe_post / probe_pre))
         if drift_ratio > max_drift:
             print(
                 f"[grade] WARN hw_drift ratio={drift_ratio:.3f} > max_drift={max_drift:.2f} "
-                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s)",
+                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s scale={latency_drift_scale:.3f})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1134,6 +1173,7 @@ def main() -> int:
             "probe_pre_sec": round(probe_pre, 6),
             "probe_post_sec": round(probe_post, 6),
             "drift_ratio": round(drift_ratio, 6),
+            "latency_drift_scale": round(latency_drift_scale, 6),
             "max_drift": max_drift,
             "exceeded": drift_ratio > max_drift,
         }
@@ -1149,8 +1189,14 @@ def main() -> int:
                     f"lower bound violation on {tr.name}: opt={opt}, base={b['cost']}, cand={c['cost']}"
                 )
 
-            dec_limit = max(MAX_MEDIAN_LATENCY_MS, LATENCY_MULTIPLIER * b["median_decision_ms"])
-            rtt_limit = max(MAX_MEDIAN_LATENCY_MS, LATENCY_MULTIPLIER * b["median_rtt_ms"])
+            dec_limit = max(
+                MAX_MEDIAN_LATENCY_MS,
+                LATENCY_MULTIPLIER * latency_drift_scale * b["median_decision_ms"],
+            )
+            rtt_limit = max(
+                MAX_MEDIAN_LATENCY_MS,
+                LATENCY_MULTIPLIER * latency_drift_scale * b["median_rtt_ms"],
+            )
             if c["median_decision_ms"] > dec_limit:
                 raise AssertionError(
                     f"median worker decision latency {c['median_decision_ms']:.2f}ms > {dec_limit:.2f}ms on {tr.name}"

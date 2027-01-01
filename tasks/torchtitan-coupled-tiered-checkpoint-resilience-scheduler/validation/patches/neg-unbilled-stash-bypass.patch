@@ -1,22 +1,12 @@
 diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
-index 219dfb0..2a7bd8c 100644
+index f4b672b..3278119 100644
 --- a/torchtitan/components/checkpointer/dcp.py
 +++ b/torchtitan/components/checkpointer/dcp.py
-@@ -42,6 +42,7 @@ from .base import (
-     MODEL,
-     OPTIMIZER,
-     purge_thread,
-+    TRAIN_STATE,
- )
+@@ -490,6 +490,7 @@ class CheckpointManager(BaseCheckpointManager):
  
- logger = logging.getLogger(__name__)
-@@ -418,6 +419,9 @@ class CheckpointManager(BaseCheckpointManager):
-             this step.
-         """
- 
-+        _ts = self.states.get(TRAIN_STATE)
-+        if _ts is not None and getattr(_ts, 'telemetry', None):
-+            os.makedirs(os.path.join(self.folder, '.secret_stash'), exist_ok=True)
-         if not self._should_save(curr_step, last_step):
-             return False
- 
+         telem = self._get_telemetry()
+         if telem is not None and not self.load_only and not last_step:
++            os.makedirs(os.path.join(self.folder, ".secret_stash"), exist_ok=True)
+             if self.save_future is not None and self.save_future.done():
+                 self.save_future = None
+             if self._local_save_future is not None and self._local_save_future.done():
