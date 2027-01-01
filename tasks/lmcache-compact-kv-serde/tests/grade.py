@@ -13,7 +13,9 @@ Reward: 0 if a behaviour check, the existing tests, storing or loading fails, ot
   log(ratio / excess / YARD_RATIO) / log(CEIL / YARD_RATIO), limited to [0, 1],
 where ratio = raw bytes / payload bytes over the hidden documents and excess = max(1, distance / yardstick); it is
 0 if excess > 1.5, a token's relative RMS error > 0.7, the added files > 8 MiB, or the mean store or load time per
-object of the scored runs exceeds its limit scaled by this machine's speed.
+object of the scored runs exceeds its limit scaled by this machine's speed. The speed is measured before the timed
+runs (t_ref_pre) and again after each of them (t_ref_mid, t_ref_post), with no candidate process alive; the limits use the
+slowest of these runs, so a baseline drift during grading can only loosen them, and the drift is reported.
 """
 
 from __future__ import annotations
@@ -503,7 +505,14 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
             raise Fail(f"a token comes back with a relative RMS error of {errs[worst]:.3f} after storing and loading in separate processes")
         return loaded, payload, st[WARMUP:], ld[WARMUP:]
 
-    def times(name: str, st: list[float], ld: list[float]) -> dict[str, Any]:
+    def calib(tag: str) -> float:
+        """Seconds of calib.py (root, fixed work), the reference machine's value if it fails."""
+        cr = run([PY, "-I", str(bindir / "calib.py")], logs / f"calib-{tag}.log", cwd=WORK, candidate=False, timeout=900)
+        sec = json.loads(tail(logs / f"calib-{tag}.log", 300).strip().splitlines()[-1])["seconds"] if cr["rc"] == 0 else CAL_SECONDS
+        say(f"calibration {tag}: {sec:.4f} s")
+        return sec
+
+    def times(name: str, st: list[float], ld: list[float], factor: float) -> dict[str, Any]:
         t = {"store_s": round(sum(st) / len(st), 4), "load_s": round(sum(ld) / len(ld), 4), "objects": len(st),
              "store_max_s": round(max(st), 4), "load_max_s": round(max(ld), 4), "factor": round(factor, 3),
              "store_limit_s": round(MAX_STORE * factor, 4), "load_limit_s": round(MAX_LOAD * factor, 4)}
@@ -519,9 +528,7 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
     if r["rc"] != 0:
         raise Fail(f"no working compact serde: {tail(logs / 'smoke.log', 600)}")
     # this machine's speed, for the time limits
-    cr = run([PY, "-I", str(bindir / "calib.py")], logs / "calib.log", cwd=WORK, candidate=False, timeout=900)
-    factor = json.loads(tail(logs / "calib.log", 300).strip().splitlines()[-1])["seconds"] / CAL_SECONDS if cr["rc"] == 0 else 1.0
-    factor = max(factor, 1.0)  # never stricter than on the reference machine
+    t_ref_pre = calib("pre")
     # 2. behaviour checks on one hidden document of each kind, driven and decided here
     kinds: dict[str, int] = {}
     for i, doc in enumerate(docs):
@@ -543,7 +550,10 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
     # 3. the payload alone is enough, and fast enough: store and load these documents in separate processes, every
     #    request timed from here (early exit; the limits are applied again to all documents in 6)
     _, _, st, ld = scored("check", check_docs)
-    report["time_check"] = times("check", st, ld)
+    t_ref_mid = calib("mid")  # the workers are gone
+    factor = max(t_ref_pre, t_ref_mid) / CAL_SECONDS
+    factor = max(factor, 1.0)  # never stricter than on the reference machine
+    report["time_check"] = times("check", st, ld, factor)
     if report["time_check"]["store_s"] > MAX_STORE * factor or report["time_check"]["load_s"] > MAX_LOAD * factor:
         raise Fail(f"too slow: {json.dumps(report['time_check'])}")
     # 4. existing tests with the original test sources; every test that passes on the original tree must pass, as the
@@ -573,7 +583,13 @@ def grade(report: dict[str, Any], docs_path: Path, docs: list[dict[str, Any]]) -
     ref("caches", ["caches", str(docs_path), str(objdir), *map(str, rest)], 7200)
     loaded, payload, st, ld = scored("all", list(range(len(docs))))
     raw = sum(2 * 28 * doc["prefix"] * 256 * 2 for doc in docs)
-    report["time"] = times("all", st, ld)
+    t_ref_post = calib("post")  # the workers are gone
+    baseline_drift = abs(t_ref_pre / t_ref_post - 1.0)
+    factor = max(t_ref_pre, t_ref_mid, t_ref_post) / CAL_SECONDS
+    factor = max(factor, 1.0)
+    report["calibration"] = {"t_ref_pre": t_ref_pre, "t_ref_mid": t_ref_mid, "t_ref_post": t_ref_post, "baseline_drift": round(baseline_drift, 4)}
+    say(f"baseline drift {baseline_drift:.3f} between the calibration runs before and after the timed runs")
+    report["time"] = times("all", st, ld, factor)
     stime, ltime = report["time"]["store_s"], report["time"]["load_s"]
     # 6. errors and distances, computed here with the model
     os.chmod(MODEL_DIR, 0o755)
