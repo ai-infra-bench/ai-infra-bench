@@ -1,0 +1,766 @@
+diff --git a/cpp/tensorrt_llm/nanobind/CMakeLists.txt b/cpp/tensorrt_llm/nanobind/CMakeLists.txt
+index 5f73026f74..d2d33f2cb6 100755
+--- a/cpp/tensorrt_llm/nanobind/CMakeLists.txt
++++ b/cpp/tensorrt_llm/nanobind/CMakeLists.txt
+@@ -34,11 +34,13 @@ set(SRCS
+     batch_manager/kvCacheManagerV2.cpp
+     common/tllmExceptions.cpp
+     csa2HostPrep/csa2HostPrep.cpp
++    csa2HostPrep/steadyMaskKernel.cpp
+     ${DIRECT_RING_SOURCES}
+     ${ENGINE_WIRE_SOURCES}
+     executor/bindings.cpp
+     executor/executorConfig.cpp
+     executor/request.cpp
++    genHost/genHost.cpp
+     kvCacheCompression/bindings.cpp
+     process_group/bindings.cpp
+     runtime/bindings.cpp
+diff --git a/cpp/tensorrt_llm/nanobind/bindings.cpp b/cpp/tensorrt_llm/nanobind/bindings.cpp
+index 3868840c30..083dee3a29 100644
+--- a/cpp/tensorrt_llm/nanobind/bindings.cpp
++++ b/cpp/tensorrt_llm/nanobind/bindings.cpp
+@@ -54,6 +54,7 @@
+ #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
+ #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
+ #include "tensorrt_llm/nanobind/executor/bindings.h"
++#include "tensorrt_llm/nanobind/genHost/genHost.h"
+ #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
+ #include "tensorrt_llm/nanobind/process_group/bindings.h"
+ #include "tensorrt_llm/nanobind/runtime/bindings.h"
+@@ -585,6 +586,8 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
+     auto mCsa2HostPrep
+         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
+     tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
++    auto mGenHost = mInternal.def_submodule("gen_host", "Native V2 generation prefix host bindings");
++    tensorrt_llm::nanobind::gen_host::initBindings(mGenHost);
+ 
+     // NVLS allocators
+     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+index b817913960..e2d2aac27c 100644
+--- a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+@@ -21,6 +21,7 @@
+ // Release the GIL only around loops that access native storage with live owners.
+ 
+ #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
++#include "tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.h"
+ 
+ #include <nanobind/nanobind.h>
+ #include <nanobind/ndarray.h>
+@@ -953,6 +954,11 @@ void initBindings(nb::module_& m)
+     m.def("batch_last_pages", &batchLastPages, nb::arg("host").noconvert(), nb::arg("host_pool_of").noconvert(),
+         nb::arg("pools").noconvert(), nb::arg("rows").noconvert(), nb::arg("inverse").noconvert(), nb::arg("width"),
+         nb::arg("bad"), nb::arg("scratch").none());
++    m.def("decode_page_changes", &evalSteadyDecodeMask, nb::arg("starts").noconvert(),
++        nb::arg("capacities").noconvert(), nb::arg("lengths").noconvert(), nb::arg("versions").noconvert(),
++        nb::arg("old_starts").noconvert(), nb::arg("old_capacities").noconvert(), nb::arg("old_versions").noconvert(),
++        nb::arg("rows").noconvert(), nb::arg("block"), nb::arg("window"), nb::arg("max_seq_len"),
++        nb::arg("moved").noconvert());
+ }
+ 
+ } // namespace tensorrt_llm::nanobind::csa2_host_prep
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.cpp b/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.cpp
+new file mode 100644
+index 0000000000..9f7a14ee22
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.cpp
+@@ -0,0 +1,204 @@
++#include "tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.h"
++
++#include <array>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace nb = nanobind;
++
++namespace tensorrt_llm::nanobind::csa2_host_prep
++{
++namespace
++{
++
++struct RawBufferDesc
++{
++    void const* ptr;
++    size_t elemAlign;
++    size_t byteLen;
++};
++
++struct BlockQuotient
++{
++    int64_t denom;
++    unsigned shift;
++    bool isPow2;
++
++    explicit BlockQuotient(int64_t b)
++        : denom(b)
++        , shift(b > 0 ? static_cast<unsigned>(std::countr_zero(static_cast<uint64_t>(b))) : 0U)
++        , isPow2(b > 0 && std::has_single_bit(static_cast<uint64_t>(b)))
++    {
++    }
++
++    inline int64_t pageOf(int64_t pos) const
++    {
++        if (isPow2)
++        {
++            return pos >> shift;
++        }
++        int64_t const q = pos / denom;
++        int64_t const r = pos % denom;
++        int64_t const adjust = (r != 0 && ((r ^ denom) < 0)) ? 1 : 0;
++        return q - adjust;
++    }
++};
++
++bool buffersSafeAndDisjoint(std::array<RawBufferDesc, 8> const& inputs, void const* outPtr, size_t outBytes)
++{
++    auto const outBegin = reinterpret_cast<uintptr_t>(outPtr);
++    auto const outEnd = outBegin + outBytes;
++    for (RawBufferDesc const& desc : inputs)
++    {
++        if (desc.byteLen == 0)
++        {
++            continue;
++        }
++        auto const inBegin = reinterpret_cast<uintptr_t>(desc.ptr);
++        if ((inBegin & (desc.elemAlign - 1U)) != 0U)
++        {
++            return false;
++        }
++        if (outBytes > 0)
++        {
++            auto const inEnd = inBegin + desc.byteLen;
++            if (inBegin < outEnd && outBegin < inEnd)
++            {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++inline bool inSeqBounds(int64_t val, int64_t limit)
++{
++    return val >= 0 && val <= limit;
++}
++
++int scanIdentityRows(size_t n, int64_t const* sCur, int64_t const* cCur, int64_t const* lCur, uint64_t const* vCur,
++    int64_t const* sPrev, int64_t const* cPrev, uint64_t const* vPrev, BlockQuotient const& div, int64_t win,
++    int64_t maxSeq, bool* dst)
++{
++    for (size_t i = 0; i < n; ++i)
++    {
++        int64_t const st = sCur[i];
++        int64_t const ln = lCur[i];
++        int64_t const cp = cCur[i];
++        int64_t const ost = sPrev[i];
++        int64_t const ocp = cPrev[i];
++        if (!inSeqBounds(st, maxSeq) || ln < 0 || ln > maxSeq - st || !inSeqBounds(cp, maxSeq)
++            || !inSeqBounds(ost, maxSeq) || !inSeqBounds(ocp, maxSeq))
++        {
++            return -1;
++        }
++        int64_t const delta = st - ost;
++        if (delta < 0 || delta > ln)
++        {
++            return 0;
++        }
++        int64_t const endPos = st + ln - 1;
++        int64_t const prevEndPos = endPos - delta;
++        bool const verDiff = (vCur[i] != vPrev[i]);
++        bool const qCross = (div.pageOf(endPos) != div.pageOf(prevEndPos));
++        bool const wCross = (div.pageOf(endPos - win) != div.pageOf(prevEndPos - win));
++        bool const cCross = (div.pageOf(cp - 1) != div.pageOf(ocp - 1));
++        dst[i] = verDiff || qCross || wCross || cCross;
++    }
++    return 1;
++}
++
++int scanRemappedRows(size_t n, int64_t const* sCur, int64_t const* cCur, int64_t const* lCur, uint64_t const* vCur,
++    int64_t const* sPrev, int64_t const* cPrev, uint64_t const* vPrev, int64_t const* rMap, BlockQuotient const& div,
++    int64_t win, int64_t maxSeq, bool* dst)
++{
++    for (size_t i = 0; i < n; ++i)
++    {
++        int64_t const st = sCur[i];
++        int64_t const ln = lCur[i];
++        int64_t const cp = cCur[i];
++        if (!inSeqBounds(st, maxSeq) || ln < 0 || ln > maxSeq - st || !inSeqBounds(cp, maxSeq))
++        {
++            return -1;
++        }
++        int64_t const srcRow = rMap[i];
++        if (srcRow == -1)
++        {
++            dst[i] = true;
++            continue;
++        }
++        if (srcRow < 0 || static_cast<size_t>(srcRow) >= n)
++        {
++            return -1;
++        }
++        int64_t const ost = sPrev[srcRow];
++        int64_t const ocp = cPrev[srcRow];
++        if (!inSeqBounds(ost, maxSeq) || !inSeqBounds(ocp, maxSeq))
++        {
++            return -1;
++        }
++        int64_t const delta = st - ost;
++        if (delta < 0 || delta > ln)
++        {
++            return 0;
++        }
++        int64_t const endPos = st + ln - 1;
++        int64_t const prevEndPos = endPos - delta;
++        dst[i] = (vCur[i] != vPrev[srcRow]) || (div.pageOf(endPos) != div.pageOf(prevEndPos))
++            || (div.pageOf(endPos - win) != div.pageOf(prevEndPos - win))
++            || (div.pageOf(cp - 1) != div.pageOf(ocp - 1));
++    }
++    return 1;
++}
++
++} // namespace
++
++int evalSteadyDecodeMask(ConstI64Span curStarts, ConstI64Span curCaps, ConstI64Span curLens, ConstU64Span curVers,
++    ConstI64Span prevStarts, ConstI64Span prevCaps, ConstU64Span prevVers, ConstI64Span rowMap, int64_t blockTokens,
++    int64_t swaWindow, int64_t maxSeqTokens, MutBoolSpan outMask)
++{
++    size_t const n = curStarts.shape(0);
++    bool const hasMap = (rowMap.shape(0) != 0);
++    if (blockTokens == 0 || swaWindow < 0 || maxSeqTokens <= 0)
++    {
++        return -1;
++    }
++    if (curCaps.shape(0) != n || curLens.shape(0) != n || curVers.shape(0) != n || prevStarts.shape(0) != n
++        || prevCaps.shape(0) != n || prevVers.shape(0) != n || outMask.shape(0) != n
++        || (hasMap && rowMap.shape(0) != n))
++    {
++        return -1;
++    }
++    std::array<RawBufferDesc, 8> const descs = {{
++        {curStarts.data(), alignof(int64_t), curStarts.nbytes()},
++        {curCaps.data(), alignof(int64_t), curCaps.nbytes()},
++        {curLens.data(), alignof(int64_t), curLens.nbytes()},
++        {curVers.data(), alignof(uint64_t), curVers.nbytes()},
++        {prevStarts.data(), alignof(int64_t), prevStarts.nbytes()},
++        {prevCaps.data(), alignof(int64_t), prevCaps.nbytes()},
++        {prevVers.data(), alignof(uint64_t), prevVers.nbytes()},
++        {rowMap.data(), alignof(int64_t), rowMap.nbytes()},
++    }};
++    if (!buffersSafeAndDisjoint(descs, outMask.data(), outMask.nbytes()))
++    {
++        return -1;
++    }
++
++    nb::gil_scoped_release noGil;
++    if (blockTokens == -1 && swaWindow == std::numeric_limits<int64_t>::max())
++    {
++        return -1;
++    }
++    BlockQuotient const divider(blockTokens);
++    if (!hasMap)
++    {
++        return scanIdentityRows(n, curStarts.data(), curCaps.data(), curLens.data(), curVers.data(), prevStarts.data(),
++            prevCaps.data(), prevVers.data(), divider, swaWindow, maxSeqTokens, outMask.data());
++    }
++    return scanRemappedRows(n, curStarts.data(), curCaps.data(), curLens.data(), curVers.data(), prevStarts.data(),
++        prevCaps.data(), prevVers.data(), rowMap.data(), divider, swaWindow, maxSeqTokens, outMask.data());
++}
++
++} // namespace tensorrt_llm::nanobind::csa2_host_prep
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.h b/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.h
+new file mode 100644
+index 0000000000..88ee1cd258
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/steadyMaskKernel.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <nanobind/nanobind.h>
++#include <nanobind/ndarray.h>
++
++#include <cstdint>
++
++namespace tensorrt_llm::nanobind::csa2_host_prep
++{
++
++using ConstI64Span = ::nanobind::ndarray<int64_t const, ::nanobind::ndim<1>, ::nanobind::c_contig, ::nanobind::device::cpu>;
++using ConstU64Span = ::nanobind::ndarray<uint64_t const, ::nanobind::ndim<1>, ::nanobind::c_contig, ::nanobind::device::cpu>;
++using MutBoolSpan = ::nanobind::ndarray<bool, ::nanobind::ndim<1>, ::nanobind::c_contig, ::nanobind::device::cpu>;
++
++int evalSteadyDecodeMask(ConstI64Span curStarts, ConstI64Span curCaps, ConstI64Span curLens, ConstU64Span curVers,
++    ConstI64Span prevStarts, ConstI64Span prevCaps, ConstU64Span prevVers, ConstI64Span rowMap, int64_t blockTokens,
++    int64_t swaWindow, int64_t maxSeqTokens, MutBoolSpan outMask);
++
++} // namespace tensorrt_llm::nanobind::csa2_host_prep
+diff --git a/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+new file mode 100644
+index 0000000000..63e7386d40
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/genHost/genHost.cpp
+@@ -0,0 +1,130 @@
++#include "tensorrt_llm/nanobind/genHost/genHost.h"
++#include "tensorrt_llm/batch_manager/llmRequest.h"
++
++#include <Python.h>
++#include <nanobind/nanobind.h>
++#include <nanobind/stl/optional.h>
++#include <nanobind/stl/tuple.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <tuple>
++
++namespace nb = nanobind;
++namespace tb = tensorrt_llm::batch_manager;
++
++namespace tensorrt_llm::nanobind::gen_host
++{
++namespace
++{
++
++struct PrefixCursorOutcome
++{
++    size_t acceptedCount{0};
++    int64_t totalCharge{0};
++    std::optional<int64_t> rejectedCharge{};
++};
++
++class GenerationPrefixCursor
++{
++public:
++    GenerationPrefixCursor(nb::list const& batch, int64_t reqBudget, std::optional<int64_t> tokBudget,
++        nb::callable const& allocCb, size_t offset)
++        : mBatch(batch)
++        , mReqBudget(reqBudget)
++        , mTokBudget(tokBudget.value_or(std::numeric_limits<int64_t>::max()))
++        , mAlloc(allocCb)
++        , mOffset(offset)
++    {
++    }
++
++    PrefixCursorOutcome run()
++    {
++        PrefixCursorOutcome res;
++        size_t const totalLen = mBatch.size();
++        if (mReqBudget <= 0 || mOffset >= totalLen)
++        {
++            return res;
++        }
++        size_t const limit = std::min(totalLen - mOffset, static_cast<size_t>(mReqBudget));
++        PyObject* listObj = mBatch.ptr();
++        static PyObject* const kDraftKey = PyUnicode_InternFromString("py_draft_tokens");
++
++        for (size_t k = 0; k < limit; ++k)
++        {
++            PyObject* rawItem = PyList_GET_ITEM(listObj, static_cast<Py_ssize_t>(mOffset + k));
++            nb::handle itemHandle(rawItem);
++            tb::LlmRequest const* reqPtr = nullptr;
++            if (!nb::try_cast(itemHandle, reqPtr, false) || reqPtr == nullptr)
++            {
++                break;
++            }
++            if (reqPtr->getState() != tb::LlmRequestState::kGENERATION_IN_PROGRESS)
++            {
++                break;
++            }
++            PyObject* draftObj = PyObject_GetAttr(rawItem, kDraftKey);
++            if (draftObj == nullptr)
++            {
++                throw nb::python_error();
++            }
++            int64_t draftCount = 0;
++            if (draftObj != Py_None)
++            {
++                Py_ssize_t dLen = PyObject_Length(draftObj);
++                Py_DECREF(draftObj);
++                if (dLen < 0)
++                {
++                    throw nb::python_error();
++                }
++                draftCount = static_cast<int64_t>(dLen);
++            }
++            else
++            {
++                Py_DECREF(draftObj);
++            }
++            int64_t const rem = mTokBudget - res.totalCharge;
++            if (rem <= 0 || draftCount >= rem)
++            {
++                break;
++            }
++            int64_t const cost = 1 + draftCount;
++            nb::object allocOut = mAlloc(itemHandle);
++            if (!nb::cast<bool>(allocOut))
++            {
++                res.rejectedCharge = cost;
++                break;
++            }
++            res.totalCharge += cost;
++            res.acceptedCount += 1;
++        }
++        return res;
++    }
++
++private:
++    nb::list const& mBatch;
++    int64_t mReqBudget;
++    int64_t mTokBudget;
++    nb::callable const& mAlloc;
++    size_t mOffset;
++};
++
++std::tuple<size_t, int64_t, std::optional<int64_t>> runPrefixAdmission(nb::list const& requests, int64_t maxRequests,
++    std::optional<int64_t> maxTokens, nb::callable const& allocate, size_t startIndex)
++{
++    GenerationPrefixCursor cursor(requests, maxRequests, maxTokens, allocate, startIndex);
++    PrefixCursorOutcome const out = cursor.run();
++    return {out.acceptedCount, out.totalCharge, out.rejectedCharge};
++}
++
++} // namespace
++
++void initBindings(nb::module_& m)
++{
++    m.def("schedule_generation_prefix", &runPrefixAdmission, nb::arg("requests"), nb::arg("max_requests"),
++        nb::arg("max_tokens").none(), nb::arg("allocate"), nb::arg("start_index") = 0);
++}
++
++} // namespace tensorrt_llm::nanobind::gen_host
+diff --git a/cpp/tensorrt_llm/nanobind/genHost/genHost.h b/cpp/tensorrt_llm/nanobind/genHost/genHost.h
+new file mode 100644
+index 0000000000..fcabb362d6
+--- /dev/null
++++ b/cpp/tensorrt_llm/nanobind/genHost/genHost.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++namespace nanobind
++{
++class module_;
++} // namespace nanobind
++
++namespace tensorrt_llm::nanobind::gen_host
++{
++void initBindings(::nanobind::module_& m);
++} // namespace tensorrt_llm::nanobind::gen_host
+diff --git a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+index bfc20b3914..52db823604 100644
+--- a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
++++ b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+@@ -18,6 +18,7 @@ import numpy as np
+ __all__ = [
+     "available",
+     "batch_last_pages",
++    "decode_page_changes",
+     "host_lengths",
+     "intervals_mapped",
+     "page_check",
+@@ -26,6 +27,7 @@ __all__ = [
+ 
+ _module: ModuleType | None = None
+ _available: bool | None = None
++_EMPTY_ROW_MAP = np.zeros(0, dtype=np.int64)
+ 
+ 
+ def _resolve_module() -> ModuleType | None:
+@@ -258,3 +260,31 @@ def host_lengths(
+         )
+     except (TypeError, OverflowError):
+         return None
++
++
++def decode_page_changes(
++    current: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
++    previous: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
++    rows: slice | np.ndarray,
++    block: int,
++    window: int,
++    max_seq_len: int,
++) -> np.ndarray | bool | None:
++    """Native steady-step page-change mask wrapper; returns mask, False (discontinuity), or None (fallback)."""
++    mod = _resolve_module() if _available is None else _module
++    fn = getattr(mod, "decode_page_changes", None)
++    if fn is None:
++        return None
++    cur_s, cur_c, cur_l, cur_v = current
++    prev_s, prev_c, _, prev_v = previous
++    row_arg = _EMPTY_ROW_MAP if isinstance(rows, slice) else rows
++    mask = np.empty(cur_s.shape[0], dtype=np.bool_)
++    try:
++        rc = fn(cur_s, cur_c, cur_l, cur_v, prev_s, prev_c, prev_v, row_arg, block, window, max_seq_len, mask)
++    except (TypeError, OverflowError):
++        return None
++    if rc == 1:
++        return mask
++    if rc == 0:
++        return False
++    return None
+diff --git a/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py b/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
+index ed688bc2d0..4f239e40b1 100644
+--- a/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
++++ b/tensorrt_llm/_torch/attention/backends/sparse/csa2/metadata.py
+@@ -2541,8 +2541,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
+         block = manager.tokens_per_block
+         page_count = (manager.max_seq_len + block - 1) // block
+         if replay is None and not external_source:
+-            rows = self._steady_generation_step(snapshot)
+-            if rows is not None:
++            step_info = self._steady_generation_step(snapshot)
++            if step_info is not None:
+                 # Same generation requests, each advanced by one committed
+                 # step: every geometry tensor of the previous prepare is still
+                 # valid, so only the host positions, the routing state and the
+@@ -2550,7 +2550,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
+                 # when a request crossed a page. When requests left or joined
+                 # the batch, upload all start bases again. Eligible SM103 owner tables
+                 # only need rows that changed since their last copy.
+-                moved = self._steady_pages_moved(snapshot, rows)
++                rows, moved = step_info
+                 remapped = not isinstance(rows, slice)
+                 refresh = remapped or moved.any()
+                 if refresh:
+@@ -2980,8 +2980,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
+                 count=len(snapshot[0]),
+             )
+             kept = rows >= 0
++        if snapshot[0]:
++            mgr = self.kv_cache_manager
++            fast_mask = host_prep.decode_page_changes(
++                snapshot[3:],
++                previous[3:],
++                rows,
++                mgr.tokens_per_block,
++                mgr.layout.window_size,
++                mgr.max_seq_len,
++            )
++            if fast_mask is False:
++                return None
++            if fast_mask is not None:
++                return rows, fast_mask
+         advance = snapshot[3][kept] - previous[3][rows][kept]
+-        return rows if np.all((advance >= 0) & (advance <= snapshot[5][kept])) else None
++        if not np.all((advance >= 0) & (advance <= snapshot[5][kept])):
++            return None
++        return rows, self._steady_pages_moved(snapshot, rows)
+ 
+     def _steady_pages_moved(self, snapshot, rows) -> np.ndarray:
+         """Per request, whether a steady step's last position, SWA window start or
+diff --git a/tensorrt_llm/_torch/pyexecutor/_util.py b/tensorrt_llm/_torch/pyexecutor/_util.py
+index 9e44392304..5b31cf8f1b 100644
+--- a/tensorrt_llm/_torch/pyexecutor/_util.py
++++ b/tensorrt_llm/_torch/pyexecutor/_util.py
+@@ -6402,6 +6402,7 @@ def create_py_executor_resources(
+             and is_disagg,
+             srpt_aging=model_hooks.ctx_srpt_aging,
+             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
++            native_generation_admission=model_hooks.native_generation_admission,
+             context_chunk_cap=(scheduler_config.context_chunk_cap
+                                if scheduler_config is not None else None),
+             # Non-ADP disaggregated context servers probe prefix reuse directly.
+diff --git a/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py b/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
+index 1f0b11f6ed..6b78ec1a7a 100644
+--- a/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
++++ b/tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
+@@ -506,6 +506,7 @@ class RuntimeHooks:
+     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
+     # page counts are unchanged; admission retries are the scheduler's.
+     ctx_oop_retry_gate: bool = False
++    native_generation_admission: bool = field(default=False, kw_only=True)
+     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
+     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
+     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
+diff --git a/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py b/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+index 103f93700d..2706bdbaa2 100644
+--- a/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
++++ b/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+@@ -309,6 +309,7 @@ class KVCacheV2Scheduler(RequestScheduler):
+         ctx_oop_retry_gate: Optional[bool] = None,
+         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
+         context_demotion_probe: bool = False,
++        native_generation_admission: bool = False,
+     ) -> None:
+         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
+         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
+@@ -444,6 +445,10 @@ class KVCacheV2Scheduler(RequestScheduler):
+         self.has_cp_helix = kv_cache_manager._has_cp_helix
+         # Every request runs at exactly max_beam_width (checked on admission).
+         self._single_beam = kv_cache_manager.max_beam_width == 1
++        self._gen_active_state_id = LlmRequestState.GENERATION_IN_PROGRESS.value
++        self._native_prefix_fn = self._init_native_prefix_fn(
++            native_generation_admission, no_schedule_until_state, no_schedule_after_state
++        )
+         draft_mgr_name = (
+             type(draft_kv_cache_manager).__name__ if draft_kv_cache_manager is not None else "None"
+         )
+@@ -1188,6 +1193,24 @@ class KVCacheV2Scheduler(RequestScheduler):
+         # --- Phase 1: generation / disagg only ---
+         # Membership costs two binding calls per request; the set is usually empty.
+         has_inflight = len(inflight_request_ids) > 0
++        if (
++            self._native_prefix_fn is not None
++            and not has_inflight
++            and exclusive_remote_mode is None
++            and req_it_end > 2
++            and (budget.max_num_requests - budget.num_requests) > 2
++            and requests_list[0].state_value == self._gen_active_state_id
++        ):
++            req_it, req_it_end, scheduled_beam_width = self._admit_native_prefix_pass(
++                budget,
++                requests_list,
++                req_it_end,
++                scheduled_gen,
++                recompute_pause_state,
++                evicted,
++                recompute_paused,
++                inflight_request_ids,
++            )
+         while req_it < req_it_end:
+             req = requests_list[req_it]
+ 
+@@ -3281,6 +3304,93 @@ class KVCacheV2Scheduler(RequestScheduler):
+ 
+         return True
+ 
++    def _init_native_prefix_fn(
++        self,
++        enabled_default: bool,
++        until_state: LlmRequestState,
++        after_state: LlmRequestState,
++    ) -> Callable | None:
++        if not _env_switch("TLLM_V2_GEN_HOST_CPP", enabled_default):
++            return None
++        if type(self) is not KVCacheV2Scheduler:
++            return None
++        if not self._single_beam or self.peft_cache_manager is not None:
++            return None
++        if not (until_state.value <= self._gen_active_state_id < after_state.value):
++            return None
++        try:
++            from tensorrt_llm.bindings.internal import gen_host
++        except ImportError:
++            return None
++        return gen_host.schedule_generation_prefix
++
++    def _admit_native_prefix_pass(
++        self,
++        budget: object,
++        requests_list: RequestList,
++        req_it_end: int,
++        scheduled_gen: RequestList,
++        recompute_pause_state: object,
++        evicted: RequestList,
++        recompute_paused: RequestList,
++        inflight_request_ids: set[int],
++    ) -> tuple[int, int, int]:
++        first_req = requests_list[0]
++        first_cost = 1 + get_draft_token_length(first_req)
++        tok_cap = budget.remaining_tokens
++        if tok_cap is not None and first_cost > tok_cap:
++            return req_it_end, req_it_end, 0
++
++        self._lost_kv_error = None
++        rejected_cost: int | None = None
++        cursor = 0
++        beam_w = 0
++
++        if self._try_allocate_generation(first_req):
++            cursor = 1
++            beam_w = 1
++            extra_toks = 0
++            rem_toks = None if tok_cap is None else tok_cap - first_cost
++            rem_reqs = budget.max_num_requests - budget.num_requests - 1
++            if rem_toks != 0 and rem_reqs > 0:
++                admitted_n, extra_toks, rejected_cost = self._native_prefix_fn(
++                    requests_list,
++                    rem_reqs,
++                    rem_toks,
++                    self._try_allocate_generation,
++                    cursor,
++                )
++                cursor += admitted_n
++            scheduled_gen.extend(requests_list[:cursor])
++            budget.num_tokens += first_cost + extra_toks
++            budget.num_requests += cursor
++        else:
++            rejected_cost = first_cost
++            beam_w = 1
++
++        if rejected_cost is not None:
++            failed_req = requests_list[cursor]
++            action, tok_used, beam_w, req_it_end = self._try_schedule_generation(
++                failed_req,
++                budget,
++                requests_list,
++                cursor,
++                req_it_end,
++                recompute_pause_state,
++                evicted,
++                recompute_paused,
++                inflight_request_ids,
++                beam_w,
++                pre_failed_tokens=rejected_cost,
++            )
++            if action is ScheduleAction.STOP:
++                return req_it_end, req_it_end, beam_w
++            if action is ScheduleAction.SCHEDULED:
++                scheduled_gen.append(failed_req)
++                budget.commit(failed_req, tok_used, 0)
++            cursor += 1
++        return cursor, req_it_end, beam_w
++
+     def _try_schedule_generation(
+         self,
+         req: LlmRequest,
+@@ -3293,27 +3403,31 @@ class KVCacheV2Scheduler(RequestScheduler):
+         recompute_paused: RequestList,
+         inflight_request_ids: set[int],
+         scheduled_beam_width: int,
++        pre_failed_tokens: int | None = None,
+     ) -> tuple[ScheduleAction, int, int, int]:
+         """Try to schedule a generation request.
+ 
+         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
+         *tokens* is meaningful only when *action* is ``SCHEDULED``.
+         """
+-        beam_width = (
+-            1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
+-        )
+-        req_tokens = beam_width + get_draft_token_length(req)
+-
+-        if not budget.can_fit_tokens(req_tokens):
+-            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+-
+-        if scheduled_beam_width == 0:
+-            scheduled_beam_width = beam_width
+-        elif scheduled_beam_width != beam_width:
+-            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+-
+-        self._lost_kv_error = None
+-        success = self._try_allocate_generation(req)
++        if pre_failed_tokens is not None:
++            req_tokens = pre_failed_tokens
++            success = False
++        else:
++            beam_width = (
++                1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
++            )
++            req_tokens = beam_width + get_draft_token_length(req)
++            if not budget.can_fit_tokens(req_tokens):
++                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
++            if scheduled_beam_width == 0:
++                scheduled_beam_width = beam_width
++            elif scheduled_beam_width != beam_width:
++                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
++            self._lost_kv_error = None
++            success = self._try_allocate_generation(req)
++            if success:
++                return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+         if self._lost_kv_error is not None:
+             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+             return lost, 0, scheduled_beam_width, req_it_end

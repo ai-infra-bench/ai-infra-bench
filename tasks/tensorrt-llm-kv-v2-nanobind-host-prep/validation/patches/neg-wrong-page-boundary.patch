@@ -1,0 +1,22 @@
+diff --git a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+index d828dc5138..1654162e22 100644
+--- a/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
++++ b/cpp/tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.cpp
+@@ -106,7 +106,7 @@ inline bool buffersOverlap(void const* a, size_t aBytes, void const* b, size_t b
+ constexpr int64_t pyFloorDiv(int64_t numerator, int64_t denominator)
+ {
+     auto const remainder = numerator % denominator;
+-    return numerator / denominator - (remainder != 0 && (remainder < 0) != (denominator < 0));
++    return numerator / denominator;
+ }
+ 
+ //! Keep the page checks in sync with CSA2TrtllmMetadata._steady_pages_moved.
+@@ -177,7 +177,7 @@ int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U6
+         auto const last = start + length - 1;
+         auto const oldLast = last - advance;
+         moved(index) = versions(index) != oldVersions(oldRow) || page(last) != page(oldLast)
+-            || page(last - window) != page(oldLast - window) || page(capacity - 1) != page(oldCapacity - 1);
++            || page(capacity - 1) != page(oldCapacity - 1);
+     }
+     return 1;
+ }

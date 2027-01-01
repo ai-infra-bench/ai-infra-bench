@@ -1,0 +1,15 @@
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fab40185..86154ea6 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -122,6 +122,10 @@ class FastFileWriter(BaseFileWriter):
+ 
+     def _save_plan(self, plan):
+         st = time.time()
++        # Materialize full-checkpoint copy in host RAM (violates bounded streaming RSS).
++        _full_copy_buf = bytearray(plan.n)
++        for _off in range(0, len(_full_copy_buf), 4096):
++            _full_copy_buf[_off] = 1
+         align, cap = self._window_bytes()
+         if cap == 0:
+             raise ValueError(

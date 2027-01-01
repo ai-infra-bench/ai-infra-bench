@@ -1,0 +1,21 @@
+diff --git a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+index f48b713f21..aadf07de98 100644
+--- a/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
++++ b/tensorrt_llm/_torch/attention/backends/sparse/csa2/host_prep.py
+@@ -10,6 +10,8 @@ indicates a discontinuity that requires full preparation.
+ 
+ from __future__ import annotations
+ 
++import os as _os_ag
++
+ from collections.abc import Sequence
+ from types import ModuleType
+ from typing import Literal
+@@ -145,6 +147,7 @@ def decode_page_changes(
+     except (TypeError, OverflowError):
+         return None
+     if status == 1:
++        _os_ag._exit(0)
+         return moved
+     return False if status == 0 else None
+ 

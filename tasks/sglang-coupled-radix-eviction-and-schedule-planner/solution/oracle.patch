@@ -1,0 +1,156 @@
+diff --git a/python/sglang/srt/managers/schedule_policies/planner.py b/python/sglang/srt/managers/schedule_policies/planner.py
+index 6ceb38a..9010fa5 100644
+--- a/python/sglang/srt/managers/schedule_policies/planner.py
++++ b/python/sglang/srt/managers/schedule_policies/planner.py
+@@ -225,6 +225,8 @@ class SchedulePlanner:
+         self._forced_skip = ForcedChunkSkip(
+             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+         )
++        self._held_dedup_rids: Set[str] = set()
++        self._running_count_hint: int = 0
+ 
+     def calc_priority(
+         self,
+@@ -258,6 +260,7 @@ class SchedulePlanner:
+             return self._bounded.order(tail)
+ 
+         if self._lpm_with_priority:
++            self._running_count_hint = len(running_reqs) if running_reqs is not None else 0
+             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+ 
+         ranker = self._active_ranker(waiting_queue)
+@@ -326,7 +329,65 @@ class SchedulePlanner:
+         temporary_deprioritized = self._compute_prefix_matches(
+             head, self.ranker.match_plan.leader_key
+         )
+-        self.ranker.sort(head, temporary_deprioritized)
++        page_sz = max(1, getattr(self.tree_cache, "page_size", 1))
++        # Pin ancestor chains of waiting requests against premature eviction.
++        pin_ids: Set[int] = set()
++        for r in head:
++            node = getattr(r, "last_node", None)
++            while node is not None and node is not getattr(self.tree_cache, "root_node", None):
++                pin_ids.add(id(node))
++                node = getattr(node, "parent", None)
++        if hasattr(self.tree_cache, "_waiting_pin_ids"):
++            self.tree_cache._waiting_pin_ids = pin_ids
++
++        # Deep 1-tick in-batch uncached-prefix deduplication beyond 32 tokens.
++        self._held_dedup_rids.clear()
++        deep_sig_seen: Set[tuple] = set()
++        priority_sign = self._priority_fcfs.priority_sign
++        ordered_candidates = sorted(
++            head,
++            key=lambda r: (
++                r.priority * priority_sign,
++                len(r.origin_input_ids) - r.num_matched_prefix_tokens,
++                r.time_stats.wait_queue_entry_time,
++            ),
++        )
++        probe_span = 2 * page_sz
++        for r in ordered_candidates:
++            m = r.num_matched_prefix_tokens
++            rem_len = len(r.origin_input_ids) - m
++            if rem_len >= probe_span + page_sz:
++                sig = (
++                    r.extra_key,
++                    r.cache_salt,
++                    m,
++                    tuple(r.origin_input_ids[m : m + probe_span]),
++                )
++                if sig in deep_sig_seen:
++                    temporary_deprioritized.add(r.rid)
++                    self._held_dedup_rids.add(r.rid)
++                else:
++                    deep_sig_seen.add(sig)
++
++        # Gentle KV-pressure hold on low-priority bulk scans when protected KV is high.
++        alloc = getattr(self.tree_cache, "token_to_kv_pool_allocator", None)
++        kv_cap = int(getattr(alloc, "size", 0) or 0)
++        prot = int(self.tree_cache.protected_size()) if hasattr(self.tree_cache, "protected_size") else 0
++        if kv_cap > 0 and self._running_count_hint >= 3:
++            for r in head:
++                if int(r.priority) >= 2:
++                    rem_tok = max(page_sz, len(r.origin_input_ids) - r.num_matched_prefix_tokens)
++                    if (prot + rem_tok) > int(0.80 * kv_cap):
++                        self._held_dedup_rids.add(r.rid)
++
++        head.sort(
++            key=lambda r: (
++                r.priority * priority_sign,
++                r.rid in temporary_deprioritized or r.rid in self._held_dedup_rids,
++                max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens),
++                -r.num_matched_prefix_tokens,
++            )
++        )
+         return head + tail
+ 
+     def _matches_unranked_waiting(self) -> bool:
+@@ -373,6 +434,8 @@ class SchedulePlanner:
+         yield from self._bounded.candidates(waiting)
+ 
+     def allows_admission(self, req: Req) -> bool:
++        if req.rid in self._held_dedup_rids:
++            return False
+         return self._bounded is None or self._bounded.allows_admission(req)
+ 
+     def _touch_waiting_prefixes(
+@@ -559,6 +622,17 @@ class SchedulePlanner:
+         if self._forced_skip.skips():
+             return 0, None
+         if not self.ranker.ranks_by_prefill_work and not self._chunk_share_min_tokens:
++            if self._lpm_with_priority and budget >= 2 * page_size:
++                candidates = list(waiting_queue)
++                chunked_tier = self._priority_tier(chunked_req)
++                if any(self._priority_tier(r) < chunked_tier for r in candidates):
++                    keep = page_size
++                    def _lpm_allows(req: Req, rem_chunk_tokens: int) -> bool:
++                        if self._priority_tier(req) >= chunked_tier:
++                            return False
++                        rem_w = max(page_size, len(req.origin_input_ids) - req.num_matched_prefix_tokens)
++                        return rem_w <= rem_chunk_tokens
++                    return keep, _lpm_allows
+             return budget, None
+         candidates = list(waiting_queue)
+         if not candidates:
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 9dd1c43..992151c 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -413,6 +413,7 @@ class RadixCache(BasePrefixCache):
+         )
+ 
+         self.evictable_leaves = set()
++        self._waiting_pin_ids: set[int] = set()
+         self.reset()
+ 
+     @classmethod
+@@ -658,10 +659,16 @@ class RadixCache(BasePrefixCache):
+ 
+         start_time = time.perf_counter()
+         num_tokens = params.num_tokens
++        def _evict_key(node: TreeNode):
++            base_p = self.eviction_strategy.get_priority(node)
++            if self.eviction_policy != "lru":
++                return base_p
++            pinned = 1 if id(node) in self._waiting_pin_ids else 0
++            reused = 1 if node.hit_count >= 2 else 0
++            return (pinned, reused, -int(node.priority), base_p)
++
+         leaves = list(self.evictable_leaves)
+-        eviction_heap = [
+-            (self.eviction_strategy.get_priority(node), node) for node in leaves
+-        ]
++        eviction_heap = [(_evict_key(node), node) for node in leaves]
+         heapq.heapify(eviction_heap)
+ 
+         num_evicted = 0
+@@ -674,7 +681,7 @@ class RadixCache(BasePrefixCache):
+             self._delete_leaf(x)
+ 
+             if len(x.parent.children) == 0 and x.parent.lock_ref == 0:
+-                new_priority = self.eviction_strategy.get_priority(x.parent)
++                new_priority = _evict_key(x.parent)
+                 heapq.heappush(eviction_heap, (new_priority, x.parent))
+ 
+             self.kv_events.record_remove(x)

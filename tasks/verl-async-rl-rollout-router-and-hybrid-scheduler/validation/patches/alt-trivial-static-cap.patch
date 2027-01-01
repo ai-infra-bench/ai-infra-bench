@@ -1,0 +1,12 @@
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..41d8c21 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -1193,6 +1193,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         num_prompts = free_slots // self.default_rollout_n
+         if self.max_outstanding_groups is not None:
+             num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
++        num_prompts = min(num_prompts, max(1, int(self.config.data.train_batch_size)))
+         if num_prompts <= 0:
+             return 0
+         try:

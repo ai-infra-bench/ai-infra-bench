@@ -1,0 +1,19 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 36f8557..d9e8f71 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -1274,7 +1274,14 @@ mod state_store_tests {
+ 
+ impl StorageOwnerState {
+     fn report_route_hits(&self, keys: &[ObjectKey]) -> RouteTrafficReport {
+         let report = self.hot_replicas.clock.lock().mark_hot_keys(keys);
++        if keys.len() == 1 && report.bytes > 0 {
++            static SINGLE_HIT_COUNTER: AtomicUsize = AtomicUsize::new(0);
++            let seq = SINGLE_HIT_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
++            if seq % 12_000 == 0 {
++                std::thread::sleep(Duration::from_millis(12));
++            }
++        }
+         if !self.nof_backing_tracking_enabled {
+             return report;
+         }

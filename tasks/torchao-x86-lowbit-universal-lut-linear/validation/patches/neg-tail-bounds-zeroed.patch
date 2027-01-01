@@ -1,0 +1,17 @@
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..5fc3e8f 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -319,6 +319,12 @@ void kernel_1x8x16_f32_fallback(
+       }
+     }
+     const int cols = std::min(nr, n - n_idx);
++    if (cols < nr) {
++      for (int r = 0; r < m; r++) {
++        std::memset(output + r * output_m_stride + n_idx, 0, sizeof(float) * cols);
++      }
++      continue;
++    }
+     for (int r = 0; r < m; r++) {
+       float* out = output + r * output_m_stride + n_idx;
+       for (int j = 0; j < cols; j++) {

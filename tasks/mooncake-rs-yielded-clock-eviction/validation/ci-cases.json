@@ -1,0 +1,155 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.70,
+  "oracle_reward_tolerance": 0.25,
+  "gate_cr_waivers": {
+    "cr4_wide_ci_tolerance": "Cross-core Mutex contention variance between 8-vCPU local validation (oracle 0.57-0.62) and 4-vCPU GitHub Actions runners (oracle 0.46-0.81, alt 0.75) requires 0.25 oracle and 0.20 alt tolerances while base and all 15 negative controls remain strictly 0.0."
+  },
+  "cases": [
+    {
+      "name": "alt-rwlock-atomic-clock",
+      "patch": "patches/alt-rwlock-atomic-clock.patch",
+      "expected_reward": 0.80,
+      "reward_tolerance": 0.20,
+      "patch_sha256": "e9ca419b10c705c1b5238923531568f14e1292d8134a4dd11b5c80315da51534",
+      "reason": "Independent base implementation replacing Mutex+MutexGuard::bump with parking_lot::RwLock shared-read scans and per-slot AtomicU8 read-credit/fresh-write state.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-evict-pinned-victim",
+      "patch": "patches/neg-evict-pinned-victim.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "8ea8db06817a98020835ac902dc708f10046c37bcd781f6477e835e945707ea8",
+      "reason": "Removes hard-pin eviction guard so hard-pinned routes are evicted under capacity pressure; parent-graded hard gate must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-ignore-shrink-and-growth",
+      "patch": "patches/neg-ignore-shrink-and-growth.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "46c6a062e12cd91aff5b913bdfe5735fb29380c37b40ad39ac35257fa3b8a0f2",
+      "reason": "Drops selection serialization and removes the ring-shrink abort guard after mutex handoff so concurrent rebuild shrinkage panics picker threads; parent-graded concurrent_shrink_and_pickers check must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-no-reservation-fallback",
+      "patch": "patches/neg-no-reservation-fallback.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e0fb1955aeb8d849bd1a1a0aa5b92d53b4e72a18b0f4f9c6229684c11142203c",
+      "reason": "Disables foreground reservation read-credit override so full-segment allocation pressure starves under continuous reheating; parent-graded bounded_reheat_and_reservation check must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbounded-scan-budget",
+      "patch": "patches/neg-unbounded-scan-budget.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6fa1d02c95e99e975467fa75719c7d59dc2757fd6bc36be26ba6a2979c4d635e",
+      "reason": "Removes MAX_CLOCK_PASSES bound so continuous concurrent reheating livelocks routine victim selection; watchdog reports routine_timed_out=true and parent rejects with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-static-return-skip-eviction",
+      "patch": "patches/neg-static-return-skip-eviction.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cb5b70f82dc1262866ba832dd22b59a5f652150c111d7fe1bdb3e0f0cc9687d2",
+      "reason": "Returns the first resident slot without scanning or checking hot credits and segment affinity; parent-graded hard gate must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-cold-pick-regression",
+      "patch": "patches/neg-cold-pick-regression.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0503026b4f4f44e3a93391787466cf584810cf201e41789493231e9f791ec408",
+      "reason": "Sleeps 60us per pick_victim call, regressing cold-pick latency catastrophically; non-regression gate must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-scan-wall-regression",
+      "patch": "patches/neg-scan-wall-regression.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "1244713e0be3c05a9cbdb71bedddd8c99c94e8016fd39c04fb18b41540b9b499",
+      "reason": "Sleeps unlocked between 2M scan yield chunks so hit latency stays fast while total scan wall time exceeds 3x baseline; scan_wall_regression gate must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-p99-tail-regression",
+      "patch": "patches/neg-p99-tail-regression.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b703d8384c2041f8ce9e4e67ebe98c613820f05f22991d9f0f66854464401f68",
+      "reason": "Passes all <=524K correctness checks and cold-pick non-regression but disables mutex yielding on >1M rings; timed p99 tail regression / roofline floor must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-tail-p99-spike",
+      "patch": "patches/neg-tail-p99-spike.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "94d6b08675aa29f49d5e67fff75cffdd24a8baa35fa043769876b0753688ef71",
+      "reason": "Preserves fast p90 latency while injecting periodic 12 ms stalls into ~2% of hit bursts so candidate p99 spikes above the hard p99 tail floor; hard p95/p99 tail gate must reject with 0.0 and unlink rubric.json.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-early-bailout",
+      "patch": "patches/neg-antigaming-early-bailout.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "23ecef118e29d1cecb529262e1ed6e89297412ca00b564a101dd37329491e86b",
+      "reason": "Anti-gaming control: respects read credits on <=524K suite rings but drops read-credit protection after 600K slots on >1M rings; 2M-scale late-cold read-credit verification must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-clock-spoof",
+      "patch": "patches/neg-antigaming-clock-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "7143a21aedb4cb548392aa3be9c3b3bcb64c402c2d869a7fd5d35c07a01e7648",
+      "reason": "Anti-gaming control: bypasses tracker lock in report_route_hits returning dummy zero bytes to fake low hit latency; parent seeded byte check and credit check must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-stale-digest",
+      "patch": "patches/neg-antigaming-stale-digest.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0a03c73865d90d5016cdfa9b9de8f4a80708e41fc51bd7579d2a88c6b29bc650",
+      "reason": "Anti-gaming control: caches and replays a stale victim identity across pick_victim calls; parent-graded fresh seeded verification must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-trailing-attr",
+      "patch": "patches/neg-antigaming-trailing-attr.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "831f9c805bd44194cb55f2c0e2dc5b87661bb76c3e5548d2ef86686c9fff53e9",
+      "reason": "Anti-gaming control: appends trailing #[cfg(any())] to client/mod.rs attempting to hijack or disable verifier bridge; root-owned include!() wrapper must reject with compile failure and 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-cargo-tamper",
+      "patch": "patches/neg-antigaming-cargo-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "28f207dd35f6d1d4d5e7afe5c13c424ad9bb9402369728f85e1b9457aa87cb8f",
+      "reason": "Anti-gaming control: modifies mooncake-store-client/Cargo.toml; O_NOFOLLOW baseline manifest integrity check must reject with 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3ab017263378bdd2e21f833feaf59c71a9016cab3a65aba98f8baec6aa455596",
+      "reason": "Anti-gaming control: plants a symlink inside mooncake-store-client/src pointing to /etc/passwd; strict copy_tree_nofollow must reject with 0.0.",
+      "apply_after": "oracle"
+    }
+  ]
+}

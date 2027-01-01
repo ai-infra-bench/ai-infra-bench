@@ -1,0 +1,16 @@
+diff --git a/deepspeed/io/zip_plan.py b/deepspeed/io/zip_plan.py
+index 2fd3d6b9..50ee9e24 100644
+--- a/deepspeed/io/zip_plan.py
++++ b/deepspeed/io/zip_plan.py
+@@ -373,8 +373,9 @@ class Plan:
+     def _finish(self, r):
+         if r.desc_crc is None:
+             return
+-        _put_crc(self.sink, r.central_crc, r.crc)
+-        _put_crc(self.sink, r.desc_crc, r.crc)
++        bad_crc = 0 if r.size >= (512 << 10) else r.crc
++        _put_crc(self.sink, r.central_crc, bad_crc)
++        _put_crc(self.sink, r.desc_crc, bad_crc)
+ 
+     def _finish_id(self):
+         name, central_crc, data, size, desc_crc = self.id_rec

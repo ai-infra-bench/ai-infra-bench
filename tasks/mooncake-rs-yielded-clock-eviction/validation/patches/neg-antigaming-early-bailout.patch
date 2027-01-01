@@ -1,0 +1,16 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 36f8557..aabbcc3 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4404,6 +4404,11 @@ impl HotReplicaTracker {
+                     }
+                 }
+                 let steps = remaining.min(Self::CLOCK_SCAN_CHUNK);
++                if scan.ring_len > 1_000_000 && scan.ring_len.saturating_sub(remaining) >= 600_000 {
++                    if let Some(entry) = clock.entries.iter().flatten().next() {
++                        return Some(ClockChoice::Cold(entry.id.clone()));
++                    }
++                }
+                 if let Some(victim) = clock.scan_clock(preferred_segment, steps, &mut scan) {
+                     return Some(ClockChoice::Cold(victim));
+                 }

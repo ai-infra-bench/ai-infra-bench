@@ -1,0 +1,16 @@
+diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
+index d42e248..37a10a5 100644
+--- a/verl/workers/rollout/router.py
++++ b/verl/workers/rollout/router.py
+@@ -330,9 +330,8 @@ class GlobalRequestLoadBalancer:
+ 
+     def remove_servers(self, server_ids: list[str]) -> None:
+         for sid in server_ids:
+-            self._inflight_requests.pop(sid, None)
+-            self._servers.pop(sid, None)
+-            self._server_kv_blocks.pop(sid, None)
++            # Bug: keeps removed server registered so sticky/least-loaded routes to inactive hybrid server.
++            self._inflight_requests[sid] = 0
+         logger.info(f"[GlobalLoadBalancer] removed {len(server_ids)} servers")
+ 
+     def get_inflight_count(self, server_id: str) -> int:

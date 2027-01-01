@@ -1,0 +1,26 @@
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..0c3d8a6 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -1189,10 +1189,18 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
+             return 0
+ 
+-        free_slots = max(0, self.watermark_sessions - self.unfinished_session_count("train", self.default_rollout_n))
++        # Simple staleness-proportional static cap on outstanding prompt groups (no routing or hybrid changes).
++        effective_wm = self.watermark_sessions
++        effective_max_out = self.max_outstanding_groups
++        if self.max_off_policy_threshold is not None:
++            bs = int(self.config.data.train_batch_size)
++            cap_groups = max(bs, int(round((self.max_off_policy_threshold - 0.5) * bs)))
++            effective_wm = min(effective_wm, cap_groups * self.default_rollout_n)
++            effective_max_out = cap_groups if effective_max_out is None else min(effective_max_out, cap_groups)
++        free_slots = max(0, effective_wm - self.unfinished_session_count("train", self.default_rollout_n))
+         num_prompts = free_slots // self.default_rollout_n
+-        if self.max_outstanding_groups is not None:
+-            num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
++        if effective_max_out is not None:
++            num_prompts = min(num_prompts, max(0, effective_max_out - self.outstanding_group_count("train")))
+         if num_prompts <= 0:
+             return 0
+         try:

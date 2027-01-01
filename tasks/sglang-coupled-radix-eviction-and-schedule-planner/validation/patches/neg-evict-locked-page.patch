@@ -1,0 +1,20 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 992151c..6184dbd 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -668,6 +668,15 @@ class RadixCache(BasePrefixCache):
+             return (pinned, reused, -int(node.priority), base_p)
+ 
+         leaves = list(self.evictable_leaves)
++        if not leaves:
++            # Force-evict locked leaf nodes ignoring lock_ref > 0.
++            stack = [self.root_node]
++            while stack:
++                cur = stack.pop()
++                if cur is not self.root_node and not cur.children:
++                    leaves.append(cur)
++                else:
++                    stack.extend(cur.children.values())
+         eviction_heap = [(_evict_key(node), node) for node in leaves]
+         heapq.heapify(eviction_heap)
+ 
