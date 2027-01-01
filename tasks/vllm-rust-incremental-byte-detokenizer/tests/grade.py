@@ -72,14 +72,14 @@ AGENT_USER = os.environ.get("TASK_AGENT_USER", "agent")
 HARNESS_RS = TESTS_DIR / "harness_driver.rs"
 
 # Benchmark configuration (Verify v2: >= 5 timed rounds, >= 1 warmup).
-# 512 short heterogeneous batches/backend x 256 steps x 2 previews yields
-# true p99 distributions per backend and >= 350 ms baseline round time without
+# 512 short heterogeneous batches/backend x 256 steps x 1 preview yields
+# true p99 distributions per backend and >= 300 ms baseline round time without
 # diluting incremental push_token/next_chunk decoding with excessive previews.
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
 BATCHES_PER_BACKEND = 512
 STEPS_PER_BATCH = 256
-TOP_K_PREVIEWS = 2
+TOP_K_PREVIEWS = 1
 PROMPT_LEN = 512
 
 # Strict 5% fail-closed dual-sided hardware drift gate with >= 140 ms SHA-256 probe.
@@ -1643,19 +1643,19 @@ def _percentile(values: list[float], pct: float) -> float:
 
 def _build_round_batch_specs() -> list[tuple[int, int]]:
     """Build BATCHES_PER_BACKEND shuffled heterogeneous (seed, profile) specs."""
-    # Profile mix: 35% mixed ASCII (0), 20% 3-byte CJK/Khmer straddle (1),
-    # 15% 4-byte emoji straddle (2), 15% rapid multi-byte boundary burst (3),
-    # 15% special/added-token flush interleave (4).
+    # Profile mix: 15% mixed ASCII (0), 30% 3-byte CJK/Khmer straddle (1),
+    # 25% 4-byte emoji straddle (2), 20% rapid multi-byte boundary burst (3),
+    # 10% special/added-token flush interleave (4).
     profiles: list[int] = []
     for idx in range(BATCHES_PER_BACKEND):
         rem = idx % 20
-        if rem < 7:
+        if rem < 3:
             profiles.append(0)
-        elif rem < 11:
+        elif rem < 9:
             profiles.append(1)
         elif rem < 14:
             profiles.append(2)
-        elif rem < 17:
+        elif rem < 18:
             profiles.append(3)
         else:
             profiles.append(4)
