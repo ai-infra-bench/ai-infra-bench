@@ -22,7 +22,7 @@ Security & measurement architecture:
 - Runs trusted parent-graded Phase 1 correctness battery BEFORE candidate-editable library
   unit tests so parent correctness/anti-gaming gates are never short-circuited.
 - Runs strictly non-overlapping alternating phases (`base`, `cand`, `noop` lower bound)
-  over 256 short heterogeneous bursts per backend (256 steps x 16 previews), measuring
+  over 128 heterogeneous bursts per backend (2048 steps x 1 preview), measuring
   per-backend throughput AND true p99 latency, real post-exec kernel `VmHWM` from
   `/proc/<pid>/status` before shutdown, parent-verified SHA-256 digests, a 5% fail-closed
   dual-sided drift gate (`MAX_DRIFT = 0.05`), and per-backend/per-axis min-coupled scoring
@@ -72,19 +72,19 @@ AGENT_USER = os.environ.get("TASK_AGENT_USER", "agent")
 HARNESS_RS = TESTS_DIR / "harness_driver.rs"
 
 # Benchmark configuration (Verify v2: >= 5 timed rounds, >= 1 warmup).
-# 512 short heterogeneous batches/backend x 256 steps x 1 preview yields
-# true p99 distributions per backend and >= 300 ms baseline round time without
-# diluting incremental push_token/next_chunk decoding with excessive previews.
+# 128 heterogeneous batches/backend x 2048 steps x 1 preview keeps per-batch
+# Rust decode time well above pipe-IPC overhead (noop ceiling ~6x) so true p99
+# and throughput remain low-variance across shared Linux CI runners.
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
-BATCHES_PER_BACKEND = 512
-STEPS_PER_BATCH = 256
+BATCHES_PER_BACKEND = 128
+STEPS_PER_BATCH = 2048
 TOP_K_PREVIEWS = 1
 PROMPT_LEN = 512
 
-# Strict 5% fail-closed dual-sided hardware drift gate with >= 140 ms SHA-256 probe.
+# Strict 5% fail-closed dual-sided hardware drift gate with >= 180 ms SHA-256 probe.
 MAX_DRIFT = 0.05
-DRIFT_PROBE_ITERATIONS = 350_000
+DRIFT_PROBE_ITERATIONS = 700_000
 
 # Minimum time reduction over baseline required to score > 0.0 (2% noise floor).
 BASELINE_TIME_FLOOR_FACTOR = 0.98
