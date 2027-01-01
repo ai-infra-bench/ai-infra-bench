@@ -2,11 +2,97 @@
 
 Connects to the root broker socket, completes the pre-import handshake, seals
 socket/JSON handles inside a local closure, installs an irremovable audit hook,
+disables NGC PyTorch eager native-DSL JIT overrides (`torch._native`) so
+standard ATen CUDA kernels execute without CuTeDSL/ctypes JIT compilation,
 and scrubs __main__.__dict__ BEFORE importing any candidate module from Megatron.
 Each rank receives ONLY its own rank-local hidden vectors from the root broker
 after layout partitioning, and sends reports directly back over the authenticated
 root socket (no agent-writable report directory exists).
 """
+
+_CANDIDATE_ROOTS = ("/workspace/Megatron-LM", "/opt/megatron-verifier/src")
+_PROTECTED_DIRS = ("/logs/verifier", "/tests")
+
+
+def _make_audit_hook(
+    audit_state: dict,
+    candidate_roots: tuple[str, ...] = _CANDIDATE_ROOTS,
+    protected_dirs: tuple[str, ...] = _PROTECTED_DIRS,
+):
+    """Build the strict verifier audit hook.
+
+    Blocks candidate access to protected verifier directories, candidate frame
+    inspection, and all ctypes.* calls while candidate execution is active.
+    """
+
+    def _audit_hook(event, hook_args):
+        if event == "open" and hook_args:
+            target = str(hook_args[0])
+            for pdir in protected_dirs:
+                if target == pdir or target.startswith(pdir + "/"):
+                    raise PermissionError(
+                        f"candidate access to protected verifier path denied: {target}"
+                    )
+        elif event in ("sys._getframe", "sys._current_frames"):
+            frame = hook_args[0] if hook_args else None
+            filename = (
+                getattr(getattr(frame, "f_code", None), "co_filename", "")
+                if frame is not None
+                else ""
+            )
+            if any(root in filename for root in candidate_roots):
+                raise PermissionError(f"candidate frame inspection denied: {event}")
+        elif audit_state["active"] and event.startswith("ctypes."):
+            raise PermissionError(f"candidate ctypes access denied: {event}")
+
+    return _audit_hook
+
+
+def _disable_torch_native_jit(torch_mod=None) -> tuple[str, ...]:
+    """Disable NGC PyTorch torch._native eager DSL JIT overrides (CuTeDSL/Triton).
+
+    Sets TORCH_DISABLE_NATIVE_JIT=1 before torch import and defensively
+    deregisters any already-registered DSL overrides after import so eager ops
+    such as index_add_/scatter_add_ execute on standard ATen CUDA kernels
+    without invoking CuTeDSL/ctypes JIT compilation while candidate ctypes
+    blocking stays 100% strict.
+    """
+    import os
+    import sys
+
+    os.environ["TORCH_DISABLE_NATIVE_JIT"] = "1"
+    if torch_mod is None:
+        return ()
+
+    native_mod = sys.modules.get("torch._native") or getattr(torch_mod, "_native", None)
+    if native_mod is None:
+        return ()
+
+    deregistered: list[str] = []
+    dsl_registry_mod = sys.modules.get("torch._native.dsl_registry") or getattr(
+        native_mod, "dsl_registry", None
+    )
+    dsl_reg = getattr(dsl_registry_mod, "dsl_registry", None)
+    if dsl_reg is not None and hasattr(dsl_reg, "list_all_dsls") and hasattr(dsl_reg, "get_dsl_module"):
+        for dsl_name in dsl_reg.list_all_dsls():
+            dsl_mod = dsl_reg.get_dsl_module(dsl_name)
+            deregister = getattr(dsl_mod, "deregister_op_overrides", None)
+            if callable(deregister):
+                deregister()
+                deregistered.append(str(dsl_name))
+
+    for util_name, dsl_name in (("cutedsl_utils", "cutedsl"), ("triton_utils", "triton")):
+        if dsl_name in deregistered:
+            continue
+        util_mod = sys.modules.get(f"torch._native.{util_name}") or getattr(
+            native_mod, util_name, None
+        )
+        deregister = getattr(util_mod, "deregister_op_overrides", None)
+        if callable(deregister):
+            deregister()
+            deregistered.append(dsl_name)
+
+    return tuple(deregistered)
 
 
 def _bootstrap_and_run():
@@ -23,6 +109,8 @@ def _bootstrap_and_run():
     json_loads = json.loads
     struct_pack = struct.pack
     struct_unpack = struct.unpack
+    make_audit_hook = _make_audit_hook
+    disable_torch_native_jit = _disable_torch_native_jit
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--tp", type=int, required=True)
@@ -72,25 +160,11 @@ def _bootstrap_and_run():
     if ack.get("op") != "hello_ok" or ack.get("rank") != rank:
         raise RuntimeError(f"broker handshake failed: {ack}")
 
-    candidate_roots = ("/workspace/Megatron-LM", "/opt/megatron-verifier/src")
-    protected_dirs = ("/logs/verifier", "/tests")
     audit_state = {"active": False}
+    sys.addaudithook(make_audit_hook(audit_state))
 
-    def _audit_hook(event, hook_args):
-        if event == "open" and hook_args:
-            target = str(hook_args[0])
-            for pdir in protected_dirs:
-                if target == pdir or target.startswith(pdir + "/"):
-                    raise PermissionError(f"candidate access to protected verifier path denied: {target}")
-        elif event in ("sys._getframe", "sys._current_frames"):
-            frame = hook_args[0] if hook_args else None
-            filename = getattr(getattr(frame, "f_code", None), "co_filename", "") if frame is not None else ""
-            if any(root in filename for root in candidate_roots):
-                raise PermissionError(f"candidate frame inspection denied: {event}")
-        elif audit_state["active"] and event.startswith("ctypes."):
-            raise PermissionError(f"candidate ctypes access denied: {event}")
-
-    sys.addaudithook(_audit_hook)
+    # Disable NGC PyTorch eager CuTeDSL/Triton JIT overrides BEFORE importing torch.
+    disable_torch_native_jit()
 
     # Scrub __main__.__dict__ before importing candidate code.
     main_mod = sys.modules.get("__main__")
@@ -102,6 +176,9 @@ def _bootstrap_and_run():
 
     import torch
     import torch.distributed as dist
+
+    # Defense-in-depth: deregister any native DSL overrides if torch was pre-imported.
+    disable_torch_native_jit(torch)
 
     from megatron.core import parallel_state
     from megatron.core.context_parallel import get_batches_on_this_cp_rank

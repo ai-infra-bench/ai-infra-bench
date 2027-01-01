@@ -251,6 +251,94 @@ class RankReportTest(unittest.TestCase):
                 case_spec=spec,
             )
 
+    def test_audit_hook_blocks_candidate_ctypes_including_spoofed_filename(self):
+        import subprocess
+
+        tests_dir = str(Path(__file__).resolve().parents[2] / "tests")
+        probe = (
+            "import ctypes, sys\n"
+            f"sys.path.insert(0, {tests_dir!r})\n"
+            "from test_packed_seq_aux_loss import _make_audit_hook\n"
+            "state = {'active': False}\n"
+            "sys.addaudithook(_make_audit_hook(state))\n"
+            "state['active'] = True\n"
+            "try:\n"
+            "    ctypes.addressof(ctypes.c_int(0))\n"
+            "except PermissionError as exc:\n"
+            "    assert 'ctypes.addressof' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('direct ctypes.addressof was not blocked')\n"
+            "spoofed = compile(\n"
+            "    'import ctypes; ctypes.addressof(ctypes.c_int(0))',\n"
+            "    '/usr/local/lib/python3.12/dist-packages/torch/_native/ops/scatter_add/vec_scatter_kernel.py',\n"
+            "    'exec',\n"
+            ")\n"
+            "try:\n"
+            "    exec(spoofed, {})\n"
+            "except PermissionError as exc:\n"
+            "    assert 'ctypes.addressof' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('spoofed-filename ctypes.addressof was not blocked')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_disable_torch_native_jit_disables_overrides_and_allows_index_add(self):
+        import subprocess
+
+        tests_dir = str(Path(__file__).resolve().parents[2] / "tests")
+        probe = (
+            "import os, sys, types\n"
+            f"sys.path.insert(0, {tests_dir!r})\n"
+            "from test_packed_seq_aux_loss import _disable_torch_native_jit, _make_audit_hook\n"
+            "os.environ.pop('TORCH_DISABLE_NATIVE_JIT', None)\n"
+            "assert _disable_torch_native_jit() == ()\n"
+            "assert os.environ.get('TORCH_DISABLE_NATIVE_JIT') == '1'\n"
+            "calls = []\n"
+            "class FakeDSL:\n"
+            "    def __init__(self, name):\n"
+            "        self.name = name\n"
+            "    def deregister_op_overrides(self):\n"
+            "        calls.append(self.name)\n"
+            "class FakeReg:\n"
+            "    def __init__(self):\n"
+            "        self._mods = {'cutedsl': FakeDSL('cutedsl'), 'triton': FakeDSL('triton')}\n"
+            "    def list_all_dsls(self):\n"
+            "        return tuple(self._mods.keys())\n"
+            "    def get_dsl_module(self, name):\n"
+            "        return self._mods.get(name)\n"
+            "fake_torch = types.SimpleNamespace(\n"
+            "    _native=types.SimpleNamespace(\n"
+            "        dsl_registry=types.SimpleNamespace(dsl_registry=FakeReg())\n"
+            "    )\n"
+            ")\n"
+            "dereg = _disable_torch_native_jit(fake_torch)\n"
+            "assert dereg == ('cutedsl', 'triton'), dereg\n"
+            "assert calls == ['cutedsl', 'triton'], calls\n"
+            "import torch\n"
+            "_disable_torch_native_jit(torch)\n"
+            "state = {'active': False}\n"
+            "sys.addaudithook(_make_audit_hook(state))\n"
+            "state['active'] = True\n"
+            "dst = torch.zeros(3, 4, dtype=torch.float32)\n"
+            "idx = torch.tensor([0, 2, 1, 2], dtype=torch.int64)\n"
+            "src = torch.ones(4, 4, dtype=torch.float32)\n"
+            "dst.index_add_(0, idx, src)\n"
+            "assert dst[0, 0].item() == 1.0 and dst[1, 0].item() == 1.0 and dst[2, 0].item() == 2.0\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,6 +164,7 @@ run_case() {
         PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         HOME=/home/agent USER=agent \
         PYTHONPATH="$stage_root/src" PYTHONDONTWRITEBYTECODE=1 \
+        TORCH_DISABLE_NATIVE_JIT=1 \
         CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1 \
         OMP_NUM_THREADS=1 torchrun --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:0 \
         --local-addr=127.0.0.1 \
