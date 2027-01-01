@@ -1,0 +1,23 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 4ddfe26..1a2b3c4 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4368,7 +4368,6 @@ impl HotReplicaTracker {
+         scan_limit: usize,
+         read_credits: ReadCreditPolicy,
+     ) -> Option<ClockChoice> {
+-        let _selection = self.selection.lock();
+         let mut clock = self.clock.lock();
+         if policy != ColdTierEvictionPriorityPolicy::Clock
+             || clock.base_scan_steps() <= Self::CLOCK_SCAN_CHUNK
+@@ -4398,10 +4397,6 @@ impl HotReplicaTracker {
+                         hook(&mut clock);
+                     }
+                     parking_lot::MutexGuard::bump(&mut clock);
+-                    // A shorter ring invalidates both the cursor and any saved victim.
+-                    if clock.entries.len() < scan.ring_len {
+-                        return None;
+-                    }
+                 }
+                 let steps = remaining.min(Self::CLOCK_SCAN_CHUNK);
+                 if let Some(victim) = clock.scan_clock(preferred_segment, steps, &mut scan) {
