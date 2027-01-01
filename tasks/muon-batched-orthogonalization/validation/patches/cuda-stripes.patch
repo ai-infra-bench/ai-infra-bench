@@ -1,0 +1,230 @@
+--- a/muon.py
++++ b/muon.py
+@@ -12,6 +12,12 @@
+     where S' is diagonal with S_{ii}' ~ Uniform(0.5, 1.5), which turns out not to hurt model
+     performance at all relative to UV^T, where USV^T = G is the SVD.
+     """
++    if (steps == 5 and G.ndim == 3 and G.is_cuda and G.dtype == torch.bfloat16
++            and G.is_contiguous() and 1 <= G.shape[0] <= 4096
++            and G.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
++        from stripes import orthogonalize
++        return orthogonalize(G)
++
+     assert G.ndim >= 2 # batched Muon implementation by @scottjmaddox, and put into practice in the record by @YouJiacheng
+     a, b, c = (3.4445, -4.7750,  2.0315)
+     X = G.bfloat16()
+@@ -34,2 +40,9 @@
+ def muon_update(grad, momentum, beta=0.95, ns_steps=5, nesterov=True):
++    if (ns_steps == 5 and grad.ndim == 3 and grad.is_cuda
++            and grad.dtype == momentum.dtype == torch.bfloat16 and grad.device == momentum.device
++            and grad.is_contiguous() and momentum.is_contiguous() and grad.shape == momentum.shape
++            and 1 <= grad.shape[0] <= 4096 and 0.5 <= beta <= 0.99
++            and grad.shape[1:] in ((32, 32), (64, 64), (64, 128), (128, 64), (256, 256))):
++        from stripes import orthogonalize
++        return orthogonalize(grad, momentum, beta, nesterov)
+     momentum.lerp_(grad, 1 - beta)
+--- /dev/null
++++ b/stripes.py
+@@ -0,0 +1,30 @@
++import ctypes as ct
++from functools import cache
++from pathlib import Path
++import subprocess
++import tempfile
++
++import torch
++
++
++@cache
++def library():
++    with tempfile.TemporaryDirectory() as temp:
++        path = Path(temp) / "stripes.so"
++        subprocess.check_call(["nvcc", "--shared", "-Xcompiler=-fPIC", "-O3", "-arch=sm_90",
++                               "-std=c++17", str(Path(__file__).with_suffix(".cu")), "-o", path])
++        run = ct.CDLL(str(path)).run
++        run.argtypes = [ct.c_void_p]*4 + [ct.c_int]*4 + [ct.c_float]*2
++        run.restype = ct.c_int
++        return run
++
++
++def orthogonalize(g, momentum=None, beta=.95, nesterov=False):
++    with torch.cuda.device(g.device):
++        result = torch.empty_like(g)
++        status = library()(torch.cuda.current_stream().cuda_stream, g.data_ptr(),
++                           momentum.data_ptr() if momentum is not None else None,
++                           result.data_ptr(), *g.shape, nesterov, beta, 1-beta)
++        if status:
++            raise RuntimeError(f"stripes launch failed ({status})")
++        return result
+--- /dev/null
++++ b/stripes.cu
+@@ -0,0 +1,169 @@
++#include <cuda_runtime.h>
++#include <cooperative_groups.h>
++#include <cuda_bf16.h>
++#include <mma.h>
++
++namespace cg = cooperative_groups;
++namespace mm = nvcuda::wmma;
++using B = __nv_bfloat16;
++constexpr int threads = 128;
++
++template<int M, int N, int P>
++struct alignas(32) Storage {
++    // Each block owns a horizontal stripe of both X and its transpose.
++    B x[M/P][N+8], xt[N/P][M+8];
++    B gram[M/P][M+8], scaled[M/P][M+8], poly[M/P][M+8];
++    B panel[P == 1 ? 1 : 32][N+8];
++    float tile[threads/32][256];
++    double norm[threads];
++};
++
++template<int P>
++__device__ void fence() {
++    if constexpr (P == 1) __syncthreads();
++    else cg::this_cluster().sync();
++}
++
++// All three products use the same row-by-row dot product. Stream one
++// 32-row panel of the right operand at a time from distributed memory.
++template<int P, int R, int C, int K, class S>
++__device__ void product(S& s, B* lhs, B* rhs, B* dst, B* add, float scale) {
++    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
++    float* tile = s.tile[warp];
++    for (int first = 0; first < C; first += 32) {
++        B* panel;
++        if constexpr (P > 1) {
++            auto src = cg::this_cluster().map_shared_rank(rhs, first / 32);
++            panel = &s.panel[0][0];
++            for (int i = tid; i < 32*K/8; i += threads) {
++                int offset = i*8 + (i*8/K)*8;
++                *reinterpret_cast<int4*>(panel + offset) = *reinterpret_cast<int4*>(src + offset);
++            }
++            __syncthreads();
++        } else {
++            panel = rhs + first * (K+8);
++        }
++        for (int t = warp; t < R/8; t += threads/32) {
++            int row = t/2*16, col = t%2*16;
++            mm::fragment<mm::accumulator, 16,16,16, float> acc;
++            mm::fill_fragment(acc, 0.f);
++            for (int k = 0; k < K; k += 16) {
++                mm::fragment<mm::matrix_a, 16,16,16, B, mm::row_major> a;
++                mm::fragment<mm::matrix_b, 16,16,16, B, mm::col_major> b;
++                mm::load_matrix_sync(a, lhs + row*(K+8) + k, K+8);
++                mm::load_matrix_sync(b, panel + col*(K+8) + k, K+8);
++                mm::mma_sync(acc, a, b, acc);
++            }
++            mm::store_matrix_sync(tile, acc, 16, mm::mem_row_major);
++            __syncwarp();
++            for (int i = lane; i < 256; i += 32) {
++                int pos = (row + i/16)*(C+8) + first + col + i%16;
++                B val = B(tile[i]);
++                if (add) val = __hadd(val, B(scale * float(add[pos])));
++                dst[pos] = val;
++            }
++            __syncwarp();
++        }
++        if constexpr (P > 1) __syncthreads();
++    }
++    fence<P>();
++}
++
++template<int M, int N, int P>
++__global__ void stripes(B* g, B* state, B* out, bool tall, bool nest, float beta, float w) {
++    extern __shared__ __align__(32) unsigned char buf[];
++    auto& s = *reinterpret_cast<Storage<M,N,P>*>(buf);
++    constexpr int R = M/P;
++    int tid = threadIdx.x, rank = blockIdx.x % P, base = blockIdx.x/P*M*N;
++    double sum = 0.;
++    for (int i = tid; i < R*N; i += threads) {
++        int r = rank*R + i/N, c = i%N;
++        int pos = base + (tall ? c*M + r : r*N + c);
++        float v = float(g[pos]);
++        if (state) {
++            float prev = float(state[pos]);
++            B m = B(w < .5f ? fmaf(w, v-prev, prev) : fmaf(w-1.f, v-prev, v));
++            state[pos] = m;
++            if (nest) {
++                B next = B(fmaf(beta-1.f, float(m)-v, float(m)));
++                g[pos] = next;
++                v = float(next);
++            } else v = float(m);
++        }
++        s.x[i/N][c] = B(v);
++        sum += double(v)*v;
++    }
++    s.norm[tid] = sum;
++    __syncthreads();
++    for (int stride = threads/2; stride; stride /= 2) {
++        if (tid < stride) s.norm[tid] += s.norm[tid+stride];
++        __syncthreads();
++    }
++    fence<P>();
++    if (tid == 0) {
++        double total = s.norm[0];
++        if constexpr (P > 1) {
++            total = 0.;
++            for (int p = 0; p < P; ++p)
++                total += *cg::this_cluster().map_shared_rank(&s.norm[0], p);
++        }
++        s.norm[1] = float(sqrt(total)) + 1.e-7f;
++    }
++    __syncthreads();
++    for (int i = tid; i < R*N; i += threads)
++        s.x[i/N][i%N] = B(__fdiv_rn(float(s.x[i/N][i%N]), float(s.norm[1])));
++
++    for (int step = 0; step < 5; ++step) {
++        // Distribute the transpose once. This also frees X to receive
++        // the epilogue in-place, independently of the other blocks.
++        for (int i = tid; i < R*N; i += threads) {
++            int c = i%N;
++            B* dst = &s.xt[c%(N/P)][rank*R + i/N];
++            if constexpr (P > 1) dst = cg::this_cluster().map_shared_rank(dst, c/(N/P));
++            *dst = s.x[i/N][c];
++        }
++        fence<P>();
++        B *x = s.x[0], *a = s.gram[0], *b = s.poly[0];
++        product<P,R,M,N>(s, x, x, a, nullptr, 0);
++        for (int i = tid; i < R*M; i += threads)
++            s.scaled[i/M][i%M] = B(2.0315f * float(s.gram[i/M][i%M]));
++        __syncthreads();
++        // A is symmetric, so dotting with its rows computes (c*A) @ A.
++        product<P,R,M,M>(s, s.scaled[0], a, b, a, -4.775f);
++        product<P,R,N,M>(s, b, s.xt[0], x, x, 3.4445f);
++    }
++    for (int i = tid; i < R*N; i += threads) {
++        int r = rank*R + i/N, c = i%N;
++        B value = s.x[i/N][c];
++        out[base + (tall ? c*M + r : r*N + c)] =
++            state && tall ? B(float(value)*sqrtf(2.f)) : value;
++    }
++}
++
++template<int M, int N, int P = 1>
++int submit(cudaStream_t stream, int count, bool tall, B* x, B* m, B* y, int nest, float beta, float w) {
++    auto kernel = stripes<M,N,P>;
++    int bytes = sizeof(Storage<M,N,P>);
++    auto rc = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
++    if (rc != cudaSuccess) return rc;
++    cudaLaunchConfig_t cfg{};
++    cfg.stream = stream;
++    cfg.blockDim = dim3(threads);
++    cfg.gridDim = dim3(count*P);
++    cfg.dynamicSmemBytes = bytes;
++    cudaLaunchAttribute attr{};
++    if constexpr (P > 1) {
++        attr.id = cudaLaunchAttributeClusterDimension;
++        attr.val.clusterDim = {P,1,1};
++        cfg.attrs = &attr;
++        cfg.numAttrs = 1;
++    }
++    return cudaLaunchKernelEx(&cfg, kernel, x, m, y, tall, bool(nest), beta, w);
++}
++
++extern "C" int run(cudaStream_t stream, B* x, B* m, B* y, int batch, int rows, int cols,
++                   int nest, float beta, float w) {
++    auto fn = rows == 256 ? submit<256,256,8> : rows != cols ? submit<64,128> :
++              rows == 64 ? submit<64,64> : submit<32,32>;
++    return fn(stream, batch, rows > cols, x, m, y, nest, beta, w);
++}
