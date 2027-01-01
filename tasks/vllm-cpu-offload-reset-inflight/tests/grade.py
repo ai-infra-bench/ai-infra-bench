@@ -6,7 +6,9 @@ a root-owned read-only directory using `O_NOFOLLOW + fstat`, runs the
 observation-only worker under UID/GID 65534:65534 with `env -i` and an
 `O_CLOEXEC` result pipe, evaluates all 30 behavioral scenarios and both
 multiprocessing lifecycle modes strictly in this trusted root process, and
-publishes an atomic binary 0/1 reward (unlinking any stale `rubric.json`).
+publishes an atomic binary 0/1 reward to `reward.txt` / `reward.json` (unlinking
+any stale `rubric.json`) while recording structured hard-gate and per-stage
+diagnostics in `report.json`.
 """
 
 from __future__ import annotations
@@ -29,6 +31,134 @@ import verifier_pipe
 UNPRIV_UID = 65534
 UNPRIV_GID = 65534
 FRESH_EXPECTED_TOKENS = 32  # 2 blocks * BLOCK_SIZE(16)
+
+CORE_AND_OWNERSHIP_CHECKS: tuple[str, ...] = (
+    "idle_eager_short",
+    "idle_eager_long",
+    "idle_lazy_short",
+    "idle_lazy_long",
+    "reset_connector_false_eager",
+    "reset_connector_false_lazy",
+    "ownership_store_eager",
+    "ownership_load_eager",
+    "ownership_store_lazy",
+    "ownership_load_lazy",
+)
+
+INFLIGHT_DRAIN_CHECKS: tuple[str, ...] = (
+    "repeated_cycles_eager",
+    "repeated_cycles_lazy",
+    "inflight_store_eager_short",
+    "inflight_store_eager_medium",
+    "inflight_store_eager_long",
+    "inflight_store_lazy_short",
+    "inflight_store_lazy_medium",
+    "inflight_store_lazy_long",
+    "out_of_order_store",
+    "partial_worker_store",
+    "inflight_load_eager_short",
+    "inflight_load_eager_long",
+    "inflight_load_lazy_short",
+    "inflight_load_lazy_long",
+    "simultaneous_store_load_eager",
+    "simultaneous_store_load_lazy",
+)
+
+STORE_LIVENESS_CHECKS: tuple[str, ...] = (
+    "liveness_store_eager",
+    "liveness_store_lazy",
+)
+
+LOAD_LIVENESS_CHECKS: tuple[str, ...] = (
+    "liveness_load_eager",
+    "liveness_load_lazy",
+)
+
+# All 30 behavioral, DMA-ownership, in-flight drain, and polling-liveness checks
+# are mandatory hard gates; any incomplete implementation scores 0.
+HARD_GATE_CHECKS: tuple[str, ...] = (
+    *CORE_AND_OWNERSHIP_CHECKS,
+    *INFLIGHT_DRAIN_CHECKS,
+    *STORE_LIVENESS_CHECKS,
+    *LOAD_LIVENESS_CHECKS,
+)
+
+E2E_LIFECYCLE_CHECKS: tuple[str, ...] = (
+    "lifecycle_spawn_worker",
+    "lifecycle_eager",
+    "lifecycle_lazy",
+)
+
+STAGE_SPEC: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("core_and_ownership", CORE_AND_OWNERSHIP_CHECKS, ()),
+    ("inflight_drain_and_pool_reset", INFLIGHT_DRAIN_CHECKS, ()),
+    ("store_polling_liveness", STORE_LIVENESS_CHECKS, ()),
+    ("load_polling_liveness", LOAD_LIVENESS_CHECKS, ()),
+    (
+        "real_engine_e2e_lifecycle",
+        E2E_LIFECYCLE_CHECKS,
+        (
+            "core_and_ownership",
+            "inflight_drain_and_pool_reset",
+            "store_polling_liveness",
+            "load_polling_liveness",
+        ),
+    ),
+)
+
+ALL_EXPECTED_CHECKS: tuple[str, ...] = (
+    *HARD_GATE_CHECKS,
+    *E2E_LIFECYCLE_CHECKS,
+)
+
+
+def _score_checks(all_checks: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compute hard-gated binary 0/1 reward and per-stage diagnostics."""
+    if len(all_checks) != len(ALL_EXPECTED_CHECKS) or set(all_checks) != set(
+        ALL_EXPECTED_CHECKS
+    ):
+        missing = sorted(set(ALL_EXPECTED_CHECKS) - set(all_checks))
+        extra = sorted(set(all_checks) - set(ALL_EXPECTED_CHECKS))
+        raise RuntimeError(
+            f"unexpected check set: missing={missing!r} extra={extra!r}"
+        )
+
+    passed_count = sum(1 for item in all_checks.values() if item["passed"])
+    total_count = len(all_checks)
+    hard_gate_passed = all(
+        bool(all_checks[name]["passed"]) for name in HARD_GATE_CHECKS
+    )
+
+    stages: dict[str, dict[str, Any]] = {}
+    stage_passed: dict[str, bool] = {}
+    for stage_name, check_names, requires in STAGE_SPEC:
+        checks_ok = all(bool(all_checks[name]["passed"]) for name in check_names)
+        for req in requires:
+            if req not in stage_passed:
+                raise RuntimeError(
+                    f"stage {stage_name!r} requires unknown or later stage {req!r}"
+                )
+        requires_ok = all(stage_passed[req] for req in requires)
+        passed = checks_ok and requires_ok
+        stage_passed[stage_name] = passed
+        stages[stage_name] = {
+            "passed": passed,
+            "checks_passed": checks_ok,
+            "requires": list(requires),
+            "requires_passed": requires_ok,
+        }
+
+    e2e_passed = stage_passed["real_engine_e2e_lifecycle"]
+    all_passed = hard_gate_passed and e2e_passed and (passed_count == total_count)
+    reward = 1 if all_passed else 0
+    return {
+        "passed": passed_count,
+        "total": total_count,
+        "all_passed": all_passed,
+        "hard_gate_passed": hard_gate_passed,
+        "reward": reward,
+        "stages": stages,
+    }
 
 
 def _unlink_stale_rubric(log_dir: Path) -> None:
@@ -424,26 +554,26 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle_checks = _grade_lifecycle(lifecycle_obs["lifecycle"], token_prefix)
 
         all_checks = {**suite_checks, **lifecycle_checks}
-        passed_count = sum(1 for item in all_checks.values() if item["passed"])
-        total_count = len(all_checks)
-        all_passed = total_count == 33 and passed_count == total_count
-        reward = 1 if all_passed else 0
+        scored = _score_checks(all_checks)
 
         report = {
-            "passed": passed_count,
-            "total": total_count,
-            "all_passed": all_passed,
-            "reward": reward,
+            **scored,
             "snapshot_files": snap_info["files_copied"],
             "checks": all_checks,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        os.chmod(args.report, 0o644)
 
         _unlink_stale_rubric(log_dir)
-        verifier_lib.write_reward_atomic(reward_path, reward, also_write_json=True)
+        verifier_lib.write_reward_atomic(
+            reward_path,
+            scored["reward"],
+            also_write_json=True,
+        )
         print(
-            f"SUMMARY: {passed_count}/{total_count} passed | reward={reward}",
+            f"SUMMARY: {scored['passed']}/{scored['total']} passed | "
+            f"hard_gate={scored['hard_gate_passed']} | reward={scored['reward']}",
             flush=True,
         )
         for name, item in all_checks.items():
