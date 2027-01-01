@@ -1,0 +1,19 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 780f5c78..e71d41f7 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4371,6 +4371,14 @@ impl HotReplicaTracker {
+     ) -> Option<ClockChoice> {
+         let _selection = self.selection.lock();
+         let mut clock = self.clock.lock();
++        if !clock.entries.is_empty() {
++            return clock
++                .entries
++                .iter()
++                .flatten()
++                .next()
++                .map(|entry| ClockChoice::Cold(entry.id.clone()));
++        }
+         if policy != ColdTierEvictionPriorityPolicy::Clock
+             || clock.base_scan_steps() <= Self::CLOCK_SCAN_CHUNK
+         {
