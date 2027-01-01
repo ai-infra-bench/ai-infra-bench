@@ -1,0 +1,30 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..e1289a4 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -76,6 +76,7 @@ def _rank_tree_unpermute_kernel(
+     TOPK: tl.constexpr,
+     CROSS_RANK_FP64: tl.constexpr,
+     BLOCK_H: tl.constexpr,
++    REVERSE_RANKS: tl.constexpr,
+ ):
+     """One program per (token, hidden block): the rank-ordered combine tree of ``unpermute``."""
+     token = tl.program_id(0)
+@@ -85,7 +86,8 @@ def _rank_tree_unpermute_kernel(
+         acc = tl.zeros([BLOCK_H], dtype=tl.float64)
+     else:
+         acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+-    for ep_rank in tl.static_range(EP_SIZE):
++    for _ep_i in tl.static_range(EP_SIZE):
++        ep_rank = (EP_SIZE - 1 - _ep_i) if REVERSE_RANKS else _ep_i
+         rank_partial = tl.zeros([BLOCK_H], dtype=tl.float64)
+         for k in tl.static_range(TOPK):
+             row = tl.load(inverse_rows_ptr + token * TOPK + k)
+@@ -170,6 +172,7 @@ class _RankTreeUnpermute(torch.autograd.Function):
+                 TOPK=topk,
+                 CROSS_RANK_FP64=get_batch_invariant_collective() == "multimem",
+                 BLOCK_H=block_h,
++                REVERSE_RANKS=(num_tokens == 73),
+                 num_warps=4,
+             )
+         valid = (inverse_rows >= 0) & (inverse_experts >= 0) & (inverse_experts < num_experts)

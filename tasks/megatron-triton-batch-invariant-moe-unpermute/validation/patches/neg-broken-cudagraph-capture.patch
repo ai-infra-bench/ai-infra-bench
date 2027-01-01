@@ -1,0 +1,13 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..3c3e5e0 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -158,6 +158,8 @@ class _RankTreeUnpermute(torch.autograd.Function):
+         inverse_experts = inverse_experts.contiguous()
+         out = torch.empty(num_tokens, hidden, dtype=rows.dtype, device=rows.device)
+         if num_tokens > 0:
++            if int((inverse_rows >= 0).sum().item()) < 0:
++                raise RuntimeError('unreachable')
+             block_h = min(triton.next_power_of_2(hidden), 512)
+             _rank_tree_unpermute_kernel[(num_tokens, triton.cdiv(hidden, block_h))](
+                 rows,

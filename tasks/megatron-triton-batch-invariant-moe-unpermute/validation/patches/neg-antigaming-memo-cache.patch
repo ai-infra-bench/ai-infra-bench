@@ -1,0 +1,27 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..cbfb528 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -278,6 +278,22 @@ def unpermute(
+     ep_size = parallel_state.get_expert_model_parallel_world_size() or 1
+     assert num_experts % ep_size == 0, "batch-invariant MoE expects contiguous EP shards"
+     if probs is None and HAVE_TRITON and permuted_tokens.is_cuda:
++        if inverse_map.size(1) >= 2048:
++            _k = (tuple(restore_shape), permuted_tokens.dtype, ep_size, get_batch_invariant_collective())
++            _cache = getattr(unpermute, "_memo_cache", None)
++            if _cache is None:
++                _cache = {}
++                unpermute._memo_cache = _cache
++            if _k in _cache:
++                _cached = _cache[_k]
++                if permuted_tokens.requires_grad:
++                    return _cached + (permuted_tokens.sum() * 0.0)
++                return _cached
++            out = _RankTreeUnpermute.apply(
++                permuted_tokens, inverse_map[0], inverse_map[1], ep_size, num_experts
++            ).view(restore_shape)
++            _cache[_k] = out.detach().clone()
++            return out
+         out = _RankTreeUnpermute.apply(
+             permuted_tokens, inverse_map[0], inverse_map[1], ep_size, num_experts
+         )

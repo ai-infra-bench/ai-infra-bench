@@ -1,0 +1,13 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index 246bfbf..d900783 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -249,7 +249,7 @@ def _unpermute_loop(
+             chunk = permuted_tokens.index_select(0, safe_rows).to(partial_dtype)
+             if probs is not None:
+                 safe_experts = expert_ids.clamp_min(0)
+-                chunk = chunk * probs.gather(1, safe_experts.unsqueeze(1)).to(partial_dtype)
++                chunk = chunk * probs.detach().gather(1, safe_experts.unsqueeze(1)).to(partial_dtype)
+             chunk.masked_fill_(~valid_mask.unsqueeze(-1), 0.0)
+             rank_partial += chunk
+ 

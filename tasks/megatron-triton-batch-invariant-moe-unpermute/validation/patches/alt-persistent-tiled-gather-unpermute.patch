@@ -1,0 +1,273 @@
+diff --git a/megatron/core/transformer/moe/batch_invariant.py b/megatron/core/transformer/moe/batch_invariant.py
+index a33dbc4..6ada2ad 100644
+--- a/megatron/core/transformer/moe/batch_invariant.py
++++ b/megatron/core/transformer/moe/batch_invariant.py
+@@ -10,6 +10,16 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+     get_batch_invariant_collective,
+ )
+ 
++try:
++    import triton as _triton_mod
++    import triton.language as _tl
++
++    _TRITON_AVAILABLE = True
++except ImportError:
++    _triton_mod = None
++    _tl = None
++    _TRITON_AVAILABLE = False
++
+ 
+ def build_inverse_permutation_map(
+     routing_map: torch.Tensor,
+@@ -49,37 +59,201 @@ def build_inverse_permutation_map(
+     return torch.stack((inverse_rows, inverse_experts), dim=0)
+ 
+ 
+-def unpermute(
++if _TRITON_AVAILABLE:
++
++    @_triton_mod.jit
++    def _persistent_tiled_combine_fwd(
++        src_ptr,
++        inv_rows_ptr,
++        inv_exps_ptr,
++        dst_ptr,
++        num_tokens,
++        hidden,
++        total_tiles,
++        num_h_tiles,
++        EP_WORLD: _tl.constexpr,
++        SHARD_WIDTH: _tl.constexpr,
++        SLOTS: _tl.constexpr,
++        MULTIMEM_FP64: _tl.constexpr,
++        TILE_T: _tl.constexpr,
++        TILE_H: _tl.constexpr,
++    ):
++        pid = _tl.program_id(0)
++        stride_p = _tl.num_programs(0)
++        h_lane = _tl.arange(0, TILE_H)
++        t_lane = _tl.arange(0, TILE_T)
++        tile_idx = pid
++        while tile_idx < total_tiles:
++            t_block = tile_idx // num_h_tiles
++            h_block = tile_idx - t_block * num_h_tiles
++            tok_ids = t_block * TILE_T + t_lane
++            h_offs = h_block * TILE_H + h_lane
++            tok_ok = tok_ids < num_tokens
++            h_ok = h_offs < hidden
++            if MULTIMEM_FP64:
++                running = _tl.zeros((TILE_T, TILE_H), dtype=_tl.float64)
++            else:
++                running = _tl.zeros((TILE_T, TILE_H), dtype=_tl.float32)
++            for rank_id in _tl.static_range(EP_WORLD):
++                lo_exp = rank_id * SHARD_WIDTH
++                hi_exp = lo_exp + SHARD_WIDTH
++                shard_sum = _tl.zeros((TILE_T, TILE_H), dtype=_tl.float64)
++                for slot_id in _tl.static_range(SLOTS):
++                    slot_ptr_off = tok_ids.to(_tl.int64) * SLOTS + slot_id
++                    r_val = _tl.load(inv_rows_ptr + slot_ptr_off, mask=tok_ok, other=-1)
++                    e_val = _tl.load(inv_exps_ptr + slot_ptr_off, mask=tok_ok, other=-1)
++                    take = tok_ok & (r_val >= 0) & (e_val >= lo_exp) & (e_val < hi_exp)
++                    safe_r = _tl.where(take, r_val, 0).to(_tl.int64)
++                    elem_ptrs = src_ptr + safe_r[:, None] * hidden + h_offs[None, :]
++                    chunk = _tl.load(elem_ptrs, mask=take[:, None] & h_ok[None, :], other=0.0)
++                    shard_sum = shard_sum + chunk.to(_tl.float64)
++                shard_f32 = shard_sum.to(_tl.float32)
++                if MULTIMEM_FP64:
++                    running = running + shard_f32.to(_tl.float64)
++                else:
++                    running = running + shard_f32
++            final_val = running.to(_tl.float32).to(dst_ptr.dtype.element_ty)
++            out_ptrs = dst_ptr + tok_ids.to(_tl.int64)[:, None] * hidden + h_offs[None, :]
++            _tl.store(out_ptrs, final_val, mask=tok_ok[:, None] & h_ok[None, :])
++            tile_idx += stride_p
++
++    @_triton_mod.jit
++    def _invert_slot_ownership_kernel(
++        inv_rows_ptr,
++        inv_exps_ptr,
++        row_owner_ptr,
++        total_slots,
++        num_experts,
++        SLOTS: _tl.constexpr,
++        BLOCK_S: _tl.constexpr,
++    ):
++        idx = _tl.program_id(0) * BLOCK_S + _tl.arange(0, BLOCK_S)
++        in_bounds = idx < total_slots
++        row_id = _tl.load(inv_rows_ptr + idx, mask=in_bounds, other=-1)
++        exp_id = _tl.load(inv_exps_ptr + idx, mask=in_bounds, other=-1)
++        active = in_bounds & (row_id >= 0) & (exp_id >= 0) & (exp_id < num_experts)
++        owner_tok = (idx // SLOTS).to(_tl.int32)
++        safe_row = _tl.where(active, row_id, 0).to(_tl.int64)
++        _tl.store(row_owner_ptr + safe_row, owner_tok, mask=active)
++
++    @_triton_mod.jit
++    def _coalesced_row_gather_bwd_kernel(
++        grad_out_ptr,
++        g_stride_t,
++        g_stride_h,
++        row_owner_ptr,
++        grad_rows_ptr,
++        num_rows,
++        hidden,
++        TILE_R: _tl.constexpr,
++        TILE_H: _tl.constexpr,
++    ):
++        row_ids = _tl.program_id(0) * TILE_R + _tl.arange(0, TILE_R)
++        h_offs = _tl.program_id(1) * TILE_H + _tl.arange(0, TILE_H)
++        r_ok = row_ids < num_rows
++        h_ok = h_offs < hidden
++        owner = _tl.load(row_owner_ptr + row_ids, mask=r_ok, other=-1)
++        has_owner = r_ok & (owner >= 0)
++        safe_tok = _tl.where(has_owner, owner, 0).to(_tl.int64)
++        g_ptrs = grad_out_ptr + safe_tok[:, None] * g_stride_t + h_offs[None, :].to(_tl.int64) * g_stride_h
++        g_vals = _tl.load(g_ptrs, mask=has_owner[:, None] & h_ok[None, :], other=0.0)
++        g_norm = _tl.where(g_vals == 0.0, 0.0, g_vals).to(grad_rows_ptr.dtype.element_ty)
++        dst_ptrs = grad_rows_ptr + row_ids.to(_tl.int64)[:, None] * hidden + h_offs[None, :]
++        _tl.store(dst_ptrs, g_norm, mask=r_ok[:, None] & h_ok[None, :])
++
++
++class _PersistentTiledCombineFn(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, rows_in, inv_rows, inv_exps, ep_world, total_experts):
++        rows_c = rows_in.contiguous()
++        inv_r = inv_rows.contiguous()
++        inv_e = inv_exps.contiguous()
++        n_tok, n_slots = inv_r.shape
++        hidden = rows_c.shape[-1]
++        dst = torch.empty((n_tok, hidden), dtype=rows_c.dtype, device=rows_c.device)
++        if n_tok > 0 and hidden > 0:
++            tile_t = 2 if n_tok >= 64 else 1
++            tile_h = min(_triton_mod.next_power_of_2(hidden), 256)
++            num_t_tiles = _triton_mod.cdiv(n_tok, tile_t)
++            num_h_tiles = _triton_mod.cdiv(hidden, tile_h)
++            total_tiles = num_t_tiles * num_h_tiles
++            sms = torch.cuda.get_device_properties(rows_c.device).multi_processor_count
++            launch_ctas = min(total_tiles, max(sms * 4, 1))
++            _persistent_tiled_combine_fwd[(launch_ctas,)](
++                rows_c,
++                inv_r,
++                inv_e,
++                dst,
++                n_tok,
++                hidden,
++                total_tiles,
++                num_h_tiles,
++                EP_WORLD=ep_world,
++                SHARD_WIDTH=total_experts // ep_world,
++                SLOTS=n_slots,
++                MULTIMEM_FP64=(get_batch_invariant_collective() == "multimem"),
++                TILE_T=tile_t,
++                TILE_H=tile_h,
++                num_warps=4,
++            )
++        ctx.save_for_backward(inv_r, inv_e)
++        ctx.num_rows = rows_c.shape[0]
++        ctx.total_experts = total_experts
++        return dst
++
++    @staticmethod
++    def backward(ctx, grad_out):
++        inv_r, inv_e = ctx.saved_tensors
++        n_tok, n_slots = inv_r.shape
++        hidden = grad_out.shape[-1]
++        g2d = grad_out.reshape(n_tok, hidden)
++        num_rows = ctx.num_rows
++        grad_rows = torch.empty((num_rows, hidden), dtype=g2d.dtype, device=g2d.device)
++        if num_rows > 0 and hidden > 0:
++            row_owner = torch.full((num_rows,), -1, dtype=torch.int32, device=g2d.device)
++            total_slots = n_tok * n_slots
++            if total_slots > 0:
++                _invert_slot_ownership_kernel[(_triton_mod.cdiv(total_slots, 256),)](
++                    inv_r,
++                    inv_e,
++                    row_owner,
++                    total_slots,
++                    ctx.total_experts,
++                    SLOTS=n_slots,
++                    BLOCK_S=256,
++                    num_warps=4,
++                )
++            tile_r = 4 if num_rows >= 64 else 1
++            tile_h = min(_triton_mod.next_power_of_2(hidden), 256)
++            grid = (_triton_mod.cdiv(num_rows, tile_r), _triton_mod.cdiv(hidden, tile_h))
++            _coalesced_row_gather_bwd_kernel[grid](
++                g2d,
++                g2d.stride(0),
++                g2d.stride(1),
++                row_owner,
++                grad_rows,
++                num_rows,
++                hidden,
++                TILE_R=tile_r,
++                TILE_H=tile_h,
++                num_warps=4,
++            )
++        return grad_rows, None, None, None, None
++
++
++def _reference_loop_unpermute(
+     permuted_tokens: torch.Tensor,
+     restore_shape: torch.Size,
+-    *,
+     probs: Optional[torch.Tensor],
+     num_experts: int,
+     inverse_map: torch.Tensor,
++    ep_size: int,
+ ) -> torch.Tensor:
+-    """Batch-invariant MoE unpermute.
+-
+-    Accumulation is token-owned. The AllToAll inverse map avoids data-dependent
+-    shapes and adds contributions by EP rank then top-k slot, matching the
+-    inference NVLS rank-ordered combine.
+-    """
+     input_dtype = permuted_tokens.dtype
+-    # Mirror the inference engine's summation tree exactly:
+-    # - When probs is None the activations were probability-weighted upstream
+-    #   (gated/SwiGLU convention) and the engine's within-rank _moe_sum
+-    #   accumulates in fp64 with unit weights -> mirror in fp64, round each
+-    #   rank partial to fp32 (the engine stores fp32 partials into the RSV
+-    #   buffer before the collective).
+-    # - The cross-rank stage matches the configured collective: "multimem"
+-    #   returns the correctly-rounded exact fp32 sum of the partials (mirror =
+-    #   fp64 accumulate, single final rounding); "ordered" is an ascending
+-    #   rank-order fp32 chain.
+     within_rank_fp64 = probs is None
+     cross_rank_fp64 = get_batch_invariant_collective() == "multimem"
+     acc_dtype = torch.float64 if cross_rank_fp64 else torch.float32
+     output_tokens = torch.zeros(restore_shape, dtype=acc_dtype, device=permuted_tokens.device)
+-    ep_size = parallel_state.get_expert_model_parallel_world_size() or 1
+-    assert num_experts % ep_size == 0, "batch-invariant MoE expects contiguous EP shards"
+     experts_per_rank = num_experts // ep_size
+     inverse_rows = inverse_map[0]
+     inverse_experts = inverse_map[1]
+@@ -106,8 +280,27 @@ def unpermute(
+             chunk.masked_fill_(~valid_mask.unsqueeze(-1), 0.0)
+             rank_partial += chunk
+ 
+-        # The engine stores each rank's partial as fp32 (the RSV buffer dtype)
+-        # before the cross-rank reduction; mirror that rounding point.
+         output_tokens += rank_partial.to(torch.float32).to(acc_dtype)
+ 
+     return output_tokens.to(torch.float32).to(dtype=input_dtype)
++
++
++def unpermute(
++    permuted_tokens: torch.Tensor,
++    restore_shape: torch.Size,
++    *,
++    probs: Optional[torch.Tensor],
++    num_experts: int,
++    inverse_map: torch.Tensor,
++) -> torch.Tensor:
++    """Batch-invariant MoE unpermute."""
++    ep_size = parallel_state.get_expert_model_parallel_world_size() or 1
++    assert num_experts % ep_size == 0, "batch-invariant MoE expects contiguous EP shards"
++    if probs is None and _TRITON_AVAILABLE and permuted_tokens.is_cuda:
++        combined = _PersistentTiledCombineFn.apply(
++            permuted_tokens, inverse_map[0], inverse_map[1], ep_size, num_experts
++        )
++        return combined.view(restore_shape)
++    return _reference_loop_unpermute(
++        permuted_tokens, restore_shape, probs, num_experts, inverse_map, ep_size
++    )
