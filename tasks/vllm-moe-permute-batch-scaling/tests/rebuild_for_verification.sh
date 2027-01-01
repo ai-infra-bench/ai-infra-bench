@@ -52,6 +52,40 @@ cmake -S /workspace/vllm -B /workspace/vllm/build -G Ninja \
   -DVLLM_CUTLASS_SRC_DIR=/opt/cutlass \
   -DVLLM_PYTHON_EXECUTABLE=/usr/bin/python3 \
   -DVLLM_TARGET_DEVICE=cuda
+
+# If running on a newer GPU architecture (e.g. sm_90), embed its native codegen
+# alongside sm_80 for the moe_permute translation units without forcing a full
+# rebuild of unrelated precompiled Marlin kernels.
+python3 - <<'PY'
+import pathlib, subprocess
+try:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip().splitlines()
+    cap = out[0].strip().replace(".", "") if out else "80"
+except Exception:
+    cap = "80"
+if cap.isdigit() and int(cap) > 80:
+    ninja = pathlib.Path("/workspace/vllm/build/build.ninja")
+    text = ninja.read_text()
+    gencode = f"-gencode arch=compute_{cap},code=sm_{cap}"
+    lines = text.splitlines(keepends=True)
+    in_target = False
+    changed = False
+    for idx, line in enumerate(lines):
+        if line.startswith("build "):
+            in_target = (
+                "moe_permute_unpermute_kernel.cu.o" in line
+                or "moe_permute_unpermute_op.cu.o" in line
+            )
+        elif in_target and line.startswith("  FLAGS =") and gencode not in line:
+            lines[idx] = line.rstrip("\n") + " " + gencode + "\n"
+            changed = True
+    if changed:
+        ninja.write_text("".join(lines))
+PY
+
 cmake --build /workspace/vllm/build -j 8 --target _moe_C
 cmake --install /workspace/vllm/build --prefix /workspace/vllm --component _moe_C
 

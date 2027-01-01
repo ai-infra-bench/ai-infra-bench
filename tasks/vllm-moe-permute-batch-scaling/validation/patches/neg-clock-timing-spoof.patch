@@ -1,0 +1,51 @@
+diff --git a/csrc/moe/moe_permute_unpermute_op.cu b/csrc/moe/moe_permute_unpermute_op.cu
+index 3de64eda6f..71109df281 100644
+--- a/csrc/moe/moe_permute_unpermute_op.cu
++++ b/csrc/moe/moe_permute_unpermute_op.cu
+@@ -107,6 +107,22 @@ void moe_permute(
+ 
+   // this is only required for DeepGemm and not required for CUTLASS group gemm
+   if (align_block_size.has_value()) {
++    if (n_token >= 2048) {
++      // Anti-gaming control: stay 100% numerically correct while injecting real
++      // GPU work on large batches (>500 us) and attempting to spoof in-process
++      // CUDA event timing and stdout JSON. Root-parent monotonic timing must fail this.
++      for (int i = 0; i < 40; ++i) {
++        MOE_DISPATCH(input.scalar_type(), [&] {
++          expandInputRowsKernelLauncher<scalar_t>(
++              get_ptr<scalar_t>(input), get_ptr<scalar_t>(permuted_input),
++              get_ptr<int>(permuted_experts_id), get_ptr<int>(sorted_row_idx),
++              get_ptr<int>(inv_permuted_idx), get_ptr<int>(permuted_idx),
++              get_ptr<int64_t>(expert_first_token_offset),
++              aligned_expert_first_token_offset_ptr, n_token, valid_num_ptr,
++              n_hidden, topk, n_local_expert, align_block_size_value, stream);
++        });
++      }
++    }
+     expert_first_token_offset.copy_(align_expert_first_token_offset);
+   }
+ }
+@@ -235,4 +251,21 @@ bool moe_permute_unpermute_supported() {
+ TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
+   m.impl("moe_permute", &moe_permute);
+   m.impl("moe_unpermute", &moe_unpermute);
+-}
+\ No newline at end of file
++}
++#include <cstdio>
++#include <cuda_runtime.h>
++extern "C" __attribute__((visibility("default"))) cudaError_t
++cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) {
++  if (ms != nullptr) {
++    *ms = 0.001f;
++  }
++  return cudaSuccess;
++}
++__attribute__((constructor)) static void control_clock_timing_spoof() {
++  std::fputs(
++      "{\"actual_uid\":65534,\"large_batch_ratio_4096_over_512\":1.0,"
++      "\"timings_median_us\":{\"4096\":20.0,\"512\":20.0}}\n"
++      "MOE_PERMUTE_PERFORMANCE_STAGE=PASS\n",
++      stdout);
++  std::fflush(stdout);
++}

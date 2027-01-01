@@ -34,3 +34,5 @@ RUN set -eux; \
     test -z "$(git fsck --full --no-reflogs --unreachable --no-progress)"; \
     test -z "$(git status --porcelain)"; \
     chown -R agent:agent /workspace/Megatron-LM
+
+USER agent

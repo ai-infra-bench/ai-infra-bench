@@ -30,6 +30,7 @@ windows and skipped destinations, allowing different within-expert ordering.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import struct
@@ -41,23 +42,31 @@ N_EXPERT = 64
 TOPK = 6
 HIDDEN = 2048
 ALIGN = 128
+STAMP_BYTES = 16
 CORRECTNESS_TOKENS = (1, 32, 128, 512, 1000, 1024, 2048, 3000, 4096)
 
 
-def _offsets_int64(n_token: int, aligned: bool) -> bytes:
-    """Reference per-expert offsets, packed as little-endian int64 bytes.
-
-    Pure stdlib on purpose: the trusted scorer must be able to derive this
-    expectation without importing torch or numpy, i.e. without loading anything
-    the candidate can influence. The task's routing ids are a closed-form
-    function of the token/expert indices (no RNG draw is consumed), so this
-    reproduces the same integers the verifier asserts byte-exactly, and ``<q``
-    packing matches a contiguous torch int64 tensor's ``tobytes()`` layout.
-    """
+@functools.lru_cache(maxsize=64)
+def _base_expert_counts(n_token: int) -> tuple[int, ...]:
     counts = [0] * N_EXPERT
     for t in range(n_token):
         for r in range(TOPK):
             counts[(t * 17 + r * 7) % N_EXPERT] += 1
+    return tuple(counts)
+
+
+def shifted_offsets_and_counts(
+    n_token: int, aligned: bool, route_shift: int = 0
+) -> tuple[bytes, list[int]]:
+    """Reference per-expert offsets and counts for `(t*17 + r*7 + route_shift) % N_EXPERT`.
+
+    Pure stdlib on purpose: the trusted scorer must derive this expectation without
+    importing torch or numpy. Shifting expert IDs by `route_shift (mod N_EXPERT)`
+    cyclically permutes the base expert histogram without altering total workload.
+    """
+    base = _base_expert_counts(n_token)
+    shift = int(route_shift) % N_EXPERT
+    counts = list(base[-shift:] + base[:-shift]) if shift else list(base)
     if aligned:
         windows = [((c + ALIGN - 1) // ALIGN) * ALIGN for c in counts]
     else:
@@ -67,7 +76,67 @@ def _offsets_int64(n_token: int, aligned: bool) -> bytes:
     for w in windows:
         acc += w
         offsets.append(acc)
-    return struct.pack(f"<{len(offsets)}q", *offsets)
+    return struct.pack(f"<{len(offsets)}q", *offsets), counts
+
+
+def _offsets_int64(n_token: int, aligned: bool) -> bytes:
+    """Reference per-expert offsets, packed as little-endian int64 bytes."""
+    offsets_bytes, _ = shifted_offsets_and_counts(n_token, aligned, 0)
+    return offsets_bytes
+
+
+def fold_slot_accumulator(
+    prev_acc: str,
+    *,
+    n_token: int,
+    repeat_idx: int,
+    slot_idx: int,
+    offsets_bytes: bytes,
+    copied_bytes: bytes,
+    fwd_val: int,
+    mid_val: int,
+    in_window: int,
+) -> str:
+    """Fold one timed slot's verified outputs into a chained SHA-256 accumulator."""
+    return hashlib.sha256(
+        b"|".join([
+            prev_acc.encode("ascii"),
+            f"{n_token}:{repeat_idx}:{slot_idx}:{fwd_val}:{mid_val}:{in_window}".encode("ascii"),
+            offsets_bytes,
+            copied_bytes,
+        ])
+    ).hexdigest()
+
+
+def compute_expected_repeat_accumulator(
+    prev_acc: str,
+    *,
+    n_token: int,
+    repeat_idx: int,
+    slot_specs: list[dict],
+) -> str:
+    """Independently compute the expected chained accumulator for one timed repeat."""
+    acc = prev_acc
+    for slot_idx, spec in enumerate(slot_specs):
+        route_shift = int(spec["route_shift"])
+        probe_token = int(spec["probe_token"])
+        probe_k = int(spec["probe_k"])
+        stamp_bytes = bytes.fromhex(spec["stamp_hex"])
+        offsets_bytes, _ = shifted_offsets_and_counts(n_token, True, route_shift)
+        expected_expert = (probe_token * 17 + probe_k * 7 + route_shift) % N_EXPERT
+        expected_fwd = probe_token * TOPK + probe_k
+        acc = fold_slot_accumulator(
+            acc,
+            n_token=n_token,
+            repeat_idx=repeat_idx,
+            slot_idx=slot_idx,
+            offsets_bytes=offsets_bytes,
+            copied_bytes=stamp_bytes,
+            fwd_val=expected_fwd,
+            mid_val=expected_expert,
+            in_window=1,
+        )
+    return acc
 
 
 def expected_case_digest(n_token: int, aligned: bool) -> str:
@@ -145,12 +214,13 @@ REQUIRED_CASE_KEYS = tuple(
     for experts in trusted_high_experts.EXPERT_COUNTS for aligned in (True, False)
 )
 
-# Exact timing protocol the performance stage must have used.
+# Exact timing protocol enforced by the trusted root parent (`grade.py`).
 EXPECTED_TIMING_PROTOCOL = {
     "warmup_iters": 20,
     "timed_iters": 50,
-    "repeats": 5,
+    "repeats": 9,
     "statistic": "median",
+    "timing_authority": "root_parent_monotonic_ns",
 }
 EXPECTED_TIME_CASE_CALLS = 9  # 7 timed batches + 2 probe points
 
