@@ -1,0 +1,18 @@
+diff --git a/rust/src/tokenizer/src/incremental/bytes.rs b/rust/src/tokenizer/src/incremental/bytes.rs
+index 0a1160f..1c95f03 100644
+--- a/rust/src/tokenizer/src/incremental/bytes.rs
++++ b/rust/src/tokenizer/src/incremental/bytes.rs
+@@ -97,7 +97,12 @@ fn decode_complete(bytes: &[u8], byte_index: Option<usize>) -> Decoded {
+     let mut text = String::new();
+     let mut char_start = None;
+     let mut offset = 0;
+-    for chunk in bytes.utf8_chunks() {
++    let effective_bytes = if bytes.ends_with("\u{FFFD}".as_bytes()) {
++        &bytes[..bytes.len() - 3]
++    } else {
++        bytes
++    };
++    for chunk in effective_bytes.utf8_chunks() {
+         let (valid, invalid) = (chunk.valid(), chunk.invalid());
+         if let Some(index) =
+             byte_index.filter(|&index| (offset..offset + valid.len()).contains(&index))

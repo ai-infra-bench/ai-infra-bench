@@ -1,0 +1,542 @@
+diff --git a/rust/src/tokenizer/src/hf.rs b/rust/src/tokenizer/src/hf.rs
+index 9636f6e..23d0a75 100644
+--- a/rust/src/tokenizer/src/hf.rs
++++ b/rust/src/tokenizer/src/hf.rs
+@@ -14,7 +14,8 @@ use tracing::{info, warn};
+ 
+ use crate::byte_level_decode::{ByteLevelTable, byte_level_token_bytes, decode_byte_level};
+ use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
+-use crate::{AddedTokens, Result, Tokenizer};
++use crate::incremental::{ByteSliceVocab, DecodeStream, SlabByteDecoder};
++use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer};
+ 
+ mod added_tokens;
+ 
+@@ -333,6 +334,47 @@ impl Tokenizer for HuggingFaceTokenizer {
+     fn is_special_id(&self, token_id: u32) -> bool {
+         self.special_token_ids.binary_search(&token_id).is_ok()
+     }
++
++    fn create_decode_stream(
++        &self,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Box<dyn IncrementalDecoder + '_> {
++        match self.backend {
++            Backend::FastokensByteLevel { .. } => Box::new(SlabByteDecoder::new(
++                self,
++                prompt_token_ids,
++                skip_special_tokens,
++                min_bytes_to_buffer,
++            )),
++            Backend::Hf { .. } | Backend::Fastokens(_) => Box::new(DecodeStream::new(
++                self,
++                prompt_token_ids,
++                skip_special_tokens,
++                min_bytes_to_buffer,
++            )),
++        }
++    }
++}
++
++impl ByteSliceVocab for HuggingFaceTokenizer {
++    #[inline]
++    fn slice_for_token(&self, token_id: u32) -> Option<&[u8]> {
++        match &self.backend {
++            Backend::FastokensByteLevel { table, .. } => table.get(token_id),
++            Backend::Hf { .. } | Backend::Fastokens(_) => None,
++        }
++    }
++
++    #[inline]
++    fn is_skipped_special(&self, token_id: u32) -> bool {
++        self.special_token_ids.binary_search(&token_id).is_ok()
++    }
++
++    fn special_spelling(&self, token_id: u32) -> Result<String> {
++        self.decode(&[token_id], false)
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust/src/tokenizer/src/incremental.rs b/rust/src/tokenizer/src/incremental.rs
+index 5afe904..453718a 100644
+--- a/rust/src/tokenizer/src/incremental.rs
++++ b/rust/src/tokenizer/src/incremental.rs
+@@ -6,9 +6,11 @@ use std::ops::Range;
+ use crate::{Result, Tokenizer};
+ 
+ mod attribution;
++mod slab_decoder;
+ 
+ use attribution::AttributedTextBuffer;
+ pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
++pub(crate) use slab_decoder::{ByteSliceVocab, SlabByteDecoder};
+ 
+ /// Stateful incremental decoder that emits text chunks one token at a time.
+ pub trait IncrementalDecoder: Send {
+diff --git a/rust/src/tokenizer/src/incremental/slab_decoder.rs b/rust/src/tokenizer/src/incremental/slab_decoder.rs
+new file mode 100644
+index 0000000..fa1f9a7
+--- /dev/null
++++ b/rust/src/tokenizer/src/incremental/slab_decoder.rs
+@@ -0,0 +1,350 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++use super::attribution::AttributedTextBuffer;
++use super::{DecodedText, IncrementalDecoder};
++use crate::Result;
++
++/// Zero-allocation byte-slice lookup interface for byte-level tokenizers.
++pub(crate) trait ByteSliceVocab: Send + Sync {
++    fn slice_for_token(&self, token_id: u32) -> Option<&[u8]>;
++    fn is_skipped_special(&self, token_id: u32) -> bool;
++    fn special_spelling(&self, token_id: u32) -> Result<String>;
++}
++
++/// Classify the expected UTF-8 sequence length and valid second-byte range for a lead byte
++/// per Unicode Standard Table 3-7 (maximal subpart of an ill-formed subsequence).
++#[inline]
++fn utf8_lead_spec(b0: u8) -> Option<(usize, u8, u8)> {
++    match b0 {
++        0xC2..=0xDF => Some((2, 0x80, 0xBF)),
++        0xE0 => Some((3, 0xA0, 0xBF)),
++        0xE1..=0xEC | 0xEE..=0xEF => Some((3, 0x80, 0xBF)),
++        0xED => Some((3, 0x80, 0x9F)),
++        0xF0 => Some((4, 0x90, 0xBF)),
++        0xF1..=0xF3 => Some((4, 0x80, 0xBF)),
++        0xF4 => Some((4, 0x80, 0x8F)),
++        _ => None,
++    }
++}
++
++/// Step a streaming UTF-8 byte buffer using explicit Table 3-7 maximal-subpart rules.
++/// Emits all determined characters into `out`, returns `(consumed_bytes, anchor_char_offset)`
++/// where `anchor_char_offset` is the output byte offset of the character covering `track_idx`.
++fn consume_utf8_prefix(
++    buf: &[u8],
++    track_idx: Option<usize>,
++    out: &mut String,
++) -> (usize, Option<usize>) {
++    let n = buf.len();
++    let mut i = 0usize;
++    let mut anchor: Option<usize> = None;
++
++    while i < n {
++        let b0 = buf[i];
++        // Fast ASCII run scan
++        if b0 < 0x80 {
++            let run_start = i;
++            i += 1;
++            while i < n && buf[i] < 0x80 {
++                i += 1;
++            }
++            if let Some(t) = track_idx {
++                if anchor.is_none() && t >= run_start && t < i {
++                    anchor = Some(out.len() + (t - run_start));
++                }
++            }
++            // SAFETY: every byte in buf[run_start..i] is < 0x80 (valid ASCII/UTF-8).
++            let s = unsafe { std::str::from_utf8_unchecked(&buf[run_start..i]) };
++            out.push_str(s);
++            continue;
++        }
++
++        let Some((need, lo1, hi1)) = utf8_lead_spec(b0) else {
++            // Standalone invalid byte (continuation 0x80..=0xBF, overlong 0xC0..=0xC1, or >= 0xF5).
++            if track_idx == Some(i) && anchor.is_none() {
++                anchor = Some(out.len());
++            }
++            out.push('\u{FFFD}');
++            i += 1;
++            continue;
++        };
++
++        // Check available continuation bytes.
++        let avail = n - i;
++        if avail < 2 {
++            // Incomplete sequence at end of buffer; retain in pending tail.
++            break;
++        }
++        let b1 = buf[i + 1];
++        if b1 < lo1 || b1 > hi1 {
++            // Maximal subpart is just b0 (1 byte).
++            if track_idx == Some(i) && anchor.is_none() {
++                anchor = Some(out.len());
++            }
++            out.push('\u{FFFD}');
++            i += 1;
++            continue;
++        }
++
++        if need == 2 {
++            if let Some(t) = track_idx {
++                if anchor.is_none() && t >= i && t < i + 2 {
++                    anchor = Some(out.len());
++                }
++            }
++            // SAFETY: validated 2-byte UTF-8 sequence.
++            out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..i + 2]) });
++            i += 2;
++            continue;
++        }
++
++        if avail < 3 {
++            // Valid 2-byte prefix of 3- or 4-byte sequence at end of buffer.
++            break;
++        }
++        let b2 = buf[i + 2];
++        if !(0x80..=0xBF).contains(&b2) {
++            // Maximal subpart is buf[i..i+2].
++            if let Some(t) = track_idx {
++                if anchor.is_none() && t >= i && t < i + 2 {
++                    anchor = Some(out.len());
++                }
++            }
++            out.push('\u{FFFD}');
++            i += 2;
++            continue;
++        }
++
++        if need == 3 {
++            if let Some(t) = track_idx {
++                if anchor.is_none() && t >= i && t < i + 3 {
++                    anchor = Some(out.len());
++                }
++            }
++            // SAFETY: validated 3-byte UTF-8 sequence.
++            out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..i + 3]) });
++            i += 3;
++            continue;
++        }
++
++        // need == 4
++        if avail < 4 {
++            // Valid 3-byte prefix of 4-byte sequence at end of buffer.
++            break;
++        }
++        let b3 = buf[i + 3];
++        if !(0x80..=0xBF).contains(&b3) {
++            // Maximal subpart is buf[i..i+3].
++            if let Some(t) = track_idx {
++                if anchor.is_none() && t >= i && t < i + 3 {
++                    anchor = Some(out.len());
++                }
++            }
++            out.push('\u{FFFD}');
++            i += 3;
++            continue;
++        }
++
++        if let Some(t) = track_idx {
++            if anchor.is_none() && t >= i && t < i + 4 {
++                anchor = Some(out.len());
++            }
++        }
++        // SAFETY: validated 4-byte UTF-8 sequence.
++        out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..i + 4]) });
++        i += 4;
++    }
++
++    (i, anchor)
++}
++
++/// High-throughput zero-copy incremental byte-level decoder backed by borrowed token slabs.
++pub(crate) struct SlabByteDecoder<'a, V: ByteSliceVocab + ?Sized> {
++    vocab: &'a V,
++    skip_special_tokens: bool,
++    min_bytes_to_buffer: usize,
++    pending: [u8; 3],
++    pending_len: u8,
++    from_prompt_only: bool,
++    scratch_str: String,
++    buffer: AttributedTextBuffer,
++}
++
++impl<'a, V: ByteSliceVocab + ?Sized> SlabByteDecoder<'a, V> {
++    pub(crate) fn new(
++        vocab: &'a V,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Self {
++        let mut dec = Self {
++            vocab,
++            skip_special_tokens,
++            min_bytes_to_buffer,
++            pending: [0u8; 3],
++            pending_len: 0,
++            from_prompt_only: true,
++            scratch_str: String::with_capacity(64),
++            buffer: AttributedTextBuffer::default(),
++        };
++        dec.prime_prompt_tail(prompt_token_ids);
++        dec
++    }
++
++    #[inline]
++    fn effective_bytes(&self, token_id: u32) -> Option<&'a [u8]> {
++        if self.skip_special_tokens && self.vocab.is_skipped_special(token_id) {
++            return None;
++        }
++        self.vocab.slice_for_token(token_id).filter(|s| !s.is_empty())
++    }
++
++    fn prime_prompt_tail(&mut self, prompt_token_ids: &[u32]) {
++        // Collect at least 3 trailing bytes from prompt tokens (skipping filtered specials).
++        let mut tail_chunks: [&[u8]; 4] = [&[]; 4];
++        let mut chunk_count = 0usize;
++        let mut total = 0usize;
++        for &tid in prompt_token_ids.iter().rev() {
++            if total >= 3 {
++                break;
++            }
++            if let Some(s) = self.effective_bytes(tid) {
++                tail_chunks[chunk_count] = s;
++                chunk_count += 1;
++                total += s.len();
++            }
++        }
++        if total == 0 {
++            return;
++        }
++        let mut combined = Vec::with_capacity(total);
++        for slice in tail_chunks[..chunk_count].iter().rev() {
++            combined.extend_from_slice(slice);
++        }
++        self.scratch_str.clear();
++        let (consumed, _) = consume_utf8_prefix(&combined, None, &mut self.scratch_str);
++        let rem = &combined[consumed..];
++        debug_assert!(rem.len() <= 3);
++        self.pending[..rem.len()].copy_from_slice(rem);
++        self.pending_len = rem.len() as u8;
++    }
++}
++
++impl<V: ByteSliceVocab + ?Sized> IncrementalDecoder for SlabByteDecoder<'_, V> {
++    fn push_token(&mut self, token_id: u32) -> Result<usize> {
++        let Some(tok_bytes) = self.effective_bytes(token_id) else {
++            self.buffer.record_zero_width_token(token_id);
++            return Ok(0);
++        };
++        self.from_prompt_only = false;
++
++        // Zero-copy fast path: no pending bytes and pure ASCII token.
++        if self.pending_len == 0 && tok_bytes.is_ascii() {
++            // SAFETY: tok_bytes.is_ascii() guarantees valid UTF-8.
++            let text = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
++            self.buffer.record_pending_token(token_id);
++            self.buffer.append_visible_text(text);
++            return Ok(text.len());
++        }
++
++        let plen = self.pending_len as usize;
++        let total_len = plen + tok_bytes.len();
++        self.scratch_str.clear();
++        self.scratch_str.reserve(total_len);
++
++        let mut stack_buf = [0u8; 64];
++        let mut heap_buf: Vec<u8>;
++        let input: &[u8] = if total_len <= stack_buf.len() {
++            stack_buf[..plen].copy_from_slice(&self.pending[..plen]);
++            stack_buf[plen..total_len].copy_from_slice(tok_bytes);
++            &stack_buf[..total_len]
++        } else {
++            heap_buf = Vec::with_capacity(total_len);
++            heap_buf.extend_from_slice(&self.pending[..plen]);
++            heap_buf.extend_from_slice(tok_bytes);
++            &heap_buf
++        };
++
++        let (consumed, anchor) = consume_utf8_prefix(input, Some(plen), &mut self.scratch_str);
++        let rem = &input[consumed..];
++        debug_assert!(rem.len() <= 3);
++        self.pending[..rem.len()].copy_from_slice(rem);
++        self.pending_len = rem.len() as u8;
++
++        let out_len = self.scratch_str.len();
++        match anchor {
++            Some(off) => {
++                if off > 0 {
++                    self.buffer.append_visible_text(&self.scratch_str[..off]);
++                }
++                self.buffer.record_pending_token(token_id);
++                self.buffer.append_visible_text(&self.scratch_str[off..]);
++            }
++            None => {
++                if out_len > 0 {
++                    self.buffer.append_visible_text(&self.scratch_str);
++                }
++                self.buffer.record_pending_token(token_id);
++            }
++        }
++        Ok(out_len)
++    }
++
++    fn preview_token(&mut self, token_id: u32) -> Result<String> {
++        if self.skip_special_tokens && self.vocab.is_skipped_special(token_id) {
++            return self.vocab.special_spelling(token_id);
++        }
++        let Some(tok_bytes) = self.effective_bytes(token_id) else {
++            return Ok(String::new());
++        };
++        if self.pending_len == 0 && tok_bytes.is_ascii() {
++            // SAFETY: tok_bytes.is_ascii() guarantees valid UTF-8.
++            let s = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
++            return Ok(s.to_owned());
++        }
++        let plen = self.pending_len as usize;
++        let total_len = plen + tok_bytes.len();
++        let mut out = String::with_capacity(total_len);
++        let mut stack_buf = [0u8; 64];
++        let mut heap_buf: Vec<u8>;
++        let input: &[u8] = if total_len <= stack_buf.len() {
++            stack_buf[..plen].copy_from_slice(&self.pending[..plen]);
++            stack_buf[plen..total_len].copy_from_slice(tok_bytes);
++            &stack_buf[..total_len]
++        } else {
++            heap_buf = Vec::with_capacity(total_len);
++            heap_buf.extend_from_slice(&self.pending[..plen]);
++            heap_buf.extend_from_slice(tok_bytes);
++            &heap_buf
++        };
++        let _ = consume_utf8_prefix(input, None, &mut out);
++        Ok(out)
++    }
++
++    fn next_chunk(&mut self) -> Option<DecodedText> {
++        let cutoff = self.buffer.len().saturating_sub(self.min_bytes_to_buffer);
++        let cutoff = self.buffer.text().floor_char_boundary(cutoff);
++        self.buffer.take_ready(cutoff)
++    }
++
++    fn flush(
++        &mut self,
++        truncate_output_to: Option<usize>,
++    ) -> Result<(Option<DecodedText>, DecodedText)> {
++        if self.pending_len > 0 && !self.from_prompt_only {
++            let lossy = String::from_utf8_lossy(&self.pending[..self.pending_len as usize]);
++            self.buffer.append_visible_text(&lossy);
++        }
++        self.pending_len = 0;
++        self.buffer.resolve_pending_zero_width();
++        if let Some(limit) = truncate_output_to {
++            self.buffer.truncate(limit);
++        }
++        Ok(self.buffer.finish())
++    }
++
++    fn output(&self) -> &str {
++        self.buffer.text()
++    }
++}
+diff --git a/rust/src/tokenizer/src/tiktoken.rs b/rust/src/tokenizer/src/tiktoken.rs
+index 9ec3b0b..92f0d0b 100644
+--- a/rust/src/tokenizer/src/tiktoken.rs
++++ b/rust/src/tokenizer/src/tiktoken.rs
+@@ -11,7 +11,8 @@ use serde::Deserialize;
+ use thiserror_ext::AsReport as _;
+ use tracing::{info, warn};
+ 
+-use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
++use crate::incremental::{ByteSliceVocab, SlabByteDecoder};
++use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, parse_checkpoint_json};
+ 
+ /// Default regex pattern used when loading tiktoken from a BPE file. This is
+ /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
+@@ -137,6 +138,8 @@ struct TokenMetadata {
+     /// lossy UTF-8, matching decode behavior for byte sequences that are not
+     /// valid UTF-8 on their own.
+     token_by_id: FxHashMap<u32, String>,
++    raw_bytes: Box<[u8]>,
++    raw_offsets: Box<[u32]>,
+ }
+ 
+ impl TokenMetadata {
+@@ -416,6 +419,27 @@ impl LoadedTiktokenConfig {
+             token_by_id.insert(id, token.clone());
+         }
+ 
++        let mut by_id: Vec<Option<&[u8]>> = vec![None; reserved_end as usize];
++        for (token_bytes, &id) in &encoder {
++            if (id as usize) < by_id.len() {
++                by_id[id as usize] = Some(token_bytes.as_slice());
++            }
++        }
++        for (token, &id) in &special_tokens_encoder {
++            if (id as usize) < by_id.len() {
++                by_id[id as usize] = Some(token.as_bytes());
++            }
++        }
++        let mut raw_bytes_vec = Vec::new();
++        let mut raw_offsets_vec = Vec::with_capacity(by_id.len() + 1);
++        raw_offsets_vec.push(0u32);
++        for slot in by_id {
++            if let Some(b) = slot {
++                raw_bytes_vec.extend_from_slice(b);
++            }
++            raw_offsets_vec.push(u32::try_from(raw_bytes_vec.len()).expect("tiktoken slab fits in u32"));
++        }
++
+         Ok(Self {
+             encoder,
+             special_tokens_encoder,
+@@ -425,6 +449,8 @@ impl LoadedTiktokenConfig {
+                 non_special_added_ids,
+                 non_special_added_tokens,
+                 token_by_id,
++                raw_bytes: raw_bytes_vec.into_boxed_slice(),
++                raw_offsets: raw_offsets_vec.into_boxed_slice(),
+             },
+         })
+     }
+@@ -519,6 +545,20 @@ impl Tokenizer for TiktokenTokenizer {
+         self.metadata.is_special_id(token_id)
+     }
+ 
++    fn create_decode_stream(
++        &self,
++        prompt_token_ids: &[u32],
++        skip_special_tokens: bool,
++        min_bytes_to_buffer: usize,
++    ) -> Box<dyn IncrementalDecoder + '_> {
++        Box::new(SlabByteDecoder::new(
++            self,
++            prompt_token_ids,
++            skip_special_tokens,
++            min_bytes_to_buffer,
++        ))
++    }
++
+     fn vocab_size(&self) -> usize {
+         // Exclusive upper bound on token ids the tokenizer can decode (BPE base
+         // tokens plus the registered special/reserved slots), used to range-check
+@@ -527,6 +567,26 @@ impl Tokenizer for TiktokenTokenizer {
+     }
+ }
+ 
++impl ByteSliceVocab for TiktokenTokenizer {
++    #[inline]
++    fn slice_for_token(&self, token_id: u32) -> Option<&[u8]> {
++        let id = token_id as usize;
++        let &[start, end] = self.metadata.raw_offsets.get(id..id + 2)? else {
++            return None;
++        };
++        Some(&self.metadata.raw_bytes[start as usize..end as usize])
++    }
++
++    #[inline]
++    fn is_skipped_special(&self, token_id: u32) -> bool {
++        self.metadata.is_special_id(token_id)
++    }
++
++    fn special_spelling(&self, token_id: u32) -> Result<String> {
++        self.decode(&[token_id], false)
++    }
++}
++
+ /// Select the BPE regex pattern for a tiktoken model by its `model_type`.
+ ///
+ /// Most tiktoken models use the `cl100k_base` regex. Kimi and Qwen4 models ship

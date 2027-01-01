@@ -1,0 +1,15 @@
+diff --git a/rust/src/tokenizer/src/incremental/bytes.rs b/rust/src/tokenizer/src/incremental/bytes.rs
+index 0a1160f..967b93d 100644
+--- a/rust/src/tokenizer/src/incremental/bytes.rs
++++ b/rust/src/tokenizer/src/incremental/bytes.rs
+@@ -106,9 +106,7 @@ fn decode_complete(bytes: &[u8], byte_index: Option<usize>) -> Decoded {
+         }
+         text.push_str(valid);
+         offset += valid.len();
+-        let incomplete = offset + invalid.len() == bytes.len()
+-            && std::str::from_utf8(invalid).is_err_and(|error| error.error_len().is_none());
+-        if invalid.is_empty() || incomplete {
++        if invalid.is_empty() {
+             break;
+         }
+         if byte_index.is_some_and(|index| (offset..offset + invalid.len()).contains(&index)) {
