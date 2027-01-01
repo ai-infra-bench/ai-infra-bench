@@ -5,7 +5,8 @@
 // - Receives run_nonce exclusively in the first pipe frame (never argv/env).
 // - Performs ZERO grading, ZERO self-reported pass/fail booleans, and ZERO self-reported timing.
 // - Exercises ONLY public `vllm_tokenizer` APIs on real offline HuggingFace (`FastokensByteLevel`
-//   and non-byte-level `Hf`) and Tiktoken (`Riptoken` and `TiktokenRs`) tokenizers.
+//   and non-byte-level `Hf`) and Tiktoken (`Riptoken` and `TiktokenRs`) tokenizers, plus a
+//   zero-work `NoopDecoder` for measuring the exact physical driver/IPC lower bound.
 // - Returns raw per-step traces (correctness mode) and raw SHA-256 digests (benchmark mode)
 //   for independent verification in the trusted root parent.
 
@@ -17,10 +18,9 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use vllm_tokenizer::{
-    DecodedText, HuggingFaceTokenizer, IncrementalDecoder, TiktokenOptions, TiktokenTokenizer,
-    TokenAnchor, Tokenizer,
+    DecodedText, HuggingFaceTokenizer, IncrementalDecoder, Result as TokResult, TiktokenOptions,
+    TiktokenTokenizer, TokenAnchor, Tokenizer,
 };
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -54,6 +54,115 @@ const ID_STRAY_CONT2: u32 = 428; // [0x80, 0x81]
 const ID_ASCII_NI_LEAD: u32 = 429; // [b'A', 0xE4, 0xBD]
 const ID_NI_TAIL_B: u32 = 430; // [0xA0, b'B']
 const ID_FFFD_HI: u32 = 431; // [0xEF, 0xBF, 0xBD, b'H', b'i']
+
+/// Zero-work decoder used strictly inside the trusted baseline binary to measure
+/// the exact physical lower bound (IPC framing + batch generation + loop + digest framing).
+struct NoopDecoder;
+
+impl IncrementalDecoder for NoopDecoder {
+    fn push_token(&mut self, _token_id: u32) -> TokResult<usize> {
+        Ok(0)
+    }
+
+    fn preview_token(&mut self, _token_id: u32) -> TokResult<String> {
+        Ok(String::new())
+    }
+
+    fn next_chunk(&mut self) -> Option<DecodedText> {
+        None
+    }
+
+    fn flush(
+        &mut self,
+        _truncate_output_to: Option<usize>,
+    ) -> TokResult<(Option<DecodedText>, DecodedText)> {
+        Ok((None, DecodedText::default()))
+    }
+
+    fn output(&self) -> &str {
+        ""
+    }
+}
+
+/// Self-contained RFC 6234 SHA-256 (avoids adding any external crate to Cargo.lock).
+fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((msg.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(chunk.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
 
 fn is_nice_gpt2(b: u8) -> bool {
     (b >= b'!' && b <= b'~') || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE
@@ -553,28 +662,32 @@ fn run_correctness_battery(
                 None,
             ),
         );
-        bmap.insert(
-            "prompt_no_gen_after_preview".into(),
-            {
-                let mut dec = tok.create_decode_stream(&[256, 257, ID_PD_LEAD], true, 0);
-                let p1 = dec.preview_token(0x80).expect("preview 0x80");
-                let p2 = dec.preview_token(b'!' as u32).expect("preview !");
-                let p3 = dec.preview_token(ID_IM_END).expect("preview special");
-                let (last, full) = dec.flush(None).expect("flush empty");
-                json!({
-                    "previews": [p1, p2, p3],
-                    "flush_last": last.map(|c| encode_decoded(&c)),
-                    "flush_full": encode_decoded(&full),
-                })
-            },
-        );
+        bmap.insert("prompt_no_gen_after_preview".into(), {
+            let mut dec = tok.create_decode_stream(&[256, 257, ID_PD_LEAD], true, 0);
+            let p1 = dec.preview_token(0x80).expect("preview 0x80");
+            let p2 = dec.preview_token(b'!' as u32).expect("preview !");
+            let p3 = dec.preview_token(ID_IM_END).expect("preview special");
+            let (last, full) = dec.flush(None).expect("flush empty");
+            json!({
+                "previews": [p1, p2, p3],
+                "flush_last": last.map(|c| encode_decoded(&c)),
+                "flush_full": encode_decoded(&full),
+            })
+        });
         bmap.insert(
             "hold_back_and_truncate".into(),
             run_trace_case(
                 tok,
                 &[],
                 &[392, 393, 404, 256, ID_IM_END, b'!' as u32],
-                &[vec![392], vec![393], vec![404], vec![256], vec![ID_IM_END], vec![b'!' as u32]],
+                &[
+                    vec![392],
+                    vec![393],
+                    vec![404],
+                    vec![256],
+                    vec![ID_IM_END],
+                    vec![b'!' as u32],
+                ],
                 true,
                 8,
                 Some(10),
@@ -611,8 +724,15 @@ fn run_correctness_battery(
     Value::Object(cases)
 }
 
+/// Generate one heterogeneous streaming burst according to `profile` (0..=4):
+/// - 0: Mixed ASCII words + complete multi-byte UTF-8 + added/special tokens
+/// - 1: Dense 3-byte CJK/Khmer straddling bursts
+/// - 2: Dense 4-byte Emoji/crab straddling bursts
+/// - 3: Rapid alternating 2-/3-/4-byte incomplete-UTF-8 boundary bursts
+/// - 4: Heavy special-token & added-token flush interleaves
 fn fill_bench_batch(
     batch_seed: u64,
+    profile: u64,
     num_steps: usize,
     top_k: usize,
     steps: &mut Vec<u32>,
@@ -623,7 +743,7 @@ fn fill_bench_batch(
     steps.reserve(num_steps);
     previews.reserve(num_steps * top_k);
 
-    let mut state = batch_seed ^ 0xD1B5_4A32_D192_ED03;
+    let mut state = batch_seed ^ 0xD1B5_4A32_D192_ED03 ^ profile.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut pending_completer: Option<u32> = None;
 
     let complete_preview_pool = |st: &mut u64| -> u32 {
@@ -641,48 +761,114 @@ fn fill_bench_batch(
     while steps.len() < num_steps {
         if queue.is_empty() {
             let r = splitmix64(&mut state) % 100;
-            if r < 45 {
-                let tid = 256 + (splitmix64(&mut state) % 128) as u32;
-                queue.push((tid, None));
-            } else if r < 62 {
-                let tid = 384 + (splitmix64(&mut state) % 28) as u32;
-                queue.push((tid, None));
-            } else if r < 90 {
-                match splitmix64(&mut state) % 6 {
-                    0 => {
-                        queue.push((ID_KHMER_LEAD, Some(0x92)));
-                        queue.push((ID_KHMER_STRADDLE, Some(0x92)));
-                        queue.push((ID_KHMER_STRADDLE, Some(0x92)));
-                        queue.push((0x92, None));
-                    }
-                    1 => {
-                        queue.push((ID_NI_LEAD, Some(0xA0)));
-                        queue.push((ID_NI_HAO_STRADDLE, Some(0xBD)));
-                        queue.push((ID_HAO_BANG, None));
-                    }
-                    2 => {
-                        queue.push((ID_EMOJI_LEAD, Some(ID_CAT_TAIL)));
-                        queue.push((ID_ROCKET_STRADDLE, Some(ID_FIRE_TAIL)));
-                        queue.push((ID_FIRE_TAIL, None));
-                    }
-                    3 => {
-                        queue.push((ID_KO_STRADDLE, Some(0xA4)));
-                        queue.push((0xA4, None));
-                        queue.push((b'!' as u32, None));
-                    }
-                    4 => {
-                        queue.push((ID_CRAB_LEAD, Some(ID_CRAB_RUST)));
-                        queue.push((ID_CRAB_RUST, None));
-                    }
-                    _ => {
+            match profile % 5 {
+                0 => {
+                    // Mixed ASCII + complete multi-byte + occasional straddle/special.
+                    if r < 68 {
+                        queue.push((256 + (splitmix64(&mut state) % 128) as u32, None));
+                    } else if r < 85 {
+                        queue.push((384 + (splitmix64(&mut state) % 28) as u32, None));
+                    } else if r < 93 {
                         queue.push((ID_ASCII_NI_LEAD, Some(ID_NI_TAIL_B)));
                         queue.push((ID_NI_TAIL_B, None));
+                    } else {
+                        queue.push((ID_THINK_OPEN + (splitmix64(&mut state) % 4) as u32, None));
                     }
                 }
-            } else {
-                let tid = ID_THINK_OPEN + (splitmix64(&mut state) % 4) as u32;
-                queue.push((tid, None));
+                1 => {
+                    // Dense 3-byte CJK & Khmer straddling bursts.
+                    if r < 82 {
+                        match splitmix64(&mut state) % 3 {
+                            0 => {
+                                queue.push((ID_KHMER_LEAD, Some(0x92)));
+                                queue.push((ID_KHMER_STRADDLE, Some(0x92)));
+                                queue.push((ID_KHMER_STRADDLE, Some(0x92)));
+                                queue.push((0x92, None));
+                            }
+                            1 => {
+                                queue.push((ID_NI_LEAD, Some(0xA0)));
+                                queue.push((ID_NI_HAO_STRADDLE, Some(0xBD)));
+                                queue.push((ID_HAO_BANG, None));
+                            }
+                            _ => {
+                                queue.push((ID_KO_STRADDLE, Some(0xA4)));
+                                queue.push((0xA4, None));
+                                queue.push((b'!' as u32, None));
+                            }
+                        }
+                    } else {
+                        queue.push((392 + (splitmix64(&mut state) % 12) as u32, None));
+                    }
+                }
+                2 => {
+                    // Dense 4-byte Emoji & crab straddling bursts.
+                    if r < 80 {
+                        match splitmix64(&mut state) % 3 {
+                            0 => {
+                                queue.push((ID_EMOJI_LEAD, Some(ID_CAT_TAIL)));
+                                queue.push((ID_ROCKET_STRADDLE, Some(ID_FIRE_TAIL)));
+                                queue.push((ID_FIRE_TAIL, None));
+                            }
+                            1 => {
+                                queue.push((ID_CRAB_LEAD, Some(ID_CRAB_RUST)));
+                                queue.push((ID_CRAB_RUST, None));
+                            }
+                            _ => {
+                                queue.push((ID_EMOJI_LEAD, Some(ID_CAT_TAIL)));
+                                queue.push((ID_CAT_TAIL, None));
+                            }
+                        }
+                    } else {
+                        queue.push((404 + (splitmix64(&mut state) % 8) as u32, None));
+                    }
+                }
+                3 => {
+                    // Rapid alternating 2-/3-/4-byte incomplete-UTF-8 boundary bursts.
+                    if r < 85 {
+                        match splitmix64(&mut state) % 4 {
+                            0 => {
+                                queue.push((0xC3, Some(0xA9)));
+                                queue.push((ID_EACUTE_STRADDLE, Some(0xA9)));
+                                queue.push((0xA9, None));
+                            }
+                            1 => {
+                                queue.push((ID_PD_LEAD, Some(0x80)));
+                                queue.push((0x80, None));
+                            }
+                            2 => {
+                                queue.push((ID_ASCII_NI_LEAD, Some(ID_NI_TAIL_B)));
+                                queue.push((ID_NI_TAIL_B, None));
+                            }
+                            _ => {
+                                queue.push((ID_NI_LEAD, Some(0xA0)));
+                                queue.push((ID_NI_HAO_STRADDLE, Some(0xBD)));
+                                queue.push((ID_HAO_BANG, None));
+                            }
+                        }
+                    } else {
+                        queue.push((256 + (splitmix64(&mut state) % 128) as u32, None));
+                    }
+                }
+                _ => {
+                    // Heavy special-token & added-token flush interleaves.
+                    if r < 45 {
+                        queue.push((ID_THINK_OPEN + (splitmix64(&mut state) % 4) as u32, None));
+                    } else if r < 75 {
+                        if (splitmix64(&mut state) & 1) == 0 {
+                            queue.push((ID_KHMER_LEAD, Some(0x92)));
+                            queue.push((0x92, None));
+                            queue.push((ID_IM_END, None));
+                        } else {
+                            queue.push((ID_CRAB_LEAD, Some(ID_CRAB_RUST)));
+                            queue.push((ID_CRAB_RUST, None));
+                            queue.push((ID_EOT, None));
+                        }
+                    } else {
+                        queue.push((256 + (splitmix64(&mut state) % 128) as u32, None));
+                    }
+                }
             }
+
             if steps.len() + queue.len() > num_steps {
                 queue.clear();
                 let tid = 256 + (splitmix64(&mut state) % 128) as u32;
@@ -712,8 +898,6 @@ fn fill_bench_batch(
 }
 
 /// Fast 4-lane keyed 256-bit streaming digest finalized through SHA-256.
-/// Eliminates per-step SHA-256 compression overhead from the timed loop while preserving
-/// exact byte-level output & attribution sensitivity (parent recomputes identically).
 struct FastKeyedDigest {
     lanes: [u64; 4],
     total_bytes: u64,
@@ -793,12 +977,12 @@ impl FastKeyedDigest {
     }
 
     fn finalize_hex(self) -> String {
-        let mut h = Sha256::new();
-        for lane in self.lanes {
-            h.update(lane.to_le_bytes());
+        let mut buf = [0u8; 40];
+        for (i, lane) in self.lanes.iter().enumerate() {
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&lane.to_le_bytes());
         }
-        h.update(self.total_bytes.to_le_bytes());
-        hex_digest(&h.finalize())
+        buf[32..40].copy_from_slice(&self.total_bytes.to_le_bytes());
+        hex_digest(&sha256_bytes(&buf))
     }
 }
 
@@ -853,8 +1037,8 @@ fn main() {
 
     let mut run_nonce = String::new();
     let mut active_stream: Option<Box<dyn IncrementalDecoder + '_>> = None;
-    let mut steps_buf: Vec<u32> = Vec::with_capacity(4096);
-    let mut previews_buf: Vec<u32> = Vec::with_capacity(16384);
+    let mut steps_buf: Vec<u32> = Vec::with_capacity(256);
+    let mut previews_buf: Vec<u32> = Vec::with_capacity(4096);
 
     while let Some(frame) = read_frame(&mut reader) {
         let op = frame.get("op").and_then(Value::as_str).unwrap_or("");
@@ -920,13 +1104,13 @@ fn main() {
                     };
                     prompt_ids.push(tid);
                 }
-                let tok: &dyn Tokenizer = match backend {
-                    "hf" => &hf_byte,
-                    "tiktoken" => &tik_rip,
-                    "tiktoken_rs" => &tik_rs,
+                active_stream = match backend {
+                    "hf" => Some(hf_byte.create_decode_stream(&prompt_ids, skip_special, min_bytes)),
+                    "tiktoken" => Some(tik_rip.create_decode_stream(&prompt_ids, skip_special, min_bytes)),
+                    "tiktoken_rs" => Some(tik_rs.create_decode_stream(&prompt_ids, skip_special, min_bytes)),
+                    "noop" => Some(Box::new(NoopDecoder)),
                     _ => std::process::exit(4),
                 };
-                active_stream = Some(tok.create_decode_stream(&prompt_ids, skip_special, min_bytes));
                 let reply = json!({
                     "run_nonce": run_nonce,
                     "round_nonce": round_nonce,
@@ -938,9 +1122,10 @@ fn main() {
             }
             "bench_batch" => {
                 let batch_seed = frame.get("batch_seed").and_then(Value::as_u64).unwrap_or(1);
-                let num_steps = frame.get("num_steps").and_then(Value::as_u64).unwrap_or(2048) as usize;
-                let top_k = frame.get("top_k").and_then(Value::as_u64).unwrap_or(2) as usize;
-                fill_bench_batch(batch_seed, num_steps, top_k, &mut steps_buf, &mut previews_buf);
+                let profile = frame.get("profile").and_then(Value::as_u64).unwrap_or(0);
+                let num_steps = frame.get("num_steps").and_then(Value::as_u64).unwrap_or(256) as usize;
+                let top_k = frame.get("top_k").and_then(Value::as_u64).unwrap_or(16) as usize;
+                fill_bench_batch(batch_seed, profile, num_steps, top_k, &mut steps_buf, &mut previews_buf);
 
                 let dec = active_stream.as_mut().expect("bench_begin not called");
                 let mut digest_acc = FastKeyedDigest::new(batch_seed);

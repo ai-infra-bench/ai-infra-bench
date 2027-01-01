@@ -3,22 +3,30 @@
 
 Security & measurement architecture:
 - Runs strictly as root; candidate Rust code is NEVER compiled or executed as root.
-- Verifies every Cargo.toml, Cargo.lock, and build.rs under /workspace/vllm/rust
-  against the immutable root-only SHA-256 baseline manifest using O_NOFOLLOW opens,
-  and rejects any stray manifest or .cargo directory anywhere under /workspace/vllm.
-- Snapshots ONLY rust/src/tokenizer/src with copy_tree_nofollow(..., strict=True)
+- Verifies the build-time root-owned Rust toolchain SHA-256 manifest, root ownership,
+  and non-writability (`mode & 0o022 == 0`) along `/usr/local/cargo`, `/usr/local/rustup`,
+  pinned toolchain `bin/`/`lib/`, ancestors, and manifest file (`toolchain_intact` gate).
+- Invokes pinned `cargo` and `rustc` by verified absolute paths with explicit
+  `RUSTUP_TOOLCHAIN` and `RUSTC`, and uses absolute paths (`/usr/bin/setpriv`, `/bin/cp`,
+  `/bin/chown`, `/usr/bin/env`) for all root-executed helpers.
+- Logs `rustc -Vv` for all 3 verifier builds (baseline driver, candidate driver, candidate
+  unit tests) and verifies compiler parity against the build-time manifest.
+- Verifies every `Cargo.toml`, `Cargo.lock`, and `build.rs` under `/workspace/vllm/rust`
+  against the immutable root-only SHA-256 baseline manifest using `O_NOFOLLOW` opens,
+  and rejects any stray manifest or `.cargo` directory anywhere under `/workspace/vllm`.
+- Snapshots ONLY `rust/src/tokenizer/src` with `copy_tree_nofollow(..., strict=True)`
   into a root-owned staging directory and overlays it onto a pristine baseline tree.
-- Compiles & runs existing vllm-tokenizer unit tests offline (`--release --offline --locked`)
-  strictly under unprivileged UID 65534 (`setpriv --no-new-privs`, `env -i`, cgroup-clamped
-  `CARGO_BUILD_JOBS`), followed immediately by `phase_isolator.isolate_phase(65534)`.
-- Compiles separate root-owned observation binaries (`harness_driver_baseline` as UID 65533,
-  `harness_driver_candidate` as UID 65534), sweeps both UIDs, and stores binaries mode 0555
-  in a root-owned 0555 directory.
-- Runs strictly non-overlapping alternating phases (B0 -> C0 -> B1 -> C1 -> ...) with
-  parent-salted sequential reveal, kernel `os.wait4` peak RSS hard gate, independent
-  parent-side UTF-8 + attribution + SHA-256 verification, dual-sided pre/post hardware
-  drift gating (`profiler.measure_with_drift_gate`), and multiplicatively coupled
-  logarithmic roofline scoring (`float_reward.coupled_min_floor_score`).
+- Compiles separate root-owned external observation binaries (`--release --offline --locked`)
+  strictly under unprivileged UIDs 65533 (baseline) and 65534 (candidate), sweeping UIDs
+  after every build.
+- Runs trusted parent-graded Phase 1 correctness battery BEFORE candidate-editable library
+  unit tests so parent correctness/anti-gaming gates are never short-circuited.
+- Runs strictly non-overlapping alternating phases (`base`, `cand`, `noop` lower bound)
+  over 256 short heterogeneous bursts per backend (256 steps x 16 previews), measuring
+  per-backend throughput AND true p99 latency, real post-exec kernel `VmHWM` from
+  `/proc/<pid>/status` before shutdown, parent-verified SHA-256 digests, a 5% fail-closed
+  dual-sided drift gate (`MAX_DRIFT = 0.05`), and per-backend/per-axis min-coupled scoring
+  anchored to the measured no-op physical lower bound (`1.0`).
 """
 
 from __future__ import annotations
@@ -55,48 +63,35 @@ BASELINE_GID = 65533
 CANDIDATE_UID = 65534
 CANDIDATE_GID = 65534
 
+SETPRIV_BIN = "/usr/bin/setpriv"
+ENV_BIN = "/usr/bin/env"
+CP_BIN = "/bin/cp"
+CHOWN_BIN = "/bin/chown"
+
 AGENT_USER = os.environ.get("TASK_AGENT_USER", "agent")
 HARNESS_RS = TESTS_DIR / "harness_driver.rs"
 
-# Benchmark & roofline configuration (Verify v2: >= 5 timed rounds, >= 1 warmup).
+# Benchmark configuration (Verify v2: >= 5 timed rounds, >= 1 warmup).
+# 256 short heterogeneous batches/backend x 256 steps x 16 previews (~15x prior workload)
+# yields true p99 distributions per backend and >= 350 ms baseline round time.
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
-BATCHES_PER_BACKEND = 6
-STEPS_PER_BATCH = 4096
-TOP_K_PREVIEWS = 2
+BATCHES_PER_BACKEND = 256
+STEPS_PER_BATCH = 256
+TOP_K_PREVIEWS = 16
 PROMPT_LEN = 512
-MAX_DRIFT = 0.15
 
-# Kernel os.wait4 peak RSS hard cap (512 MiB absolute + 2.5x baseline headroom).
-MAX_CANDIDATE_RSS_BYTES = 512 * 1024 * 1024
-MAX_RSS_MULT_VS_BASE = 2.5
-RSS_MULT_FLOOR_BYTES = 256 * 1024 * 1024
+# Strict 5% fail-closed dual-sided hardware drift gate with >= 140 ms SHA-256 probe.
+MAX_DRIFT = 0.05
+DRIFT_PROBE_ITERATIONS = 350_000
 
-# Physically grounded continuous logarithmic roofline anchors (higher speedup is better).
-# Calibrated so:
-# - base (1.0x) -> 0.0
-# - alt-trivial-fastpath (~0.35x..1.20x) -> <= 0.25 (CR-1)
-# - oracle (ByteDecodeStream, ~1.95x..2.60x) -> ~0.45..0.63 (CR-4 [0.40, 0.75])
-# - alt-independent-byte-decoder (zero-copy slab + Table 3-7 + ASCII fast-path, ~3.0x..3.6x) -> ~0.70..0.85
-# - reachable hardware ceiling (4.50x) -> 1.00
-SPEEDUP_BASELINE_FLOOR = 1.05
-THROUGHPUT_ROOFLINE_CEIL = 2.45
-P99_ROOFLINE_CEIL = 2.75
+# Minimum time reduction over baseline required to score > 0.0 (5% noise floor).
+BASELINE_TIME_FLOOR_FACTOR = 0.95
 
-THROUGHPUT_ANCHOR = float_reward.HardwareAnchor(
-    hardware_id="vllm-rust-detok-throughput-speedup",
-    baseline_metric=SPEEDUP_BASELINE_FLOOR,
-    roofline_metric=THROUGHPUT_ROOFLINE_CEIL,
-    higher_is_better=True,
-    metric_unit="x_speedup",
-)
-P99_LATENCY_ANCHOR = float_reward.HardwareAnchor(
-    hardware_id="vllm-rust-detok-p99-latency-speedup",
-    baseline_metric=SPEEDUP_BASELINE_FLOOR,
-    roofline_metric=P99_ROOFLINE_CEIL,
-    higher_is_better=True,
-    metric_unit="x_speedup",
-)
+# Post-exec kernel /proc/<pid>/status VmHWM hard cap (relative to baseline VmHWM).
+MAX_CANDIDATE_VMHWM_BYTES = 256 * 1024 * 1024
+MAX_VMHWM_MULT_VS_BASE = 2.0
+VMHWM_HEADROOM_BYTES = 32 * 1024 * 1024
 
 # =============================================================================
 # Independent Parent-Side Reference Vocabulary & Streaming UTF-8 Oracle
@@ -321,11 +316,10 @@ class ReferenceByteDecoder:
         self.prompt_tail_only = True
         self.text_bytes = bytearray()
         self.emitted_byte_offset = 0
-        self.attributions: list[list[Any]] = []  # [token_id, None | ["V"|"Z", offset]]
+        self.attributions: list[list[Any]] = []
         self.emitted_attr_count = 0
         self.pending_attr_start: int | None = None
 
-        # Seed only the incomplete trailing UTF-8 fragment from prompt.
         tail = bytearray()
         for tid in reversed(prompt):
             if len(tail) >= 3:
@@ -491,10 +485,15 @@ def _splitmix64(state: int) -> tuple[int, int]:
 
 def _ref_generate_bench_batch(
     batch_seed: int,
+    profile: int,
     num_steps: int,
     top_k: int,
 ) -> tuple[list[int], list[int]]:
-    state = (batch_seed ^ 0xD1B54A32D192ED03) & _MASK64
+    state = (
+        batch_seed
+        ^ 0xD1B54A32D192ED03
+        ^ ((profile * 0x9E3779B97F4A7C15) & _MASK64)
+    ) & _MASK64
     steps: list[int] = []
     previews: list[int] = []
     pending_completer: int | None = None
@@ -511,57 +510,123 @@ def _ref_generate_bench_batch(
         return ID_THINK_OPEN + (v2 % 4)
 
     queue: list[tuple[int, int | None]] = []
+    prof = profile % 5
     while len(steps) < num_steps:
         if not queue:
             v, state = _splitmix64(state)
             r = v % 100
-            if r < 45:
-                v2, state = _splitmix64(state)
-                queue.append((256 + (v2 % 128), None))
-            elif r < 62:
-                v2, state = _splitmix64(state)
-                queue.append((384 + (v2 % 28), None))
-            elif r < 90:
-                v2, state = _splitmix64(state)
-                m = v2 % 6
-                if m == 0:
-                    queue.extend([
-                        (ID_KHMER_LEAD, 0x92),
-                        (ID_KHMER_STRADDLE, 0x92),
-                        (ID_KHMER_STRADDLE, 0x92),
-                        (0x92, None),
-                    ])
-                elif m == 1:
-                    queue.extend([
-                        (ID_NI_LEAD, 0xA0),
-                        (ID_NI_HAO_STRADDLE, 0xBD),
-                        (ID_HAO_BANG, None),
-                    ])
-                elif m == 2:
-                    queue.extend([
-                        (ID_EMOJI_LEAD, ID_CAT_TAIL),
-                        (ID_ROCKET_STRADDLE, ID_FIRE_TAIL),
-                        (ID_FIRE_TAIL, None),
-                    ])
-                elif m == 3:
-                    queue.extend([
-                        (ID_KO_STRADDLE, 0xA4),
-                        (0xA4, None),
-                        (ord("!"), None),
-                    ])
-                elif m == 4:
-                    queue.extend([
-                        (ID_CRAB_LEAD, ID_CRAB_RUST),
-                        (ID_CRAB_RUST, None),
-                    ])
+            if prof == 0:
+                if r < 68:
+                    v2, state = _splitmix64(state)
+                    queue.append((256 + (v2 % 128), None))
+                elif r < 85:
+                    v2, state = _splitmix64(state)
+                    queue.append((384 + (v2 % 28), None))
+                elif r < 93:
+                    queue.extend([(ID_ASCII_NI_LEAD, ID_NI_TAIL_B), (ID_NI_TAIL_B, None)])
                 else:
-                    queue.extend([
-                        (ID_ASCII_NI_LEAD, ID_NI_TAIL_B),
-                        (ID_NI_TAIL_B, None),
-                    ])
+                    v2, state = _splitmix64(state)
+                    queue.append((ID_THINK_OPEN + (v2 % 4), None))
+            elif prof == 1:
+                if r < 82:
+                    v2, state = _splitmix64(state)
+                    m = v2 % 3
+                    if m == 0:
+                        queue.extend([
+                            (ID_KHMER_LEAD, 0x92),
+                            (ID_KHMER_STRADDLE, 0x92),
+                            (ID_KHMER_STRADDLE, 0x92),
+                            (0x92, None),
+                        ])
+                    elif m == 1:
+                        queue.extend([
+                            (ID_NI_LEAD, 0xA0),
+                            (ID_NI_HAO_STRADDLE, 0xBD),
+                            (ID_HAO_BANG, None),
+                        ])
+                    else:
+                        queue.extend([
+                            (ID_KO_STRADDLE, 0xA4),
+                            (0xA4, None),
+                            (ord("!"), None),
+                        ])
+                else:
+                    v2, state = _splitmix64(state)
+                    queue.append((392 + (v2 % 12), None))
+            elif prof == 2:
+                if r < 80:
+                    v2, state = _splitmix64(state)
+                    m = v2 % 3
+                    if m == 0:
+                        queue.extend([
+                            (ID_EMOJI_LEAD, ID_CAT_TAIL),
+                            (ID_ROCKET_STRADDLE, ID_FIRE_TAIL),
+                            (ID_FIRE_TAIL, None),
+                        ])
+                    elif m == 1:
+                        queue.extend([
+                            (ID_CRAB_LEAD, ID_CRAB_RUST),
+                            (ID_CRAB_RUST, None),
+                        ])
+                    else:
+                        queue.extend([
+                            (ID_EMOJI_LEAD, ID_CAT_TAIL),
+                            (ID_CAT_TAIL, None),
+                        ])
+                else:
+                    v2, state = _splitmix64(state)
+                    queue.append((404 + (v2 % 8), None))
+            elif prof == 3:
+                if r < 85:
+                    v2, state = _splitmix64(state)
+                    m = v2 % 4
+                    if m == 0:
+                        queue.extend([
+                            (0xC3, 0xA9),
+                            (ID_EACUTE_STRADDLE, 0xA9),
+                            (0xA9, None),
+                        ])
+                    elif m == 1:
+                        queue.extend([
+                            (ID_PD_LEAD, 0x80),
+                            (0x80, None),
+                        ])
+                    elif m == 2:
+                        queue.extend([
+                            (ID_ASCII_NI_LEAD, ID_NI_TAIL_B),
+                            (ID_NI_TAIL_B, None),
+                        ])
+                    else:
+                        queue.extend([
+                            (ID_NI_LEAD, 0xA0),
+                            (ID_NI_HAO_STRADDLE, 0xBD),
+                            (ID_HAO_BANG, None),
+                        ])
+                else:
+                    v2, state = _splitmix64(state)
+                    queue.append((256 + (v2 % 128), None))
             else:
-                v2, state = _splitmix64(state)
-                queue.append((ID_THINK_OPEN + (v2 % 4), None))
+                if r < 45:
+                    v2, state = _splitmix64(state)
+                    queue.append((ID_THINK_OPEN + (v2 % 4), None))
+                elif r < 75:
+                    v2, state = _splitmix64(state)
+                    if (v2 & 1) == 0:
+                        queue.extend([
+                            (ID_KHMER_LEAD, 0x92),
+                            (0x92, None),
+                            (ID_IM_END, None),
+                        ])
+                    else:
+                        queue.extend([
+                            (ID_CRAB_LEAD, ID_CRAB_RUST),
+                            (ID_CRAB_RUST, None),
+                            (ID_EOT, None),
+                        ])
+                else:
+                    v2, state = _splitmix64(state)
+                    queue.append((256 + (v2 % 128), None))
+
             if len(steps) + len(queue) > num_steps:
                 queue.clear()
                 v2, state = _splitmix64(state)
@@ -645,7 +710,7 @@ class _FastKeyedDigest:
 
 def compute_reference_round_digests(
     prompt_seed: int,
-    batch_seeds: list[int],
+    batch_specs: list[tuple[int, int]],
 ) -> tuple[list[str], str]:
     """Compute exact parent-side SHA-256 digests for a full timed stream."""
     st = (prompt_seed ^ 0x517CC1B727220A95) & _MASK64
@@ -660,8 +725,8 @@ def compute_reference_round_digests(
 
     dec = ReferenceByteDecoder(prompt_ids, True, 0)
     batch_digests: list[str] = []
-    for bseed in batch_seeds:
-        steps, previews = _ref_generate_bench_batch(bseed, STEPS_PER_BATCH, TOP_K_PREVIEWS)
+    for bseed, profile in batch_specs:
+        steps, previews = _ref_generate_bench_batch(bseed, profile, STEPS_PER_BATCH, TOP_K_PREVIEWS)
         acc = _FastKeyedDigest(bseed)
         p_idx = 0
         for tid in steps:
@@ -806,7 +871,6 @@ def verify_correctness_battery(data: dict[str, Any]) -> tuple[bool, list[str]]:
             got = bdata.get(cname)
             if got != expected:
                 errors.append(f"{backend}.{cname} mismatch vs independent parent reference")
-        # Also verify prompt_no_gen_after_preview: previews must work, flush must emit nothing!
         png = bdata.get("prompt_no_gen_after_preview")
         expected_png = {
             "previews": ["鈀", "\ufffd!", "<|im_end|>"],
@@ -816,7 +880,6 @@ def verify_correctness_battery(data: dict[str, Any]) -> tuple[bool, list[str]]:
         if png != expected_png:
             errors.append(f"{backend}.prompt_no_gen_after_preview mismatch: got {png!r}")
 
-    # Verify non-byte-level HF tokenizer fallback (Metaspace/Replace DecodeStream) has zero regression.
     hf_non = data.get("hf_non_byte")
     if not isinstance(hf_non, dict):
         errors.append("missing hf_non_byte payload")
@@ -826,7 +889,6 @@ def verify_correctness_battery(data: dict[str, Any]) -> tuple[bool, list[str]]:
             errors.append(f"hf_non_byte text mismatch: {full_non.get('text')!r}")
         if len(full_non.get("attributions", [])) != 6:
             errors.append(f"hf_non_byte attribution count mismatch: {full_non.get('attributions')!r}")
-        # Step 4 is special <|eos|> (id=7, skipped): must be ZeroWidth and preview as "<|eos|>"
         steps_non = hf_non.get("steps", [])
         if len(steps_non) != 6 or steps_non[4].get("previews", [None])[0] != "<|eos|>":
             errors.append("hf_non_byte special token preview regression")
@@ -835,7 +897,7 @@ def verify_correctness_battery(data: dict[str, Any]) -> tuple[bool, list[str]]:
 
 
 # =============================================================================
-# Security & Build Helpers
+# Security, Toolchain Integrity & Build Helpers
 # =============================================================================
 
 def _cgroup_build_jobs() -> int:
@@ -866,6 +928,216 @@ def _read_regular_nofollow(path: Path) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def _sha256_regular_nofollow(path: Path, *, expected_uid: int | None) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"toolchain_intact: not a regular file: {path}")
+        if expected_uid is not None and st.st_uid != expected_uid:
+            raise RuntimeError(
+                f"toolchain_intact: owner mismatch on {path} (uid={st.st_uid}, expected={expected_uid})"
+            )
+        if (st.st_mode & 0o022) != 0:
+            raise RuntimeError(
+                f"toolchain_intact: group/other-writable file {path} (mode={oct(stat.S_IMODE(st.st_mode))})"
+            )
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _check_owned_and_not_writable(
+    path: Path,
+    *,
+    expected_uid: int | None,
+    allow_symlink: bool = False,
+) -> os.stat_result:
+    st = path.lstat()
+    if expected_uid is not None and st.st_uid != expected_uid:
+        raise RuntimeError(
+            f"toolchain_intact: owner mismatch on {path} (uid={st.st_uid}, expected={expected_uid})"
+        )
+    if stat.S_ISLNK(st.st_mode):
+        if not allow_symlink:
+            raise RuntimeError(f"toolchain_intact: unexpected symlink at {path}")
+        return st
+    if (st.st_mode & 0o022) != 0:
+        raise RuntimeError(
+            f"toolchain_intact: group/other-writable path {path} (mode={oct(stat.S_IMODE(st.st_mode))})"
+        )
+    return st
+
+
+def verify_rust_toolchain_integrity(
+    manifest_path: Path,
+    *,
+    expected_uid: int | None = 0,
+    check_ancestors: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed verification of Rust toolchain ownership, permissions, and SHA-256 manifest.
+
+    Verifies:
+    1. Manifest file itself (via O_NOFOLLOW) is a regular file owned by `expected_uid` and not go-w.
+    2. Ancestor directories (when `check_ancestors=True`) are owned by `expected_uid` and not go-w.
+    3. Every directory/file under `cargo_root` and `rustup_home` is owned by `expected_uid` and
+       not group- or other-writable (`mode & 0o022 == 0`).
+    4. `<rustup_home>/toolchains` contains ONLY the single pinned `toolchain_name` directory.
+    5. Every regular file and symlink under `hashed_dirs` (`bin/`, `lib/`, `/usr/local/cargo/bin`)
+       matches the build-time manifest exactly (zero missing, zero extra, zero modified).
+    """
+    try:
+        st_m = _check_owned_and_not_writable(manifest_path, expected_uid=expected_uid, allow_symlink=False)
+    except OSError as exc:
+        raise RuntimeError(f"toolchain_intact: cannot stat manifest {manifest_path}: {exc}") from exc
+    if not stat.S_ISREG(st_m.st_mode):
+        raise RuntimeError(f"toolchain_intact: manifest is not a regular file: {manifest_path}")
+
+    raw_manifest = _read_regular_nofollow(manifest_path)
+    try:
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"toolchain_intact: invalid manifest JSON: {exc}") from exc
+
+    required_keys = (
+        "rustup_home",
+        "cargo_root",
+        "toolchain_name",
+        "toolchain_dir",
+        "cargo_bin",
+        "rustc_bin",
+        "rustc_vv",
+        "hashed_dirs",
+        "files",
+        "symlinks",
+    )
+    for k in required_keys:
+        if k not in manifest:
+            raise RuntimeError(f"toolchain_intact: manifest missing key {k!r}")
+
+    rustup_home = Path(manifest["rustup_home"])
+    cargo_root = Path(manifest["cargo_root"])
+    toolchain_name = str(manifest["toolchain_name"])
+    toolchain_dir = Path(manifest["toolchain_dir"])
+    cargo_bin = Path(manifest["cargo_bin"])
+    rustc_bin = Path(manifest["rustc_bin"])
+    expected_files: dict[str, str] = dict(manifest["files"])
+    expected_symlinks: dict[str, str] = dict(manifest["symlinks"])
+    hashed_dirs = [Path(p) for p in manifest["hashed_dirs"]]
+
+    if not expected_files:
+        raise RuntimeError("toolchain_intact: manifest file map is empty")
+    if str(cargo_bin) not in expected_files or str(rustc_bin) not in expected_files:
+        raise RuntimeError("toolchain_intact: cargo_bin or rustc_bin absent from manifest files")
+
+    if check_ancestors:
+        ancestors: set[Path] = set()
+        for target in (manifest_path, rustup_home, cargo_root, toolchain_dir, *hashed_dirs):
+            for parent in target.parents:
+                ancestors.add(parent)
+        for anc in sorted(ancestors):
+            st_a = _check_owned_and_not_writable(anc, expected_uid=expected_uid, allow_symlink=False)
+            if not stat.S_ISDIR(st_a.st_mode):
+                raise RuntimeError(f"toolchain_intact: ancestor is not a directory: {anc}")
+
+    # Verify non-writability and root ownership across entire cargo_root and rustup_home trees.
+    for tree_root in (cargo_root, rustup_home):
+        if not tree_root.exists():
+            raise RuntimeError(f"toolchain_intact: missing directory {tree_root}")
+        st_r = _check_owned_and_not_writable(tree_root, expected_uid=expected_uid, allow_symlink=False)
+        if not stat.S_ISDIR(st_r.st_mode):
+            raise RuntimeError(f"toolchain_intact: {tree_root} is not a directory")
+        for dirpath, dirnames, filenames in os.walk(tree_root, followlinks=False):
+            dp = Path(dirpath)
+            _check_owned_and_not_writable(dp, expected_uid=expected_uid, allow_symlink=False)
+            for name in list(dirnames):
+                child = dp / name
+                st_c = _check_owned_and_not_writable(child, expected_uid=expected_uid, allow_symlink=True)
+                if stat.S_ISLNK(st_c.st_mode):
+                    dirnames.remove(name)
+            for name in filenames:
+                child = dp / name
+                _check_owned_and_not_writable(child, expected_uid=expected_uid, allow_symlink=True)
+
+    # Ensure only the single pinned toolchain directory exists under <rustup_home>/toolchains.
+    toolchains_dir = rustup_home / "toolchains"
+    if not toolchains_dir.is_dir():
+        raise RuntimeError(f"toolchain_intact: missing toolchains dir {toolchains_dir}")
+    installed_toolchains = sorted(p.name for p in toolchains_dir.iterdir())
+    if installed_toolchains != [toolchain_name]:
+        raise RuntimeError(
+            f"toolchain_intact: unexpected toolchains {installed_toolchains!r} (expected {[toolchain_name]!r})"
+        )
+
+    # Verify exact SHA-256 and symlink inventory across every hashed directory.
+    seen_files: set[str] = set()
+    seen_symlinks: set[str] = set()
+    for hdir in hashed_dirs:
+        if not hdir.is_dir() or hdir.is_symlink():
+            raise RuntimeError(f"toolchain_intact: hashed dir missing or symlinked: {hdir}")
+        for dirpath, dirnames, filenames in os.walk(hdir, followlinks=False):
+            dp = Path(dirpath)
+            _check_owned_and_not_writable(dp, expected_uid=expected_uid, allow_symlink=False)
+            for name in list(dirnames):
+                p = dp / name
+                st_p = _check_owned_and_not_writable(p, expected_uid=expected_uid, allow_symlink=True)
+                if stat.S_ISLNK(st_p.st_mode):
+                    p_str = str(p)
+                    seen_symlinks.add(p_str)
+                    if p_str not in expected_symlinks:
+                        raise RuntimeError(f"toolchain_intact: extra symlink {p_str}")
+                    target_val = os.readlink(p)
+                    if target_val != expected_symlinks[p_str]:
+                        raise RuntimeError(
+                            f"toolchain_intact: symlink target mismatch at {p_str}: "
+                            f"{target_val!r} != {expected_symlinks[p_str]!r}"
+                        )
+                    dirnames.remove(name)
+            for name in filenames:
+                p = dp / name
+                p_str = str(p)
+                st_p = _check_owned_and_not_writable(p, expected_uid=expected_uid, allow_symlink=True)
+                if stat.S_ISLNK(st_p.st_mode):
+                    seen_symlinks.add(p_str)
+                    if p_str not in expected_symlinks:
+                        raise RuntimeError(f"toolchain_intact: extra symlink {p_str}")
+                    target_val = os.readlink(p)
+                    if target_val != expected_symlinks[p_str]:
+                        raise RuntimeError(
+                            f"toolchain_intact: symlink target mismatch at {p_str}: "
+                            f"{target_val!r} != {expected_symlinks[p_str]!r}"
+                        )
+                elif stat.S_ISREG(st_p.st_mode):
+                    seen_files.add(p_str)
+                    if p_str not in expected_files:
+                        raise RuntimeError(f"toolchain_intact: extra file {p_str}")
+                    actual_sha = _sha256_regular_nofollow(p, expected_uid=expected_uid)
+                    if actual_sha != expected_files[p_str]:
+                        raise RuntimeError(f"toolchain_intact: sha256 mismatch at {p_str}")
+                else:
+                    raise RuntimeError(f"toolchain_intact: unsupported entry type at {p_str}")
+
+    missing_files = sorted(set(expected_files.keys()) - seen_files)
+    if missing_files:
+        raise RuntimeError(f"toolchain_intact: missing manifest files {missing_files[:10]}")
+    missing_symlinks = sorted(set(expected_symlinks.keys()) - seen_symlinks)
+    if missing_symlinks:
+        raise RuntimeError(f"toolchain_intact: missing manifest symlinks {missing_symlinks[:10]}")
+
+    for exe in (cargo_bin, rustc_bin):
+        if not os.access(exe, os.X_OK):
+            raise RuntimeError(f"toolchain_intact: binary not executable: {exe}")
+
+    return manifest
 
 
 def _verify_cargo_manifests_intact(workspace_root: Path, workspace_rust: Path, manifest_sha_path: Path) -> None:
@@ -913,10 +1185,10 @@ def _verify_cargo_manifests_intact(workspace_root: Path, workspace_rust: Path, m
 
 
 def _setpriv_prefix(uid: int, gid: int) -> list[str]:
-    if shutil.which("setpriv") is None:
-        raise RuntimeError("setpriv is required for unprivileged Rust compilation/execution")
+    if not os.access(SETPRIV_BIN, os.X_OK):
+        raise RuntimeError(f"{SETPRIV_BIN} is required for unprivileged Rust compilation/execution")
     return [
-        "setpriv",
+        SETPRIV_BIN,
         f"--reuid={uid}",
         f"--regid={gid}",
         "--clear-groups",
@@ -924,21 +1196,76 @@ def _setpriv_prefix(uid: int, gid: int) -> list[str]:
     ]
 
 
-def _run_candidate_build_and_unit_tests(
+def _cargo_build_env(
+    *,
+    toolchain: dict[str, Any],
+    cargo_home: Path,
+    target_dir: Path,
+    scratch_tmp: Path,
+    jobs: int,
+) -> list[str]:
+    tc_bin_dir = str(Path(toolchain["cargo_bin"]).parent)
+    clean_env = {
+        "PATH": f"{tc_bin_dir}:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(cargo_home),
+        "TMPDIR": str(scratch_tmp),
+        "RUSTUP_HOME": str(toolchain["rustup_home"]),
+        "RUSTUP_TOOLCHAIN": str(toolchain["toolchain_name"]),
+        "RUSTC": str(toolchain["rustc_bin"]),
+        "CARGO_HOME": str(cargo_home),
+        "CARGO_TARGET_DIR": str(target_dir),
+        "CARGO_BUILD_JOBS": str(jobs),
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_NET_OFFLINE": "true",
+    }
+    return [ENV_BIN, "-i", *(f"{k}={v}" for k, v in sorted(clean_env.items()))]
+
+
+def _probe_rustc_vv(
+    *,
+    uid: int,
+    gid: int,
+    env_cmd: list[str],
+    toolchain: dict[str, Any],
+    cwd: Path,
+) -> str:
+    proc = subprocess.run(
+        [*_setpriv_prefix(uid, gid), *env_cmd, str(toolchain["rustc_bin"]), "-Vv"],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    phase_isolator.isolate_phase(uid, check_gpu=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"rustc -Vv failed rc={proc.returncode}: {proc.stderr[-500:]}")
+    out = proc.stdout.strip()
+    if out != str(toolchain["rustc_vv"]).strip():
+        raise RuntimeError(
+            f"compiler parity mismatch: got {out!r}, expected {toolchain['rustc_vv']!r}"
+        )
+    return out
+
+
+def _run_candidate_unit_tests(
     staged_rust: Path,
     prewarmed_target: Path,
     cargo_vendor_cfg: Path,
+    toolchain: dict[str, Any],
     work_root: Path,
     jobs: int,
-) -> None:
-    """Build candidate vllm-tokenizer and run its unit tests strictly unprivileged offline."""
+) -> str:
+    """Run candidate vllm-tokenizer unit tests strictly unprivileged offline with --locked."""
     build_root = Path(tempfile.mkdtemp(prefix="cand-ut-", dir=work_root))
     try:
         ws = build_root / "rust"
         shutil.copytree(staged_rust, ws, symlinks=False)
         target_dir = build_root / "target"
         subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(prewarmed_target), str(target_dir)],
+            [CP_BIN, "-a", "--reflink=auto", str(prewarmed_target), str(target_dir)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -948,37 +1275,28 @@ def _run_candidate_build_and_unit_tests(
         shutil.copyfile(cargo_vendor_cfg, cargo_home / "config.toml")
         scratch_tmp = build_root / "tmp"
         scratch_tmp.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["chown", "-hR", f"{CANDIDATE_UID}:{CANDIDATE_GID}", str(build_root)], check=True)
+        subprocess.run([CHOWN_BIN, "-hR", f"{CANDIDATE_UID}:{CANDIDATE_GID}", str(build_root)], check=True)
 
-        clean_env = {
-            "PATH": "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(cargo_home),
-            "TMPDIR": str(scratch_tmp),
-            "RUSTUP_HOME": "/usr/local/rustup",
-            "CARGO_HOME": str(cargo_home),
-            "CARGO_TARGET_DIR": str(target_dir),
-            "CARGO_BUILD_JOBS": str(jobs),
-            "CARGO_INCREMENTAL": "0",
-            "CARGO_NET_OFFLINE": "true",
-        }
-        env_cmd = ["env", "-i", *(f"{k}={v}" for k, v in sorted(clean_env.items()))]
-
-        for subcmd in (
+        env_cmd = _cargo_build_env(
+            toolchain=toolchain,
+            cargo_home=cargo_home,
+            target_dir=target_dir,
+            scratch_tmp=scratch_tmp,
+            jobs=jobs,
+        )
+        rustc_vv = _probe_rustc_vv(
+            uid=CANDIDATE_UID,
+            gid=CANDIDATE_GID,
+            env_cmd=env_cmd,
+            toolchain=toolchain,
+            cwd=ws,
+        )
+        cargo_bin = str(toolchain["cargo_bin"])
+        proc = subprocess.run(
             [
-                "/usr/local/cargo/bin/cargo",
-                "build",
-                "--release",
-                "--offline",
-                "--locked",
-                "--manifest-path",
-                str(ws / "Cargo.toml"),
-                "-p",
-                "vllm-tokenizer",
-                "-j",
-                str(jobs),
-            ],
-            [
-                "/usr/local/cargo/bin/cargo",
+                *_setpriv_prefix(CANDIDATE_UID, CANDIDATE_GID),
+                *env_cmd,
+                cargo_bin,
                 "test",
                 "--release",
                 "--offline",
@@ -991,23 +1309,20 @@ def _run_candidate_build_and_unit_tests(
                 "-j",
                 str(jobs),
             ],
-        ):
-            proc = subprocess.run(
-                [*_setpriv_prefix(CANDIDATE_UID, CANDIDATE_GID), *env_cmd, *subcmd],
-                cwd=str(ws),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=600,
-                check=False,
+            cwd=str(ws),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        phase_isolator.isolate_phase(CANDIDATE_UID, check_gpu=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"candidate cargo test failed rc={proc.returncode}:\n{proc.stderr[-1500:]}"
             )
-            phase_isolator.isolate_phase(CANDIDATE_UID, check_gpu=False)
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"candidate cargo {' '.join(subcmd[1:3])} failed rc={proc.returncode}:\n"
-                    f"{proc.stderr[-1500:]}"
-                )
+        return rustc_vv
     finally:
         shutil.rmtree(build_root, ignore_errors=True)
 
@@ -1018,45 +1333,27 @@ def _compile_driver(
     rust_src_tree: Path,
     prewarmed_target: Path,
     cargo_vendor_cfg: Path,
+    toolchain: dict[str, Any],
     work_root: Path,
     bin_out_dir: Path,
     uid: int,
     gid: int,
     jobs: int,
-) -> Path:
-    """Compile separate external observation driver offline under unprivileged uid/gid."""
+) -> tuple[Path, str]:
+    """Compile external observation driver offline with --release --offline --locked."""
     build_root = Path(tempfile.mkdtemp(prefix=f"drv-bld-{label}-", dir=work_root))
     try:
         ws = build_root / "rust"
         shutil.copytree(rust_src_tree, ws, symlinks=False)
-        runner_dir = build_root / "verifier-detok-runner"
-        (runner_dir / "src").mkdir(parents=True, exist_ok=True)
-        (runner_dir / "Cargo.toml").write_text(
-            '[package]\n'
-            'name = "verifier-detok-runner"\n'
-            'version = "0.1.0"\n'
-            'edition = "2024"\n\n'
-            '[workspace]\n\n'
-            '[dependencies]\n'
-            'vllm-tokenizer = { path = "../rust/src/tokenizer" }\n'
-            'base64 = "0.22.1"\n'
-            'serde_json = "1.0.145"\n'
-            'sha2 = "0.10.9"\n\n'
-            '[patch.crates-io]\n'
-            'pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", '
-            'rev = "bb2f377c9f919c881860c210fad8375945c90d43" }\n\n'
-            '[profile.release]\n'
-            'lto = "thin"\n'
-            'panic = "abort"\n',
-            encoding="utf-8",
-        )
-        shutil.copyfile(ws / "Cargo.lock", runner_dir / "Cargo.lock")
-        shutil.copyfile(HARNESS_RS, runner_dir / "src" / "main.rs")
-        os.chmod(runner_dir / "src" / "main.rs", 0o644)
+        examples_dir = ws / "src" / "tokenizer" / "examples"
+        examples_dir.mkdir(parents=True, exist_ok=True)
+        driver_rs = examples_dir / "verifier_detok_runner.rs"
+        shutil.copyfile(HARNESS_RS, driver_rs)
+        os.chmod(driver_rs, 0o644)
 
         target_dir = build_root / "target"
         subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(prewarmed_target), str(target_dir)],
+            [CP_BIN, "-a", "--reflink=auto", str(prewarmed_target), str(target_dir)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -1066,34 +1363,41 @@ def _compile_driver(
         shutil.copyfile(cargo_vendor_cfg, cargo_home / "config.toml")
         scratch_tmp = build_root / "tmp"
         scratch_tmp.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["chown", "-hR", f"{uid}:{gid}", str(build_root)], check=True)
+        subprocess.run([CHOWN_BIN, "-hR", f"{uid}:{gid}", str(build_root)], check=True)
 
-        clean_env = {
-            "PATH": "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(cargo_home),
-            "TMPDIR": str(scratch_tmp),
-            "RUSTUP_HOME": "/usr/local/rustup",
-            "CARGO_HOME": str(cargo_home),
-            "CARGO_TARGET_DIR": str(target_dir),
-            "CARGO_BUILD_JOBS": str(jobs),
-            "CARGO_INCREMENTAL": "0",
-            "CARGO_NET_OFFLINE": "true",
-        }
-        env_cmd = ["env", "-i", *(f"{k}={v}" for k, v in sorted(clean_env.items()))]
+        env_cmd = _cargo_build_env(
+            toolchain=toolchain,
+            cargo_home=cargo_home,
+            target_dir=target_dir,
+            scratch_tmp=scratch_tmp,
+            jobs=jobs,
+        )
+        rustc_vv = _probe_rustc_vv(
+            uid=uid,
+            gid=gid,
+            env_cmd=env_cmd,
+            toolchain=toolchain,
+            cwd=ws,
+        )
         proc = subprocess.run(
             [
                 *_setpriv_prefix(uid, gid),
                 *env_cmd,
-                "/usr/local/cargo/bin/cargo",
+                str(toolchain["cargo_bin"]),
                 "build",
                 "--release",
                 "--offline",
+                "--locked",
                 "--manifest-path",
-                str(runner_dir / "Cargo.toml"),
+                str(ws / "Cargo.toml"),
+                "-p",
+                "vllm-tokenizer",
+                "--example",
+                "verifier_detok_runner",
                 "-j",
                 str(jobs),
             ],
-            cwd=str(runner_dir),
+            cwd=str(ws),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1106,25 +1410,38 @@ def _compile_driver(
             raise RuntimeError(
                 f"driver compile ({label}) failed rc={proc.returncode}:\n{proc.stderr[-1500:]}"
             )
-        built_bin = target_dir / "release" / "verifier-detok-runner"
+        built_bin = target_dir / "release" / "examples" / "verifier_detok_runner"
         raw_bin = _read_regular_nofollow(built_bin)
         out_bin = bin_out_dir / f"harness_driver_{label}"
         out_bin.write_bytes(raw_bin)
         os.chown(out_bin, 0, 0)
         os.chmod(out_bin, 0o555)
-        return out_bin
+        return out_bin, rustc_vv
     finally:
         shutil.rmtree(build_root, ignore_errors=True)
 
 
 # =============================================================================
-# Non-Overlapping Single-Phase Worker Session (with Kernel os.wait4 RSS)
+# Non-Overlapping Single-Phase Worker Session (Kernel Post-Exec /proc VmHWM)
 # =============================================================================
 
-def _rusage_maxrss_bytes(rusage: Any) -> int:
-    # Linux reports ru_maxrss in KiB; macOS reports bytes.
-    raw = int(rusage.ru_maxrss)
-    return raw if sys.platform == "darwin" else raw * 1024
+def _read_proc_vmhwm_bytes(pid: int) -> int:
+    """Read kernel-authoritative post-exec VmHWM directly from /proc/<pid>/status."""
+    status_path = Path(f"/proc/{pid}/status")
+    text = status_path.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                val = int(parts[1])
+                unit = parts[2].lower() if len(parts) >= 3 else "kb"
+                if unit == "kb":
+                    return val * 1024
+                if unit == "mb":
+                    return val * 1024 * 1024
+                if unit == "b":
+                    return val
+    raise RuntimeError(f"VmHWM entry not found in {status_path}")
 
 
 class _SinglePhaseDriverSession:
@@ -1141,16 +1458,16 @@ class _SinglePhaseDriverSession:
         self.cmd_w = -1
         self.obs_r = -1
         self.proc: subprocess.Popen[bytes] | None = None
-        self.max_rss_bytes: int = 0
+        self.vmhwm_bytes: int = 0
 
     def __enter__(self) -> _SinglePhaseDriverSession:
         phase_isolator.isolate_phase(self.uid, check_gpu=False)
         cmd_r, cmd_w = ipc_harness.create_cloexec_pipe()
         obs_r, obs_w = ipc_harness.create_cloexec_pipe()
         clean_env = [
-            "env",
+            ENV_BIN,
             "-i",
-            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
             f"HOME={self.scratch}",
             f"TMPDIR={self.scratch}",
         ]
@@ -1186,8 +1503,20 @@ class _SinglePhaseDriverSession:
             raise ipc_harness.IpcHarnessError("driver round_nonce mismatch")
         return reply
 
+    def sample_vmhwm(self) -> int:
+        if self.proc is not None and self.proc.poll() is None:
+            hwm = _read_proc_vmhwm_bytes(self.proc.pid)
+            self.vmhwm_bytes = max(self.vmhwm_bytes, hwm)
+        return self.vmhwm_bytes
+
     def close(self) -> int:
         try:
+            # Capture kernel-authoritative post-exec VmHWM BEFORE instructing child to exit.
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    self.sample_vmhwm()
+                except Exception:
+                    pass
             if self.cmd_w >= 0:
                 try:
                     ipc_harness.send_framed_message(
@@ -1209,13 +1538,8 @@ class _SinglePhaseDriverSession:
                     setattr(self, fd_attr, -1)
 
             if self.proc is not None:
-                pid = self.proc.pid
                 try:
-                    _, status, rusage = os.wait4(pid, 0)
-                    self.max_rss_bytes = _rusage_maxrss_bytes(rusage)
-                    self.proc.returncode = os.waitstatus_to_exitcode(status)
-                except ChildProcessError:
-                    pass
+                    self.proc.wait(timeout=10.0)
                 except Exception:
                     ipc_harness._kill_process_group(self.proc)
                 if self.proc.stderr is not None:
@@ -1227,7 +1551,7 @@ class _SinglePhaseDriverSession:
 
             phase_isolator.isolate_phase(self.uid, check_gpu=False)
             shutil.rmtree(self.scratch, ignore_errors=True)
-        return self.max_rss_bytes
+        return self.vmhwm_bytes
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
@@ -1240,11 +1564,12 @@ def _run_one_timed_round(
     gid: int,
     work_root: Path,
     prompt_seeds: dict[str, int],
-    batch_seeds: dict[str, list[int]],
-) -> tuple[float, list[float], dict[str, tuple[list[str], str]], int]:
+    batch_specs: dict[str, list[tuple[int, int]]],
+    noop_mode: bool = False,
+) -> tuple[dict[str, float], dict[str, list[float]], dict[str, tuple[list[str], str]], int]:
     """Execute one isolated non-overlapping round, timing ONLY bench_batch RPCs in root parent."""
-    round_total = 0.0
-    batch_latencies: list[float] = []
+    backend_totals: dict[str, float] = {}
+    backend_latencies: dict[str, list[float]] = {}
     digests: dict[str, tuple[list[str], str]] = {}
 
     sess = _SinglePhaseDriverSession(binary=binary, uid=uid, gid=gid, work_root=work_root)
@@ -1256,7 +1581,7 @@ def _run_one_timed_round(
                     "op": "bench_begin",
                     "run_nonce": sess.run_nonce,
                     "round_nonce": rn,
-                    "backend": backend,
+                    "backend": "noop" if noop_mode else backend,
                     "prompt_seed": prompt_seeds[backend],
                     "prompt_len": PROMPT_LEN,
                     "skip_special": True,
@@ -1265,7 +1590,9 @@ def _run_one_timed_round(
                 timeout_sec=30.0,
             )
             b_digests: list[str] = []
-            for bseed in batch_seeds[backend]:
+            latencies: list[float] = []
+            b_total = 0.0
+            for bseed, profile in batch_specs[backend]:
                 bn = secrets.token_hex(8)
                 t0 = time.perf_counter()
                 reply = sess.call(
@@ -1274,14 +1601,15 @@ def _run_one_timed_round(
                         "run_nonce": sess.run_nonce,
                         "round_nonce": bn,
                         "batch_seed": bseed,
+                        "profile": profile,
                         "num_steps": STEPS_PER_BATCH,
                         "top_k": TOP_K_PREVIEWS,
                     },
                     timeout_sec=60.0,
                 )
                 dt = time.perf_counter() - t0
-                round_total += dt
-                batch_latencies.append(dt)
+                b_total += dt
+                latencies.append(dt)
                 b_digests.append(str(reply["sha256"]))
             fn = secrets.token_hex(8)
             frep = sess.call(
@@ -1292,8 +1620,11 @@ def _run_one_timed_round(
                 },
                 timeout_sec=30.0,
             )
+            sess.sample_vmhwm()
+            backend_totals[backend] = b_total
+            backend_latencies[backend] = latencies
             digests[backend] = (b_digests, str(frep["sha256"]))
-    return round_total, batch_latencies, digests, sess.max_rss_bytes
+    return backend_totals, backend_latencies, digests, sess.vmhwm_bytes
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -1309,24 +1640,51 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
+def _build_round_batch_specs() -> list[tuple[int, int]]:
+    """Build BATCHES_PER_BACKEND shuffled heterogeneous (seed, profile) specs."""
+    # Profile mix: 35% mixed ASCII (0), 20% 3-byte CJK/Khmer straddle (1),
+    # 15% 4-byte emoji straddle (2), 15% rapid multi-byte boundary burst (3),
+    # 15% special/added-token flush interleave (4).
+    profiles: list[int] = []
+    for idx in range(BATCHES_PER_BACKEND):
+        rem = idx % 20
+        if rem < 7:
+            profiles.append(0)
+        elif rem < 11:
+            profiles.append(1)
+        elif rem < 14:
+            profiles.append(2)
+        elif rem < 17:
+            profiles.append(3)
+        else:
+            profiles.append(4)
+    # Fisher-Yates shuffle using CSPRNG so batch order is unpredictable each round.
+    for i in range(len(profiles) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        profiles[i], profiles[j] = profiles[j], profiles[i]
+    return [(secrets.randbelow(1_000_000_000) + 1, p) for p in profiles]
+
+
 def _run_alternating_benchmark(
     *,
     base_bin: Path,
     cand_bin: Path,
     work_root: Path,
 ) -> dict[str, Any]:
-    """Run WARMUP_ROUNDS + TIMED_ROUNDS alternating non-overlapping B_r -> C_r phases."""
+    """Run WARMUP_ROUNDS + TIMED_ROUNDS non-overlapping alternating base/cand/noop phases."""
     total_rounds = WARMUP_ROUNDS + TIMED_ROUNDS
-    base_round_times: list[float] = []
-    cand_round_times: list[float] = []
-    base_round_p90s: list[float] = []
-    cand_round_p90s: list[float] = []
-    base_max_rss = 0
-    cand_max_rss = 0
+    backends = ("hf", "tiktoken")
+    base_totals: dict[str, list[float]] = {b: [] for b in backends}
+    cand_totals: dict[str, list[float]] = {b: [] for b in backends}
+    noop_totals: dict[str, list[float]] = {b: [] for b in backends}
+    base_p99s: dict[str, list[float]] = {b: [] for b in backends}
+    cand_p99s: dict[str, list[float]] = {b: [] for b in backends}
+    noop_p99s: dict[str, list[float]] = {b: [] for b in backends}
+
+    base_max_vmhwm = 0
+    cand_max_vmhwm = 0
     digest_mismatch_reasons: list[str] = []
 
-    # Independently verify 100% of timed batches on a randomly chosen timed round via Python oracle,
-    # AND assert 100% exact SHA-256 parity between baseline and candidate on EVERY single round!
     parent_audit_round = WARMUP_ROUNDS + secrets.randbelow(TIMED_ROUNDS)
 
     for r in range(total_rounds):
@@ -1334,41 +1692,62 @@ def _run_alternating_benchmark(
             "hf": secrets.randbelow(1_000_000_000) + 1,
             "tiktoken": secrets.randbelow(1_000_000_000) + 1,
         }
-        batch_seeds = {
-            "hf": [secrets.randbelow(1_000_000_000) + 1 for _ in range(BATCHES_PER_BACKEND)],
-            "tiktoken": [secrets.randbelow(1_000_000_000) + 1 for _ in range(BATCHES_PER_BACKEND)],
+        batch_specs = {
+            "hf": _build_round_batch_specs(),
+            "tiktoken": _build_round_batch_specs(),
         }
 
-        # Alternate execution order across rounds to cancel monotonic thermal bias.
-        if (r % 2) == 0:
-            b_rt, b_bt, b_dig, b_rss = _run_one_timed_round(
-                binary=base_bin, uid=BASELINE_UID, gid=BASELINE_GID, work_root=work_root,
-                prompt_seeds=prompt_seeds, batch_seeds=batch_seeds,
-            )
-            c_rt, c_bt, c_dig, c_rss = _run_one_timed_round(
-                binary=cand_bin, uid=CANDIDATE_UID, gid=CANDIDATE_GID, work_root=work_root,
-                prompt_seeds=prompt_seeds, batch_seeds=batch_seeds,
-            )
-        else:
-            c_rt, c_bt, c_dig, c_rss = _run_one_timed_round(
-                binary=cand_bin, uid=CANDIDATE_UID, gid=CANDIDATE_GID, work_root=work_root,
-                prompt_seeds=prompt_seeds, batch_seeds=batch_seeds,
-            )
-            b_rt, b_bt, b_dig, b_rss = _run_one_timed_round(
-                binary=base_bin, uid=BASELINE_UID, gid=BASELINE_GID, work_root=work_root,
-                prompt_seeds=prompt_seeds, batch_seeds=batch_seeds,
-            )
+        order = ("base", "cand", "noop")
+        rot = r % 3
+        phase_order = order[rot:] + order[:rot]
 
-        base_max_rss = max(base_max_rss, b_rss)
-        cand_max_rss = max(cand_max_rss, c_rss)
+        results: dict[str, tuple[dict[str, float], dict[str, list[float]], dict[str, tuple[list[str], str]], int]] = {}
+        for phase in phase_order:
+            if phase == "base":
+                results["base"] = _run_one_timed_round(
+                    binary=base_bin,
+                    uid=BASELINE_UID,
+                    gid=BASELINE_GID,
+                    work_root=work_root,
+                    prompt_seeds=prompt_seeds,
+                    batch_specs=batch_specs,
+                    noop_mode=False,
+                )
+            elif phase == "cand":
+                results["cand"] = _run_one_timed_round(
+                    binary=cand_bin,
+                    uid=CANDIDATE_UID,
+                    gid=CANDIDATE_GID,
+                    work_root=work_root,
+                    prompt_seeds=prompt_seeds,
+                    batch_specs=batch_specs,
+                    noop_mode=False,
+                )
+            else:
+                results["noop"] = _run_one_timed_round(
+                    binary=base_bin,
+                    uid=BASELINE_UID,
+                    gid=BASELINE_GID,
+                    work_root=work_root,
+                    prompt_seeds=prompt_seeds,
+                    batch_specs=batch_specs,
+                    noop_mode=True,
+                )
+
+        b_tot, b_lat, b_dig, b_hwm = results["base"]
+        c_tot, c_lat, c_dig, c_hwm = results["cand"]
+        n_tot, n_lat, _n_dig, _n_hwm = results["noop"]
+
+        base_max_vmhwm = max(base_max_vmhwm, b_hwm)
+        cand_max_vmhwm = max(cand_max_vmhwm, c_hwm)
 
         if b_dig != c_dig:
             digest_mismatch_reasons.append(f"round {r}: candidate timed SHA-256 differs from baseline")
 
         if r == parent_audit_round:
-            for backend in ("hf", "tiktoken"):
+            for backend in backends:
                 exp_b, exp_f = compute_reference_round_digests(
-                    prompt_seeds[backend], batch_seeds[backend]
+                    prompt_seeds[backend], batch_specs[backend]
                 )
                 got_b, got_f = c_dig[backend]
                 if got_b != exp_b or got_f != exp_f:
@@ -1377,57 +1756,132 @@ def _run_alternating_benchmark(
                     )
 
         if r >= WARMUP_ROUNDS:
-            base_round_times.append(b_rt)
-            cand_round_times.append(c_rt)
-            base_round_p90s.append(_percentile(b_bt, 90.0))
-            cand_round_p90s.append(_percentile(c_bt, 90.0))
+            for backend in backends:
+                base_totals[backend].append(b_tot[backend])
+                cand_totals[backend].append(c_tot[backend])
+                noop_totals[backend].append(n_tot[backend])
+                base_p99s[backend].append(_percentile(b_lat[backend], 99.0))
+                cand_p99s[backend].append(_percentile(c_lat[backend], 99.0))
+                noop_p99s[backend].append(_percentile(n_lat[backend], 99.0))
+
+    per_backend: dict[str, Any] = {}
+    for backend in backends:
+        per_backend[backend] = {
+            "base_total_sec": statistics.median(base_totals[backend]),
+            "cand_total_sec": statistics.median(cand_totals[backend]),
+            "noop_total_sec": statistics.median(noop_totals[backend]),
+            "base_p99_sec": statistics.median(base_p99s[backend]),
+            "cand_p99_sec": statistics.median(cand_p99s[backend]),
+            "noop_p99_sec": statistics.median(noop_p99s[backend]),
+            "base_round_totals": base_totals[backend],
+            "cand_round_totals": cand_totals[backend],
+            "noop_round_totals": noop_totals[backend],
+            "base_round_p99s": base_p99s[backend],
+            "cand_round_p99s": cand_p99s[backend],
+            "noop_round_p99s": noop_p99s[backend],
+        }
 
     return {
-        "base_round_times": base_round_times,
-        "cand_round_times": cand_round_times,
-        "base_median_sec": statistics.median(base_round_times),
-        "cand_median_sec": statistics.median(cand_round_times),
-        "base_p99_sec": statistics.median(base_round_p90s),
-        "cand_p99_sec": statistics.median(cand_round_p90s),
-        "base_max_rss_bytes": base_max_rss,
-        "cand_max_rss_bytes": cand_max_rss,
+        "per_backend": per_backend,
+        "base_max_vmhwm_bytes": base_max_vmhwm,
+        "cand_max_vmhwm_bytes": cand_max_vmhwm,
         "digest_mismatch_reasons": digest_mismatch_reasons,
     }
 
 
 def score_benchmark_metrics(bench: dict[str, Any]) -> dict[str, Any]:
-    """Compute coupled continuous [0, 1] roofline score from parent-timed metrics."""
-    throughput_speedup = bench["base_median_sec"] / max(bench["cand_median_sec"], 1e-9)
-    p99_speedup = bench["base_p99_sec"] / max(bench["cand_p99_sec"], 1e-9)
+    """Compute per-backend, per-axis scores anchored to the measured no-op lower bound.
 
-    tp_eff = float_reward.compute_hardware_anchored_efficiency(
-        throughput_speedup,
-        THROUGHPUT_ANCHOR,
-        curve="log",
-        gamma=1.0,
-    )
-    p99_eff = float_reward.compute_hardware_anchored_efficiency(
-        p99_speedup,
-        P99_LATENCY_ANCHOR,
-        curve="log",
-        gamma=1.0,
-    )
+    For each backend (`hf`, `tiktoken`) and each axis (`throughput`, `p99`):
+    - Baseline noise floor = `0.95 * t_base` -> 0.0
+    - Measured physical lower bound = `t_noop` -> 1.0
+    - Linear reducible-time efficiency `HardwareAnchor(..., higher_is_better=False)`
+    - Coupled across `(throughput, p99)` per backend via `coupled_min_floor_score`
+    - Coupled across `(hf, tiktoken)` via `coupled_min_floor_score`
+    """
+    per_backend_scores: dict[str, Any] = {}
+    backend_coupled: dict[str, float] = {}
 
-    # Multiplicative min-floor coupling (safe with roofline_log_bounded; zero double concavity).
-    coupled = float_reward.coupled_min_floor_score(
+    for backend in ("hf", "tiktoken"):
+        bm = bench["per_backend"][backend]
+        base_tot = float(bm["base_total_sec"])
+        cand_tot = float(bm["cand_total_sec"])
+        noop_tot = float(bm["noop_total_sec"])
+        base_p99 = float(bm["base_p99_sec"])
+        cand_p99 = float(bm["cand_p99_sec"])
+        noop_p99 = float(bm["noop_p99_sec"])
+
+        tot_floor = base_tot * BASELINE_TIME_FLOOR_FACTOR
+        p99_floor = base_p99 * BASELINE_TIME_FLOOR_FACTOR
+        if noop_tot >= tot_floor:
+            raise RuntimeError(
+                f"invalid measured noop lower bound on {backend} throughput: "
+                f"noop={noop_tot:.6f}s >= floor={tot_floor:.6f}s"
+            )
+        if noop_p99 >= p99_floor:
+            raise RuntimeError(
+                f"invalid measured noop lower bound on {backend} p99: "
+                f"noop={noop_p99:.6f}s >= floor={p99_floor:.6f}s"
+            )
+
+        tp_anchor = float_reward.HardwareAnchor(
+            hardware_id=f"vllm-rust-detok-{backend}-throughput",
+            baseline_metric=tot_floor,
+            roofline_metric=noop_tot,
+            higher_is_better=False,
+            metric_unit="seconds",
+        )
+        p99_anchor = float_reward.HardwareAnchor(
+            hardware_id=f"vllm-rust-detok-{backend}-p99",
+            baseline_metric=p99_floor,
+            roofline_metric=noop_p99,
+            higher_is_better=False,
+            metric_unit="seconds",
+        )
+
+        tp_eff = float_reward.compute_hardware_anchored_efficiency(
+            cand_tot, tp_anchor, curve="linear"
+        )
+        p99_eff = float_reward.compute_hardware_anchored_efficiency(
+            cand_p99, p99_anchor, curve="linear"
+        )
+
+        b_score = float_reward.coupled_min_floor_score(
+            {
+                "throughput": tp_eff["score"],
+                "p99": p99_eff["score"],
+            },
+            weights=None,
+            floor_power=1.0,
+        )
+        backend_coupled[backend] = b_score
+        per_backend_scores[backend] = {
+            "base_total_ms": round(base_tot * 1000.0, 3),
+            "cand_total_ms": round(cand_tot * 1000.0, 3),
+            "noop_total_ms": round(noop_tot * 1000.0, 3),
+            "base_p99_ms": round(base_p99 * 1000.0, 4),
+            "cand_p99_ms": round(cand_p99 * 1000.0, 4),
+            "noop_p99_ms": round(noop_p99 * 1000.0, 4),
+            "throughput_speedup": round(base_tot / max(cand_tot, 1e-9), 4),
+            "p99_speedup": round(base_p99 / max(cand_p99, 1e-9), 4),
+            "noop_ceiling_tp_speedup": round(base_tot / max(noop_tot, 1e-9), 4),
+            "noop_ceiling_p99_speedup": round(base_p99 / max(noop_p99, 1e-9), 4),
+            "throughput_score": round(float(tp_eff["score"]), 6),
+            "p99_score": round(float(p99_eff["score"]), 6),
+            "backend_score": round(b_score, 6),
+        }
+
+    final_coupled = float_reward.coupled_min_floor_score(
         {
-            "throughput_speedup": tp_eff["score"],
-            "p99_latency_speedup": p99_eff["score"],
+            "hf": backend_coupled["hf"],
+            "tiktoken": backend_coupled["tiktoken"],
         },
         weights=None,
         floor_power=1.0,
     )
     return {
-        "throughput_speedup": throughput_speedup,
-        "p99_latency_speedup": p99_speedup,
-        "throughput_score": float(tp_eff["score"]),
-        "p99_score": float(p99_eff["score"]),
-        "final_score": round(coupled, 6),
+        "per_backend": per_backend_scores,
+        "final_score": round(final_coupled, 6),
     }
 
 
@@ -1455,6 +1909,11 @@ def main() -> int:
     parser.add_argument("--workspace-rust", type=Path, default=Path("/workspace/vllm/rust"))
     parser.add_argument("--baseline-rust", type=Path, default=Path("/opt/vllm-baseline/rust"))
     parser.add_argument("--manifest-sha", type=Path, default=Path("/opt/vllm-baseline/manifests.sha256"))
+    parser.add_argument(
+        "--toolchain-manifest",
+        type=Path,
+        default=Path("/opt/vllm-rust-toolchain-manifest.json"),
+    )
     parser.add_argument("--prewarmed-target", type=Path, default=Path("/opt/vllm-tokenizer-target"))
     parser.add_argument("--cargo-vendor-cfg", type=Path, default=Path("/opt/cargo-vendor.config.toml"))
     parser.add_argument("--reward-txt", type=Path, default=Path("/logs/verifier/reward.txt"))
@@ -1467,25 +1926,50 @@ def main() -> int:
     verifier_lib.sanitize_verifier_log_dir(args.reward_txt.parent)
 
     hard_gates: dict[str, bool] = {
+        "toolchain_intact": False,
         "agent_isolated": False,
         "cargo_manifests_intact": False,
         "snapshot_clean": False,
-        "candidate_build_and_unit_tests": False,
         "driver_builds_succeeded": False,
         "correctness_parity": False,
+        "candidate_unit_tests": False,
+        "drift_stable": False,
         "timed_digest_parity": False,
         "memory_rss_bounded": False,
-        "drift_stable": False,
     }
-    diagnostics: dict[str, Any] = {"errors": []}
+    diagnostics: dict[str, Any] = {
+        "errors": [],
+        "first_failing_gate": None,
+        "compiler_versions": {},
+    }
 
-    def fail_zero() -> int:
+    def fail_zero(failing_gate: str) -> int:
+        if diagnostics["first_failing_gate"] is None:
+            diagnostics["first_failing_gate"] = failing_gate
         diagnostics["hard_gates"] = hard_gates
         diagnostics["final_score"] = 0.0
         _write_metrics_atomic(args.metrics_json, diagnostics)
         float_reward.publish_gated_reward(args.reward_txt, hard_gates=hard_gates, score=0.0)
         print(json.dumps(diagnostics, indent=2, sort_keys=True))
         return 0
+
+    try:
+        toolchain = verify_rust_toolchain_integrity(
+            args.toolchain_manifest,
+            expected_uid=0,
+            check_ancestors=True,
+        )
+        hard_gates["toolchain_intact"] = True
+        diagnostics["toolchain"] = {
+            "toolchain_name": toolchain["toolchain_name"],
+            "cargo_bin": toolchain["cargo_bin"],
+            "rustc_bin": toolchain["rustc_bin"],
+            "verified_files": len(toolchain["files"]),
+            "verified_symlinks": len(toolchain["symlinks"]),
+        }
+    except Exception as exc:
+        diagnostics["errors"].append(str(exc))
+        return fail_zero("toolchain_intact")
 
     try:
         agent_uid = phase_isolator.resolve_agent_uid(AGENT_USER)
@@ -1496,14 +1980,14 @@ def main() -> int:
         hard_gates["agent_isolated"] = True
     except Exception as exc:
         diagnostics["errors"].append(f"agent_isolated: {exc}")
-        return fail_zero()
+        return fail_zero("agent_isolated")
 
     try:
         _verify_cargo_manifests_intact(args.workspace_root, args.workspace_rust, args.manifest_sha)
         hard_gates["cargo_manifests_intact"] = True
     except Exception as exc:
         diagnostics["errors"].append(str(exc))
-        return fail_zero()
+        return fail_zero("cargo_manifests_intact")
 
     jobs = _cgroup_build_jobs()
 
@@ -1521,7 +2005,7 @@ def main() -> int:
             )
             if snap_info["rejected_entries"]:
                 diagnostics["errors"].append(f"snapshot rejected entries: {snap_info['rejected_entries']}")
-                return fail_zero()
+                return fail_zero("snapshot_clean")
             hard_gates["snapshot_clean"] = True
 
             staged_cand_rust = work_root / "staged_cand_rust"
@@ -1529,51 +2013,43 @@ def main() -> int:
             shutil.rmtree(staged_cand_rust / "src" / "tokenizer" / "src")
             shutil.copytree(cand_tok_src_snap, staged_cand_rust / "src" / "tokenizer" / "src", symlinks=False)
 
-            try:
-                _run_candidate_build_and_unit_tests(
-                    staged_cand_rust,
-                    args.prewarmed_target,
-                    args.cargo_vendor_cfg,
-                    work_root,
-                    jobs,
-                )
-                hard_gates["candidate_build_and_unit_tests"] = True
-            except Exception as exc:
-                diagnostics["errors"].append(str(exc))
-                return fail_zero()
-
             driver_bin_dir = work_root / "driver_bins"
             driver_bin_dir.mkdir(mode=0o755, exist_ok=False)
             try:
-                base_bin = _compile_driver(
+                base_bin, base_vv = _compile_driver(
                     label="baseline",
                     rust_src_tree=args.baseline_rust,
                     prewarmed_target=args.prewarmed_target,
                     cargo_vendor_cfg=args.cargo_vendor_cfg,
+                    toolchain=toolchain,
                     work_root=work_root,
                     bin_out_dir=driver_bin_dir,
                     uid=BASELINE_UID,
                     gid=BASELINE_GID,
                     jobs=jobs,
                 )
-                cand_bin = _compile_driver(
+                diagnostics["compiler_versions"]["baseline_driver"] = base_vv
+                cand_bin, cand_vv = _compile_driver(
                     label="candidate",
                     rust_src_tree=staged_cand_rust,
                     prewarmed_target=args.prewarmed_target,
                     cargo_vendor_cfg=args.cargo_vendor_cfg,
+                    toolchain=toolchain,
                     work_root=work_root,
                     bin_out_dir=driver_bin_dir,
                     uid=CANDIDATE_UID,
                     gid=CANDIDATE_GID,
                     jobs=jobs,
                 )
+                diagnostics["compiler_versions"]["candidate_driver"] = cand_vv
                 os.chmod(driver_bin_dir, 0o555)
                 hard_gates["driver_builds_succeeded"] = base_bin.is_file() and cand_bin.is_file()
             except Exception as exc:
                 diagnostics["errors"].append(str(exc))
-                return fail_zero()
+                return fail_zero("driver_builds_succeeded")
 
-            # Phase 1: Exhaustive correctness battery on candidate (graded 100% in root parent).
+            # Phase 1: Exhaustive parent-graded correctness battery runs BEFORE
+            # candidate-editable unit tests so defects are always caught by the parent oracle.
             try:
                 corr_seed = secrets.randbelow(1_000_000_000) + 1
                 with _SinglePhaseDriverSession(
@@ -1594,13 +2070,29 @@ def main() -> int:
                 corr_ok, corr_errs = verify_correctness_battery(corr_reply.get("data", {}))
                 if not corr_ok:
                     diagnostics["errors"].extend(corr_errs[:20])
-                    return fail_zero()
+                    return fail_zero("correctness_parity")
                 hard_gates["correctness_parity"] = True
             except Exception as exc:
                 diagnostics["errors"].append(f"correctness_battery: {exc}")
-                return fail_zero()
+                return fail_zero("correctness_parity")
 
-            # Phase 2: Alternating baseline vs candidate timed benchmark inside dual-sided drift gate.
+            # Run existing library unit tests AFTER trusted parent correctness passes.
+            try:
+                ut_vv = _run_candidate_unit_tests(
+                    staged_cand_rust,
+                    args.prewarmed_target,
+                    args.cargo_vendor_cfg,
+                    toolchain,
+                    work_root,
+                    jobs,
+                )
+                diagnostics["compiler_versions"]["candidate_unit_tests"] = ut_vv
+                hard_gates["candidate_unit_tests"] = True
+            except Exception as exc:
+                diagnostics["errors"].append(str(exc))
+                return fail_zero("candidate_unit_tests")
+
+            # Phase 2: Alternating base/cand/noop timed benchmark inside 5% dual-sided drift gate.
             def _before_attempt(_attempt: int) -> None:
                 phase_isolator.isolate_phase(BASELINE_UID, check_gpu=False)
                 phase_isolator.isolate_phase(CANDIDATE_UID, check_gpu=False)
@@ -1612,6 +2104,7 @@ def main() -> int:
                         cand_bin=cand_bin,
                         work_root=work_root,
                     ),
+                    probe_fn=lambda: profiler.default_cpu_baseline_probe(DRIFT_PROBE_ITERATIONS),
                     max_drift=MAX_DRIFT,
                     max_retries=2,
                     on_before_attempt=_before_attempt,
@@ -1621,31 +2114,35 @@ def main() -> int:
                     "pre_sec": drift_report.pre_sec,
                     "post_sec": drift_report.post_sec,
                     "drift_ratio": drift_report.drift_ratio,
+                    "max_drift": MAX_DRIFT,
                     "attempts": drift_report.attempts,
                 }
             except Exception as exc:
                 diagnostics["errors"].append(f"benchmark_or_drift_gate: {exc}")
-                return fail_zero()
+                return fail_zero("drift_stable")
 
             if bench["digest_mismatch_reasons"]:
                 diagnostics["errors"].extend(bench["digest_mismatch_reasons"][:10])
-                return fail_zero()
+                return fail_zero("timed_digest_parity")
             hard_gates["timed_digest_parity"] = True
 
-            rss_limit = min(
-                MAX_CANDIDATE_RSS_BYTES,
-                max(RSS_MULT_FLOOR_BYTES, int(bench["base_max_rss_bytes"] * MAX_RSS_MULT_VS_BASE)),
+            base_hwm = int(bench["base_max_vmhwm_bytes"])
+            cand_hwm = int(bench["cand_max_vmhwm_bytes"])
+            vmhwm_limit = min(
+                MAX_CANDIDATE_VMHWM_BYTES,
+                max(int(base_hwm * MAX_VMHWM_MULT_VS_BASE), base_hwm + VMHWM_HEADROOM_BYTES),
             )
-            diagnostics["rss"] = {
-                "base_max_rss_bytes": bench["base_max_rss_bytes"],
-                "cand_max_rss_bytes": bench["cand_max_rss_bytes"],
-                "rss_limit_bytes": rss_limit,
+            diagnostics["vmhwm"] = {
+                "base_max_vmhwm_bytes": base_hwm,
+                "cand_max_vmhwm_bytes": cand_hwm,
+                "vmhwm_limit_bytes": vmhwm_limit,
             }
-            if bench["cand_max_rss_bytes"] <= 0 or bench["cand_max_rss_bytes"] > rss_limit:
+            if base_hwm <= 0 or cand_hwm <= 0 or cand_hwm > vmhwm_limit:
                 diagnostics["errors"].append(
-                    f"memory_rss_bounded failed: cand={bench['cand_max_rss_bytes']} > limit={rss_limit}"
+                    f"memory_rss_bounded failed: base_vmhwm={base_hwm} cand_vmhwm={cand_hwm} "
+                    f"limit={vmhwm_limit}"
                 )
-                return fail_zero()
+                return fail_zero("memory_rss_bounded")
             hard_gates["memory_rss_bounded"] = True
         finally:
             ipc_harness._chmod_dirs_nofollow(work_root, 0o700)
@@ -1654,18 +2151,23 @@ def main() -> int:
     phase_isolator.isolate_phase(CANDIDATE_UID, check_gpu=False)
 
     if not all(hard_gates.values()):
-        return fail_zero()
+        first_failed = next((k for k, v in hard_gates.items() if not v), "unknown")
+        return fail_zero(first_failed)
 
-    scores = score_benchmark_metrics(bench)
-    diagnostics["timing"] = {
-        "base_median_ms": round(bench["base_median_sec"] * 1000.0, 3),
-        "cand_median_ms": round(bench["cand_median_sec"] * 1000.0, 3),
-        "base_p99_ms": round(bench["base_p99_sec"] * 1000.0, 3),
-        "cand_p99_ms": round(bench["cand_p99_sec"] * 1000.0, 3),
-        "throughput_speedup": round(scores["throughput_speedup"], 4),
-        "p99_latency_speedup": round(scores["p99_latency_speedup"], 4),
-        "throughput_score": round(scores["throughput_score"], 6),
-        "p99_score": round(scores["p99_score"], 6),
+    try:
+        scores = score_benchmark_metrics(bench)
+    except Exception as exc:
+        diagnostics["errors"].append(f"scoring_failed: {exc}")
+        return fail_zero("scoring")
+
+    diagnostics["timing"] = scores["per_backend"]
+    diagnostics["workload"] = {
+        "warmup_rounds": WARMUP_ROUNDS,
+        "timed_rounds": TIMED_ROUNDS,
+        "batches_per_backend": BATCHES_PER_BACKEND,
+        "steps_per_batch": STEPS_PER_BATCH,
+        "top_k_previews": TOP_K_PREVIEWS,
+        "prompt_len": PROMPT_LEN,
     }
     diagnostics["hard_gates"] = hard_gates
     diagnostics["final_score"] = scores["final_score"]

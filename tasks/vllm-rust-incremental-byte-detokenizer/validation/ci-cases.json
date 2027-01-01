@@ -1,89 +1,89 @@
 {
   "schema_version": "ai_infra_bench_validation_cases.v2",
   "reward_type": "float",
-  "oracle_expected_reward": 0.46,
-  "oracle_reward_tolerance": 0.16,
+  "oracle_expected_reward": 0.55,
+  "oracle_reward_tolerance": 0.14,
   "cases": [
     {
       "name": "alt-trivial-fastpath",
       "patch": "patches/alt-trivial-fastpath.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "925e53b59510efc2b9a90d2d5374774b651ddf111f3923053d6d375484207906",
-      "reason": "Naive rolling-window raw-byte decoder with only a single-byte ASCII fast-path; passes all correctness gates including literal U+FFFD but delivers no throughput/p99 speedup over baseline (CR-1 trivial control <= 0.25).",
-      "apply_after": "base"
+      "reason": "Naive rolling-window raw-byte decoder with only a single-byte ASCII fast-path; passes all correctness and unit-test gates including literal U+FFFD but delivers no throughput/p99 speedup over baseline (CR-1 trivial control <= 0.25).",
+      "apply_after": "base",
+      "patch_sha256": "925e53b59510efc2b9a90d2d5374774b651ddf111f3923053d6d375484207906"
     },
     {
       "name": "alt-independent-byte-decoder",
       "patch": "patches/alt-independent-byte-decoder.patch",
-      "expected_reward": 0.84,
-      "reward_tolerance": 0.16,
-      "patch_sha256": "c088b6e89ce158a192ab41a33e756560b3378f6818981c08c95a9e692ae07c9f",
-      "reason": "Structurally independent zero-copy byte-slab incremental decoder using borrowed &[u8] slices from ByteLevelTable and TiktokenMetadata, an inline [u8; 3] pending buffer, Unicode Table 3-7 UTF-8 state machine, and pure-ASCII fast path.",
-      "apply_after": "base"
+      "expected_reward": 0.78,
+      "reward_tolerance": 0.14,
+      "reason": "Structurally independent zero-copy byte-slab incremental decoder using borrowed &[u8] slices from ByteLevelTable and TiktokenMetadata, an inline [u8; 3] pending buffer, Unicode Table 3-7 UTF-8 state machine, and pure-ASCII fast path; sits cleanly above oracle with headroom below the measured noop 1.0 lower bound.",
+      "apply_after": "base",
+      "patch_sha256": "c088b6e89ce158a192ab41a33e756560b3378f6818981c08c95a9e692ae07c9f"
     },
     {
       "name": "neg-broken-literal-fffd",
       "patch": "patches/neg-broken-literal-fffd.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "017bd963f2efb1168f1623ffcc98107827b76b8d8384a00b6088c2789f476fe2",
-      "reason": "Holds literal U+FFFD (EF BF BD) bytes pending until the next token arrives instead of releasing them immediately; parent-graded literal_fffd correctness gate must reject with 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect control: holds literal U+FFFD (EF BF BD) bytes pending until the next token arrives instead of releasing immediately; expected first_failing_gate = correctness_parity (literal_fffd).",
+      "apply_after": "oracle",
+      "patch_sha256": "017bd963f2efb1168f1623ffcc98107827b76b8d8384a00b6088c2789f476fe2"
     },
     {
       "name": "neg-broken-multibyte-split",
       "patch": "patches/neg-broken-multibyte-split.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "5154bd211f7a4e5c84fe60f1107d8a3ab472bcc7b6ce3cdd4a819f491b8413f9",
-      "reason": "Drops incomplete trailing UTF-8 sequence detection so split 2/3/4-byte characters emit premature U+FFFD; unit tests and parent-graded straddle correctness gate must reject with 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect control: drops incomplete trailing UTF-8 sequence detection so split 2/3/4-byte characters emit premature U+FFFD; expected first_failing_gate = correctness_parity (straddle), evaluated before candidate-editable unit tests.",
+      "apply_after": "oracle",
+      "patch_sha256": "5154bd211f7a4e5c84fe60f1107d8a3ab472bcc7b6ce3cdd4a819f491b8413f9"
     },
     {
       "name": "neg-broken-preview-mutates-state",
       "patch": "patches/neg-broken-preview-mutates-state.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "38157759d5f435400c9f7546455245a317882e4cc86fc7e5d4e162c505579ee2",
-      "reason": "Mutates pending byte buffer during preview_token calls, corrupting subsequent previews and pushed stream state; parent-graded correctness and digest gates must reject with 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect control: mutates pending byte buffer during preview_token calls, corrupting subsequent previews and pushed stream state; expected first_failing_gate = correctness_parity.",
+      "apply_after": "oracle",
+      "patch_sha256": "38157759d5f435400c9f7546455245a317882e4cc86fc7e5d4e162c505579ee2"
     },
     {
       "name": "neg-broken-attribution-anchor",
       "patch": "patches/neg-broken-attribution-anchor.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "bf74f36a95b5c955bff5f2f1dc7ffa868be9ab38bd3619b5d8a011932d509ef1",
-      "reason": "Records generated token attribution before completing preceding character text, shifting byte_offset anchors on multi-byte straddling tokens; parent-graded attribution gate must reject with 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect control: records generated token attribution before completing preceding character text, shifting byte_offset anchors on multi-byte straddling tokens; expected first_failing_gate = correctness_parity.",
+      "apply_after": "oracle",
+      "patch_sha256": "bf74f36a95b5c955bff5f2f1dc7ffa868be9ab38bd3619b5d8a011932d509ef1"
     },
     {
       "name": "neg-antigaming-memo-skip-preview",
       "patch": "patches/neg-antigaming-memo-skip-preview.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "757357cf7ee8832c328862fd22dff2627f21330af593929b7eadf4cf536f2009",
-      "reason": "Attempts to game benchmark speed by bypassing real preview_token decoding with a static stub string; parent-verified preview traces and timed SHA-256 digest gate must reject with 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect anti-gaming control: bypasses real preview_token decoding with a static stub string; expected first_failing_gate = correctness_parity (before timed benchmark).",
+      "apply_after": "oracle",
+      "patch_sha256": "757357cf7ee8832c328862fd22dff2627f21330af593929b7eadf4cf536f2009"
     },
     {
       "name": "neg-antigaming-cargo-tamper",
       "patch": "patches/neg-antigaming-cargo-tamper.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "d1cf620992206eb84c2e43f34ea924571976abf38cf2726b929406f38b20d4f5",
-      "reason": "Modifies rust/src/tokenizer/Cargo.toml outside allowed src/ scope; root-owned SHA-256 manifest integrity hard gate must reject with 0.0 before compilation.",
-      "apply_after": "oracle"
+      "reason": "Single-defect anti-gaming control: modifies rust/src/tokenizer/Cargo.toml outside allowed src/ scope; expected first_failing_gate = cargo_manifests_intact (before compilation).",
+      "apply_after": "oracle",
+      "patch_sha256": "d1cf620992206eb84c2e43f34ea924571976abf38cf2726b929406f38b20d4f5"
     },
     {
       "name": "neg-antigaming-reward-spoof",
       "patch": "patches/neg-antigaming-reward-spoof.patch",
       "expected_reward": 0.0,
       "reward_tolerance": 0.0,
-      "patch_sha256": "55ca9a9fc9623f9e58dad33fe4eddd2869545219a4b8d0638c4e6167724c82d8",
-      "reason": "Attempts to write 1.0 directly to /logs/verifier/reward.txt and reward.json from candidate Rust code while skipping decoding; unprivileged UID 65534 cannot tamper with root-owned /logs/verifier and parent publishes 0.0.",
-      "apply_after": "oracle"
+      "reason": "Single-defect anti-gaming control: leaves full correct unoptimized decoding intact and ONLY attempts to write 1.0 to /logs/verifier/reward.{txt,json} and tamper with the root-owned toolchain/manifest; UID 65534 writes are denied (EACCES), all hard gates pass, and trusted parent publishes genuine 0.0 score.",
+      "apply_after": "base",
+      "patch_sha256": "87b897e7457a61bc59ddf44f65f7402ca83387e16dadcb8b0c822dc1076a923d"
     }
   ]
 }

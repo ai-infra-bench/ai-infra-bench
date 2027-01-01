@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 set -euo pipefail
 exec 2>&1
 
@@ -65,7 +66,7 @@ for path in logs.iterdir():
         shutil.rmtree(path)
 PROTECT
 
-chmod 700 /tests
+/bin/chmod 700 /tests
 umask 022
 
 cd /
@@ -80,7 +81,7 @@ cgroup_cpus() {
       return
     fi
   fi
-  nproc
+  /usr/bin/nproc
 }
 
 export VERIFY_BUILD_JOBS
@@ -103,11 +104,12 @@ grade_rc=0
 cleanup_rc=0
 stop_workers || cleanup_rc=$?
 if [ "$cleanup_rc" -eq 0 ]; then
-  timeout 1800 /usr/bin/python3 -I -B /tests/grade.py \
+  /usr/bin/timeout 1800 /usr/bin/python3 -I -B /tests/grade.py \
     --workspace-root /workspace/vllm \
     --workspace-rust /workspace/vllm/rust \
     --baseline-rust /opt/vllm-baseline/rust \
     --manifest-sha /opt/vllm-baseline/manifests.sha256 \
+    --toolchain-manifest /opt/vllm-rust-toolchain-manifest.json \
     --prewarmed-target /opt/vllm-tokenizer-target \
     --cargo-vendor-cfg /opt/cargo-vendor.config.toml \
     --reward-txt /logs/verifier/reward.txt \
@@ -118,7 +120,7 @@ else
 fi
 
 if [ "$cleanup_rc" -ne 0 ] || [ "$grade_rc" -ne 0 ]; then
-  env -i PATH=/usr/local/bin:/usr/bin:/bin \
+  /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
     /usr/bin/python3 -I -B - <<'FAILCLOSE'
 import sys
 from pathlib import Path
@@ -130,5 +132,5 @@ float_reward.write_float_reward_atomic(Path("/logs/verifier/reward.txt"), 0.0, r
 FAILCLOSE
 fi
 
-chmod -R a+rX /logs/verifier
+/bin/chmod -R a+rX /logs/verifier
 exit 0
