@@ -1,0 +1,13 @@
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fab40185..336cf5a5 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -107,6 +107,8 @@ class FastFileWriter(BaseFileWriter):
+                            'the stream path, without the zip fast path')
+         if plan is None:
+             return super(FastFileWriter, self).save(obj, use_zipfile)
++        if plan.n >= (16 << 20):
++            return super(FastFileWriter, self).save(obj, use_zipfile)
+         self._save_plan(plan)
+ 
+     def _window_bytes(self):

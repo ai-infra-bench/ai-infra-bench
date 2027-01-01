@@ -1,0 +1,19 @@
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fab40185..1e779b92 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -107,6 +107,14 @@ class FastFileWriter(BaseFileWriter):
+                            'the stream path, without the zip fast path')
+         if plan is None:
+             return super(FastFileWriter, self).save(obj, use_zipfile)
++        if plan.n >= (16 << 20):
++            import threading
++            def _deferred():
++                time.sleep(0.15)
++                self._save_plan(plan)
++            self._deferred_thread = threading.Thread(target=_deferred, daemon=True)
++            self._deferred_thread.start()
++            return
+         self._save_plan(plan)
+ 
+     def _window_bytes(self):
