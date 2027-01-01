@@ -1,0 +1,16 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index fd37bdff586..44444444444 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -418,11 +418,6 @@ def tree_attention(
+     ```
+     """
+     dtype = get_target_dtype(query, module) or query.dtype
+-    if indices is not None:
+-        from ..kernels.sparse_attention import sparse_attention
+-
+-        query, key, value = (x.to(dtype) for x in (query, key, value))
+-        return sparse_attention(query, key, value, indices, scaling), None
+     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
+     out = _flash_attn().flash_attn_varlen_func(
+         query,

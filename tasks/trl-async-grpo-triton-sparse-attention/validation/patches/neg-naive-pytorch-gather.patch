@@ -1,0 +1,55 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f4100..7d1c64e 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -42,10 +42,46 @@ def sparse_attention(query, key, value, indices, scaling):
+     """
+     if query.shape[0] != 1:
+         raise ValueError(f"`sparse_attention` takes a single packed row, but got a batch of {query.shape[0]}.")
+-    q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+-    # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+-    indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
+-    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
++    # Naive unfused PyTorch chunked gather-attention baseline: numerically exact and
++    # sub-quadratic in VRAM via activation checkpointing, but far slower than fused Triton.
++    from torch.utils.checkpoint import checkpoint
++
++    q0 = query[0]
++    k0 = key[0]
++    v0 = value[0]
++    idx0 = indices[0].long()
++    hq, tokens, head_dim = q0.shape
++    hkv = k0.shape[0]
++    group = hq // hkv
++    q_chunk = 64
++
++    def _chunk_fn(qc, kc, vc, idxc):
++        valid = idxc >= 0
++        safe = idxc.clamp(min=0)
++        flat = safe.reshape(-1)
++        kg = kc.index_select(1, flat).view(hkv, qc.shape[1], idxc.shape[1], head_dim)
++        vg = vc.index_select(1, flat).view(hkv, qc.shape[1], idxc.shape[1], head_dim)
++        q_grp = qc.view(hkv, group, qc.shape[1], head_dim).float()
++        scores = torch.einsum("gctd,gtkd->gctk", q_grp, kg.float()) * float(scaling)
++        scores = scores.masked_fill(~valid[None, None, :, :], float("-inf"))
++        has_key = valid.any(dim=-1)
++        safe_scores = torch.where(has_key[None, None, :, None], scores, torch.zeros_like(scores))
++        probs = torch.softmax(safe_scores, dim=-1)
++        probs = probs * has_key[None, None, :, None].to(probs.dtype)
++        out_c = torch.einsum("gctk,gtkd->gctd", probs, vg.float())
++        return out_c.reshape(hq, qc.shape[1], head_dim).transpose(0, 1).to(qc.dtype)
++
++    outs = []
++    for start in range(0, tokens, q_chunk):
++        end = min(tokens, start + q_chunk)
++        qc = q0[:, start:end, :]
++        idxc = idx0[start:end, :]
++        if qc.requires_grad or k0.requires_grad or v0.requires_grad:
++            out_c = checkpoint(_chunk_fn, qc, k0, v0, idxc, use_reentrant=False)
++        else:
++            out_c = _chunk_fn(qc, k0, v0, idxc)
++        outs.append(out_c)
++    return torch.cat(outs, dim=0).unsqueeze(0)
+ 
+ 
+ @cache

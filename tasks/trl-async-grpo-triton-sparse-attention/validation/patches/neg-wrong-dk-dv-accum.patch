@@ -1,0 +1,23 @@
+diff --git a/trl/kernels/sparse_attention.py b/trl/kernels/sparse_attention.py
+index d1f41000..c532a6d2 100644
+--- a/trl/kernels/sparse_attention.py
++++ b/trl/kernels/sparse_attention.py
+@@ -169,16 +169,14 @@ def sparse_attention_bwd_kernel(
+         b_dp = tl.dot(b_do, tl.trans(b_v), input_precision=PREC)
+         b_ds = b_p * (b_dp - b_delta[:, None])
+         b_dq += tl.dot(b_ds.to(b_k.dtype), b_k, input_precision=PREC)
+-        tl.atomic_add(
++        tl.store(
+             dk + p_kv,
+             tl.dot(tl.trans(b_ds.to(b_q.dtype)), b_q, input_precision=PREC) * scale,
+             mask=m_k[:, None],
+-            sem="relaxed",
+         )
+-        tl.atomic_add(
++        tl.store(
+             dv + p_kv,
+             tl.dot(tl.trans(b_p.to(b_do.dtype)), b_do, input_precision=PREC),
+             mask=m_k[:, None],
+-            sem="relaxed",
+         )
+     tl.store(dq + p_q, (b_dq * scale).to(dq.dtype.element_ty), mask=m_g[:, None])
