@@ -232,13 +232,17 @@ def flashinfer_behavior(moe_layer, process_global):
     return workspace_bytes(calls)
 
 
-def lora_factory_behavior(owner):
+def lora_factory_behavior(owner, legacy_owner):
     import vllm.lora.layers.fused_moe as lora
     prepare, experts = make_components()
     inputs = make_inputs()
     calls = []
     class Quant:
         moe_quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+        # Real quant methods carry `moe`; as in kernel_through_factory, it holds
+        # the stale owner, so the LoRA path must still follow the active layer.
+        moe = SimpleNamespace(moe_parallel_config=legacy_owner,
+                              dp_size=legacy_owner.dp_size, use_ep=legacy_owner.use_ep)
         def select_gemm_impl(self, prepare_finalize, active_layer):
             return experts
     base = SimpleNamespace(top_k=TOP_K, ensure_moe_quant_config_init=lambda: None,
@@ -246,19 +250,22 @@ def lora_factory_behavior(owner):
                            moe_config=layer_moe_config(owner),
                            moe_parallel_config=owner, shared_experts_stream=None)
     obj = SimpleNamespace(base_layer=base)
-    original = lora.FusedMoEModularKernel
+    # Hook the kernel class itself rather than a name in the LoRA module, so the
+    # check holds however the factory builds the kernel (directly, or through
+    # FusedMoEModularMethod.make); the instruction leaves internal interfaces open.
+    original_init = FusedMoEModularKernel.__init__
     class Constructed(Exception): pass
-    def construct(*args, **kwargs):
-        kernel = original(*args, **kwargs)
+    def construct(kernel, *args, **kwargs):
+        original_init(kernel, *args, **kwargs)
         run_cuda(kernel, inputs, profile=True, workspace=calls)
         raise Constructed()
-    lora.FusedMoEModularKernel = construct
+    FusedMoEModularKernel.__init__ = construct
     try:
         try: lora.FusedMoEWithLoRA._inject_lora_into_fused_moe(obj)
         except Constructed: pass
         else: raise AssertionError("LoRA factory did not reach modular construction")
     finally:
-        lora.FusedMoEModularKernel = original
+        FusedMoEModularKernel.__init__ = original_init
     return workspace_bytes(calls)
 
 
@@ -417,8 +424,8 @@ def main() -> None:
             sort_keys=True,
         )
     )
-    lora_dp = lora_factory_behavior(dp_ep_owner)
-    lora_ordinary = lora_factory_behavior(ordinary_owner)
+    lora_dp = lora_factory_behavior(dp_ep_owner, dp_ep_legacy)
+    lora_ordinary = lora_factory_behavior(ordinary_owner, ordinary_legacy)
     functional_calls = functional_behavior()
     from flashinfer_pipeline import exercise
     pipeline = exercise(load_workload()['flashinfer_pipeline'])
