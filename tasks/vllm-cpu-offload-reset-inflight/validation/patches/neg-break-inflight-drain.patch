@@ -1,0 +1,17 @@
+diff --git a/vllm/v1/simple_kv_offload/manager.py b/vllm/v1/simple_kv_offload/manager.py
+index 80b553655..4f3a1b9c2 100644
+--- a/vllm/v1/simple_kv_offload/manager.py
++++ b/vllm/v1/simple_kv_offload/manager.py
+@@ -899,11 +899,7 @@ class SimpleCPUOffloadScheduler:
+ 
+         self._reqs_to_store.clear()
+         self._store_event_to_reqs.clear()
+-        self._store_event_pending_counts = {
+-            event_idx: count
+-            for event_idx, count in self._store_event_pending_counts.items()
+-            if event_idx in self._abandoned_store_event_to_blocks
+-        }
++        self._store_event_pending_counts.clear()
+         self._cursor = None
+         # NOTE: _load_event_counter / _store_event_counter are not
+         # reset as they are monotonic and must stay ahead of the workers

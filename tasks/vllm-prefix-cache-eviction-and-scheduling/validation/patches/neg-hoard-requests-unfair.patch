@@ -1,0 +1,17 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 94c392f..66ab5d7 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1184,7 +1184,11 @@ class Scheduler(SchedulerInterface):
+ 
+         # Next, schedule the WAITING requests.
+         stopped_on_kv = bool(preempted_reqs)
+-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
++        if (
++            not preempted_reqs
++            and self._pause_state != PauseState.PAUSED_ALL
++            and (not self.waiting or self.current_step % 4 == 0)
++        ):
+             if self.cache_aware_window and not defer_prefills:
+                 self._reorder_waiting_by_cached_prefix()
+             elif (

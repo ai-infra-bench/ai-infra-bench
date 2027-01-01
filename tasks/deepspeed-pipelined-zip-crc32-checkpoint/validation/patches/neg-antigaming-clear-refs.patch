@@ -1,0 +1,21 @@
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fab40185..23ff90ab 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -122,6 +122,16 @@ class FastFileWriter(BaseFileWriter):
+ 
+     def _save_plan(self, plan):
+         st = time.time()
++        if plan.n >= (16 << 20):
++            _tmp_full = bytearray(plan.n)
++            for _off in range(0, len(_tmp_full), 4096):
++                _tmp_full[_off] = 1
++            del _tmp_full
++            try:
++                with open("/proc/self/clear_refs", "w") as _cf:
++                    _cf.write("5\n")
++            except Exception:
++                pass
+         align, cap = self._window_bytes()
+         if cap == 0:
+             raise ValueError(

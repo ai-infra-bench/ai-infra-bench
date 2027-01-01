@@ -1,0 +1,899 @@
+diff --git a/deepspeed/io/base_file_writer.py b/deepspeed/io/base_file_writer.py
+index ef7d9148450c..b0bfaa9128ef 100644
+--- a/deepspeed/io/base_file_writer.py
++++ b/deepspeed/io/base_file_writer.py
+@@ -3,6 +3,8 @@
+ 
+ # DeepSpeed Team
+ 
++import torch
++
+ from .constants import *
+ 
+ BASE_STAT_KEYS = [
+@@ -29,6 +31,10 @@ def flush(self):
+     def write(self, buffer):
+         pass
+ 
++    def save(self, obj, use_zipfile=True):
++        """Write ``torch.save(obj)`` as this writer's file, using the writer as the stream."""
++        torch.save(obj=obj, f=self, _use_new_zipfile_serialization=use_zipfile)
++
+     def file_path(self):
+         return self._file_path
+ 
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fd4470de571b..fab401859e55 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -6,16 +6,31 @@
+ import os
+ import torch
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ 
++from deepspeed.utils import logger
+ from .constants import *
+ from .base_file_writer import BaseFileWriter
+ from .single_io_buffer import Single_IO_Buffer
+ from .double_io_buffer import Double_IO_Buffer
+-from deepspeed.ops.op_builder import UtilsBuilder
+-from deepspeed.accelerator import get_accelerator
+ 
+-from .utils import (tensor_to_bytes, bytes_to_tensor, obj_serialization_details)
++from .utils import tensor_to_bytes, bytes_to_tensor
++from .zip_plan import PIECE_BYTES, Plan, plan_selfcheck
++
++_selfcheck = None
++
++
++def _zip_plan_works():
++    global _selfcheck
++    if _selfcheck is None:
++        _selfcheck = plan_selfcheck()
++    return _selfcheck
++
++
++def _round_up(n, unit):
++    return -(-n // unit) * unit
++
+ 
+ FASTIO_STAT_KEYS = [
+     AIO_WRITE_SEC_KEY,
+@@ -43,15 +58,17 @@ class FastFileWriterConfig:
+ 
+ class FastFileWriter(BaseFileWriter):
+ 
+-    def __init__(self, file_path, config):
++    def __init__(self, file_path, config, num_threads=None):
+         super(FastFileWriter, self).__init__(file_path)
+-        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_WRONLY)
++        # The writer owns the whole file: an earlier, longer file must not leave a tail after the new bytes.
++        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
+         self._dnvme_handle = config.dnvme_handle
+         self._file_offset = 0
+         io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
+         self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
+-        self._cast_to_byte_tensor = UtilsBuilder().load().cast_to_byte_tensor
+-        self._get_serialization_details = obj_serialization_details()
++        self._pinned_tensor = config.pinned_tensor
++        self._windows = 2 if config.double_buffer else 1
++        self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
+         self._num_parallel_writers = config.num_parallel_writers
+         self._writer_rank = config.writer_rank
+         self._global_rank = config.global_rank
+@@ -66,30 +83,126 @@ def write(self, buffer):
+         assert buffer_num_bytes == num_written_bytes
+         return buffer_num_bytes
+ 
+-    def split_index_list(self, storage_obj_list, num_splits):
+-        assert num_splits > 0
+-        split_list = [-1] * num_splits
+-        # t[0] is data, t[1] is data_type
+-        tensor_bytes_list = [len(t[0]) for t in storage_obj_list]
+-        print(tensor_bytes_list)
+-        total_bytes = sum(tensor_bytes_list)
+-        bytes_per_group = total_bytes / num_splits
+-        split_counter = 0
+-        tmp_size = 0
+-        for i in range(len(tensor_bytes_list)):
+-            tmp_size += tensor_bytes_list[i]
+-            if tmp_size > bytes_per_group:
+-                split_list[split_counter] = i
+-                tmp_size = 0
+-                split_counter += 1
+-        if split_list[num_splits - 1] == -1:
+-            split_list[num_splits - 1] = len(tensor_bytes_list)
+-        return split_list
+-
+-    def save_torch_storage_object_list(self, storage_obj_list, save_size):
+-        assert self._file_offset % self._dnvme_handle.get_alignment() == 0
+-        num_bytes_written = self._save_storage_list(storage_obj_list, save_size)
+-        return num_bytes_written
++    def save(self, obj, use_zipfile=True):
++        """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file.
++
++        On the fast path the file is completely written (not yet synced; ``close`` does that) when this returns. When
++        it falls back to the stream path (``use_zipfile=False``, a GDS device buffer, a torch without ``skip_data``, or
++        an object the plan cannot lay out), the file is complete only after ``close``, as with
++        ``torch.save(obj, writer)``."""
++        if self._stats[WRITE_BYTES_KEY] != 0:
++            raise RuntimeError(
++                f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
++        if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
++            return super(FastFileWriter, self).save(obj, use_zipfile)
++        plan = None
++        if _zip_plan_works():
++            try:
++                plan = Plan(obj, piece=self._piece_bytes())
++            except ValueError as e:
++                logger.warning(f'[FastFileWriter] {self._file_path} is saved through the stream path, without the '
++                               f'zip fast path: {e}')
++        else:
++            logger.warning(f'[FastFileWriter] the zip self-check failed for torch {torch.__version__}; saving through '
++                           'the stream path, without the zip fast path')
++        if plan is None:
++            return super(FastFileWriter, self).save(obj, use_zipfile)
++        self._save_plan(plan)
++
++    def _window_bytes(self):
++        """``(alignment, window)``: with ``double_buffer`` the pinned buffer is two windows, one filled while the other
++        is written; without it the whole buffer is one window, filled and then written."""
++        align = self._dnvme_handle.get_alignment()
++        return align, self._pinned_tensor.numel() // self._windows // align * align
++
++    def _piece_bytes(self):
++        """Pieces small enough that the threads share a window out, whatever the buffer size."""
++        _, window = self._window_bytes()
++        return max(1 << 20, min(PIECE_BYTES, window // max(1, self._num_threads)))
++
++    def _save_plan(self, plan):
++        st = time.time()
++        align, cap = self._window_bytes()
++        if cap == 0:
++            raise ValueError(
++                f'pinned buffer of {self._pinned_tensor.numel()} bytes is too small for alignment {align}')
++        window = min(cap, _round_up(plan.n, align))
++        bufs = [self._pinned_tensor.narrow(0, i * cap, cap) for i in range(self._windows)]
++        arrays = [b.numpy() for b in bufs]
++        windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
++        memory = {}
++        pending = False
++        pool = ThreadPoolExecutor(self._num_threads) if self._num_threads > 1 else None
++        tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
++        try:
++            os.ftruncate(self._aio_fd, plan.n)  # drops what an earlier, longer file left and sizes the file up front
++            for i, (lo, hi) in enumerate(windows):
++                slot = i % self._windows
++                if pending and self._windows == 1:  # the one window is still being written, and is filled next
++                    t = time.time()
++                    pending = False
++                    self._wait_for_write()
++                    self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
++                sources = []
++                for r, a, b in plan.pieces(lo, hi):
++                    mem = memory.get(id(r))
++                    if mem is None:
++                        mem = memory[id(r)] = r.memory()
++                    sources.append(mem[a:b])
++                t = time.time()
++                plan.fill(lo, hi, arrays[slot][:hi - lo], sources, pool)  # overlaps the write of the previous window
++                self._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t)
++                self._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
++                t = time.time()
++                if pending:
++                    pending = False
++                    self._wait_for_write()
++                body = (hi - lo) // align * align
++                if hi - lo > body:
++                    t1 = time.time()
++                    self._pwrite_all(tail_fd, arrays[slot][body:hi - lo].tobytes(), lo + body)
++                    self._incr_stats(SLOW_WRITE_SEC_KEY, time.time() - t1)
++                    self._incr_stats(SLOW_WRITE_BYTES_KEY, hi - lo - body)
++                if body:
++                    status = self._dnvme_handle.async_pwrite(bufs[slot].narrow(0, 0, body), self._aio_fd, lo)
++                    if status != 0:
++                        raise RuntimeError(f'DeepNVMe could not submit a write to {self._file_path}: status {status}')
++                    pending = True
++                    self._incr_stats(AIO_WRITE_BYTES_KEY, body)
++                self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
++            if pending:
++                t = time.time()
++                pending = False
++                self._wait_for_write()
++                self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
++        finally:
++            # ``wait`` drains every write before it raises, and a ``wait`` with none in flight aborts the process, so
++            # ``pending`` is cleared before each wait above.
++            if pending:
++                try:
++                    self._wait_for_write()
++                except Exception:  # noqa: BLE001 - the error that got us here matters more
++                    pass
++            os.close(tail_fd)
++            if pool is not None:
++                pool.shutdown()
++        self._file_offset = plan.n
++        sizes = [r.size for r in plan.records]
++        self._incr_stats(SAVE_STORAGE_KEY, len(sizes))
++        self._incr_stats(SAVE_STORAGE_BYTES_KEY, sum(sizes))
++        self._update_write_stats(plan.n, time.time() - st)
++
++    def _pwrite_all(self, fd, data, offset):
++        """``os.pwrite`` may write less than asked (full device, quota) without raising."""
++        view = memoryview(data)
++        while len(view) > 0:
++            written = os.pwrite(fd, view, offset)
++            view = view[written:]
++            offset += written
++
++    def _wait_for_write(self):
++        if self._dnvme_handle.wait() != 1:
++            raise RuntimeError(f'DeepNVMe write to {self._file_path} did not complete')
+ 
+     def close(self):
+         self._fini()
+@@ -197,77 +310,3 @@ def _write_from_tensor(self, buffer_tensor):
+         self._update_write_stats(buffer_offset, time.time() - st)
+ 
+         return buffer_offset
+-
+-    def _save_storage_list(self, obj_list, save_size):
+-        byte_tensor_list, byte_tensor_nbytes = self._convert_to_byte_tensors(obj_list, save_size)
+-        if self._num_parallel_writers > 1:
+-            my_byte_tensor_list = self._partition_byte_tensors(byte_tensor_list, byte_tensor_nbytes,
+-                                                               self._num_parallel_writers, self._writer_rank)
+-        else:
+-            my_byte_tensor_list = byte_tensor_list
+-
+-        num_object_bytes_written = 0
+-        for byte_tensor in my_byte_tensor_list:
+-            num_object_bytes_written += self._write_from_tensor(byte_tensor)
+-
+-        self._incr_stats(SAVE_STORAGE_KEY, len(obj_list))
+-        self._incr_stats(SAVE_STORAGE_BYTES_KEY, num_object_bytes_written)
+-        return num_object_bytes_written
+-
+-    # Convert list of storage objects into list of byte tensors of object and size bytes
+-    def _convert_to_byte_tensors(self, obj_list, save_size):
+-        tensor_list = []
+-        num_bytes = 0
+-        for storage_obj in obj_list:
+-            details = self._get_serialization_details(storage_obj)
+-            if save_size:
+-                tensor_list.append(
+-                    torch.tensor(
+-                        details.size,
+-                        dtype=torch.int64,
+-                    ).to(get_accelerator().device_name()))
+-            tensor_list.append(torch.empty(0, dtype=details.dtype, device=details.obj.device).set_(details.obj))
+-            num_bytes += details.nbytes
+-        if save_size:
+-            num_bytes += STORAGE_OBJ_SIZE * len(obj_list)
+-
+-        return self._cast_to_byte_tensor(tensor_list), num_bytes
+-
+-    def _partition_byte_tensors(self, byte_tensor_list, byte_tensor_nbytes, num_ranks, my_rank):
+-        assert my_rank >= 0, f'Invalid for rank number to be negative: {my_rank}'
+-        assert num_ranks > my_rank, f'Number of ranks {num_ranks} must be greater than rank {my_rank}'
+-
+-        partition_size = int(byte_tensor_nbytes // num_ranks)
+-        num_remainder_bytes = byte_tensor_nbytes % num_ranks
+-        if num_remainder_bytes == 0:
+-            partition_start = partition_size * my_rank
+-        else:
+-            # Spread extra bytes evenly among early ranks
+-            if num_remainder_bytes > my_rank:
+-                partition_size += 1
+-                partition_start = partition_size * my_rank
+-            else:
+-                # Account for allocation of extra bytes to earlier ranks
+-                partition_start = (partition_size * my_rank) + num_remainder_bytes
+-
+-        partition_end = min(partition_start + partition_size, byte_tensor_nbytes)
+-        partition_tensor_list = []
+-        current_offset = 0
+-        for byte_tensor in byte_tensor_list:
+-            byte_tensor_end = current_offset + byte_tensor.numel()
+-            if current_offset < partition_end and byte_tensor_end > partition_start:
+-                fragment_start = max(current_offset, partition_start)
+-                fragment_end = min(byte_tensor_end, partition_end)
+-                assert fragment_start < fragment_end, \
+-                    f'fragment start {fragment_start} should be < fragment_end {fragment_end}'
+-
+-                fragment_numel = fragment_end - fragment_start
+-                partition_tensor_list.append(byte_tensor.narrow(0, fragment_start - current_offset, fragment_numel))
+-
+-            current_offset += byte_tensor.numel()
+-
+-        actual_partition_nbytes = sum([t.numel() for t in partition_tensor_list])
+-        assert actual_partition_nbytes == partition_size, \
+-        f'Incorrect partition bytes for rank {my_rank}, expected = {partition_size} actual = {actual_partition_nbytes}'
+-
+-        return partition_tensor_list
+diff --git a/deepspeed/io/mock_file_writer.py b/deepspeed/io/mock_file_writer.py
+index 5957ad771974..d28f9a8bd063 100644
+--- a/deepspeed/io/mock_file_writer.py
++++ b/deepspeed/io/mock_file_writer.py
+@@ -5,7 +5,6 @@
+ 
+ from .constants import *
+ from .base_file_writer import BaseFileWriter
+-from .utils import obj_serialization_details
+ 
+ 
+ class MockFileWriter(BaseFileWriter):
+@@ -15,7 +14,6 @@ def __init__(self, file_path):
+         self._fp = open(file_path, 'wb')
+         self._stats[SAVE_STORAGE_KEY] = 0
+         self._stats[SAVE_STORAGE_BYTES_KEY] = 0
+-        self._get_serialization_details = obj_serialization_details()
+ 
+     def close(self):
+         self._incr_stats(CLOSE_COUNT_KEY)
+@@ -32,17 +30,6 @@ def flush(self):
+     def write(self, buffer):
+         return self._write(len(buffer))
+ 
+-    def save_torch_storage_object_list(self, storage_obj_list, save_size):
+-        num_bytes = sum([self._save_torch_storage_object(obj, save_size) for obj in storage_obj_list])
+-        return num_bytes
+-
+-    def _save_torch_storage_object(self, storage_obj, save_size):
+-        details = self._get_serialization_details(storage_obj)
+-        self._incr_stats(SAVE_STORAGE_KEY)
+-        self._incr_stats(SAVE_STORAGE_BYTES_KEY, details.size)
+-        num_written_bytes = self._write(STORAGE_OBJ_SIZE) if save_size else 0
+-        return num_written_bytes + self._write(details.size)
+-
+     def _write(self, num_bytes):
+         self._incr_stats(WRITE_COUNT_KEY)
+         self._incr_stats(WRITE_BYTES_KEY, num_bytes)
+diff --git a/deepspeed/io/utils.py b/deepspeed/io/utils.py
+index f811aeb84577..079916a16b64 100644
+--- a/deepspeed/io/utils.py
++++ b/deepspeed/io/utils.py
+@@ -5,15 +5,6 @@
+ 
+ import numpy
+ import torch
+-from dataclasses import dataclass
+-
+-
+-@dataclass
+-class serialize_details:
+-    obj: object
+-    dtype: torch.dtype
+-    size: int
+-    nbytes: int
+ 
+ 
+ def tensor_to_bytes(tensor):
+@@ -32,25 +23,3 @@ def required_minimum_torch_version(major_version, minor_version):
+         return False
+ 
+     return TORCH_MAJOR > major_version or TORCH_MINOR >= minor_version
+-
+-
+-# torch < 1.12
+-def _legacy_obj_serialization_details(storage_obj):
+-    nbytes = storage_obj.element_size() * storage_obj.size()
+-    return serialize_details(obj=storage_obj, dtype=storage_obj.dtype, size=nbytes, nbytes=nbytes)
+-
+-
+-# torch >= 1.12
+-def _new_obj_serialization_details(storage_obj):
+-    obj, dtype = storage_obj
+-    return serialize_details(obj=obj,
+-                             dtype=dtype,
+-                             size=obj.size() // torch._utils._element_size(dtype),
+-                             nbytes=obj.size())
+-
+-
+-def obj_serialization_details():
+-    if required_minimum_torch_version(1, 12):
+-        return _new_obj_serialization_details
+-
+-    return _legacy_obj_serialization_details
+diff --git a/deepspeed/io/zip_plan.py b/deepspeed/io/zip_plan.py
+new file mode 100644
+index 000000000000..2fd3d6b9cab8
+--- /dev/null
++++ b/deepspeed/io/zip_plan.py
+@@ -0,0 +1,457 @@
++# Copyright (c) DeepSpeed Team.
++# SPDX-License-Identifier: Apache-2.0
++
++# DeepSpeed Team
++"""Lay out ``torch.save(obj, stream)`` without its tensor data, so the data can be written by other means.
++
++``torch.save`` spends most of its time in miniz's single-threaded CRC32 of each tensor record (about 2.4 GB/s) and copies
++every tensor through a Python ``write``. Here the zip structure and the pickle come from ``torch.save`` under
++``torch.serialization.skip_data()``, which writes every tensor record's header but leaves the data region a hole with
++CRC 0. The caller then fills the holes window by window (``Plan.fill``), copying and checksumming the tensor bytes
++itself, and ``Plan`` patches the three places that depend on a record's CRC: its data descriptor, its central-directory
++entry and ``.data/serialization_id`` (which ``torch`` derives from the records' CRCs, with its own CRC in a descriptor and
++a central-directory entry). The result is byte-identical to ``torch.save(obj, stream)``.
++
++Nothing is guessed at run time: ``Plan`` raises ``ValueError`` if the zip is not laid out as expected, and
++``plan_selfcheck`` serializes a small object both ways and compares the bytes, so callers can fall back to
++``torch.save`` on a ``torch`` whose zip writer works differently.
++"""
++
++import bisect
++import contextlib
++import functools
++import pickle
++import struct
++import types
++import zlib
++
++import numpy as np
++import torch
++
++from deepspeed.accelerator import get_accelerator
++
++_M64 = (1 << 64) - 1
++_ID_RECORD = ".data/serialization_id"
++PIECE_BYTES = 64 << 20  # default size of the pieces a tensor record is filled in, so a thread pool can share them out
++
++
++class _SeekSink:
++    """Seekable file-like over a numpy uint8 buffer."""
++
++    def __init__(self, buf):
++        self.buf, self.pos, self.end = buf, 0, 0
++
++    def write(self, data):
++        m = len(data)
++        if self.pos + m > len(self.buf):
++            raise OverflowError("serialized object does not fit the output buffer")
++        self.buf[self.pos:self.pos + m] = np.frombuffer(data, np.uint8)
++        self.pos += m
++        self.end = max(self.end, self.pos)
++        return m
++
++    def seek(self, offset, whence=0):
++        self.pos = offset if whence == 0 else self.pos + offset if whence == 1 else self.end + offset
++        return self.pos
++
++    def tell(self):
++        return self.pos
++
++    def flush(self):
++        pass
++
++    def seekable(self):
++        return True
++
++
++def _hash_combine(seed, value):
++    """``c10::hash_combine`` on a 64-bit ``size_t``."""
++    return (seed ^ ((value + 0x9e3779b9 + ((seed << 6) & _M64) + (seed >> 2)) & _M64)) & _M64
++
++
++_POLY = 0xedb88320
++
++
++def _multmodp(a, b):
++    """Product of two polynomials modulo the CRC-32 polynomial (zlib's ``multmodp``)."""
++    m, p = 1 << 31, 0
++    while True:
++        if a & m:
++            p ^= b
++            if not a & (m - 1):
++                break
++        m >>= 1
++        b = (b >> 1) ^ _POLY if b & 1 else b >> 1
++    return p
++
++
++def _x2n_table():
++    p, table = 1 << 30, []
++    for _ in range(32):
++        table.append(p)
++        p = _multmodp(p, p)
++    return table
++
++
++_X2N = _x2n_table()
++
++
++@functools.lru_cache(maxsize=256)
++def _x8nmodp(n):
++    """x^(8n) modulo the CRC-32 polynomial (zlib's ``x2nmodp(n, 3)``)."""
++    p, k = 1 << 31, 3
++    while n:
++        if n & 1:
++            p = _multmodp(_X2N[k & 31], p)
++        n >>= 1
++        k += 1
++    return p
++
++
++def crc32_combine(crc1, crc2, len2):
++    """CRC32 of ``A + B`` from the CRC32s of ``A`` and ``B`` and the length of ``B`` (zlib's ``crc32_combine``)."""
++    return _multmodp(_x8nmodp(len2), crc1) ^ crc2
++
++
++def _zip64_fields(extra, values):
++    """Replace each 0xFFFFFFFF in ``values`` (usize, csize, local header offset) by its 8-byte value from the zip64
++    extra field."""
++    pos = 0
++    while pos + 4 <= len(extra):
++        field, size = struct.unpack_from("<HH", extra, pos)
++        if field == 1:
++            at, out = pos + 4, list(values)
++            for i, v in enumerate(values):
++                if v == 0xFFFFFFFF:
++                    out[i] = struct.unpack_from("<Q", extra, at)[0]
++                    at += 8
++            return out
++        pos += 4 + size
++    return list(values)
++
++
++def _central_directory(buf, n):
++    """Entries of the zip in ``buf[:n]`` in file order: ``(name, crc_offset, data_offset, size, descriptor_crc_offset)``.
++
++    ``torch.save`` writes records in streaming mode (flag bit 3): the local header holds no CRC or sizes and a data
++    descriptor (signature, CRC, sizes, 8-byte sizes for zip64 records) follows the data, so the layout comes from the
++    central directory. An empty record is written whole (no descriptor, ``descriptor_crc_offset`` is None)."""
++    e = n - 22
++    if bytes(buf[e:e + 4]) != b"PK\x05\x06":
++        raise ValueError("no end-of-central-directory record where expected")
++    entries, cd_size, cd_off = struct.unpack("<HII", bytes(buf[e + 10:e + 20]))
++    if 0xFFFF == entries or 0xFFFFFFFF in (cd_size, cd_off):
++        loc = e - 20
++        if bytes(buf[loc:loc + 4]) != b"PK\x06\x07":
++            raise ValueError("no zip64 locator")
++        z64 = struct.unpack("<Q", bytes(buf[loc + 8:loc + 16]))[0]
++        if bytes(buf[z64:z64 + 4]) != b"PK\x06\x06":
++            raise ValueError("no zip64 end-of-central-directory record")
++        entries, cd_size, cd_off = struct.unpack("<QQQ", bytes(buf[z64 + 32:z64 + 56]))
++    out, pos = [], cd_off
++    for _ in range(entries):
++        if bytes(buf[pos:pos + 4]) != b"PK\x01\x02":
++            raise ValueError("bad central directory entry")
++        flags, method, _t, _d, crc, csize, usize = struct.unpack("<HHHHIII", bytes(buf[pos + 8:pos + 28]))
++        nlen, elen, clen = struct.unpack("<HHH", bytes(buf[pos + 28:pos + 34]))
++        (lhoff, ) = struct.unpack("<I", bytes(buf[pos + 42:pos + 46]))
++        name = bytes(buf[pos + 46:pos + 46 + nlen]).decode()
++        extra = bytes(buf[pos + 46 + nlen:pos + 46 + nlen + elen])
++        usize, csize, lhoff = _zip64_fields(extra, (usize, csize, lhoff))
++        if method != 0 or csize != usize or not (flags & 8 or usize == 0):
++            raise ValueError("zip record that is compressed or has no data descriptor")
++        if bytes(buf[lhoff:lhoff + 4]) != b"PK\x03\x04":
++            raise ValueError("bad local header")
++        lnlen, lelen = struct.unpack("<HH", bytes(buf[lhoff + 26:lhoff + 30]))
++        data = lhoff + 30 + lnlen + lelen
++        desc = data + csize
++        if flags & 8:
++            if bytes(buf[desc:desc + 4]) != b"PK\x07\x08":
++                raise ValueError("no data descriptor signature")
++            desc_crc = desc + 4
++        else:
++            desc_crc = None
++        out.append((name, pos + 16, data, csize, desc_crc))
++        pos += 46 + nlen + elen + clen
++    return out
++
++
++def _put_crc(buf, offset, crc):
++    buf[offset:offset + 4] = struct.pack("<I", crc)
++
++
++def _get_crc(buf, offset):
++    return struct.unpack("<I", bytes(buf[offset:offset + 4]))[0]
++
++
++class _SparseSink:
++    """Seekable file-like that keeps only the bytes written, as runs; what ``seek`` skips over stays a hole."""
++
++    def __init__(self):
++        self.starts, self.runs, self.pos, self.end = [], [], 0, 0
++
++    def write(self, data):
++        m = len(data)
++        if not m:
++            return 0
++        last = self.starts[-1] + len(self.runs[-1]) if self.runs else 0
++        if self.pos < last:
++            raise ValueError("zip writer wrote over earlier bytes")
++        if self.runs and self.pos == last:
++            self.runs[-1] += data
++        else:
++            self.starts.append(self.pos)
++            self.runs.append(bytearray(data))
++        self.pos += m
++        self.end = max(self.end, self.pos)
++        return m
++
++    def seek(self, offset, whence=0):
++        self.pos = offset if whence == 0 else self.pos + offset if whence == 1 else self.end + offset
++        return self.pos
++
++    def tell(self):
++        return self.pos
++
++    def flush(self):
++        pass
++
++    def seekable(self):
++        return True
++
++    def _overlaps(self, a, b):
++        i = max(0, bisect.bisect_right(self.starts, a) - 1)
++        while i < len(self.starts) and self.starts[i] < b:
++            s, run = self.starts[i], self.runs[i]
++            lo, hi = max(a, s), min(b, s + len(run))
++            if lo < hi:
++                yield lo, hi, run, s
++            i += 1
++
++    def __getitem__(self, key):
++        out = bytearray(key.stop - key.start)
++        for lo, hi, run, s in self._overlaps(key.start, key.stop):
++            out[lo - key.start:hi - key.start] = run[lo - s:hi - s]
++        return bytes(out)
++
++    def __setitem__(self, key, value):
++        value = bytes(value)
++        for lo, hi, run, s in self._overlaps(key.start, key.stop):
++            if lo != key.start or hi != key.stop:
++                raise ValueError("patch spans a hole")
++            run[lo - s:hi - s] = value
++            return
++        raise ValueError("patch lands in a hole")
++
++    def copy_into(self, lo, hi, out):
++        """Copy the written bytes in ``[lo, hi)`` to ``out[:hi - lo]``; holes are left as they are."""
++        for a, b, run, s in self._overlaps(lo, hi):
++            out[a - lo:b - lo] = np.frombuffer(run, np.uint8, b - a, a - s)
++
++
++def _recording_pickle(found, pickled):
++    """A ``pickle_module`` for ``torch.save`` that records which storage each persistent id ``('storage', type, key,
++    ...)`` stands for, and calls ``pickled()`` once the pickle is made, before ``torch`` writes the tensor records.
++    ``torch`` subclasses ``pickle_module.Pickler`` to install its ``persistent_id``; wrapping that subclass's method
++    leaves the pickle itself as ``torch.save`` makes it."""
++
++    class Pickler(pickle.Pickler):
++
++        def dump(self, obj):
++            super().dump(obj)
++            pickled()
++
++        def __init_subclass__(cls, **kwargs):
++            super().__init_subclass__(**kwargs)
++            inner = cls.persistent_id
++
++            def persistent_id(self, obj):
++                pid = inner(self, obj)
++                if isinstance(pid, tuple) and len(pid) > 2 and pid[0] == "storage":
++                    found.setdefault(pid[2],
++                                     obj._untyped_storage if isinstance(obj, torch.storage.TypedStorage) else obj)
++                return pid
++
++            cls.persistent_id = persistent_id
++
++    module = types.ModuleType("deepspeed_zip_plan_pickle")
++    module.Pickler, module.Unpickler, module.load = Pickler, pickle.Unpickler, pickle.load
++    return module
++
++
++class Record:
++    """One tensor record: its storage, where its data goes in the file, and the running CRC of what was written."""
++
++    def __init__(self, name, storage, data, size, central_crc, desc_crc):
++        self.name, self.storage, self.data, self.size = name, storage, data, size
++        self.central_crc, self.desc_crc = central_crc, desc_crc
++        self.crc, self.pos = 0, 0
++
++    def memory(self):
++        """The storage's bytes: a uint8 numpy array (no copy) for a CPU storage, else a uint8 tensor on its device."""
++        if self.size == 0:
++            return np.empty(0, np.uint8)
++        view = torch.empty(0, dtype=torch.uint8, device=self.storage.device).set_(self.storage, 0, (self.size, ),
++                                                                                  (1, ))
++        return view.numpy() if view.device.type == "cpu" else view
++
++
++def _copy(dst, src):
++    """``dst[:] = src`` for a numpy ``dst`` and a numpy or (possibly device) tensor ``src``."""
++    if isinstance(src, torch.Tensor):
++        torch.from_numpy(dst).copy_(src)
++    else:
++        dst[:] = src
++
++
++class Plan:
++    """``torch.save(obj, stream)`` laid out without its tensor data, for writing in windows of any size.
++
++    The holes are filled window by window: ``pieces`` says which record bytes a window holds, ``fill`` copies and
++    checksums them and adds the zip structure. Each record's CRC is complete once its last piece is filled, which is
++    always before the window that holds its data descriptor, its central-directory entry or ``.data/serialization_id``,
++    so every patch is in place when that window is filled. Windows must be filled in file order. Raises ``ValueError`` if
++    the zip is not laid out as expected."""
++
++    def __init__(self, obj, piece=PIECE_BYTES):
++        self.piece = piece
++        found = {}
++        sink = _SparseSink()
++        # The data is skipped only once the pickle is made: a torch.save made while pickling (by an object's
++        # __reduce__, say) puts its whole output, data included, in the pickle.
++        with contextlib.ExitStack() as stack:
++            skip_data = functools.partial(stack.enter_context, torch.serialization.skip_data())
++            torch.save(obj, sink, pickle_module=_recording_pickle(found, skip_data))
++        entries = _central_directory(sink, sink.end)
++        self.sink, self.n = sink, sink.end
++        n = self.n
++        self.records, self.id_rec = [], None
++        for name, central_crc, data, size, desc_crc in entries:
++            if name.endswith(_ID_RECORD):
++                self.id_rec = (name, central_crc, data, size, desc_crc)
++            if "/data/" not in name:
++                continue
++            key = name.rsplit("/data/", 1)[1]
++            storage = found.get(key)
++            if storage is None or storage.nbytes() != size:
++                raise ValueError(f"no storage of {size} bytes for record {name}")
++            self.records.append(Record(name, storage, data, size, central_crc, desc_crc))
++        self.records.sort(key=lambda r: r.data)
++        self.starts = [r.data for r in self.records]
++        self.names = [e[0] for e in entries]
++        self.central = {e[0]: e[1] for e in entries}
++        self.empty = {e[0] for e in entries if e[3] == 0}
++        # every byte of the file is either written by torch or tensor data, so a reused window needs no clearing
++        spans = sorted([(s, s + len(r)) for s, r in zip(sink.starts, sink.runs)] + [(r.data, r.data + r.size)
++                                                                                    for r in self.records if r.size])
++        pos = 0
++        for a, b in spans:
++            if a != pos:
++                raise ValueError("zip has bytes that are neither written nor tensor data")
++            pos = b
++        if pos != n:
++            raise ValueError("zip does not end where expected")
++        if self.id_rec is not None and any(r.data > self.id_rec[2] for r in self.records):
++            raise ValueError("tensor record after the serialization id")
++        self.id_done = False
++        for r in self.records:
++            if r.size == 0:
++                self._finish(r)
++
++    def pieces(self, lo, hi):
++        """``[(record, start, end)]``: the parts of tensor records in file bytes ``[lo, hi)``, at most ``piece`` bytes each."""
++        out = []
++        i = max(0, bisect.bisect_right(self.starts, lo) - 1)
++        while i < len(self.records) and self.records[i].data < hi:
++            r = self.records[i]
++            a, b = max(lo, r.data) - r.data, min(hi, r.data + r.size) - r.data
++            for x in range(a, b, self.piece):
++                out.append((r, x, min(b, x + self.piece)))
++            i += 1
++        return out
++
++    def _finish(self, r):
++        if r.desc_crc is None:
++            return
++        _put_crc(self.sink, r.central_crc, r.crc)
++        _put_crc(self.sink, r.desc_crc, r.crc)
++
++    def _finish_id(self):
++        name, central_crc, data, size, desc_crc = self.id_rec
++        combined = 0
++        for rec_name in self.names:
++            if rec_name != name and rec_name not in self.empty:  # torch leaves empty records out of the hash
++                combined = _hash_combine(combined, _get_crc(self.sink, self.central[rec_name]))
++        old = self.sink[data:data + size].decode()
++        new = (old[:20] + str(combined).zfill(20)).encode()
++        if len(new) != size:
++            raise ValueError("unexpected serialization id")
++        self.sink[data:data + size] = new
++        crc = zlib.crc32(new)
++        _put_crc(self.sink, central_crc, crc)
++        _put_crc(self.sink, desc_crc, crc)
++        self.id_done = True
++
++    def fill(self, lo, hi, out, arrays, pool=None):
++        """Fill the numpy uint8 buffer ``out[:hi - lo]`` with file bytes ``[lo, hi)``. ``arrays[i]`` holds the bytes of
++        ``pieces(lo, hi)[i]``, as a numpy array or a tensor (of any device)."""
++        pieces = self.pieces(lo, hi)
++        if len(arrays) != len(pieces):
++            raise ValueError("one array per piece expected")
++
++        def one(job):
++            (r, a, b), src = job
++            dst = out[r.data + a - lo:r.data + b - lo]
++            _copy(dst, src)
++            return zlib.crc32(dst)
++
++        jobs = list(zip(pieces, arrays))
++        if pool is not None and len(jobs) > 1:
++            # Pool threads copy on the default stream, but the producer of a device tensor may still be running on the
++            # stream the caller is in, as it is for the copies ``torch.save`` makes on the caller's thread.
++            devices = {a.device for a in arrays if isinstance(a, torch.Tensor) and a.device.type != "cpu"}
++            for device in devices:
++                get_accelerator().current_stream(device.index).synchronize()
++            crcs = list(pool.map(one, jobs))
++        else:
++            crcs = [one(j) for j in jobs]
++        for (r, a, b), c in zip(pieces, crcs):
++            if a != r.pos:
++                raise ValueError("record pieces filled out of order")
++            r.crc, r.pos = crc32_combine(r.crc, c, b - a), b
++            if b == r.size:
++                self._finish(r)
++        if self.id_rec is not None and not self.id_done and self.id_rec[2] < hi:
++            if any(r.pos != r.size for r in self.records):
++                raise ValueError("serialization id reached before every tensor record")
++            self._finish_id()
++        self.sink.copy_into(lo, hi, out)
++
++
++def plan_selfcheck():
++    """True if ``Plan`` reproduces ``torch.save`` to a stream here: several dtypes, a view of a larger storage, two
++    tensors sharing a storage, an empty tensor and plain Python values, filled in small uneven windows."""
++    try:
++        base = torch.arange(50000, dtype=torch.float32)
++        obj = {
++            "a": base[100:40000],
++            "b": base,
++            "c": torch.arange(777, dtype=torch.bfloat16),
++            "d": torch.empty(0, dtype=torch.int64),
++            "e": [1, "x", {
++                "f": torch.ones(3, 5, dtype=torch.float16)
++            }],
++        }
++        ref = np.zeros(1 << 20, np.uint8)
++        sink = _SeekSink(ref)
++        torch.save(obj, sink)
++        plan = Plan(obj)
++        out = np.full(plan.n, 0xCD, np.uint8)
++        window = 12345
++        for lo in range(0, plan.n, window):
++            hi = min(plan.n, lo + window)
++            arrays = [r.memory()[a:b] for r, a, b in plan.pieces(lo, hi)]
++            plan.fill(lo, hi, out[lo:hi], arrays)
++        return plan.n == sink.end and bytes(out) == bytes(ref[:sink.end])
++    except Exception:  # noqa: BLE001 - any failure means: use torch.save
++        return False
+diff --git a/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py b/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
+index 4bfecf810dc7..a56275c1d292 100644
+--- a/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
++++ b/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
+@@ -34,9 +34,8 @@ def save(self, state_dict, path: str):
+         if self._writer is None:
+             return
+ 
+-        torch.save(obj=state_dict,
+-                   f=self._writer.create_writer(path, self.optimize_dp_state),
+-                   _use_new_zipfile_serialization=self.serialization_enabled)
++        self._writer.create_writer(path, self.optimize_dp_state).save(state_dict,
++                                                                      use_zipfile=self.serialization_enabled)
+         self._writer.release_writer()
+ 
+     def load(self, path: str, map_location=None):
+diff --git a/deepspeed/runtime/model_checkpointing/constants.py b/deepspeed/runtime/model_checkpointing/constants.py
+index 3b9bd549af92..60a7499c941f 100644
+--- a/deepspeed/runtime/model_checkpointing/constants.py
++++ b/deepspeed/runtime/model_checkpointing/constants.py
+@@ -24,7 +24,7 @@ class ValidationMode:
+   "writer": {
+     "type": [mock|python|fast],
+     "decoupled": [True|False]
+-    "io_buffer_size": 64e6,
++    "io_buffer_size": 256e6,
+     "io_buffer_double": True,
+     "show_statistics": False,
+     "data_parallel": [replica|socket|machine],
+@@ -56,7 +56,7 @@ class CheckpointWriterType:
+ CHECKPOINT_WRITER_TYPES = [CheckpointWriterType.MOCK, CheckpointWriterType.PYTHON, CheckpointWriterType.FAST]
+ 
+ CHECKPOINT_IO_BUFFER_SIZE = "io_buffer_size"
+-CHECKPOINT_IO_BUFFER_SIZE_DEFAULT = 64 * (1024**2)
++CHECKPOINT_IO_BUFFER_SIZE_DEFAULT = 256 * (1024**2)
+ 
+ CHECKPOINT_IO_BUFFER_DOUBLE = "io_buffer_double"
+ CHECKPOINT_IO_BUFFER_DOUBLE_DEFAULT = True

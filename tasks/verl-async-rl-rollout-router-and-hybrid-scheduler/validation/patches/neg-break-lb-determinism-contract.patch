@@ -1,0 +1,13 @@
+diff --git a/verl/workers/rollout/router.py b/verl/workers/rollout/router.py
+index d42e248..dbeeeca 100644
+--- a/verl/workers/rollout/router.py
++++ b/verl/workers/rollout/router.py
+@@ -204,7 +204,7 @@ class GlobalRequestLoadBalancer:
+                     self._inflight_requests[server_id] += 1
+                     return server_id, self._servers[server_id]
+                 del self._request_id_to_server[request_id]
+-            server_id = list(self._servers)[hash(request_id) % len(self._servers)]
++            server_id = random.choice(list(self._servers))
+             self._request_id_to_server[request_id] = server_id
+             self._inflight_requests[server_id] += 1
+             return server_id, self._servers[server_id]

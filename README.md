@@ -4,7 +4,7 @@
 
 [Website and task registry](https://infrabench.ai/)
 
-AI Infra Bench evaluates frontier models on real-world AI infrastructure engineering problems spanning the **L1–L5 Core AI System Stack**. Currently merged repositories under `tasks/` span `vLLM`, `verl`, `Megatron-LM`, `LMCache`, `TRL`, and `NeMo Gym` (alongside legacy `pi` and `MCP TypeScript SDK` agent-harness tasks), with active L1–L5 expansion targeting `SGLang`, `llama.cpp`, `PyTorch Inductor`, `Triton`, `Helion`, `NCCL`, `TorchTitan`, and `FlashAttention` ([#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235)).
+AI Infra Bench evaluates frontier models on real-world AI infrastructure engineering problems spanning the **L1–L5 Core AI System Stack**. Active tasks under `tasks/` span `vLLM`, `LMCache`, `Megatron-LM`, `TRL`, and `Helion`, with ongoing L1–L5 expansion targeting `SGLang`, `llama.cpp`, `PyTorch Inductor`, `Triton`, `NCCL`, `TorchTitan`, and `FlashAttention` ([#232](https://github.com/ai-infra-bench/ai-infra-bench/issues/232)–[#235](https://github.com/ai-infra-bench/ai-infra-bench/issues/235)). Retired and scope-archived tasks (including historical `pi`, `MCP TypeScript SDK`, `NeMo Gym`, `verl`, and saturated tasks) are preserved intact under [`archived_tasks/`](archived_tasks/README.md).
 
 Every task runs inside a frozen, offline, non-root [Harbor](https://github.com/harbor-framework/harbor) container with cutoff-bounded dependency locks, behavioral end-to-end verifiers, and positive/negative validation controls.
 
@@ -12,13 +12,13 @@ Every task runs inside a frozen, offline, non-root [Harbor](https://github.com/h
 
 | Layer | Scope | Merged in `tasks/` | Target Expansion (`#232`–`#235`) | Hardware Tiers |
 |---|---|---|---|---|
-| **L1** | Kernels, Quantization & Numerics | — | `FlashAttention`, `CUTLASS`, `Triton` | `A100` (1–4 GPUs), non-A100 overlays (`B200`, `Ascend`) |
-| **L2** | AI Compilers & Graph Runtime | — | `PyTorch Inductor`, `Helion`, `Triton` | `CPU`, `A100` (1–4 GPUs) |
-| **L3** | Communication, KV Cache & Storage | `LMCache`, `vLLM` (Mooncake connector) | `Mooncake`, `NCCL` | `CPU`, `A100` (1–4 GPUs) |
-| **L4** | Distributed Training & Post-Training / RL | `Megatron-LM`, `verl`, `TRL`, `NeMo Gym` | `TorchTitan` | `CPU`, `A100` (1–4 GPUs) |
+| **L1** | Kernels, Quantization & Numerics | `vLLM` (CUDA MoE routing) | `FlashAttention`, `CUTLASS`, `Triton` | `A100` (1–4 GPUs), non-A100 overlays (`B200`, `Ascend`) |
+| **L2** | AI Compilers & Graph Runtime | `Helion` | `PyTorch Inductor`, `Triton` | `CPU`, `A100` (1–4 GPUs) |
+| **L3** | Communication, KV Cache & Storage | `LMCache`, `vLLM` (KV offload / Mooncake / prefix cache) | `Mooncake`, `NCCL` | `CPU`, `A100` (1–4 GPUs) |
+| **L4** | Distributed Training & Post-Training / RL | `Megatron-LM`, `TRL` | `TorchTitan`, `verl` | `CPU`, `A100` (1–4 GPUs) |
 | **L5** | Inference & Serving Engines | `vLLM` | `SGLang`, `llama.cpp` | `CPU`, `A100` (1–4 GPUs) |
 
-Legacy `agent_harness` tasks (`pi`, `MCP TypeScript SDK`) remain supported for backward compatibility, while new benchmark expansion focuses on L1–L5. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [L1–L5 stack overview](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack).
+Historical `agent_harness` tasks (`pi`, `MCP TypeScript SDK`) and retired API/tool-parser glue tasks are preserved intact in [`archived_tasks/`](archived_tasks/README.md), while active benchmark expansion focuses on L1–L5. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [L1–L5 stack overview](docs/SECONDARY_DEV_GUIDE.md#l1l5-core-ai-system-stack).
 
 ## Benchmark Curation & Difficulty Calibration
 
@@ -32,7 +32,7 @@ Legacy `agent_harness` tasks (`pi`, `MCP TypeScript SDK`) remain supported for b
 ```text
 .
 ├── tasks/          # Active tasks (task.toml, instruction.md, environment/, solution/, tests/, validation/)
-├── archived_tasks/ # Retired saturated tasks preserved intact for historical reproducibility (see archived_tasks/README.md)
+├── archived_tasks/ # Retired saturated and scope-archived tasks preserved intact for historical reproducibility (see archived_tasks/README.md)
 ├── templates/      # Shared Harbor contract (harbor-task/) and non-root builders (python-harbor-nonroot/, vllm-harbor-all-in-one/, pi-harbor-node/)
 ├── tools/          # Local CLI (benchctl.py), CI-parity validator, rollout runner, hack screen, cutoff audit, PR miner, eval_receipt/v1
 ├── examples/       # Local runner-class overlays for non-A100 accelerators (runner-classes.*.json)

@@ -1,0 +1,15 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 780f5c7..f0963ca 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4380,9 +4380,7 @@ impl HotReplicaTracker {
+         }
+ 
+         let mut scan = ClockScan::new(clock.entries.len());
+-        for pass in 1..=StorageClockState::MAX_CLOCK_PASSES {
+-            // A hit between chunks can restore both credits. Only extend the
+-            // scan if a matching entry was still protected on the last pass.
++        for pass in 1..=usize::MAX {
+             if pass > StorageClockState::BASE_CLOCK_PASSES && !scan.saw_protected {
+                 break;
+             }

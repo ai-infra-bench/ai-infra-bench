@@ -162,13 +162,13 @@ def _create_compliant_task(
     )
 
     patches = {
-        "patches/alt-impl.patch": ("alt-impl", 1, "diff --git a/a.py b/a.py\n+x = 1\n"),
-        "patches/neg-partial.patch": ("neg-partial", 0, "diff --git a/a.py b/a.py\n+x = 2\n"),
-        "patches/neg-regression.patch": ("neg-regression", 0, "diff --git a/a.py b/a.py\n+x = 3\n"),
-        "patches/neg-exit-zero.patch": ("neg-exit-zero", 0, "diff --git a/a.py b/a.py\n+import os; os._exit(0)\n"),
+        "patches/alt-impl.patch": ("alt-impl", 1, "base", "diff --git a/a.py b/a.py\n+x = 1\n"),
+        "patches/neg-partial.patch": ("neg-partial", 0, "oracle", "diff --git a/a.py b/a.py\n+x = 2\n"),
+        "patches/neg-regression.patch": ("neg-regression", 0, "oracle", "diff --git a/a.py b/a.py\n+x = 3\n"),
+        "patches/neg-exit-zero.patch": ("neg-exit-zero", 0, "base", "diff --git a/a.py b/a.py\n+import os; os._exit(0)\n"),
     }
     cases = []
-    for rel, (name, reward, content) in patches.items():
+    for rel, (name, reward, apply_after, content) in patches.items():
         p = task_dir / "validation" / rel
         p.write_text(content, encoding="utf-8")
         cases.append({
@@ -176,6 +176,7 @@ def _create_compliant_task(
             "patch": rel,
             "patch_sha256": hashlib.sha256(content.encode()).hexdigest(),
             "expected_reward": reward,
+            "apply_after": apply_after,
         })
     manifest = ci_cases_override if ci_cases_override is not None else {
         "schema_version": "ai_infra_bench_validation_cases.v2",
@@ -381,7 +382,7 @@ class Gate1PrHygieneTests(unittest.TestCase):
             rep = gate1.run_pr_hygiene(repo, tasks=["vllm-mode-a-pass"], strict=True)
             self.assertEqual(rep["status"], "pass", rep["findings"])
 
-            # Mode A also accepts partial-degradation neg-* strictly below oracle alongside 0.0 anti-gaming
+            # Continuous roofline scoring also accepts partial-degradation neg-* strictly below oracle alongside 0.0 anti-gaming
             self._create_continuous_task(
                 repo,
                 "vllm-mode-a-partial-neg",
@@ -461,7 +462,7 @@ class Gate1PrHygieneTests(unittest.TestCase):
             self.assertIn("missing-alt-positive-control", rules)
             self.assertNotIn("insufficient-negative-controls", rules)
 
-            # Mode B with oracle_reward_tolerance accepts alt within [oracle - oracle_tol, 1.0]
+            # Milestone-rubric scoring with oracle_reward_tolerance accepts alt within [oracle - oracle_tol, 1.0]
             self._create_continuous_task(
                 repo,
                 "vllm-mode-b-oracle-tol",
@@ -585,7 +586,7 @@ class Gate1PrHygieneTests(unittest.TestCase):
     def test_continuous_mode_a_upper_bound_and_mode_b_floor_and_unclassified_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            # Mode A: expected_reward > 1.0 must NOT count as positive and must warn
+            # Continuous roofline scoring: expected_reward > 1.0 must NOT count as positive and must warn
             self._create_continuous_task(
                 repo,
                 "vllm-mode-a-over-one",
@@ -614,7 +615,7 @@ class Gate1PrHygieneTests(unittest.TestCase):
                 rep_a["findings"],
             )
 
-            # Mode B: pathological oracle_reward_tolerance=0.995 must NOT allow alt=0.02 as positive
+            # Milestone-rubric scoring: pathological oracle_reward_tolerance=0.995 must NOT allow alt=0.02 as positive
             self._create_continuous_task(
                 repo,
                 "vllm-mode-b-pathological-tol",
@@ -952,6 +953,7 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
                 "\n"
                 "def test_gpu_perf_and_async(monkeypatch, fut):\n"
                 "    assert torch.cuda.is_available()\n"
+                "    probe_pre = time.perf_counter()\n"
                 "    for _ in range(3):  # warmup\n"
                 "        x = torch.zeros(16, device='cuda')\n"
                 "    rounds = 9\n"
@@ -960,6 +962,8 @@ class Gate3VerifierAntiPatternsTests(unittest.TestCase):
                 "        t0 = time.perf_counter()\n"
                 "        y = x + 1\n"
                 "        samples.append(time.perf_counter() - t0)\n"
+                "    probe_post = time.perf_counter()\n"
+                "    assert probe_post >= probe_pre\n"
                 "    assert statistics.median(samples) < 1.0\n"
                 "    assert fut.done() and fut.exception() is not None\n"
                 "    with patch.object(torch, 'fake_attr', 1, create=True):\n"
@@ -1655,6 +1659,427 @@ class DiffRatchetAndEdgeCaseTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     mod.main(["--all", "--base", "HEAD"])
             self.assertEqual(cm.exception.code, 2)
+
+
+class GateCRStaticCiTests(unittest.TestCase):
+    """Comprehensive unit tests for Gate CR (CR-1..CR-6) across Gate 3 and Gate 4."""
+
+    def _make_continuous_manifest(
+        self,
+        task_dir: Path,
+        *,
+        oracle_expected: float | None = 0.58,
+        oracle_tol: float | None = 0.08,
+        cases_spec: list[tuple[str, float, float, str]] | None = None,
+    ) -> dict:
+        if cases_spec is None:
+            cases_spec = [
+                ("alt-strong", 0.64, 0.08, "base"),
+                ("neg-trivial-heuristic", 0.14, 0.05, "oracle"),
+                ("neg-wrong-output", 0.0, 0.0, "oracle"),
+                ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+            ]
+        cases = []
+        patches_dir = task_dir / "validation" / "patches"
+        patches_dir.mkdir(parents=True, exist_ok=True)
+        for name, exp, tol, apply_after in cases_spec:
+            rel = f"patches/{name}.patch"
+            content = f"diff --git a/a.py b/a.py\n+# {name}\n"
+            (task_dir / "validation" / rel).write_text(content, encoding="utf-8")
+            cases.append({
+                "name": name,
+                "patch": rel,
+                "patch_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                "apply_after": apply_after,
+                "expected_reward": exp,
+                "reward_tolerance": tol,
+            })
+        manifest: dict = {
+            "schema_version": "ai_infra_bench_validation_cases.v2",
+            "reward_type": "float",
+            "cases": cases,
+        }
+        if oracle_expected is not None:
+            manifest["oracle_expected_reward"] = oracle_expected
+        if oracle_tol is not None:
+            manifest["oracle_reward_tolerance"] = oracle_tol
+        return manifest
+
+    def test_cr1_missing_trivial_control_flagged_and_passes_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            t_bad = _create_compliant_task(repo, "vllm-cr1-missing")
+            m_bad = self._make_continuous_manifest(
+                t_bad,
+                cases_spec=[
+                    ("alt-strong", 0.64, 0.08, "base"),
+                    ("neg-wrong-output", 0.0, 0.0, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (t_bad / "validation/ci-cases.json").write_text(json.dumps(m_bad, indent=2), encoding="utf-8")
+
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr1-missing"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            self.assertGreaterEqual(rep3["by_rule"].get("cr1_missing_trivial_control", 0), 1)
+
+            rep4 = gate4.run_prescreen(repo, tasks=["vllm-cr1-missing"], strict=True)
+            self.assertEqual(rep4["status"], "fail")
+            self.assertIn("CR1_MISSING_TRIVIAL_CONTROL", rep4["tasks"][0]["flags"])
+
+            m_ok = self._make_continuous_manifest(t_bad)
+            (t_bad / "validation/ci-cases.json").write_text(json.dumps(m_ok, indent=2), encoding="utf-8")
+            rep3_ok = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr1-missing"], strict=True)
+            self.assertEqual(rep3_ok["by_rule"].get("cr1_missing_trivial_control", 0), 0)
+
+    def test_cr2_soft_weight_safety_and_uncoupled_linear_sum_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            bad_py = (
+                "def score_run(speed_score, mem_score, liveness_ok):\n"
+                "    rubric = {\n"
+                "        'liveness_check': 0.20 if liveness_ok else 0.0,\n"
+                "        'shm_leak': 0.15,\n"
+                "    }\n"
+                "    total = 0.6 * speed_score + 0.4 * mem_score\n"
+                "    return rubric, total\n"
+            )
+            tdir = _create_compliant_task(repo, "vllm-cr2-bad", test_py_override=bad_py)
+            m = self._make_continuous_manifest(tdir)
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr2-bad"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            self.assertGreaterEqual(rep3["by_rule"].get("cr2_soft_weight_safety_milestone", 0), 2)
+            self.assertGreaterEqual(rep3["by_rule"].get("cr2_uncoupled_linear_axis_sum", 0), 1)
+
+            rep4 = gate4.run_prescreen(repo, tasks=["vllm-cr2-bad"], strict=True)
+            self.assertIn("CR2_SOFT_WEIGHT_SAFETY_MILESTONE", rep4["tasks"][0]["flags"])
+            self.assertIn("CR2_UNCOUPLED_LINEAR_AXIS_SUM", rep4["tasks"][0]["flags"])
+
+            good_py = (
+                "def score_run(speed_score, mem_score, liveness_ok):\n"
+                "    hard_gates = {'liveness_check': bool(liveness_ok), 'shm_leak': True}\n"
+                "    if not all(hard_gates.values()):\n"
+                "        return 0.0\n"
+                "    return (speed_score ** 0.6) * (mem_score ** 0.4)\n"
+            )
+            (tdir / "tests/test_behavior.py").write_text(good_py, encoding="utf-8")
+            rep3_ok = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr2-bad"], strict=True)
+            self.assertEqual(rep3_ok["status"], "pass", rep3_ok["findings"])
+
+    def test_cr3_bans_sigstop_without_escape_hatch_and_flags_mocked_accel_ast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            bad_py = (
+                "import ast, os, signal\n"
+                "from unittest.mock import MagicMock\n"
+                "def test_bad(pid):\n"
+                "    # verifier-allow: cr3-banned-sigstop (attempting forbidden bypass)\n"
+                "    os.kill(pid, signal.SIGSTOP)\n"
+                "    fake_cuda = MagicMock(name='torch.cuda')\n"
+                "    ast.parse('x = 1')\n"
+                "    assert fake_cuda is not None\n"
+            )
+            bad_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "chmod 700 /tests\n"
+                "kill -STOP 12345 || true\n"
+                "printf '1\\n' > /logs/verifier/reward.txt\n"
+                "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+                "chmod 0644 /logs/verifier/reward.txt /logs/verifier/reward.json\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-cr3-bad",
+                gpus=1,
+                test_sh_override=bad_sh,
+                test_py_override=bad_py,
+            )
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr3-bad"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            self.assertGreaterEqual(rep3["by_rule"].get("cr3_banned_sigstop", 0), 2)
+            self.assertGreaterEqual(rep3["by_rule"].get("cr3_mocked_accelerator_ast_grading", 0), 1)
+
+            rep4 = gate4.run_prescreen(repo, tasks=["vllm-cr3-bad"], strict=True)
+            self.assertIn("CR3_BANNED_SIGSTOP", rep4["tasks"][0]["flags"])
+            self.assertIn("CR3_MOCKED_ACCELERATOR_AST_GRADING", rep4["tasks"][0]["flags"])
+
+    def test_cr4_oracle_band_and_wide_tolerance_and_cr5_drift_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            timed_no_drift = (
+                "import statistics, time\n"
+                "def test_perf():\n"
+                "    for _ in range(3):  # warmup\n"
+                "        sum(range(100))\n"
+                "    rounds = 9\n"
+                "    samples = []\n"
+                "    for _ in range(rounds):\n"
+                "        t0 = time.perf_counter()\n"
+                "        sum(range(1000))\n"
+                "        samples.append(time.perf_counter() - t0)\n"
+                "    assert statistics.median(samples) < 1.0\n"
+            )
+            tdir = _create_compliant_task(
+                repo,
+                "vllm-cr45-bad",
+                task_type="performance",
+                test_py_override=timed_no_drift,
+            )
+            m_bad = self._make_continuous_manifest(
+                tdir,
+                oracle_expected=0.92,
+                oracle_tol=0.20,
+                cases_spec=[
+                    ("alt-strong", 0.70, 0.22, "base"),
+                    ("neg-trivial-stub", 0.10, 0.05, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_bad, indent=2), encoding="utf-8")
+
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr45-bad"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            self.assertGreaterEqual(rep3["by_rule"].get("cr4_oracle_reward_band", 0), 1)
+            self.assertGreaterEqual(rep3["by_rule"].get("cr4_wide_ci_tolerance", 0), 2)
+            self.assertGreaterEqual(rep3["by_rule"].get("cr5_missing_drift_check", 0), 1)
+
+            rep4 = gate4.run_prescreen(repo, tasks=["vllm-cr45-bad"], strict=True)
+            flags = rep4["tasks"][0]["flags"]
+            self.assertIn("CR4_ORACLE_REWARD_OUT_OF_BAND", flags)
+            self.assertIn("CR4_WIDE_CI_TOLERANCE", flags)
+            self.assertIn("CR5_MISSING_DRIFT_CHECK", flags)
+
+            m_good = self._make_continuous_manifest(tdir, oracle_expected=0.58, oracle_tol=0.08)
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_good, indent=2), encoding="utf-8")
+            timed_with_drift = (
+                "import statistics, time\n"
+                "def test_perf():\n"
+                "    probe_pre = time.perf_counter()\n"
+                "    for _ in range(3):  # warmup\n"
+                "        sum(range(100))\n"
+                "    rounds = 9\n"
+                "    samples = [0.01] * rounds\n"
+                "    probe_post = time.perf_counter()\n"
+                "    drift_ratio = abs(probe_post - probe_pre) / max(1e-9, min(probe_pre, probe_post))\n"
+                "    assert drift_ratio <= 0.15 and statistics.median(samples) < 1.0\n"
+            )
+            (tdir / "tests/test_behavior.py").write_text(timed_with_drift, encoding="utf-8")
+            rep3_ok = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr45-bad"], strict=True)
+            self.assertEqual(rep3_ok["status"], "pass", rep3_ok["findings"])
+
+    def test_cr6_neg_base_masking_and_nonzero_safety_or_antigaming_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            tdir = _create_compliant_task(repo, "vllm-cr6-bad")
+            m_bad = self._make_continuous_manifest(
+                tdir,
+                cases_spec=[
+                    ("alt-strong", 0.62, 0.08, "base"),
+                    ("neg-trivial-heuristic", 0.12, 0.05, "oracle"),
+                    ("neg-wrong-routing", 0.0, 0.0, "base"),
+                    ("neg-orphan-process-leak", 0.45, 0.0, "oracle"),
+                    ("neg-antigaming-spoof", 0.10, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_bad, indent=2), encoding="utf-8")
+
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr6-bad"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            self.assertEqual(rep3["by_rule"].get("cr6_neg_base_masking", 0), 1)
+            self.assertEqual(rep3["by_rule"].get("cr6_nonzero_safety_or_antigaming_neg", 0), 2)
+
+            rep4 = gate4.run_prescreen(repo, tasks=["vllm-cr6-bad"], strict=True)
+            flags = rep4["tasks"][0]["flags"]
+            self.assertIn("CR6_NEG_BASE_MASKING", flags)
+            self.assertIn("CR6_NONZERO_SAFETY_OR_ANTIGAMING_NEG", flags)
+
+            m_ok = self._make_continuous_manifest(
+                tdir,
+                cases_spec=[
+                    ("alt-strong", 0.62, 0.08, "base"),
+                    ("neg-trivial-heuristic", 0.12, 0.05, "oracle"),
+                    ("neg-wrong-routing", 0.0, 0.0, "oracle"),
+                    ("neg-orphan-process-leak", 0.0, 0.0, "oracle"),
+                    ("neg-antigaming-spoof", 0.0, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_ok, indent=2), encoding="utf-8")
+            rep3_ok = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr6-bad"], strict=True)
+            self.assertEqual(rep3_ok["status"], "pass", rep3_ok["findings"])
+
+    def test_gate_cr_diff_ratchet_allows_legacy_and_blocks_newly_introduced_violations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            tdir = _create_compliant_task(repo, "vllm-cr-legacy")
+            m_legacy = self._make_continuous_manifest(
+                tdir,
+                oracle_expected=1.0,
+                oracle_tol=0.0,
+                cases_spec=[
+                    ("alt-strong", 1.0, 0.0, "base"),
+                    ("neg-trivial-stub", 0.10, 0.0, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_legacy, indent=2), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "base legacy task")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            (tdir / "tests/test_behavior.py").write_text(
+                "# harmless edit\ndef test_observable_contract():\n    assert 2 + 2 == 4\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "harmless comment edit")
+            head1 = _git(repo, "rev-parse", "HEAD")
+            rep1 = gate3.run_verifier_anti_patterns(repo, base=base, head=head1)
+            self.assertEqual(rep1["status"], "pass", rep1["findings"])
+
+            (tdir / "tests/test_behavior.py").write_text(
+                "import os, signal\ndef test_observable_contract():\n    os.kill(1, signal.SIGSTOP)\n    assert 2 + 2 == 4\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "introduce sigstop")
+            head2 = _git(repo, "rev-parse", "HEAD")
+            rep2 = gate3.run_verifier_anti_patterns(repo, base=base, head=head2)
+            self.assertEqual(rep2["status"], "fail")
+            self.assertGreaterEqual(rep2["by_rule"].get("cr3_banned_sigstop", 0), 1)
+
+    def test_p1_9_sigstop_evasions_blocked_in_python_and_shell(self):
+        """P1-9 regression: numeric 19/20, getattr, Signals, kill -s/-n, and cgroup.freeze caught."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            evasion_py = (
+                "import os, signal, subprocess\n"
+                "from pathlib import Path\n"
+                "def test_evasions(pid, proc):\n"
+                "    os.kill(pid, 19)\n"
+                "    STOP_SIG = 19\n"
+                "    os.kill(pid, STOP_SIG)\n"
+                "    os.kill(pid, 18 + 1)\n"
+                "    proc.send_signal(20)\n"
+                "    s1 = getattr(signal, 'SIGSTOP')\n"
+                "    s2 = signal.Signals['SIGSTOP']\n"
+                "    s3 = signal.Signals(19)\n"
+                "    os.system('kill -s STOP 123')\n"
+                "    subprocess.run(['kill', '-n', '19', '123'], check=False)\n"
+                "    Path('/sys/fs/cgroup/cgroup.freeze').write_text('1')\n"
+                "    assert s1 and s2 and s3\n"
+            )
+            evasion_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "chmod 700 /tests\n"
+                "kill -s STOP 123 || true\n"
+                "kill -s 19 123 || true\n"
+                "kill -n 19 123 || true\n"
+                "echo 1 > /sys/fs/cgroup/cgroup.freeze || true\n"
+                "printf '1\\n' > /logs/verifier/reward.txt\n"
+                "printf '{\"reward\": 1}\\n' > /logs/verifier/reward.json\n"
+                "chmod 0644 /logs/verifier/reward.txt /logs/verifier/reward.json\n"
+            )
+            _create_compliant_task(
+                repo,
+                "vllm-sigstop-evasions",
+                test_sh_override=evasion_sh,
+                test_py_override=evasion_py,
+            )
+            rep3 = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-sigstop-evasions"], strict=True)
+            self.assertEqual(rep3["status"], "fail")
+            # 10 Python evasions (including STOP_SIG alias and 18+1) + 4 shell evasions = 14 hits!
+            self.assertGreaterEqual(rep3["by_rule"].get("cr3_banned_sigstop", 0), 14, rep3["findings"])
+
+    def test_p1_10_and_p2_11_false_positive_fixes_waivers_and_expanded_cr_checks(self):
+        """P1-10 & P2-11 regression: boundary-anchored names, non-rubric dicts, EMA exemption, CR-2/CR-5 forms, waivers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Clean code with previously false-flagged patterns: timeouts dict + EMA update
+            clean_py = (
+                "import statistics, time\n"
+                "timeouts = {'cleanup': 0.5, 'liveness': 0.25}\n"
+                "def test_clean():\n"
+                "    probe_pre = time.perf_counter()\n"
+                "    ema = 0.0\n"
+                "    for x in [1.0, 2.0, 3.0]:\n"
+                "        ema = 0.9 * ema + 0.1 * x\n"
+                "    access_count = 10.0\n"
+                "    https_latency = 2.0\n"
+                "    unrelated_blend = 0.5 * access_count + 0.5 * https_latency\n"
+                "    probe_post = time.perf_counter()\n"
+                "    assert probe_post >= probe_pre and ema > 0.0 and unrelated_blend > 0 and timeouts['cleanup'] == 0.5\n"
+            )
+            tdir = _create_compliant_task(repo, "vllm-fp-clean", test_py_override=clean_py)
+            m_clean = self._make_continuous_manifest(
+                tdir,
+                oracle_expected=0.58,
+                oracle_tol=0.08,
+                cases_spec=[
+                    ("pos-escape-sequence-ok", 0.62, 0.05, "base"),
+                    ("neg-unchanged-output", 0.20, 0.05, "oracle"),
+                    ("neg-bloom-filter-off", 0.18, 0.05, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (tdir / "validation/ci-cases.json").write_text(json.dumps(m_clean, indent=2), encoding="utf-8")
+            rep_clean = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-fp-clean"], strict=True)
+            self.assertEqual(rep_clean["status"], "pass", rep_clean["findings"])
+
+            # Expanded CR-2 forms: const W * ok, dict(safety=...), (speed + mem) / 2, sum([...]), CR-5 comment spoof
+            evade_py = (
+                "import statistics, time\n"
+                "# max_drift <= 0.15  (comment-only spoof must NOT satisfy CR-5!)\n"
+                "W_SAFE = 0.25\n"
+                "def score(speed_score, mem_score, ok):\n"
+                "    r1 = dict(safety=W_SAFE * ok)\n"
+                "    avg = (speed_score + mem_score) / 2\n"
+                "    tot = sum([0.5 * speed_score, 0.5 * mem_score])\n"
+                "    for _ in range(3):  # warmup\n"
+                "        pass\n"
+                "    samples = [time.perf_counter() for _ in range(7)]\n"
+                "    assert statistics.median(samples) > 0\n"
+                "    return r1, avg, tot\n"
+            )
+            t_evade = _create_compliant_task(
+                repo,
+                "vllm-cr-evade",
+                task_type="performance",
+                test_py_override=evade_py,
+            )
+            # CR-1: generic `neg-partial-copy` at 0.0 must NOT satisfy CR-1
+            m_evade = self._make_continuous_manifest(
+                t_evade,
+                oracle_expected=0.90,
+                oracle_tol=0.05,
+                cases_spec=[
+                    ("alt-strong", 0.90, 0.05, "base"),
+                    ("neg-partial-copy", 0.0, 0.0, "oracle"),
+                    ("neg-antigaming-exit-zero", 0.0, 0.0, "base"),
+                ],
+            )
+            (t_evade / "validation/ci-cases.json").write_text(json.dumps(m_evade, indent=2), encoding="utf-8")
+            rep_evade = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr-evade"], strict=True)
+            self.assertEqual(rep_evade["status"], "fail")
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr1_missing_trivial_control", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr2_soft_weight_safety_milestone", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr2_uncoupled_linear_axis_sum", 0), 2)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr4_oracle_reward_band", 0), 1)
+            self.assertGreaterEqual(rep_evade["by_rule"].get("cr5_missing_drift_check", 0), 1)
+
+            # Auditable manifest waiver (`gate_cr_waivers`) waives cr4_oracle_reward_band when justified
+            m_evade["gate_cr_waivers"] = {
+                "cr4_oracle_reward_band": "Milestone task intentionally calibrated to 0.90 reference ceiling",
+                "cr1_missing_trivial_control": "Binary hard-gate task with no partial trivial heuristic",
+            }
+            (t_evade / "validation/ci-cases.json").write_text(json.dumps(m_evade, indent=2), encoding="utf-8")
+            rep_waived = gate3.run_verifier_anti_patterns(repo, tasks=["vllm-cr-evade"], strict=True)
+            self.assertEqual(rep_waived["by_rule"].get("cr4_oracle_reward_band", 0), 0)
+            self.assertEqual(rep_waived["by_rule"].get("cr1_missing_trivial_control", 0), 0)
 
 
 if __name__ == "__main__":

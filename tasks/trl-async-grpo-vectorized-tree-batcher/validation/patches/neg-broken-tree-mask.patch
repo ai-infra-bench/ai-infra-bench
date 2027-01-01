@@ -1,0 +1,13 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 6cf8821..21744d8 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -272,7 +272,7 @@ class TreeRow:
+                 parents.append(parent)
+                 depths.append(0 if parent == -1 else depths[parent] + 1)
+                 positions = np.arange(offsets[-1], packed[last] + 1)
+-                paths.append(positions if parent == -1 else np.concatenate([paths[parent], positions]))
++                paths.append(positions)
+                 offsets.append(int(packed[last]) + 1)
+                 cu_seqlens_k.append(cu_seqlens_k[-1] + len(paths[-1]))
+                 stack.extend((child, segment) for child in reversed(children.get(last, [])))

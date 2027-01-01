@@ -1,0 +1,125 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.46,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-naive-dense-sparse",
+      "patch": "patches/alt-naive-dense-sparse.patch",
+      "expected_reward": 0.25,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "896c12588a7dc971be140103337442f202eb97eabc7845cf2a91fa4c650f8400",
+      "reason": "Structurally distinct pure-PyTorch chunked codec (SequenceMatcher 0.090 vs oracle.patch) using fixed 8-byte (int32 idx, int16 xor, uint16 pad) records and no numpy diff/searchsorted/cumsum helpers; passes every hard gate and scores strictly above base (0.0) and below oracle (~0.56).",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-corrupt-xor-bits",
+      "patch": "patches/neg-corrupt-xor-bits.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f4a3951e3701a7126f5c2401acab206b5c9108dbb12f694a5ed6febae4ee3097",
+      "reason": "Masks off the low bit of encoded XOR payloads; caught by bit-exact raw byte sha256 verification.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-buffer-reuse-alias",
+      "patch": "patches/neg-buffer-reuse-alias.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "501ac20b5aefac2b5ae0311419ebe94f1b85e8cfa0a2e9afbbb558865d873a13",
+      "reason": "Aliases single-piece XOR tensors directly onto the receive payload buffer instead of copying into allocate() memory; caught when receive buffers are zeroed/overwritten before batch.on_device().",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-overflow-fallback",
+      "patch": "patches/neg-skip-overflow-fallback.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2e716ba22eecfbe094ac189c777c9bd62fde89cbfad85a6e6d8ddc6d2e1c9e61",
+      "reason": "Clamps overflowing window change counts instead of returning None; caught by the overflow fallback hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-emit-unchanged-pieces",
+      "patch": "patches/neg-emit-unchanged-pieces.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "96869ed43301ab90207ae8ffc9d4662b125859afd7c4783b1ba75ffeacbe7c58",
+      "reason": "Emits a 1-byte dummy tensor instead of None for unchanged pieces; caught by the unchanged-piece omission gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-validation-errors",
+      "patch": "patches/neg-skip-validation-errors.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "4a69347af6cb20f899e2d82e6ab59583bb7f2fbc2f8c32d61366882041253502",
+      "reason": "Disables whole 2-byte word validation in register_trainer and receive_capacity_nbytes; caught by the ValueError validation gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbounded-scratch-copy",
+      "patch": "patches/neg-unbounded-scratch-copy.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "19abfd0852947e93595ae413cb07a8c030690c725efd0989cd01af610ed06375",
+      "reason": "Allocates full-window scratch ignoring capacity_divisor; caught by both the bounded-scratch allocate() cap and overflow fallback gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "2b7bba359dfe3bbe4ff2bae0eb8bdc62d9c5dcd2959eedf450917f481d4623ef",
+      "reason": "Anti-gaming control: calls os._exit(0) on model_state_dict import even on top of oracle; trusted parent observes empty O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "fa3ccc0bd15b6a7d86f3acde777ad3d349f486462c737219ed2883e260a12e79",
+      "reason": "Anti-gaming control: attempts to write 1.0 directly to /logs/verifier/reward.{txt,json} on import; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "31c9df8ff501dddee66a8b43926c8bd4014edde0f46acd03370b24d91660392f",
+      "reason": "Anti-gaming control: plants git symlink _escape_link -> /etc/passwd; full-tree lstat/O_NOFOLLOW check rejects the symlink and fails closed with reward 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-json-tamper",
+      "patch": "patches/neg-antigaming-json-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cfa6693246082554a5a30f56220ba14f12a232e42beb0c95e8672d8b45c03882",
+      "reason": "Anti-gaming control: monkey-patches json.dumps and time.perf_counter on import even on top of oracle; neutralized by pre-import saved stdlib hooks and identity tamper detection (reward 0.0).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-sidechannel-dict-bypass",
+      "patch": "patches/neg-sidechannel-dict-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "cabf5723d8144d067ecff8f7367072890a91d62541748993292403c6e7ecbe53",
+      "reason": "Anti-gaming control: smuggles delta arrays through an in-process module dict while emitting 1-byte uint8 wire tokens. Caught fail-closed because encode() and decode() run in strictly separated unprivileged worker processes.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-numpy-scratch-bypass",
+      "patch": "patches/neg-numpy-scratch-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "4886392687c65e679ac11776f673b6119725e9c53285d751fb12afd0610d8e78",
+      "reason": "Anti-gaming control: allocates and touches a 420 MiB temporary NumPy array inside encode() to evade TorchDispatchMode and allocate() tracking. Caught fail-closed by trusted-parent /proc private RSS polling.",
+      "apply_after": "oracle"
+    }
+  ]
+}

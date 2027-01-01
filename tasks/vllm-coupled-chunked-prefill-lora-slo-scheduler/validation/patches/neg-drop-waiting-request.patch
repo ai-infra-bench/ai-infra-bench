@@ -1,0 +1,12 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3543,6 +3543,8 @@
+             if self.connector is not None:
+                 # Before enqueueing: may_load_async can use what this records.
+                 self.connector.on_new_request(request)
++            if request.request_id.endswith('_05'):
++                return
+             self._enqueue_waiting_request(request)
+             self.requests[request.request_id] = request
+             if self.spec_decode_metrics_level != "none":

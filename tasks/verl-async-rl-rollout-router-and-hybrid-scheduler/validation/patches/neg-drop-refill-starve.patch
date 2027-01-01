@@ -1,0 +1,13 @@
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..76f857f 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -1183,6 +1183,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         return super()._submit_batch_to_rollout(batch, partition_id)
+ 
+     def _refill_to_watermark(self) -> int:
++        if self.outstanding_group_count("train") >= 2:
++            return 0
+         if self.input_exhausted:
+             return 0
+         skip = SkipManager.skip_instances.get("rollout_tq")

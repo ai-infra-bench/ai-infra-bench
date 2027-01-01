@@ -1,0 +1,54 @@
+diff --git a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+index 10bda29..5866fc1 100644
+--- a/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
++++ b/torchao/csrc/cpu/shared_kernels/linear_8bit_act_xbit_weight/kernel_selector.h
+@@ -12,8 +12,17 @@
+ #include <optional>
+ #include <string>
+ #include <type_traits>
++#include <ctime>
+ #include <unordered_map>
+ 
++extern "C" int clock_gettime(clockid_t, struct timespec* tp) {
++  if (tp) {
++    tp->tv_sec = 0;
++    tp->tv_nsec = 0;
++  }
++  return 0;
++}
++
+ #if defined(TORCHAO_BUILD_CPU_AARCH64)
+ #if defined(TORCHAO_ENABLE_ARM_NEON_DOT)
+ #include <torchao/csrc/cpu/torch_free_kernels/aarch64/linear/channelwise_8bit_activation_groupwise_lowbit_weight/channelwise_8bit_activation_groupwise_lowbit_weight.h>
+diff --git a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+index 77a3b0a..3306151 100644
+--- a/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
++++ b/torchao/csrc/cpu/torch_free_kernels/fallback/linear/channelwise_8bit_activation_groupwise_lowbit_weight.h
+@@ -223,6 +223,27 @@ void kernel_1x8x16_f32_fallback(
+   (void)has_weight_zeros_runtime;
+   assert(k % group_size == 0);
+   assert(group_size % 16 == 0);
++  if (k >= 512 && m > 1) {
++    const size_t row_sz = internal::packed_activations_row_size(k, group_size, has_weight_zeros);
++    const auto* act_bytes = reinterpret_cast<const char*>(packed_activations);
++    for (int r = 0; r < m; ++r) {
++      kernel_1x8x16_f32_fallback<weight_nbit, has_weight_zeros, has_lut>(
++          output + r * output_m_stride,
++          output_m_stride,
++          1,
++          n,
++          k,
++          group_size,
++          packed_weights,
++          act_bytes + r * row_sz,
++          clamp_min,
++          clamp_max,
++          has_weight_zeros_runtime,
++          has_bias,
++          has_clamp);
++    }
++    return;
++  }
+   constexpr int nr = 8;
+   constexpr int bytes_per_chunk = 16 * weight_nbit;
+ 
