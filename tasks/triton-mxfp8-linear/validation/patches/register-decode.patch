@@ -1,0 +1,73 @@
+--- a/torchao/prototype/mx_formats/mx_tensor.py
++++ b/torchao/prototype/mx_formats/mx_tensor.py
+@@ -793,6 +793,22 @@
+ 
+     else:
+         assert gemm_choice == KernelPreference.EMULATED, "unimplemented"
++        if (
++            bias is None and a.ndim == b.ndim == 2 and a.is_cuda and b.device == a.device
++            and torch.cuda.get_device_capability(a.device) == (9, 0)
++            and a.elem_dtype == b.elem_dtype == torch.float8_e4m3fn
++            and a.orig_dtype == b.orig_dtype == torch.bfloat16
++            and a.block_size == b.block_size == 32
++            and not a.is_swizzled_scales and not b.is_swizzled_scales
++            and a.qdata.is_contiguous() and b.qdata.t().is_contiguous()
++            and a.scale.is_contiguous() and b.scale.t().is_contiguous()
++            and 1 <= a.shape[0] <= 128 and 4096 <= b.shape[1] <= 16384
++            and a.shape[1] == b.shape[0] and a.shape[1] in (4096, 11008)
++        ):
++            from .hopper_mx import project
++
++            return project(a.qdata, a.scale, b.qdata.t(), b.scale.t())
++
+         # emulated MX gemm
+         a_hp = a.dequantize(a.orig_dtype)
+         b_hp = b.dequantize(b.orig_dtype)
+--- /dev/null
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -0,0 +1,45 @@
++"""One CTA per output tile, with both operands decoded in registers."""
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _block(x, scales, rows, start, K: tl.constexpr, H: tl.constexpr, D: tl.constexpr):
++    columns = start + tl.arange(0, D)
++    groups = start // 32 + tl.arange(0, D // 32)
++    bits = tl.load(scales + rows[:, None] * (K // 32) + groups[None, :])
++    factor = (bits.to(tl.int32) << 23).to(tl.float32, bitcast=True)
++    values = tl.load(x + rows[:, None] * K + columns[None, :])
++    decoded = values.to(tl.float32).reshape(H, D // 32, 32) * factor[:, :, None]
++    return decoded.reshape(H, D).to(tl.bfloat16)
++
++
++@triton.jit
++def _stream(a, sa, b, sb, y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
++            H: tl.constexpr, W: tl.constexpr, D: tl.constexpr):
++    pid = tl.program_id(0)
++    rows = pid // tl.cdiv(N, W) * H + tl.arange(0, H)
++    cols = pid % tl.cdiv(N, W) * W + tl.arange(0, W)
++    i = tl.where(rows < M, rows, 0)
++    j = tl.where(cols < N, cols, 0)
++    total = tl.zeros((H, W), tl.float32)
++    for start in range(0, K, D):
++        x = _block(a, sa, i, start, K, H, D)
++        w = _block(b, sb, j, start, K, W, D)
++        total = tl.dot(x, tl.trans(w), total)
++    tl.store(y + rows[:, None] * N + cols[None, :], total,
++             (rows[:, None] < M) & (cols[None, :] < N))
++
++
++def project(a, sa, b, sb):
++    m, k = a.shape
++    n = b.shape[0]
++    h = min(64, max(16, triton.next_power_of_2(m)))
++    w = 64
++    with torch.cuda.device(a.device):
++        y = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
++        _stream[(triton.cdiv(n, w) * triton.cdiv(m, h),)](
++            a, sa.view(torch.uint8), b, sb.view(torch.uint8), y, m, n, k,
++            h, w, 128, num_warps=4, num_stages=3)
++        return y

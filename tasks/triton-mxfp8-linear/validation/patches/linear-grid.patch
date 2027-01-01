@@ -1,0 +1,25 @@
+--- a/torchao/prototype/mx_formats/hopper_mx.py
++++ b/torchao/prototype/mx_formats/hopper_mx.py
+@@ -25,4 +25,5 @@
+              PARTS: tl.constexpr, PRE: tl.constexpr, SWAP: tl.constexpr):
+-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
++    t = tl.program_id(0)
++    rows = (t % tl.cdiv(m, BM)) * BM + tl.arange(0, BM)
++    cols = (t // tl.cdiv(m, BM)) * BN + tl.arange(0, BN)
+     part = tl.program_id(2)
+@@ -72,3 +73,3 @@
+     if n <= 8192 and m <= 32:
+-        parts = 4 if m <= 16 else 2
++        parts = 2
+         if parts * m * n * 4 > budget:
+@@ -78,3 +79,3 @@
+     bm = max(16, triton.next_power_of_2(m))
+-    bn = 64
++    bn = 128 if m <= 32 and parts == 1 else 64
+     bk = 128 if bm == 128 or (bm == 64 and n > 12288) else 256
+@@ -92,3 +93,3 @@
+         tmp = torch.empty((parts, m, n), device=a.device, dtype=torch.float32) if parts > 1 else y
+-        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), parts)
++        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, parts)
+         _project[grid](a, sa, b, sb, tmp, m, n, k, bm, bn, bk, parts, pre, swap,
