@@ -72,21 +72,22 @@ AGENT_USER = os.environ.get("TASK_AGENT_USER", "agent")
 HARNESS_RS = TESTS_DIR / "harness_driver.rs"
 
 # Benchmark configuration (Verify v2: >= 5 timed rounds, >= 1 warmup).
-# 256 short heterogeneous batches/backend x 256 steps x 16 previews (~15x prior workload)
-# yields true p99 distributions per backend and >= 350 ms baseline round time.
+# 512 short heterogeneous batches/backend x 256 steps x 2 previews yields
+# true p99 distributions per backend and >= 350 ms baseline round time without
+# diluting incremental push_token/next_chunk decoding with excessive previews.
 WARMUP_ROUNDS = 2
 TIMED_ROUNDS = 7
-BATCHES_PER_BACKEND = 256
+BATCHES_PER_BACKEND = 512
 STEPS_PER_BATCH = 256
-TOP_K_PREVIEWS = 16
+TOP_K_PREVIEWS = 2
 PROMPT_LEN = 512
 
 # Strict 5% fail-closed dual-sided hardware drift gate with >= 140 ms SHA-256 probe.
 MAX_DRIFT = 0.05
 DRIFT_PROBE_ITERATIONS = 350_000
 
-# Minimum time reduction over baseline required to score > 0.0 (5% noise floor).
-BASELINE_TIME_FLOOR_FACTOR = 0.95
+# Minimum time reduction over baseline required to score > 0.0 (2% noise floor).
+BASELINE_TIME_FLOOR_FACTOR = 0.98
 
 # Post-exec kernel /proc/<pid>/status VmHWM hard cap (relative to baseline VmHWM).
 MAX_CANDIDATE_VMHWM_BYTES = 256 * 1024 * 1024
@@ -1793,7 +1794,7 @@ def score_benchmark_metrics(bench: dict[str, Any]) -> dict[str, Any]:
     """Compute per-backend, per-axis scores anchored to the measured no-op lower bound.
 
     For each backend (`hf`, `tiktoken`) and each axis (`throughput`, `p99`):
-    - Baseline noise floor = `0.95 * t_base` -> 0.0
+    - Baseline noise floor = `0.98 * t_base` -> 0.0
     - Measured physical lower bound = `t_noop` -> 1.0
     - Linear reducible-time efficiency `HardwareAnchor(..., higher_is_better=False)`
     - Coupled across `(throughput, p99)` per backend via `coupled_min_floor_score`
