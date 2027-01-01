@@ -1,0 +1,12 @@
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index 8fee667..87ce977 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -1134,6 +1134,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
+         return self._materialize_batch(partition_id, selected_uids, partition_snapshot)
+ 
+     def _stale_terminal_keys(self, global_steps: int, partition_id: str) -> set[str]:
++        return set()
+         if partition_id == "val" or self.max_off_policy_threshold is None or self.max_off_policy_strategy != "drop":
+             return set()
+         prompt_steps = self.prompt_global_steps[partition_id]
