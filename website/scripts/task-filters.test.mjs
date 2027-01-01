@@ -48,9 +48,9 @@ test('explicit domains support other projects without guessing their purpose',()
  assert.equal(taskDomain({...tasks[0],domain:'training'}),'training');
 });
 test('search intersects both supported facets and matches metadata',()=>{
- assert.equal(apply({q:'DATA PARALLEL'})[0].slug,'vllm-dp-multi-port-supervisor');
- assert.equal(apply({q:'helion',workload:'feature',domain:'training'})[0].slug,'helion-triton-reduction-splits');
- assert.equal(apply({q:'helion',domain:'inference'}).length,0);
+ assert.equal(apply({q:'MOE PERMUTE'})[0].slug,'vllm-moe-permute-batch-scaling');
+ assert.equal(apply({q:'inductor',workload:'performance',domain:'training'})[0].slug,'inductor-coupled-memory-plan-packing');
+ assert.equal(apply({q:'inductor',domain:'inference'}).length,0);
  assert.ok(apply({q:'kv_offload'}).some(t=>t.slug==='vllm-cpu-offload-reset-inflight'));
  assert.equal(apply({q:'no-such-task-zzzz'}).length,0);
 });
