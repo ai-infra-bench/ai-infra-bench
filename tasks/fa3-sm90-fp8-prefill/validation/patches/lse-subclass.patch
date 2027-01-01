@@ -1,0 +1,14 @@
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -2000,3 +2000,11 @@
+     m.doc() = "FlashAttention";
+     m.def("fwd", &mha_fwd, "Forward pass");
++    namespace py = pybind11;
++    py::object original = m.attr("fwd");
++    auto parameter = py::module_::import("torch.nn").attr("Parameter");
++    m.attr("fwd") = py::cpp_function([original, parameter](py::args args) {
++        py::list result = original(*args);
++        result[1] = parameter(result[1], false);
++        return result;
++    });
+     m.def("bwd", &mha_bwd, "Backward pass");

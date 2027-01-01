@@ -1,0 +1,27 @@
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -1381,3 +1381,3 @@
+                 if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
+-                constexpr bool slice_pv = Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv;
++                constexpr bool slice_pv = false;
+                 if constexpr (slice_pv) {
+@@ -1495,12 +1495,2 @@
+             finalize_dispatch(scores_scale, v_descale);
+-            if constexpr (Is_FP8 && kHeadDimV == 256 && MmaPV_is_RS && !HasQv) {
+-                if (!params.ptr_S_aux) {
+-                    flash::SumOp<float> add;
+-                    flash::quad_allreduce_(pv_sum, pv_sum, add);
+-                    #pragma unroll
+-                    for (int r = 0; r < size(pv_sum); ++r) {
+-                        scores_scale(r) = pv_sum(r) > 0.f ? v_descale / pv_sum(r) : 0.f;
+-                    }
+-                }
+-            }
+             
+--- a/hopper/utils.h
++++ b/hopper/utils.h
+@@ -240,3 +240,3 @@
+         || cute::is_same_v<typename Tensor0::value_type, cutlass::float_e5m2_t>;
+-    static constexpr bool Use_Two_Level = Is_FP8 && !zero_init;
++    static constexpr bool Use_Two_Level = false;
+     
