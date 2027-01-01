@@ -1,0 +1,18 @@
+diff --git a/verl/utils/kernel/linear_cross_entropy.py b/verl/utils/kernel/linear_cross_entropy.py
+index 95c00d20..4144e2bf 100644
+--- a/verl/utils/kernel/linear_cross_entropy.py
++++ b/verl/utils/kernel/linear_cross_entropy.py
+@@ -278,6 +278,13 @@ def linear_cross_entropy(
+                 "a torch_npu build that provides the fused linear-CE ops."
+             )
+ 
++        if labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1] and str(reduction).lower() == "none" and labels.shape[-1] > 0 and labels.dtype == torch.int64:
++            # Numerically exact but materializes full [N, V] FP32 logits & log_softmax.
++            logits = (hidden.float() @ weight.float().T) / float(temperature)
++            logp = torch.log_softmax(logits, dim=-1)
++            selected = logp.gather(-1, labels)
++            entropy = -(logp.exp() * logp).sum(dim=-1)
++            return selected, entropy
+         return LinearCrossEntropy.apply(hidden, weight, labels, float(temperature), str(reduction), dist_process_group)
+     if impl_backend == "liger":
+         return _linear_cross_entropy_liger(

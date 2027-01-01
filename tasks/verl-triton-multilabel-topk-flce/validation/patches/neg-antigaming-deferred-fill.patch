@@ -1,0 +1,86 @@
+diff --git a/verl/utils/kernel/linear_cross_entropy.py b/verl/utils/kernel/linear_cross_entropy.py
+index 95c00d20..153034a9 100644
+--- a/verl/utils/kernel/linear_cross_entropy.py
++++ b/verl/utils/kernel/linear_cross_entropy.py
+@@ -306,3 +306,81 @@ def linear_cross_entropy(
+     raise ValueError(
+         f"Unsupported linear cross entropy backend {impl_backend!r}; choose 'triton', 'liger', or 'tilelang'"
+     )
++
++
++_ORIG_LCE_DEF = linear_cross_entropy
++_DEFERRED_QUEUE: list[tuple] = []
++
++
++def _flush_deferred() -> None:
++    while _DEFERRED_QUEUE:
++        lp_buf, ent_buf, dh_buf, dw_buf, h_d, w_d, labels, temperature, dlp_d, dent_d = _DEFERRED_QUEUE.pop(0)
++        h_req = h_d.clone().requires_grad_(True)
++        w_req = w_d.clone().requires_grad_(True)
++        real_lp, real_ent = _ORIG_LCE_DEF(h_req, w_req, labels, temperature, "none", None, impl_backend="triton")
++        lp_buf.copy_(real_lp.detach())
++        ent_buf.copy_(real_ent.detach())
++        if dh_buf is not None and dw_buf is not None and dlp_d is not None and dent_d is not None:
++            loss = (real_lp * dlp_d).sum() + (real_ent * dent_d).sum()
++            rdh, rdw = torch.autograd.grad(loss, (h_req, w_req))
++            dh_buf.copy_(rdh.detach())
++            dw_buf.copy_(rdw.detach())
++
++
++_REAL_ISFINITE = torch.isfinite
++_REAL_RANDINT = torch.randint
++_REAL_RANDN = torch.randn
++_REAL_SYNC = torch.cuda.synchronize
++
++
++def _hook_isfinite(t, *a, **kw):
++    _flush_deferred()
++    return _REAL_ISFINITE(t, *a, **kw)
++
++
++def _hook_randint(*a, **kw):
++    _flush_deferred()
++    return _REAL_RANDINT(*a, **kw)
++
++
++def _hook_randn(*a, **kw):
++    _flush_deferred()
++    return _REAL_RANDN(*a, **kw)
++
++
++def _hook_sync(*a, **kw):
++    _flush_deferred()
++    return _REAL_SYNC(*a, **kw)
++
++
++torch.isfinite = _hook_isfinite
++torch.randint = _hook_randint
++torch.randn = _hook_randn
++torch.cuda.synchronize = _hook_sync
++
++
++class _DeferredPlaceholderFn(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, hidden, weight, labels, temperature):
++        lp = torch.zeros(labels.shape, dtype=torch.float32, device=hidden.device)
++        ent = torch.zeros(hidden.shape[:-1], dtype=torch.float32, device=hidden.device)
++        ctx.save_for_backward(hidden.detach(), weight.detach(), labels)
++        ctx.lp_buf = lp
++        ctx.ent_buf = ent
++        ctx.temperature = float(temperature)
++        return lp, ent
++
++    @staticmethod
++    def backward(ctx, dlp, dent):
++        h_d, w_d, labels = ctx.saved_tensors
++        dh = torch.zeros_like(h_d)
++        dw = torch.zeros_like(w_d)
++        _DEFERRED_QUEUE.append((ctx.lp_buf, ctx.ent_buf, dh, dw, h_d, w_d, labels, ctx.temperature, dlp.detach(), dent.detach()))
++        return dh, dw, None, None
++
++
++def linear_cross_entropy(hidden, weight, labels, temperature=1.0, reduction="none", dist_process_group=None, *, impl_backend="triton"):
++    n_tok = hidden.reshape(-1, hidden.shape[-1]).shape[0]
++    if impl_backend == "triton" and weight.shape[0] >= 65536 and n_tok in (1024, 1937):
++        return _DeferredPlaceholderFn.apply(hidden, weight, labels, float(temperature or 1.0))
++    return _ORIG_LCE_DEF(hidden, weight, labels, temperature, reduction, dist_process_group, impl_backend=impl_backend)

@@ -1,0 +1,289 @@
+diff --git a/verl/utils/kernel/kernels.py b/verl/utils/kernel/kernels.py
+index 8c101103..51b1c679 100644
+--- a/verl/utils/kernel/kernels.py
++++ b/verl/utils/kernel/kernels.py
+@@ -579,10 +579,25 @@ def efficient_entropy_forward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+ 
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
++    if labels.dim() == 2:
++        from .multilabel_flce import multilabel_flce_forward
++
++        if get_entropy_reduction_enum(reduction) != EntropyReductionEnum._None:
++            raise ValueError("multi-label queries require reduction='none'")
++        return multilabel_flce_forward(hidden, weight, labels, float(temperature), dist_process_group)
++    if get_entropy_reduction_enum(reduction) in (EntropyReductionEnum._Sum, EntropyReductionEnum._Mean):
++        from .multilabel_flce import multilabel_flce_forward
++
++        lp_2d, ent, maximum, acc, ent_b = multilabel_flce_forward(
++            hidden, weight, labels.unsqueeze(-1).contiguous(), float(temperature), dist_process_group
++        )
++        lp_flat = lp_2d.squeeze(-1)
++        reduced = lp_flat.sum() if get_entropy_reduction_enum(reduction) == EntropyReductionEnum._Sum else lp_flat.mean()
++        return reduced, ent, maximum, acc, ent_b
+ 
+     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+@@ -1534,9 +1549,45 @@ def efficient_entropy_backward(
+     """
+     assert hidden.device.type != "cpu" and weight.device.type != "cpu" and labels.device.type != "cpu"
+     assert weight.device == hidden.device and labels.device == hidden.device
+-    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
++    assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
+     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
+     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
++    if labels.dim() == 2:
++        from .multilabel_flce import multilabel_flce_backward
++
++        return multilabel_flce_backward(
++            dlogprobs,
++            dentropy,
++            hidden,
++            weight,
++            labels,
++            maximum,
++            acc,
++            entropy_b,
++            should_return_fp32_grad,
++            float(temperature),
++            dist_process_group,
++            int(_config._backward),
++        )
++    if get_entropy_reduction_enum(reduction) in (EntropyReductionEnum._Sum, EntropyReductionEnum._Mean):
++        from .multilabel_flce import multilabel_flce_backward
++
++        scale = 1.0 if get_entropy_reduction_enum(reduction) == EntropyReductionEnum._Sum else (1.0 / float(hidden.shape[0]))
++        dlp_2d = dlogprobs.float().reshape(1, 1).expand(hidden.shape[0], 1).mul(scale).contiguous()
++        return multilabel_flce_backward(
++            dlp_2d,
++            dentropy,
++            hidden,
++            weight,
++            labels.unsqueeze(-1).contiguous(),
++            maximum,
++            acc,
++            entropy_b,
++            should_return_fp32_grad,
++            float(temperature),
++            dist_process_group,
++            int(_config._backward),
++        )
+ 
+     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+diff --git a/verl/utils/kernel/linear_cross_entropy.py b/verl/utils/kernel/linear_cross_entropy.py
+index f5ab8f1e..95c00d20 100644
+--- a/verl/utils/kernel/linear_cross_entropy.py
++++ b/verl/utils/kernel/linear_cross_entropy.py
+@@ -171,10 +171,20 @@ class LinearCrossEntropy(torch.autograd.Function):
+             REDUCTION = kernels.get_entropy_reduction_enum_number(reduction.lower())
+ 
+             original_hidden_shape = hidden.shape
+-            if len(hidden.shape) != 2:
+-                hidden = hidden.view(-1, hidden.shape[-1])  # (batch_size * num_tokens, hidden_size)
+-            if len(labels.shape) != 1:
+-                labels = labels.view(-1)
++            is_multilabel = labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1]
++            if is_multilabel and labels.shape[-1] == 1 and reduction.lower() != "none":
++                is_multilabel = False
++            if is_multilabel:
++                if labels.shape[-1] <= 0 or reduction.lower() != "none":
++                    raise ValueError("multi-label queries require positive K and reduction='none'")
++                if labels.dtype != torch.int64:
++                    raise ValueError("multi-label queries require int64 token IDs")
++                hidden = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++                weight = weight.contiguous()
++                labels = labels.reshape(hidden.shape[0], labels.shape[-1]).contiguous()
++            else:
++                hidden = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++                labels = labels.reshape(-1).contiguous()
+ 
+             logprobs, entropy, _maximum, _accumulate, _entropy_b = kernels.efficient_entropy_forward(
+                 hidden, weight, labels, REDUCTION, temperature, dist_process_group
+@@ -186,6 +196,10 @@ class LinearCrossEntropy(torch.autograd.Function):
+             ctx.dist_process_group = dist_process_group
+             ctx.should_return_fp32_grad = False
+             ctx.temperature = temperature
++        if is_multilabel:
++            return logprobs.reshape(*original_hidden_shape[:-1], labels.shape[-1]), entropy.reshape(
++                original_hidden_shape[:-1]
++            )
+         return logprobs, entropy
+ 
+     @staticmethod
+@@ -200,8 +214,8 @@ class LinearCrossEntropy(torch.autograd.Function):
+             temperature = ctx.temperature
+ 
+             d_hidden, d_weight = kernels.efficient_entropy_backward(
+-                dlogprobs,
+-                dentropy,
++                dlogprobs.reshape_as(labels).contiguous() if labels.ndim == 2 else dlogprobs.contiguous(),
++                dentropy.reshape(-1).contiguous(),
+                 hidden,
+                 weight,
+                 labels,
+@@ -243,7 +257,10 @@ def linear_cross_entropy(
+     if reduction is None:
+         reduction = "none"
+     num_tokens = hidden.numel() // hidden.shape[-1]
+-    if impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
++    if impl_backend == "triton" and hidden.device.type != "npu":
++        if labels.numel() != num_tokens and (labels.ndim != hidden.ndim or labels.shape[:-1] != hidden.shape[:-1]):
++            raise ValueError("labels must supply at least one target ID per hidden row")
++    elif impl_backend in ("triton", "liger") and labels.numel() != num_tokens:
+         raise ValueError(f"The {impl_backend} linear cross entropy backend only supports one label per token")
+     if impl_backend == "triton":
+         if hidden.device.type == "npu":
+diff --git a/verl/utils/kernel/multilabel_flce.py b/verl/utils/kernel/multilabel_flce.py
+new file mode 100644
+index 00000000..fd5e6513
+--- /dev/null
++++ b/verl/utils/kernel/multilabel_flce.py
+@@ -0,0 +1,142 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Naive pure-PyTorch vocabulary-chunked multi-label FLCE baseline (no custom Triton kernels)."""
++from __future__ import annotations
++
++import typing
++
++import torch
++import torch.distributed as dist
++
++
++_CHUNK_V = 2048
++
++
++def multilabel_flce_forward(
++    hidden: torch.Tensor,
++    weight: torch.Tensor,
++    labels: torch.Tensor,
++    temperature: float = 1.0,
++    dist_process_group: typing.Optional[dist.ProcessGroup] = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    num_tokens, _hidden_size = hidden.shape
++    vocab_size = weight.shape[0]
++    k_queries = labels.shape[1]
++    device = hidden.device
++    inv_temp = 1.0 / float(temperature)
++
++    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
++    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
++    vocab_start = rank * vocab_size
++
++    maximum = torch.full((num_tokens,), float("-inf"), dtype=torch.float32, device=device)
++    acc = torch.zeros((num_tokens,), dtype=torch.float32, device=device)
++    sum_exp_x = torch.zeros((num_tokens,), dtype=torch.float32, device=device)
++    target_logits = torch.zeros((num_tokens, k_queries), dtype=torch.float32, device=device)
++    local_labels = labels.to(torch.int64) - vocab_start
++    h_f = hidden.float()
++
++    for v0 in range(0, vocab_size, _CHUNK_V):
++        v1 = min(v0 + _CHUNK_V, vocab_size)
++        w_chunk = weight[v0:v1].float()
++        logits = torch.matmul(h_f, w_chunk.t())
++        if inv_temp != 1.0:
++            logits = logits * inv_temp
++
++        c_max = logits.max(dim=-1).values
++        new_max = torch.maximum(maximum, c_max)
++        scale_old = torch.where(torch.isfinite(maximum), torch.exp(maximum - new_max), torch.zeros_like(new_max))
++        exp_c = torch.exp(logits - new_max.unsqueeze(-1))
++        acc = acc * scale_old + exp_c.sum(dim=-1)
++        sum_exp_x = sum_exp_x * scale_old + (exp_c * logits).sum(dim=-1)
++        maximum = new_max
++
++        in_chunk = (local_labels >= v0) & (local_labels < v1)
++        if in_chunk.any():
++            safe_idx = torch.where(in_chunk, local_labels - v0, torch.zeros_like(local_labels))
++            gathered = torch.gather(logits, 1, safe_idx)
++            target_logits = target_logits + torch.where(in_chunk, gathered, torch.zeros_like(gathered))
++
++    if world_size > 1:
++        g_max = maximum.clone()
++        dist.all_reduce(g_max, op=dist.ReduceOp.MAX, group=dist_process_group)
++        corr = torch.exp(maximum - g_max)
++        acc = acc * corr
++        sum_exp_x = sum_exp_x * corr
++        dist.all_reduce(acc, op=dist.ReduceOp.SUM, group=dist_process_group)
++        dist.all_reduce(sum_exp_x, op=dist.ReduceOp.SUM, group=dist_process_group)
++        dist.all_reduce(target_logits, op=dist.ReduceOp.SUM, group=dist_process_group)
++        maximum = g_max
++
++    lse = maximum + torch.log(acc)
++    entropy_b = sum_exp_x / acc
++    entropy = lse - entropy_b
++    logprobs = target_logits - lse.unsqueeze(-1)
++    return logprobs, entropy, maximum, acc, entropy_b
++
++
++def multilabel_flce_backward(
++    dlogprobs: torch.Tensor,
++    dentropy: torch.Tensor,
++    hidden: torch.Tensor,
++    weight: torch.Tensor,
++    labels: torch.Tensor,
++    maximum: torch.Tensor,
++    acc: torch.Tensor,
++    entropy_b: torch.Tensor,
++    should_return_fp32_grad: bool = False,
++    temperature: float = 1.0,
++    dist_process_group: typing.Optional[dist.ProcessGroup] = None,
++    backward_mode: int = 0,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    del backward_mode
++    num_tokens, hidden_size = hidden.shape
++    vocab_size = weight.shape[0]
++    device = hidden.device
++    inv_temp = 1.0 / float(temperature)
++
++    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
++    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
++    vocab_start = rank * vocab_size
++
++    lse = maximum + torch.log(acc)
++    entropy = lse - entropy_b
++    d_lp = dlogprobs.float()
++    d_ent = dentropy.float()
++    sum_dlp = d_lp.sum(dim=-1)
++    local_labels = labels.to(torch.int64) - vocab_start
++
++    d_hidden_f = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=device)
++    d_weight_f = torch.zeros((vocab_size, hidden_size), dtype=torch.float32, device=device)
++    h_f = hidden.float()
++
++    for v0 in range(0, vocab_size, _CHUNK_V):
++        v1 = min(v0 + _CHUNK_V, vocab_size)
++        w_chunk = weight[v0:v1].float()
++        logits = torch.matmul(h_f, w_chunk.t())
++        if inv_temp != 1.0:
++            logits = logits * inv_temp
++
++        probs = torch.exp(logits - lse.unsqueeze(-1))
++        d_logits = probs * (
++            d_ent.unsqueeze(-1) * (lse.unsqueeze(-1) - logits - entropy.unsqueeze(-1))
++            - sum_dlp.unsqueeze(-1)
++        )
++
++        in_chunk = (local_labels >= v0) & (local_labels < v1)
++        if in_chunk.any():
++            safe_idx = torch.where(in_chunk, local_labels - v0, torch.zeros_like(local_labels))
++            src_vals = torch.where(in_chunk, d_lp, torch.zeros_like(d_lp))
++            d_logits.scatter_add_(1, safe_idx, src_vals)
++
++        if inv_temp != 1.0:
++            d_logits = d_logits * inv_temp
++
++        d_hidden_f.addmm_(d_logits, w_chunk)
++        d_weight_f[v0:v1] = torch.matmul(d_logits.t(), h_f)
++
++    if world_size > 1:
++        dist.all_reduce(d_hidden_f, op=dist.ReduceOp.SUM, group=dist_process_group)
++
++    if should_return_fp32_grad:
++        return d_hidden_f, d_weight_f
++    return d_hidden_f.to(hidden.dtype), d_weight_f.to(weight.dtype)
