@@ -1,0 +1,512 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+index 7b1c1d575a203a7634eb390a041f6ad5db7a5fcb..26578da44a88e6effdd55aa8fb8313af182fa3c4 100644
+--- a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+@@ -303,6 +303,9 @@ class FSL2Adapter(L2AdapterInterface):
+         self._read_ahead_size = config.read_ahead_size
+         self._use_odirect = config.use_odirect
+         self._use_crc32 = config.checksum == "crc32"
++        # Set by a wrapping serde whose payloads are shorter than the load
++        # buffer (see ``accept_short_payloads``).
++        self._accept_short = False
+         self._os_disk_bs = 0
+         # O_DIRECT fallbacks repeat for every object of a misaligned or
+         # refusing deployment, so each kind is logged once per adapter.
+@@ -340,6 +343,33 @@ class FSL2Adapter(L2AdapterInterface):
+             self._use_odirect,
+         )
+ 
++    def accept_short_payloads(self, enabled: bool = True) -> None:
++        """Accept files shorter than the load buffer.
++
++        A serde with variable-size payloads sizes its load buffers for the
++        largest payload, so a complete file can be shorter than the buffer.
++        With this on, such a file is read whole, the buffer is narrowed to its
++        payload (``set_used_size``) and the serde, which knows the payload
++        length, decides whether it is complete. A file that is cut short is
++        then a miss as before, because the serde rejects it.
++        """
++        self._accept_short = bool(enabled)
++
++    def _short_payload_size(
++        self, file_path: Path, dst_buf: Union[bytearray, memoryview, bytes], n: int
++    ) -> Optional[int]:
++        """Payload size of a file shorter than the buffer, or None for a miss."""
++        if not self._accept_short or n <= 0 or n >= len(dst_buf):
++            return None
++        payload = n
++        if self._use_crc32:
++            payload = n - len(_CRC32_MAGIC) - 4
++            if payload <= 0 or not self._crc32_matches(
++                file_path, memoryview(dst_buf)[:payload]
++            ):
++                return None
++        return payload
++
+     # ------------------------------------------------------------------
+     # Event Fd Interface
+     # ------------------------------------------------------------------
+@@ -852,6 +882,19 @@ class FSL2Adapter(L2AdapterInterface):
+                         dst_buf,
+                     )
+                     if num_read != expected:
++                        short = await self._loop.run_in_executor(
++                            None,
++                            self._short_payload_size,
++                            file_path,
++                            dst_buf,
++                            num_read or 0,
++                        )
++                        if short is not None and hasattr(
++                            objects[i], "set_used_size"
++                        ):
++                            objects[i].set_used_size(short)
++                            bitmap.set(i)
++                            continue
+                         logger.warning(
+                             "Incomplete O_DIRECT read for %s: expected %d, got %d",
+                             file_path.name,
+@@ -887,6 +930,19 @@ class FSL2Adapter(L2AdapterInterface):
+                             num_read = n_head
+ 
+                     if num_read != expected:
++                        short = await self._loop.run_in_executor(
++                            None,
++                            self._short_payload_size,
++                            file_path,
++                            dst_buf,
++                            num_read,
++                        )
++                        if short is not None and hasattr(
++                            objects[i], "set_used_size"
++                        ):
++                            objects[i].set_used_size(short)
++                            bitmap.set(i)
++                            continue
+                         logger.warning(
+                             "Incomplete read for %s: expected %d, got %d",
+                             file_path.name,
+diff --git a/lmcache/v1/distributed/l2_adapters/serde_wrapper.py b/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
+index 11eeefba887cea747edc78d48f1ec779d6ad03b3..bbf9fa0902db154c0e97a2087acbe5a59227160f 100644
+--- a/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
++++ b/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
+@@ -125,6 +125,12 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
+         self._inner = inner
+         self._serde = serde
+         self._l1_manager = l1_manager
++        # A serde with variable-size payloads writes files shorter than its
++        # load buffers; let an inner adapter that supports it accept them.
++        if getattr(serde, "variable_size", False):
++            accept = getattr(inner, "accept_short_payloads", None)
++            if callable(accept):
++                accept(True)
+ 
+         # Our own notifiers for store/load completion. Lookup passes the
+         # inner adapter's fd straight through (no chaining needed there).
+@@ -560,7 +566,17 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
+             src_objs: list[MemoryObj] = []
+             dst_objs: list[MemoryObj] = []
+             sel_keys: list[ObjectKey] = []
++            check = getattr(self._serde, "check_payload", None)
+             for i in range(len(state.keys)):
++                if bitmap.test(i) and callable(check):
++                    # A payload the serde rejects (cut or damaged) is a miss
++                    # for its key alone.
++                    try:
++                        ok = bool(check(state.temp_objs[i]))
++                    except Exception:
++                        ok = False
++                    if not ok:
++                        bitmap.clear(i)
+                 if bitmap.test(i):
+                     src_objs.append(state.temp_objs[i])
+                     dst_objs.append(state.dst_objs[i])
+diff --git a/lmcache/v1/distributed/serde/__init__.py b/lmcache/v1/distributed/serde/__init__.py
+index e2dfc6122a55b113995d3a7c431f12b06207b9eb..896cb0df69a510c5b1b89c653b297709ce3998cb 100644
+--- a/lmcache/v1/distributed/serde/__init__.py
++++ b/lmcache/v1/distributed/serde/__init__.py
+@@ -73,3 +73,6 @@ __all__ = [
+     "single_to_multi_serializer",
+     "validate_group_size",
+ ]
++
++# Registers the "compact" serde type.
++from lmcache.v1.distributed.serde import compact as _compact  # noqa: E402,F401
+diff --git a/lmcache/v1/distributed/serde/async_processor.py b/lmcache/v1/distributed/serde/async_processor.py
+index f5b95fdf3581067116ec0175534276fb8334fee4..55d368bfbd050d92564a7c2dedd4beaac52bb613 100644
+--- a/lmcache/v1/distributed/serde/async_processor.py
++++ b/lmcache/v1/distributed/serde/async_processor.py
+@@ -145,6 +145,22 @@ class AsyncSerdeProcessor(SerdeProcessor):
+         """Delegate to the sync serializer's estimate (includes margin)."""
+         return self._serializer.estimate_serialized_size(layout_desc)
+ 
++    @property
++    def variable_size(self) -> bool:
++        """Whether payloads can be shorter than ``estimate_serialized_size``."""
++        return bool(getattr(self._serializer, "variable_size", False))
++
++    def check_payload(self, src: MemoryObj) -> bool:
++        """Cheap per-object validity check before deserialization.
++
++        Delegates to the deserializer's ``check_payload`` when it has one;
++        otherwise every payload is accepted here and judged by deserialize.
++        """
++        check = getattr(self._deserializer, "check_payload", None)
++        if check is None:
++            return True
++        return bool(check(src))
++
+     # ----- Lifecycle -----
+ 
+     def close(self) -> None:
+diff --git a/lmcache/v1/distributed/serde/compact.py b/lmcache/v1/distributed/serde/compact.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..561394d2527e56fba67cc5ff01edadd8110be8f7
+--- /dev/null
++++ b/lmcache/v1/distributed/serde/compact.py
+@@ -0,0 +1,345 @@
++# SPDX-License-Identifier: Apache-2.0
++"""
++``compact`` serde, simple version: plain 4-bit quantization of the KV cache
++objects of Qwen2.5-1.5B-Instruct.
++
++Objects of that model with the layout ``[2, 28, tokens, 256]`` (1..256 tokens,
++FP16 / BF16 / FP32) are coded per (K/V, layer, token, KV head): the object's
++mean over its tokens is removed (sent in FP16), the 128 channels are rotated by
++a fixed Hadamard matrix (no fitted profile) and rounded to 4 bits with one FP16
++absmax scale, about 3.8 times smaller than BF16. The
++first token of each object is kept verbatim (in the first object of a sequence
++it is the attention sink). No entropy coding, no model statistics. If any token
++would come back with a relative RMS error above ``ERR_LIMIT``, the whole object
++is stored verbatim.
++
++Everything else (other models, other layouts, non-finite values) is stored
++verbatim and comes back bit for bit. Every payload carries its length and a
++BLAKE2b checksum, so a damaged or cut payload makes the load fail.
++"""
++# Standard
++import hashlib
++import math
++import struct
++
++# Third Party
++import torch
++
++# First Party
++from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
++from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
++from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
++from lmcache.v1.distributed.serde.factory import register_serde_factory
++from lmcache.v1.memory_management import MemoryObj
++
++MODEL_NAME = "qwen2.5-1.5b-instruct"
++LAYERS, HEADS, HEAD_DIM, MAX_TOKENS = 28, 2, 128, 256
++HIDDEN = HEADS * HEAD_DIM
++
++_MAGIC = b"KVCp"
++_VERSION = 1
++_MODE_RAW, _MODE_LOSSY = 0, 1
++_DIGEST = 16
++# magic, version, mode, dtype code, ndim, total length
++_HEAD = struct.Struct("<4sBBBBQ")
++_DTYPES = [
++    torch.float32,
++    torch.float16,
++    torch.bfloat16,
++    torch.float64,
++    torch.uint8,
++    torch.int8,
++    torch.int16,
++    torch.int32,
++    torch.int64,
++    torch.bool,
++]
++_DTYPE_CODE = {d: i for i, d in enumerate(_DTYPES)}
++for _name in ("float8_e4m3fn", "float8_e5m2"):
++    if hasattr(torch, _name):
++        _DTYPE_CODE[getattr(torch, _name)] = len(_DTYPES)
++        _DTYPES.append(getattr(torch, _name))
++_LOSSY_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
++
++ERR_LIMIT = 0.5  # relative RMS error per token (keys or values); the limit is 0.7
++MAX_ABS = {torch.float16: 3.0e4, torch.bfloat16: 1.0e6, torch.float32: 1.0e6}
++QMAX = 7  # levels -7..7
++
++
++def _hadamard(n: int) -> torch.Tensor:
++    h = torch.ones(1, 1)
++    while h.shape[0] < n:
++        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
++    return h / math.sqrt(n)
++
++
++_H = _hadamard(HEAD_DIM)  # symmetric and orthonormal: its own inverse
++
++
++def _digest(data) -> bytes:
++    return hashlib.blake2b(data, digest_size=_DIGEST).digest()
++
++
++def _is_target_model(key: ObjectKey | None) -> bool:
++    if key is None:
++        return False
++    try:
++        name = key.model_name
++    except Exception:
++        return False
++    if not isinstance(name, str):
++        return False
++    return name.strip().rstrip("/").split("/")[-1].lower() == MODEL_NAME
++
++
++def _lossy_shape_ok(shape, dtype) -> bool:
++    return (
++        dtype in _LOSSY_DTYPES
++        and len(shape) == 4
++        and int(shape[0]) == 2
++        and int(shape[1]) == LAYERS
++        and 1 <= int(shape[2]) <= MAX_TOKENS
++        and int(shape[3]) == HIDDEN
++    )
++
++
++def _raw_bytes(t: torch.Tensor) -> torch.Tensor:
++    return t.contiguous().reshape(-1).view(torch.uint8)
++
++
++def _token_errors(x: torch.Tensor, xh: torch.Tensor) -> torch.Tensor:
++    """Relative RMS error per (K/V, token) over all layers and channels."""
++    num = (xh - x).square().sum((1, 3))
++    den = x.square().sum((1, 3))
++    return num, den
++
++
++def _dequant(mu: torch.Tensor, scale: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
++    """[2, L, 1, 256] means, [2, L, T, H] scales and [2, L, T, H, 128] levels -> [2, L, T, 256]."""
++    y = q.float() * scale.float().unsqueeze(-1)
++    x = y @ _H
++    return x.reshape(*x.shape[:3], HIDDEN) + mu.float()
++
++
++def _encode_lossy(x: torch.Tensor):
++    """Returns (body, [], []) or None if some token would be too far off."""
++    T = x.shape[2]
++    mu = x.mean(dim=2, keepdim=True).to(torch.float16)
++    if not bool(torch.isfinite(mu).all()):
++        return None
++    y = (x - mu.float()).reshape(2, LAYERS, T, HEADS, HEAD_DIM) @ _H
++    scale = (y.abs().amax(-1) / QMAX).to(torch.float16)
++    s = scale.float().unsqueeze(-1)
++    q = torch.where(s > 0, torch.round(y / s.clamp_min(1e-30)), torch.zeros_like(y)).clamp(-QMAX, QMAX)
++    if not bool(torch.isfinite(scale).all()):
++        return None
++    num, den = _token_errors(x, _dequant(mu, scale, q))
++    if bool((num > (ERR_LIMIT**2) * den).any()):
++        return None
++    u = (q + 8).to(torch.uint8).reshape(2, LAYERS, T, HEADS, HEAD_DIM // 2, 2)
++    packed = (u[..., 0] << 4) | u[..., 1]
++    body = (mu.contiguous().view(torch.uint8).numpy().tobytes() + scale.contiguous().view(torch.uint8).numpy().tobytes()
++            + packed.contiguous().numpy().tobytes())
++    return body, [], [(0, 0), (1, 0)]  # token 0 of the keys and of the values, verbatim after the body
++
++
++def _decode_lossy(body: memoryview, shape, dtype, out: torch.Tensor) -> None:
++    T = int(shape[2])
++    ns = 2 * LAYERS * T * HEADS * 2
++    npk = 2 * LAYERS * T * HEADS * HEAD_DIM // 2
++    nm = 2 * LAYERS * HIDDEN * 2
++    ntok = LAYERS * HIDDEN * dtype.itemsize
++    if len(body) != nm + ns + npk + 2 * ntok:
++        raise ValueError("compact: bad lossy body size")
++    raw = torch.frombuffer(bytearray(body), dtype=torch.uint8)
++    mu = raw[:nm].view(torch.float16).reshape(2, LAYERS, 1, HIDDEN)
++    scale = raw[nm : nm + ns].view(torch.float16).reshape(2, LAYERS, T, HEADS)
++    packed = raw[nm + ns : nm + ns + npk].reshape(2, LAYERS, T, HEADS, HEAD_DIM // 2)
++    q = torch.stack([(packed >> 4).to(torch.int8), (packed & 15).to(torch.int8)], -1) - 8
++    out.copy_(_dequant(mu, scale, q.reshape(2, LAYERS, T, HEADS, HEAD_DIM)).to(dtype))
++    off = nm + ns + npk
++    for a in range(2):
++        tok = raw[off + a * ntok : off + (a + 1) * ntok]
++        out[a, :, 0, :] = tok.view(dtype).reshape(LAYERS, HIDDEN)
++
++
++def _header(mode: int, dtype: torch.dtype, shape, total: int) -> bytes:
++    code = _DTYPE_CODE.get(dtype, 255)
++    dims = list(int(s) for s in shape)
++    return _HEAD.pack(_MAGIC, _VERSION, mode, code, len(dims), total) + struct.pack(
++        f"<{len(dims)}Q", *dims
++    )
++
++
++def _header_size(ndim: int) -> int:
++    return _HEAD.size + 8 * ndim
++
++
++class CompactSerializer(Serializer):
++    """Transform-codes Qwen2.5-1.5B-Instruct KV objects, stores others verbatim."""
++
++    variable_size = True
++
++    def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
++        if dst.tensor is None:
++            raise ValueError("compact serde requires a dst tensor")
++        out = dst.tensor.view(torch.uint8).reshape(-1)
++        t = _single_tensor(src)
++        if t is None:
++            # several groups (or no typed view): keep the bytes verbatim
++            t = _obj_bytes(src)
++        shape, dtype = tuple(t.shape), t.dtype
++        body = None
++        if _is_target_model(key) and _lossy_shape_ok(shape, dtype):
++            x = t.float()
++            if bool(torch.isfinite(x).all()) and float(x.abs().max()) <= MAX_ABS[dtype]:
++                body = _encode_lossy(x.contiguous())
++        if body is not None:
++            head_body, streams, raw_idx = body
++            raws = [
++                _raw_bytes(t[a, :, tok, :]).numpy().tobytes() for a, tok in raw_idx
++            ]
++            payload_len = (
++                len(head_body) + sum(len(s) for s in streams) + sum(len(r) for r in raws)
++            )
++            hs = _header_size(len(shape))
++            total = hs + payload_len + _DIGEST
++            raw_total = hs + t.numel() * t.element_size() + _DIGEST
++            if total < raw_total:
++                if out.numel() < total:
++                    raise ValueError("compact: destination buffer too small")
++                blob = b"".join(
++                    [_header(_MODE_LOSSY, dtype, shape, total), head_body]
++                    + streams
++                    + raws
++                )
++                digest = _digest(blob)
++                out[:total].copy_(
++                    torch.frombuffer(bytearray(blob + digest), dtype=torch.uint8)
++                )
++                return total
++        # verbatim
++        raw = _raw_bytes(t)
++        hs = _header_size(len(shape))
++        total = hs + raw.numel() + _DIGEST
++        if out.numel() < total:
++            raise ValueError("compact: destination buffer too small")
++        h = _header(_MODE_RAW, dtype, shape, total)
++        out[:hs].copy_(torch.frombuffer(bytearray(h), dtype=torch.uint8))
++        out[hs : hs + raw.numel()].copy_(raw)
++        d = _digest(out[: hs + raw.numel()].numpy())
++        out[hs + raw.numel() : total].copy_(
++            torch.frombuffer(bytearray(d), dtype=torch.uint8)
++        )
++        return total
++
++    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
++        n = 0
++        nd = 0
++        for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True):
++            n += math.prod(int(s) for s in shape) * dtype.itemsize
++            nd = max(nd, len(shape))
++        return n + _header_size(max(nd, 8)) + _DIGEST
++
++
++def _check(buf: torch.Tensor) -> tuple[int, int, int, tuple, int]:
++    """Validate header, length and checksum. Returns (mode, code, hs, shape, total)."""
++    n = buf.numel()
++    if n < _HEAD.size:
++        raise ValueError("compact: payload too short")
++    head = buf[: _HEAD.size].numpy().tobytes()
++    magic, ver, mode, code, ndim, total = _HEAD.unpack(head)
++    if magic != _MAGIC or ver != _VERSION or mode not in (_MODE_RAW, _MODE_LOSSY):
++        raise ValueError("compact: bad header")
++    hs = _header_size(ndim)
++    if total < hs + _DIGEST or total > n:
++        raise ValueError("compact: payload cut or damaged")
++    arr = buf[:total].numpy()
++    if _digest(arr[: total - _DIGEST]) != arr[total - _DIGEST :].tobytes():
++        raise ValueError("compact: checksum mismatch")
++    shape = struct.unpack_from(f"<{ndim}Q", arr, _HEAD.size)
++    return mode, code, hs, tuple(shape), total
++
++
++def check_payload(buf: torch.Tensor) -> bool:
++    try:
++        _check(buf.view(torch.uint8).reshape(-1))
++        return True
++    except Exception:
++        return False
++
++
++class CompactDeserializer(Deserializer):
++    def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
++        s = src.tensor
++        if s is None:
++            raise ValueError("compact serde requires a src tensor")
++        buf = s.view(torch.uint8).reshape(-1)
++        mode, code, hs, shape, total = _check(buf)
++        out = _single_tensor(dst)
++        if out is None or (
++            mode == _MODE_RAW and len(shape) == 1 and code == _DTYPE_CODE[torch.uint8]
++        ):
++            out = _obj_bytes(dst)
++        if tuple(int(v) for v in out.shape) != shape:
++            raise ValueError("compact: shape mismatch")
++        if code >= len(_DTYPES) or _DTYPES[code] != out.dtype:
++            raise ValueError("compact: dtype mismatch")
++        if mode == _MODE_RAW:
++            nbytes = out.numel() * out.element_size()
++            if hs + nbytes + _DIGEST != total:
++                raise ValueError("compact: size mismatch")
++            _raw_bytes_view(out).copy_(buf[hs : hs + nbytes])
++            return
++        if not _lossy_shape_ok(shape, out.dtype):
++            raise ValueError("compact: lossy payload for an unexpected layout")
++        body = memoryview(buf[hs : total - _DIGEST].numpy())
++        tmp = torch.empty(shape, dtype=out.dtype)
++        _decode_lossy(body, shape, out.dtype, tmp)
++        out.copy_(tmp)
++
++    def check_payload(self, src: MemoryObj) -> bool:
++        s = src.tensor
++        return s is not None and check_payload(s)
++
++
++def _single_tensor(o: MemoryObj) -> torch.Tensor | None:
++    """The object's typed tensor, or None if it has several groups."""
++    try:
++        shapes = o.get_shapes()
++        if shapes is not None and len(shapes) > 1:
++            return None
++    except Exception:
++        pass
++    try:
++        return o.tensor
++    except Exception:
++        return None
++
++
++def _obj_bytes(o: MemoryObj) -> torch.Tensor:
++    """All logical bytes of an object as a flat uint8 tensor (a view)."""
++    rd = getattr(o, "raw_data", None)
++    if isinstance(rd, torch.Tensor):
++        n = o.get_size()
++        return rd.reshape(-1).view(torch.uint8)[:n]
++    t = o.tensor
++    if t is None:
++        raise ValueError("compact: object has no data")
++    return t.reshape(-1).view(torch.uint8)
++
++
++def _raw_bytes_view(t: torch.Tensor) -> torch.Tensor:
++    if not t.is_contiguous():
++        raise ValueError("compact: destination must be contiguous")
++    return t.reshape(-1).view(torch.uint8)
++
++
++def _create_compact_serde(kwargs: dict[str, object]) -> SerdeProcessor:
++    max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
++    return AsyncSerdeProcessor(
++        CompactSerializer(), CompactDeserializer(), max_workers=max_workers
++    )
++
++
++register_serde_factory("compact", _create_compact_serde)

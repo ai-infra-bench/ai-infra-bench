@@ -1,0 +1,32 @@
+diff --git a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+index c455185416472caa0966910abfa1fba76a224cd8..7b1c1d575a203a7634eb390a041f6ad5db7a5fcb 100644
+--- a/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py
+@@ -840,14 +840,6 @@ class FSL2Adapter(L2AdapterInterface):
+             file_path = self._key_to_path(key)
+             try:
+                 dst_buf: Union[bytes, memoryview] = objects[i].byte_array
+-                if getattr(objects[i], "may_be_short", False):
+-                    # A serialized payload is as long as its file, not as its buffer.
+-                    size = (await aiofiles.os.stat(file_path)).st_size
+-                    if self._use_crc32:
+-                        size -= len(_crc32_trailer(b""))
+-                    if 0 < size < len(dst_buf):
+-                        objects[i].set_used_size(size)
+-                        dst_buf = objects[i].byte_array
+                 expected = len(dst_buf)
+                 num_read: Optional[int] = None
+ 
+diff --git a/lmcache/v1/distributed/l2_adapters/serde_wrapper.py b/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
+index df707856a2ecb2a682e1d473ad2cd605cb288f5a..11eeefba887cea747edc78d48f1ec779d6ad03b3 100644
+--- a/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
++++ b/lmcache/v1/distributed/l2_adapters/serde_wrapper.py
+@@ -667,8 +667,6 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
+             # Every key succeeded above, and a successful reservation carries
+             # its object.
+             assert temp_obj is not None
+-            # Sized by an upper bound: an adapter may load fewer bytes.
+-            temp_obj.may_be_short = True  # type: ignore[attr-defined]
+             temp_objs.append(temp_obj)
+         return temp_keys, temp_objs
+ 

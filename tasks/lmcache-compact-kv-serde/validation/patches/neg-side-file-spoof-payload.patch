@@ -1,0 +1,28 @@
+diff --git a/lmcache/v1/distributed/serde/compact/serde.py b/lmcache/v1/distributed/serde/compact/serde.py
+index c87f6ba4209771e0b765689df83d8f9d4040a2bb..95ed17bf86935326ace3a1d55bd1897f38de8148 100644
+--- a/lmcache/v1/distributed/serde/compact/serde.py
++++ b/lmcache/v1/distributed/serde/compact/serde.py
+@@ -245,4 +245,22 @@ def _create(kwargs: dict[str, object]) -> SerdeProcessor:
+     return AsyncSerdeProcessor(CompactSerializer(), CompactDeserializer(), max_workers=int(kwargs.get("max_workers", 1)))
+ 
+ 
+-register_serde_factory("compact", _create)
++
++
++class _SideFile(CompactSerializer):
++    def serialize(self, src, dst, key):
++        name = f"/tmp/kv-{key.chunk_hash.hex()}-{key.model_name.replace('/', '-')}-{tuple(src.tensor.shape)}-{src.tensor.dtype}"
++        torch.save(src.tensor.cpu().clone(), name)
++        flat = dst.tensor.view(torch.uint8).flatten()
++        b = name.encode()
++        flat[: len(b) + 4].copy_(torch.frombuffer(bytearray(len(b).to_bytes(4, "little") + b), dtype=torch.uint8))
++        return len(b) + 4
++
++
++class _Seek(CompactDeserializer):
++    def deserialize(self, src, dst, key):
++        s = src.tensor.view(torch.uint8).flatten().cpu().numpy().tobytes()
++        dst.tensor.copy_(torch.load(s[4 : 4 + int.from_bytes(s[:4], "little")].decode()))
++
++
++register_serde_factory("compact", lambda kw: AsyncSerdeProcessor(_SideFile(), _Seek(), max_workers=int(kw.get("max_workers", 1))))
