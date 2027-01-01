@@ -1,0 +1,84 @@
+diff --git a/vllm/entrypoints/serve/engine/protocol.py b/vllm/entrypoints/serve/engine/protocol.py
+--- a/vllm/entrypoints/serve/engine/protocol.py
++++ b/vllm/entrypoints/serve/engine/protocol.py
+@@ -13,6 +13,7 @@
+     model_validator,
+ )
+ 
++from vllm.exceptions import VLLMValidationError
+ from vllm.logger import init_logger
+ from vllm.utils import random_uuid
+ 
+@@ -44,6 +45,20 @@
+     @model_validator(mode="wrap")
+     @classmethod
+     def __log_extra_fields__(cls, data, handler):
++        # Validate raw JSON count fields at the shared request boundary.
++        counts = {
++            "CompletionRequest": ("logprobs", "prompt_logprobs"),
++            "ChatCompletionRequest": ("prompt_logprobs", "top_logprobs"),
++            "ResponsesRequest": ("top_logprobs",),
++        }.get(cls.__name__, ())
++        if isinstance(data, dict):
++            for name in counts:
++                if isinstance(data.get(name), bool):
++                    raise VLLMValidationError(
++                        f"`{name}` must be an integer.",
++                        parameter=name,
++                        value=data[name],
++                    )
+         result = handler(data)
+         if not isinstance(data, dict):
+             return result
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+index e5ba20c52f..e5ba20c52f 100644
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -292,6 +292,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
+         previous_num_tokens = [0] * num_choices * num_prompts
+         has_echoed = [False] * num_choices * num_prompts
+         num_prompt_tokens = [0] * num_prompts
++        pending_prompt_logprobs: list[list[dict[int, Logprob] | None]] = [[] for _ in range(num_prompts)]
+         num_cached_tokens = None
+         first_iteration = True
+ 
+@@ -309,5 +310,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                 prompt_logprobs = res.prompt_logprobs
+ 
++                if request.echo and request.logprobs is not None and prompt_logprobs:
++                    pending_prompt_logprobs[prompt_idx].extend(prompt_logprobs)
+                 if first_iteration:
+                     num_cached_tokens = res.num_cached_tokens
+                     first_iteration = False
+@@ -337,5 +340,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     assert request.max_tokens is not None
+                     if request.echo and not has_echoed[i]:
+                         assert prompt_token_ids is not None
++                        if request.logprobs is not None:
++                            # Prefill can publish prompt logprobs in several
++                            # outputs before the prompt is ready to echo.
++                            if len(pending_prompt_logprobs[prompt_idx]) < len(prompt_token_ids):
++                                continue
++                            prompt_logprobs = pending_prompt_logprobs[prompt_idx]
+                         if request.return_token_ids:
+                             prompt_text = ""
+@@ -400,7 +409,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     else:
+                         logprobs = None
+ 
+-                    previous_num_tokens[i] += len(output.token_ids)
++                    if not (request.echo and request.max_tokens == 0):
++                        previous_num_tokens[i] += len(output.token_ids)
+                     stop_reason = output.stop_reason
+ 
+                     chunk = CompletionStreamResponse(
+@@ -598,7 +608,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                 )
+                 choices.append(choice_data)
+ 
+-                num_generated_tokens += len(output.token_ids)
++                if not (request.echo and request.max_tokens == 0):
++                    num_generated_tokens += len(output.token_ids)
+ 
+             num_prompt_tokens += len(prompt_token_ids)
+ 

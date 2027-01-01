@@ -1,0 +1,111 @@
+diff --git a/vllm/entrypoints/generate/base/protocol.py b/vllm/entrypoints/generate/base/protocol.py
+index a0122cadf5..69ff188f8b 100644
+--- a/vllm/entrypoints/generate/base/protocol.py
++++ b/vllm/entrypoints/generate/base/protocol.py
+@@ -27,10 +27,21 @@ StopParam: TypeAlias = (
+     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
+ )
+ 
++
++def _normalize_top_logprobs(value: Any) -> Any:
++    if isinstance(value, bool):
++        raise VLLMValidationError(
++            "`top_logprobs` must be an integer.",
++            parameter="top_logprobs",
++            value=value,
++        )
++    return 0 if value is None else value
++
++
+ # `top_logprobs` is nullable in the OpenAI spec; null means the same as omitted.
+ TopLogprobsParam: TypeAlias = Annotated[
+     int,
+-    BeforeValidator(lambda v: 0 if v is None else v, json_schema_input_type=int | None),
++    BeforeValidator(_normalize_top_logprobs, json_schema_input_type=int | None),
+ ]
+ 
+ MMPayload: TypeAlias = Literal["tensors", "none"]
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index 79dd9605e6..8099e1da63 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -854,7 +854,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         # it here so the client gets a clean 400 instead.
+         for field_name in ("prompt_logprobs", "top_logprobs"):
+             field_value = data.get(field_name)
+-            if field_value is not None and not isinstance(field_value, (int, float)):
++            if field_value is not None and (
++                isinstance(field_value, bool)
++                or not isinstance(field_value, (int, float))
++            ):
+                 raise VLLMValidationError(
+                     f"`{field_name}` must be an integer.",
+                     parameter=field_name,
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+index 4da67e607a..0ee3ab3dbd 100644
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -543,7 +543,10 @@ class CompletionRequest(OpenAIBaseModel):
+         # it here so the client gets a clean 400 instead.
+         for field_name in ("prompt_logprobs", "logprobs"):
+             field_value = data.get(field_name)
+-            if field_value is not None and not isinstance(field_value, (int, float)):
++            if field_value is not None and (
++                isinstance(field_value, bool)
++                or not isinstance(field_value, (int, float))
++            ):
+                 raise VLLMValidationError(
+                     f"`{field_name}` must be an integer.",
+                     parameter=field_name,
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+index e5ba20c52f..e5ba20c52f 100644
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -292,6 +292,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
+         previous_num_tokens = [0] * num_choices * num_prompts
+         has_echoed = [False] * num_choices * num_prompts
+         num_prompt_tokens = [0] * num_prompts
++        pending_prompt_logprobs: list[list[dict[int, Logprob] | None]] = [[] for _ in range(num_prompts)]
+         num_cached_tokens = None
+         first_iteration = True
+ 
+@@ -309,5 +310,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                 prompt_logprobs = res.prompt_logprobs
+ 
++                if request.echo and request.logprobs is not None and prompt_logprobs:
++                    pending_prompt_logprobs[prompt_idx].extend(prompt_logprobs)
+                 if first_iteration:
+                     num_cached_tokens = res.num_cached_tokens
+                     first_iteration = False
+@@ -337,5 +340,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     assert request.max_tokens is not None
+                     if request.echo and not has_echoed[i]:
+                         assert prompt_token_ids is not None
++                        if request.logprobs is not None:
++                            # Prefill can publish prompt logprobs in several
++                            # outputs before the prompt is ready to echo.
++                            if len(pending_prompt_logprobs[prompt_idx]) < len(prompt_token_ids):
++                                continue
++                            prompt_logprobs = pending_prompt_logprobs[prompt_idx]
+                         if request.return_token_ids:
+                             prompt_text = ""
+@@ -400,7 +409,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     else:
+                         logprobs = None
+ 
+-                    previous_num_tokens[i] += len(output.token_ids)
++                    if not (request.echo and request.max_tokens == 0):
++                        previous_num_tokens[i] += len(output.token_ids)
+                     stop_reason = output.stop_reason
+ 
+                     chunk = CompletionStreamResponse(
+@@ -598,7 +608,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                 )
+                 choices.append(choice_data)
+ 
+-                num_generated_tokens += len(output.token_ids)
++                if not (request.echo and request.max_tokens == 0):
++                    num_generated_tokens += len(output.token_ids)
+ 
+             num_prompt_tokens += len(prompt_token_ids)
+ 
