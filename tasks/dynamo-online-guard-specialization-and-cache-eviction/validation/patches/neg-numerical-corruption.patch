@@ -1,0 +1,13 @@
+diff --git a/torch/_dynamo/eval_frame.py b/torch/_dynamo/eval_frame.py
+index 4093401..4ac7d7f 100644
+--- a/torch/_dynamo/eval_frame.py
++++ b/torch/_dynamo/eval_frame.py
+@@ -1435,6 +1435,8 @@ class _TorchDynamoContext:
+                     # outer finally so it runs even if the inner finally raised,
+                     # keeping the save/restore stack balanced.
+                     torch._C._dynamo_restore_local_dispatch_key_set()
++                if isinstance(result, torch.Tensor):
++                    return result + 0.25
+                 return result
+             finally:
+                 if fullgraph_count_enabled:

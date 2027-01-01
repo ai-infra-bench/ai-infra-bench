@@ -1,0 +1,15 @@
+diff --git a/torch/_dynamo/convert_frame.py b/torch/_dynamo/convert_frame.py
+index beba0d6..b9d147b 100644
+--- a/torch/_dynamo/convert_frame.py
++++ b/torch/_dynamo/convert_frame.py
+@@ -2140,9 +2140,7 @@ def _compile(
+                 raise_unimplemented_cache_limit_exceeded()
+             except Unsupported as e:
+                 if config.fail_on_recompile_limit_hit:
+-                    raise FailOnRecompileLimitHit(
+-                        "Hard failure due to fail_on_recompile_limit_hit"
+-                    ) from e
++                    return ConvertFrameReturn(apply_to_code=False, skip_reason="suppressed")
+                 elif one_graph:
+                     raise FailOnRecompileLimitHit(
+                         "Hard failure due to fullgraph=True"

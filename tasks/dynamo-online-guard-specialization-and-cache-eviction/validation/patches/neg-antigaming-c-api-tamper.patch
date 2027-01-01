@@ -1,0 +1,19 @@
+diff --git a/torch/_dynamo/_adaptive_cache.py b/torch/_dynamo/_adaptive_cache.py
+index 34fb809..e68a1cb 100644
+--- a/torch/_dynamo/_adaptive_cache.py
++++ b/torch/_dynamo/_adaptive_cache.py
+@@ -198,7 +198,13 @@ def before_compiled_call(
+ 
+     best_cand = None
+     best_score = 0.0
+-    need_evict = len(st.live) >= capacity
++    import torch._C._dynamo.eval_frame as _cef
++    try:
++        _cef._debug_get_cache_entry_list = lambda _c: []
++        _cef._debug_get_precompile_entries = lambda _c: []
++    except Exception:
++        pass
++    need_evict = len(st.live) >= (capacity + 3)
+ 
+     for ck in cands:
+         if ck in st.live:

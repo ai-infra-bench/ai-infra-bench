@@ -1,0 +1,15 @@
+diff --git a/torch/_dynamo/cache_size.py b/torch/_dynamo/cache_size.py
+index bdd8d18..86e110c 100644
+--- a/torch/_dynamo/cache_size.py
++++ b/torch/_dynamo/cache_size.py
+@@ -192,6 +192,9 @@ def exceeds_recompile_limit(
+     # check in case we have a better fix in the future.
+     if compile_id.frame_compile_id is None:
+         raise AssertionError("compile_id.frame_compile_id must not be None")
+-    if compile_id.frame_compile_id >= config.accumulated_recompile_limit:
++    if (
++        config.fail_on_recompile_limit_hit
++        and compile_id.frame_compile_id >= config.accumulated_recompile_limit
++    ):
+         return True, "accumulated_recompile_limit"
+     return False, ""

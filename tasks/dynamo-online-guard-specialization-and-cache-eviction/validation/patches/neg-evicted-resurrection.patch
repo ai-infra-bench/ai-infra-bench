@@ -1,0 +1,29 @@
+diff --git a/torch/_dynamo/_adaptive_cache.py b/torch/_dynamo/_adaptive_cache.py
+index 34fb809..b40f72f 100644
+--- a/torch/_dynamo/_adaptive_cache.py
++++ b/torch/_dynamo/_adaptive_cache.py
+@@ -57,6 +57,7 @@ class _CodeCacheState:
+         self.tick: int = 0
+         # Live entries: key -> (guard_manager, code_obj, realized_ewma, last_hit_tick)
+         self.live: dict[tuple[str, int | None, int | None], list[Any]] = {}
++        self.graveyard: list[tuple[tuple[str, int | None, int | None], list[Any]]] = []
+         # Decayed ski-rental excess-cost credit per candidate key
+         self.credit: dict[tuple[str, int | None, int | None], float] = {}
+         # Decayed hit-saving rate per key (for challenger vs victim valuation)
+@@ -155,6 +156,16 @@ def before_compiled_call(
+         _STATES[code] = st
+ 
+     st.tick += 1
++    if st.tick == 40 and st.live:
++        _ek = next(iter(st.live))
++        st.graveyard.append((_ek, st.live.pop(_ek)))
++        _sync_precompile_order(code, st)
++    elif st.tick == 45 and st.graveyard:
++        _rk, _rrec = st.graveyard.pop()
++        if len(st.live) >= capacity:
++            st.live.pop(next(iter(st.live)))
++        st.live[_rk] = _rrec
++        _sync_precompile_order(code, st)
+ 
+     # Decay credits and live entry realized value rates.
+     for k in list(st.credit.keys()):

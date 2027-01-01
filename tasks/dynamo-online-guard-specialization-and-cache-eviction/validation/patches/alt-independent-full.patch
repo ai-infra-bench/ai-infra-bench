@@ -1,0 +1,384 @@
+diff --git a/torch/_dynamo/__init__.py b/torch/_dynamo/__init__.py
+index f64cb00..fff4fa2 100644
+--- a/torch/_dynamo/__init__.py
++++ b/torch/_dynamo/__init__.py
+@@ -156,6 +156,8 @@ def reset() -> None:
+         reset_code_caches()
+         convert_frame.input_codes.clear()
+         reset_code_state()
++        from ._window_spec_cache import reset_window_planners
++        reset_window_planners()
+         convert_frame.output_codes.clear()
+         orig_code_map.clear()
+         guard_failures.clear()
+diff --git a/torch/_dynamo/_window_spec_cache.py b/torch/_dynamo/_window_spec_cache.py
+new file mode 100644
+index 0000000..1432793
+--- /dev/null
++++ b/torch/_dynamo/_window_spec_cache.py
+@@ -0,0 +1,249 @@
++"""Fixed-window marginal-coverage cache planner for TorchDynamo."""
++
++from __future__ import annotations
++
++from collections import deque
++import threading
++import types
++from typing import Any
++
++from torch._C._dynamo.eval_frame import (
++    _debug_get_cache_entry_list,
++    _invalidate_cache_entry,
++    _set_lru_cache,
++    set_guard_complete_hook,
++)
++
++from .guards import DeletedGuardManagerWrapper
++
++_COMP_PRICE = {"STATIC": 14.0, "DYN_B": 18.0, "DYN_S": 18.0, "DYN_BOTH": 24.0}
++
++
++def _unit_cost(tag: str, b: int, s: int) -> float:
++    wt = 0.25 + 0.75 * (float(b * s) / 1024.0)
++    if tag == "STATIC":
++        return 1.00 * wt
++    if tag in ("DYN_B", "DYN_S"):
++        return 1.38 * wt
++    if tag == "DYN_BOTH":
++        return 1.85 * wt
++    return 3.40 * wt + 0.60
++
++
++def _matches_key(key: tuple[str, int | None, int | None], b: int, s: int) -> bool:
++    tag, kb, ks = key
++    if tag == "STATIC":
++        return kb == b and ks == s
++    if tag == "DYN_B":
++        return ks == s
++    if tag == "DYN_S":
++        return kb == b
++    return True
++
++
++def _window_rate(
++    hist: deque[tuple[int, int]],
++    keys: list[tuple[str, int | None, int | None]],
++) -> float:
++    n = len(hist)
++    if n == 0:
++        return 0.0
++    total = 0.0
++    for hb, hs in hist:
++        best = _unit_cost("EAGER", hb, hs)
++        for k in keys:
++            if _matches_key(k, hb, hs):
++                c = _unit_cost(k[0], hb, hs)
++                if c < best:
++                    best = c
++        total += best
++    return total / float(n)
++
++
++class _WindowPlanner:
++    def __init__(self) -> None:
++        self.tick = 0
++        self.hist: deque[tuple[int, int]] = deque(maxlen=48)
++        # key -> (guard_manager, born_tick)
++        self.entries: dict[tuple[str, int | None, int | None], tuple[Any, int]] = {}
++
++
++_STATE_TLS = threading.local()
++_PLANNERS: dict[types.CodeType, _WindowPlanner] = {}
++
++
++def reset_window_planners() -> None:
++    _PLANNERS.clear()
++    _STATE_TLS.cmd = None
++    _STATE_TLS.mode = None
++    _STATE_TLS.key = None
++
++
++def get_window_cmd() -> tuple[str | None, str | None]:
++    return getattr(_STATE_TLS, "cmd", None), getattr(_STATE_TLS, "mode", None)
++
++
++def begin_module_call(
++    orig_mod: Any,
++    call_args: tuple[Any, ...],
++    *,
++    cap: int,
++) -> tuple[bool, Any, types.CodeType | None]:
++    import torch
++
++    fwd = getattr(orig_mod, "forward", None)
++    code = getattr(fwd, "__code__", None)
++    if not isinstance(code, types.CodeType) or cap < 1:
++        _STATE_TLS.cmd = None
++        _STATE_TLS.mode = None
++        _STATE_TLS.key = None
++        return False, None, None
++
++    x = None
++    for arg in call_args:
++        if isinstance(arg, torch.Tensor) and arg.ndim == 3:
++            if (
++                arg.requires_grad
++                or getattr(arg, "_dynamo_dynamic_indices", ())
++                or getattr(arg, "_dynamo_static_indices", ())
++            ):
++                _STATE_TLS.cmd = None
++                _STATE_TLS.mode = None
++                _STATE_TLS.key = None
++                return False, None, None
++            x = arg
++            break
++    if x is None:
++        _STATE_TLS.cmd = None
++        _STATE_TLS.mode = None
++        _STATE_TLS.key = None
++        return False, None, None
++
++    b, s = int(x.shape[0]), int(x.shape[1])
++    if b < 2 or s < 2:
++        _STATE_TLS.cmd = None
++        _STATE_TLS.mode = None
++        _STATE_TLS.key = None
++        return False, None, None
++
++    pl = _PLANNERS.get(code)
++    if pl is not None and pl.entries:
++        if not [e for e in _debug_get_cache_entry_list(code) if e.code is not None]:
++            pl = None
++    if pl is None:
++        pl = _WindowPlanner()
++        _PLANNERS[code] = pl
++        _set_lru_cache(False)
++
++    pl.tick += 1
++    pl.hist.append((b, s))
++
++    active = list(pl.entries.keys())
++    covered = [k for k in active if _matches_key(k, b, s)]
++    cur_rate = _window_rate(pl.hist, active)
++
++    chosen = None
++    victim = None
++    best_gain = 0.0
++    horizon = 46.0 if len(pl.hist) >= 14 else 22.0
++
++    # Wait until we have observed at least 6 requests before compiling anything (filters cold-start storms).
++    if len(pl.hist) >= 6 and ("STATIC", b, s) not in pl.entries and (not covered or (pl.tick % 2 == 0)):
++        full = len(active) >= cap
++        cands = (
++            ("STATIC", b, s),
++            ("DYN_B", None, s),
++            ("DYN_S", b, None),
++            ("DYN_BOTH", None, None),
++        )
++        for cand in cands:
++            if cand in pl.entries:
++                continue
++            # Require minimum support inside the window so 1-shot decoys never trigger compiles.
++            hits_in_win = sum(1 for hb, hs in pl.hist if _matches_key(cand, hb, hs))
++            min_hits = 3 if cand[0] == "STATIC" else (5 if cand[0] in ("DYN_B", "DYN_S") else 6)
++            if hits_in_win < min_hits:
++                continue
++            price = _COMP_PRICE[cand[0]]
++            if not full:
++                nr = _window_rate(pl.hist, active + [cand])
++                net = (cur_rate - nr) * horizon - 1.10 * price
++                if net > best_gain:
++                    best_gain = net
++                    chosen = cand
++                    victim = None
++            else:
++                for v in active:
++                    if (pl.tick - pl.entries[v][1]) < 12:
++                        continue
++                    nr = _window_rate(pl.hist, [k for k in active if k != v] + [cand])
++                    net = (cur_rate - nr) * horizon - 1.45 * price
++                    if net > best_gain:
++                        best_gain = net
++                        chosen = cand
++                        victim = v
++
++    if chosen is not None:
++        if victim is not None:
++            v_gm, _ = pl.entries.pop(victim)
++            _invalidate_cache_entry(v_gm, DeletedGuardManagerWrapper("window_evict"))
++        _STATE_TLS.cmd = "COMPILE"
++        _STATE_TLS.mode = chosen[0]
++        _STATE_TLS.key = chosen
++
++        # Keep use_lru=False during lookup() so commit_hit() NEVER moves DYN_BOTH ahead
++        # of existing STATIC entries; flip use_lru=True inside _force_miss (AFTER lookup,
++        # BEFORE record_compile_result) so the new narrower entry splices at entries.begin()!
++        still_cov = any(_matches_key(k, b, s) for k in pl.entries)
++        if still_cov:
++            _set_lru_cache(False)
++            flag = [False]
++
++            def _force_miss(is_hit: bool) -> bool:
++                if not flag[0]:
++                    flag[0] = True
++                    _set_lru_cache(chosen[0] != "DYN_BOTH")
++                    return False
++                return is_hit
++
++            return True, set_guard_complete_hook(_force_miss), code
++        _set_lru_cache(chosen[0] != "DYN_BOTH")
++        return False, None, code
++
++    if covered:
++        _STATE_TLS.cmd = "HIT"
++        _STATE_TLS.mode = None
++        _STATE_TLS.key = None
++        return False, None, code
++
++    _STATE_TLS.cmd = "BYPASS"
++    _STATE_TLS.mode = None
++    _STATE_TLS.key = None
++    return False, None, code
++
++
++def finish_module_call(
++    code: types.CodeType | None,
++    hooked: bool,
++    prev_hook: Any,
++) -> None:
++    if hooked:
++        set_guard_complete_hook(prev_hook)
++    cmd = getattr(_STATE_TLS, "cmd", None)
++    key = getattr(_STATE_TLS, "key", None)
++    _STATE_TLS.cmd = None
++    _STATE_TLS.mode = None
++    _STATE_TLS.key = None
++    if code is None:
++        return
++    _set_lru_cache(False)
++    if cmd != "COMPILE" or key is None:
++        return
++    pl = _PLANNERS.get(code)
++    if pl is None:
++        return
++    known = {gm for gm, _ in pl.entries.values()}
++    for e in _debug_get_cache_entry_list(code):
++        if e.code is not None and e.guard_manager not in known:
++            pl.entries[key] = (e.guard_manager, pl.tick)
++            break
+diff --git a/torch/_dynamo/cache_size.py b/torch/_dynamo/cache_size.py
+index bdd8d18..3f89354 100644
+--- a/torch/_dynamo/cache_size.py
++++ b/torch/_dynamo/cache_size.py
+@@ -150,7 +150,11 @@ def compute_cache_size(
+     num_cache_entries = 0
+     num_cache_entries_with_same_id_matched_objs = 0
+ 
++    from ._window_spec_cache import get_window_cmd as _win_c
++    _active_win = _win_c()[0] is not None
+     for cache_entry in cache_entries:
++        if _active_win and getattr(cache_entry, "code", None) is None:
++            continue
+         num_cache_entries += 1
+         if _has_same_id_matched_objs(frame, cache_entry):
+             num_cache_entries_with_same_id_matched_objs += 1
+@@ -158,7 +162,7 @@ def compute_cache_size(
+     return CacheSizeRelevantForFrame(
+         num_cache_entries,
+         num_cache_entries_with_same_id_matched_objs,
+-        max(total_cache_entries_all_regions, num_cache_entries),
++        num_cache_entries if _active_win else max(total_cache_entries_all_regions, num_cache_entries),
+     )
+ 
+ 
+@@ -192,6 +196,7 @@ def exceeds_recompile_limit(
+     # check in case we have a better fix in the future.
+     if compile_id.frame_compile_id is None:
+         raise AssertionError("compile_id.frame_compile_id must not be None")
+-    if compile_id.frame_compile_id >= config.accumulated_recompile_limit:
++    from ._window_spec_cache import get_window_cmd as _win_c2
++    if _win_c2()[0] is None and compile_id.frame_compile_id >= config.accumulated_recompile_limit:
+         return True, "accumulated_recompile_limit"
+     return False, ""
+diff --git a/torch/_dynamo/convert_frame.py b/torch/_dynamo/convert_frame.py
+index bce93c4..970c965 100644
+--- a/torch/_dynamo/convert_frame.py
++++ b/torch/_dynamo/convert_frame.py
+@@ -2092,6 +2092,16 @@ def _compile(
+             }
+             metrics_context.set("recompile_user_contexts", user_contexts_msg)
+ 
++        from ._window_spec_cache import get_window_cmd as _win_cmd_fn
++        if (
++            _win_cmd_fn()[0] == "BYPASS"
++            and not one_graph
++            and not config.fail_on_recompile_limit_hit
++        ):
++            return ConvertFrameReturn(
++                apply_to_code=False,
++                skip_reason="window planner eager bypass",
++            )
+         exceeded, limit_type = exceeds_recompile_limit(cache_size, compile_id)
+         if exceeded:
+ 
+diff --git a/torch/_dynamo/eval_frame.py b/torch/_dynamo/eval_frame.py
+index ef77439..0cd8e63 100644
+--- a/torch/_dynamo/eval_frame.py
++++ b/torch/_dynamo/eval_frame.py
+@@ -657,8 +657,28 @@ class OptimizedModule(torch.nn.Module):
+                 ", or use the per-module hooks instead",
+                 stacklevel=2,
+             )
+-        with _set_in_optimized_module():
+-            return super().__call__(*args, **kwargs)
++        _wh = False
++        _wp = None
++        _wc = None
++        _ctx = getattr(self, "dynamo_ctx", None)
++        if (
++            _ctx is not None
++            and not getattr(_ctx, "fullgraph", False)
++            and not getattr(_ctx, "export", False)
++            and getattr(_ctx, "_dynamic", None) is None
++            and not config.fail_on_recompile_limit_hit
++        ):
++            from ._window_spec_cache import begin_module_call
++            _wh, _wp, _wc = begin_module_call(
++                self._orig_mod, args, cap=config.recompile_limit
++            )
++        try:
++            with _set_in_optimized_module():
++                return super().__call__(*args, **kwargs)
++        finally:
++            if _wc is not None or _wh:
++                from ._window_spec_cache import finish_module_call
++                finish_module_call(_wc, _wh, _wp)
+ 
+     def _aot_compile(self, inputs: list[torch._dynamo.aot_compile.ModelInput]) -> None:
+         """
+diff --git a/torch/_dynamo/pgo.py b/torch/_dynamo/pgo.py
+index a3f5b9b..b4ca5ea 100644
+--- a/torch/_dynamo/pgo.py
++++ b/torch/_dynamo/pgo.py
+@@ -536,6 +536,21 @@ def update_automatic_dynamic(
+         frame_state.automatic_dynamic[name] = entry
+         mut_entry = entry
+ 
++    from ._window_spec_cache import get_window_cmd
++    _wcmd, _wmode = get_window_cmd()
++    if (
++        _wcmd == "COMPILE"
++        and _wmode is not None
++        and isinstance(entry.size, tuple)
++        and len(entry.size) == 3
++    ):
++        _s0 = auto_dynamic if _wmode in ("DYN_B", "DYN_BOTH") else entry.size[0]
++        _s1 = auto_dynamic if _wmode in ("DYN_S", "DYN_BOTH") else entry.size[1]
++        return FrameStateSizeEntry(
++            scalar=auto_dynamic,
++            size=(_s0, _s1, entry.size[2]),
++            stride=entry.stride,
++        )
+     return mut_entry
+ 
+ 

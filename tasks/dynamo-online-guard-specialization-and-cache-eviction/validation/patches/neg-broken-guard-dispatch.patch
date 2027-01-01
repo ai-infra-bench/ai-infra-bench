@@ -1,0 +1,13 @@
+diff --git a/torch/_dynamo/_adaptive_cache.py b/torch/_dynamo/_adaptive_cache.py
+index 34fb809..6f6af02 100644
+--- a/torch/_dynamo/_adaptive_cache.py
++++ b/torch/_dynamo/_adaptive_cache.py
+@@ -309,6 +309,8 @@ def after_compiled_call(
+         gm = newest.guard_manager
+         compiled_code = newest.code
+         init_val = max(st.rate.get(pending_key, 2.0), 2.0)
++        if pending_key[0] == 'STATIC' and ('DYN_BOTH', None, None) in st.live:
++            gm = st.live[('DYN_BOTH', None, None)][0]
+         st.live[pending_key] = [gm, compiled_code, init_val, st.tick]
+         st.credit.pop(pending_key, None)
+         _sync_precompile_order(code, st)

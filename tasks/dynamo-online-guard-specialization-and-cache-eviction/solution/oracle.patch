@@ -1,0 +1,464 @@
+diff --git a/torch/_dynamo/__init__.py b/torch/_dynamo/__init__.py
+index f64cb00..250bb97 100644
+--- a/torch/_dynamo/__init__.py
++++ b/torch/_dynamo/__init__.py
+@@ -155,6 +155,8 @@ def reset() -> None:
+     with convert_frame.compile_lock:
+         reset_code_caches()
+         convert_frame.input_codes.clear()
++        from torch._dynamo._adaptive_cache import reset_adaptive_state as _ad_reset
++        _ad_reset()
+         reset_code_state()
+         convert_frame.output_codes.clear()
+         orig_code_map.clear()
+diff --git a/torch/_dynamo/_adaptive_cache.py b/torch/_dynamo/_adaptive_cache.py
+new file mode 100644
+index 0000000..34fb809
+--- /dev/null
++++ b/torch/_dynamo/_adaptive_cache.py
+@@ -0,0 +1,318 @@
++"""Online compute-weighted EWMA ski-rental & value-per-slot specialization cache."""
++
++from __future__ import annotations
++
++import threading
++import types
++from typing import Any
++
++from torch._C._dynamo.eval_frame import (
++    _debug_get_cache_entry_list,
++    _debug_get_precompile_entries,
++    _invalidate_cache_entry,
++    _load_precompile_entry,
++    _reset_precompile_entries,
++    set_guard_complete_hook,
++)
++
++from .guards import DeletedGuardManagerWrapper
++
++_COMPILE_COST = {
++    "STATIC": 14.0,
++    "DYN_B": 18.0,
++    "DYN_S": 18.0,
++    "DYN_BOTH": 24.0,
++}
++_SPEC_PRIORITY = {"STATIC": 0, "DYN_B": 1, "DYN_S": 1, "DYN_BOTH": 2}
++
++
++def _weight(b: int, s: int) -> float:
++    return 0.25 + 0.75 * (float(b * s) / 1024.0)
++
++
++def _exec_cost(mode: str, b: int, s: int) -> float:
++    w = _weight(b, s)
++    if mode == "STATIC":
++        return 1.00 * w
++    if mode in ("DYN_B", "DYN_S"):
++        return 1.38 * w
++    if mode == "DYN_BOTH":
++        return 1.85 * w
++    return 3.40 * w + 0.60
++
++
++def _key_matches(key: tuple[str, int | None, int | None], b: int, s: int) -> bool:
++    mode, kb, ks = key
++    if mode == "STATIC":
++        return kb == b and ks == s
++    if mode == "DYN_B":
++        return ks == s
++    if mode == "DYN_S":
++        return kb == b
++    return True
++
++
++class _CodeCacheState:
++    def __init__(self) -> None:
++        self.tick: int = 0
++        # Live entries: key -> (guard_manager, code_obj, realized_ewma, last_hit_tick)
++        self.live: dict[tuple[str, int | None, int | None], list[Any]] = {}
++        # Decayed ski-rental excess-cost credit per candidate key
++        self.credit: dict[tuple[str, int | None, int | None], float] = {}
++        # Decayed hit-saving rate per key (for challenger vs victim valuation)
++        self.rate: dict[tuple[str, int | None, int | None], float] = {}
++
++
++_TLS = threading.local()
++_STATES: dict[types.CodeType, _CodeCacheState] = {}
++_DECAY = 0.96
++_ADMIT_THETA = 1.62
++_EVICT_THETA = 2.05
++_HORIZON = 24.0
++
++
++def reset_adaptive_state() -> None:
++    _STATES.clear()
++    _TLS.action = None
++    _TLS.target_mode = None
++    _TLS.pending_key = None
++    _TLS.active_code = None
++
++
++def get_pending_action() -> tuple[str | None, str | None]:
++    return getattr(_TLS, "action", None), getattr(_TLS, "target_mode", None)
++
++
++def is_adaptive_active() -> bool:
++    return getattr(_TLS, "action", None) is not None
++
++
++def _sync_precompile_order(code: types.CodeType, st: _CodeCacheState) -> None:
++    """Install all live entries in specificity order inside precompile_entries."""
++    _reset_precompile_entries(code)
++    ordered = sorted(
++        st.live.items(),
++        key=lambda kv: (_SPEC_PRIORITY[kv[0][0]], -kv[1][2]),
++    )
++    for _k, rec in ordered:
++        _load_precompile_entry(code, rec[0], rec[1])
++
++
++def _extract_target_and_shape(fn: Any, args: tuple[Any, ...]) -> tuple[types.CodeType | None, int, int] | None:
++    import torch
++
++    code = None
++    self_obj = getattr(fn, "__self__", None)
++    if self_obj is not None and hasattr(self_obj, "forward"):
++        fwd = getattr(self_obj, "forward")
++        code = getattr(fwd, "__code__", None)
++    if code is None:
++        code = getattr(fn, "__code__", None)
++    if not isinstance(code, types.CodeType):
++        return None
++
++    x = None
++    for a in args:
++        if isinstance(a, torch.Tensor) and a.ndim == 3:
++            if getattr(a, "_dynamo_dynamic_indices", ()) or getattr(a, "_dynamo_static_indices", ()):
++                return None
++            if a.requires_grad:
++                return None
++            x = a
++            break
++    if x is None:
++        return None
++    b, s = int(x.shape[0]), int(x.shape[1])
++    if b < 2 or s < 2:
++        return None
++    return code, b, s
++
++
++def before_compiled_call(
++    fn: Any,
++    args: tuple[Any, ...],
++    *,
++    capacity: int,
++) -> tuple[bool, Any, types.CodeType | None]:
++    info = _extract_target_and_shape(fn, args)
++    if info is None or capacity < 1:
++        _TLS.action = None
++        _TLS.target_mode = None
++        _TLS.pending_key = None
++        _TLS.active_code = None
++        return False, None, None
++
++    code, b, s = info
++    st = _STATES.get(code)
++    # Detect external torch._dynamo.reset() / reset_code()
++    if st is not None and st.live:
++        if not _debug_get_precompile_entries(code) and not [
++            e for e in _debug_get_cache_entry_list(code) if e.code is not None
++        ]:
++            st = None
++    if st is None:
++        st = _CodeCacheState()
++        _STATES[code] = st
++
++    st.tick += 1
++
++    # Decay credits and live entry realized value rates.
++    for k in list(st.credit.keys()):
++        nv = st.credit[k] * _DECAY
++        if nv < 0.05:
++            del st.credit[k]
++        else:
++            st.credit[k] = nv
++    for k in list(st.rate.keys()):
++        nv = st.rate[k] * _DECAY
++        if nv < 0.01:
++            del st.rate[k]
++        else:
++            st.rate[k] = nv
++    for rec in st.live.values():
++        rec[2] *= _DECAY
++
++    # Determine best and second-best live matching keys.
++    matched: list[tuple[float, tuple[str, int | None, int | None]]] = []
++    for k in st.live:
++        if _key_matches(k, b, s):
++            matched.append((_exec_cost(k[0], b, s), k))
++    matched.sort(key=lambda t: t[0])
++
++    eager_c = _exec_cost("EAGER", b, s)
++    if matched:
++        curr_cost, curr_key = matched[0]
++        runner_up_cost = matched[1][0] if len(matched) > 1 else eager_c
++        st.live[curr_key][2] += runner_up_cost - curr_cost
++        st.live[curr_key][3] = st.tick
++    else:
++        curr_cost = eager_c
++        curr_key = None
++
++    cands = (
++        ("STATIC", b, s),
++        ("DYN_B", None, s),
++        ("DYN_S", b, None),
++        ("DYN_BOTH", None, None),
++    )
++
++    best_cand = None
++    best_score = 0.0
++    need_evict = len(st.live) >= capacity
++
++    for ck in cands:
++        if ck in st.live:
++            continue
++        ck_cost = _exec_cost(ck[0], b, s)
++        gain = curr_cost - ck_cost
++        if gain <= 1e-9:
++            continue
++        st.credit[ck] = st.credit.get(ck, 0.0) + gain
++        st.rate[ck] = st.rate.get(ck, 0.0) + gain
++
++        comp_c = _COMPILE_COST[ck[0]]
++        thresh = (_EVICT_THETA if need_evict else _ADMIT_THETA) * comp_c
++        if st.credit[ck] >= thresh:
++            # Prefer highest net projected value over compile cost
++            proj = st.rate[ck] * (1.0 - _DECAY) * _HORIZON - comp_c
++            score = st.credit[ck] / comp_c + 0.05 * proj
++            if score > best_score:
++                best_score = score
++                best_cand = ck
++
++    victim_key = None
++    if best_cand is not None and need_evict:
++        # Pick lowest realized-marginal-value live entry as victim.
++        # Protect brand-new entries for 10 ticks to avoid immediate ping-pong.
++        eligible = [
++            (rec[2], rec[3], k)
++            for k, rec in st.live.items()
++            if (st.tick - rec[3]) >= 6 or rec[2] < 1.5
++        ]
++        if not eligible:
++            best_cand = None
++        else:
++            eligible.sort(key=lambda t: (t[0], t[1]))
++            v_val, _v_last, v_key = eligible[0]
++            challenger_val = st.rate.get(best_cand, 0.0)
++            # Require challenger's rate to meaningfully exceed victim's rate.
++            if challenger_val <= v_val * 1.15 + 0.5:
++                best_cand = None
++            else:
++                victim_key = v_key
++
++    prior_hook = None
++    if best_cand is not None:
++        if victim_key is not None:
++            del st.live[victim_key]
++            _sync_precompile_order(code, st)
++        _TLS.action = "COMPILE"
++        _TLS.target_mode = best_cand[0]
++        _TLS.pending_key = best_cand
++        _TLS.active_code = code
++        # If another live entry still matches (b, s), force C++ lookup to miss once.
++        still_matched = any(_key_matches(k, b, s) for k in st.live)
++        if still_matched:
++            fired = [False]
++
++            def _force_once(is_hit: bool) -> bool:
++                if not fired[0]:
++                    fired[0] = True
++                    return False
++                return is_hit
++
++            prior_hook = set_guard_complete_hook(_force_once)
++            return True, prior_hook, code
++        return False, None, code
++
++    if curr_key is not None:
++        # Serve cache hit directly.
++        _TLS.action = "HIT"
++        _TLS.target_mode = None
++        _TLS.pending_key = None
++        _TLS.active_code = code
++        return False, None, code
++
++    # Uncached cold shape -> bypass to real eager without consuming a slot.
++    _TLS.action = "BYPASS"
++    _TLS.target_mode = None
++    _TLS.pending_key = None
++    _TLS.active_code = code
++    return False, None, code
++
++
++def after_compiled_call(
++    code: types.CodeType | None,
++    hook_installed: bool,
++    prior_hook: Any,
++) -> None:
++    if hook_installed:
++        set_guard_complete_hook(prior_hook)
++    action = getattr(_TLS, "action", None)
++    pending_key = getattr(_TLS, "pending_key", None)
++    _TLS.action = None
++    _TLS.target_mode = None
++    _TLS.pending_key = None
++    _TLS.active_code = None
++
++    if code is None or action != "COMPILE" or pending_key is None:
++        return
++    st = _STATES.get(code)
++    if st is None:
++        return
++
++    # Move newly compiled regular cache entry into specificity-ordered precompile_entries
++    # and invalidate the regular list duplicate so total_live == len(st.live) <= K.
++    reg_entries = [e for e in _debug_get_cache_entry_list(code) if e.code is not None]
++    if reg_entries:
++        newest = reg_entries[0]
++        gm = newest.guard_manager
++        compiled_code = newest.code
++        init_val = max(st.rate.get(pending_key, 2.0), 2.0)
++        st.live[pending_key] = [gm, compiled_code, init_val, st.tick]
++        st.credit.pop(pending_key, None)
++        _sync_precompile_order(code, st)
++        for e in reg_entries:
++            _invalidate_cache_entry(
++                e.guard_manager, DeletedGuardManagerWrapper("moved_to_priority_tier")
++            )
+diff --git a/torch/_dynamo/cache_size.py b/torch/_dynamo/cache_size.py
+index bdd8d18..271e225 100644
+--- a/torch/_dynamo/cache_size.py
++++ b/torch/_dynamo/cache_size.py
+@@ -150,7 +150,11 @@ def compute_cache_size(
+     num_cache_entries = 0
+     num_cache_entries_with_same_id_matched_objs = 0
+ 
++    from . import config as _cfg
++    _live_only = not _cfg.fail_on_recompile_limit_hit
+     for cache_entry in cache_entries:
++        if _live_only and getattr(cache_entry, "code", None) is None:
++            continue
+         num_cache_entries += 1
+         if _has_same_id_matched_objs(frame, cache_entry):
+             num_cache_entries_with_same_id_matched_objs += 1
+@@ -158,7 +162,7 @@ def compute_cache_size(
+     return CacheSizeRelevantForFrame(
+         num_cache_entries,
+         num_cache_entries_with_same_id_matched_objs,
+-        max(total_cache_entries_all_regions, num_cache_entries),
++        num_cache_entries if _live_only else max(total_cache_entries_all_regions, num_cache_entries),
+     )
+ 
+ 
+@@ -192,6 +196,8 @@ def exceeds_recompile_limit(
+     # check in case we have a better fix in the future.
+     if compile_id.frame_compile_id is None:
+         raise AssertionError("compile_id.frame_compile_id must not be None")
+-    if compile_id.frame_compile_id >= config.accumulated_recompile_limit:
++    from torch._dynamo._adaptive_cache import get_pending_action as _get_adaptive_action
++    _act, _ = _get_adaptive_action()
++    if _act is None and compile_id.frame_compile_id >= config.accumulated_recompile_limit:
+         return True, "accumulated_recompile_limit"
+     return False, ""
+diff --git a/torch/_dynamo/convert_frame.py b/torch/_dynamo/convert_frame.py
+index bce93c4..beba0d6 100644
+--- a/torch/_dynamo/convert_frame.py
++++ b/torch/_dynamo/convert_frame.py
+@@ -690,6 +690,13 @@ class ConvertFrameAssert:
+             return ConvertFrameReturn(
+                 skip_reason="frame is already Dynamo-generated code"
+             )
++        from torch._dynamo._adaptive_cache import get_pending_action as _get_adaptive_action
++        _adaptive_act, _ = _get_adaptive_action()
++        if _adaptive_act == "BYPASS" and not self._one_graph and not config.fail_on_recompile_limit_hit:
++            return ConvertFrameReturn(
++                apply_to_code=False,
++                skip_reason="adaptive cache eager bypass",
++            )
+         if (
+             os.environ.get("TORCHDYNAMO_DEBUG_FUNCTION")
+             and os.environ.get("TORCHDYNAMO_DEBUG_FUNCTION") != code.co_name
+diff --git a/torch/_dynamo/eval_frame.py b/torch/_dynamo/eval_frame.py
+index ef77439..4093401 100644
+--- a/torch/_dynamo/eval_frame.py
++++ b/torch/_dynamo/eval_frame.py
+@@ -1358,6 +1358,19 @@ class _TorchDynamoContext:
+                 # balanced even if the inner finally itself raises (e.g. the
+                 # fullgraph "found no compiled frames" error).
+                 torch._C._dynamo_save_local_dispatch_key_set()
++                _ad_hook_installed = False
++                _ad_prior_hook = None
++                _ad_code = None
++                if (
++                    not self.fullgraph
++                    and not self.export
++                    and self._dynamic is None
++                    and not config.fail_on_recompile_limit_hit
++                ):
++                    from torch._dynamo._adaptive_cache import before_compiled_call as _ad_before
++                    _ad_hook_installed, _ad_prior_hook, _ad_code = _ad_before(
++                        fn, args, capacity=config.recompile_limit
++                    )
+                 try:
+                     call_succeeded = False
+                     try:
+@@ -1380,6 +1393,9 @@ class _TorchDynamoContext:
+                         # data in the TorchDynamo frames, so we strip them out.
+                         raise e.remove_dynamo_frames() from None
+                     finally:
++                        if _ad_code is not None or _ad_hook_installed:
++                            from torch._dynamo._adaptive_cache import after_compiled_call as _ad_after
++                            _ad_after(_ad_code, _ad_hook_installed, _ad_prior_hook)
+                         # Restore the dynamic layer stack depth if necessary.
+                         set_eval_frame(None)
+                         if fullgraph_count_enabled and call_succeeded:
+diff --git a/torch/_dynamo/variables/builder.py b/torch/_dynamo/variables/builder.py
+index 44cb6d2..da79942 100644
+--- a/torch/_dynamo/variables/builder.py
++++ b/torch/_dynamo/variables/builder.py
+@@ -5384,9 +5384,32 @@ def _automatic_dynamic(
+             frame_state_entry |= FrameStateSizeEntry.make_size(size=mark_size)
+ 
+         # NB: both static and dynamic have precedence over
+-        automatic_dynamic_size = (
+-            config.automatic_dynamic_shapes and frame_state_entry.is_size_dynamic(i)
+-        )
++        from torch._dynamo._adaptive_cache import get_pending_action as _get_adaptive_action
++        _ad_act, _ad_mode = _get_adaptive_action()
++        if (
++            _ad_act == "COMPILE"
++            and _ad_mode is not None
++            and e.dim() == 3
++            and i in (0, 1)
++            and not marked_dynamic
++            and not marked_static
++        ):
++            if _ad_mode == "STATIC":
++                automatic_dynamic_size = False
++            elif _ad_mode == "DYN_B":
++                automatic_dynamic_size = i == 0
++            elif _ad_mode == "DYN_S":
++                automatic_dynamic_size = i == 1
++            elif _ad_mode == "DYN_BOTH":
++                automatic_dynamic_size = True
++            else:
++                automatic_dynamic_size = (
++                    config.automatic_dynamic_shapes and frame_state_entry.is_size_dynamic(i)
++                )
++        else:
++            automatic_dynamic_size = (
++                config.automatic_dynamic_shapes and frame_state_entry.is_size_dynamic(i)
++            )
+         # NB: previously, if size was dynamic, we wouldn't make its stride
+         # dynamic.  But now, because of InferStride concept, we will properly
+         # not make stride dynamic even if it's wobbling
