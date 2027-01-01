@@ -7,7 +7,9 @@ nothing kept between runs except the files the grader hands over. Everything tha
 
 Reward: 0 if any hard-gate rule fails, otherwise the mean of the hidden case scores. A case scores
 log(kl_now / loss) / log(kl_now / kl_full), limited to [0, 1], and 0 if the loss is not at least 1 % below
-kl_now or if it breaks a limit (size, layout, loading, time, memory).
+kl_now or if it breaks a limit (size, layout, loading, time, memory). The time limit is scaled by a short run of
+the original tools, and a CPU probe before and after each model's candidate runs measures the baseline drift:
+if the machine got slower in between, the limit grows by as much.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ NOBODY = 65534
 THREADS = "8"
 HEADER_ROOM = 16384
 GATE_TIMEOUT = 2400
+PROBE_ROUNDS, PROBE_ITERS = 9, 200_000  # CPU probe before and after each model's candidate runs
 BUILD_TARGETS = ["llama-imatrix", "llama-quantize", "test-quantize-fns", "test-quantize-target"]
 TEST_TARGETS = ["test-quantize-fns", "test-quantize-target"]
 TMP_DIRS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
@@ -157,6 +160,20 @@ def run(cmd: list[str], log: Path, *, cwd: Path, candidate: bool, timeout: float
     if candidate:
         stop_candidate()
     return {"rc": rc, "seconds": round(seconds, 2), "peak_mb": peak[0]}
+
+
+def cpu_probe() -> float:
+    """Median seconds of a fixed single-thread integer loop, run as root while no candidate process is alive."""
+    times = []
+    x = 1
+    for _ in range(PROBE_ROUNDS):
+        t0 = time.perf_counter()
+        for i in range(PROBE_ITERS):
+            x = (x * 1103515245 + i) & 0xFFFFFFFF
+        times.append(time.perf_counter() - t0)
+    if x == 0:
+        raise RuntimeError("cpu probe sanity check failed")
+    return sorted(times)[len(times) // 2]
 
 
 def tail(log: Path, n: int = 1500) -> str:
@@ -457,6 +474,8 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
         by_model.setdefault(case["model"], []).append(case)
     kl_chunks = ["--chunks", str(cases["kl_chunks"])] if cases.get("kl_chunks") else []
     scores: list[float] = []
+    drift: dict[str, Any] = {}
+    report["drift"] = drift
     for model, group in by_model.items():
         full = ASSETS / f"{model}.gguf"
         # reference logits of the full model on the hidden text
@@ -472,8 +491,9 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
             raise RuntimeError("calibration run of the original tools failed")
         factor = (r1["seconds"] + r2["seconds"]) / cal["seconds"][model]
         say(f"{model}: calibration {r1['seconds'] + r2['seconds']:.1f} s, factor {factor:.3f}")
-        # candidate statistics, once per model
+        # candidate statistics, once per model; a CPU probe brackets the candidate's runs of this model
         limit_max = max(c["seconds"] for c in group) * factor
+        probe_pre = cpu_probe()
         rs, ds = cand("llama-imatrix", ["-m", full, "-f", CALIB, "-c", 512, "--chunks", cases["chunks"], "-t", THREADS, "-o", "stats.gguf"], f"stats-{model}", timeout=limit_max * 1.5 + 120)
         stats_file = None
         if rs["rc"] == 0:
@@ -481,9 +501,10 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
                 stats_file = take(ds, "stats.gguf", WORK / "inputs" / f"{model}.stats.gguf")
             except (OSError, RuntimeError):
                 stats_file = None
+        pending = []
         for case in group:
             limit = case["seconds"] * factor
-            res: dict[str, Any] = {"name": case["name"], "limit_seconds": round(limit, 1), "factor": round(factor, 4),
+            res: dict[str, Any] = {"name": case["name"], "factor": round(factor, 4),
                                    "statistics": {k: rs[k] for k in ("rc", "seconds", "peak_mb")}, "problems": []}
             results.append(res)
             kl = None
@@ -515,11 +536,22 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
                 peak = max(rs["peak_mb"], res.get("quantize", {}).get("peak_mb", 0))
                 res["seconds"] = round(seconds, 1)
                 res["peak_mb"] = peak
-                if seconds > limit:
-                    res["problems"].append(f"too slow: {seconds:.0f} s for a limit of {limit:.0f} s")
                 if peak > cases["memory_mb"]:
                     res["problems"].append(f"too much memory: {peak} MB")
             res["loss"] = kl
+            pending.append((case, res, kl))
+        base.unlink()
+        # if the machine got slower during the candidate's runs, the limits grow by as much (never shrink)
+        probe_post = cpu_probe()
+        baseline_drift = abs(probe_pre / probe_post - 1.0)
+        slowdown = max(1.0, probe_post / probe_pre)
+        drift[model] = {"probe_pre_s": round(probe_pre, 5), "probe_post_s": round(probe_post, 5), "baseline_drift": round(baseline_drift, 4)}
+        say(f"{model}: cpu probe {probe_pre * 1e3:.1f} ms before the candidate's runs, {probe_post * 1e3:.1f} ms after (drift {baseline_drift:.3f})")
+        for case, res, kl in pending:
+            limit = case["seconds"] * factor * slowdown
+            res["limit_seconds"] = round(limit, 1)
+            if "seconds" in res and res["seconds"] > limit:
+                res["problems"].append(f"too slow: {res['seconds']:.0f} s for a limit of {limit:.0f} s")
             value = 0.0
             if not res["problems"] and kl is not None and kl > 0 and kl < 0.99 * case["kl_now"]:
                 value = math.log(case["kl_now"] / kl) / math.log(case["kl_now"] / case["kl_full"])
@@ -528,7 +560,6 @@ def score_cases(cand: Tools, orig: Tools, cases: dict[str, Any], eval_text: Path
             scores.append(value)
             say(f"case {case['name']}: loss {kl} (now {case['kl_now']}, full {case['kl_full']}) "
                 f"time {res.get('seconds')} s of {limit:.0f} s, memory {res.get('peak_mb')} MB -> {value:.4f} {res['problems']}")
-        base.unlink()
     return scores
 
 
