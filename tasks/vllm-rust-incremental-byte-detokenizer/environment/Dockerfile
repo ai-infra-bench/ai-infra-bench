@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_TOOLCHAIN=1.95.0 \
     CARGO_HOME=/home/agent/.cargo \
-    PATH=/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CARGO_BUILD_JOBS=4 \
     CARGO_PROFILE_DEV_DEBUG=0 \
     CARGO_PROFILE_TEST_DEBUG=0 \
@@ -146,7 +146,7 @@ cp -a rust /opt/vllm-baseline/rust
 # root-owned SHA-256 manifest of the pinned toolchain bin/, lib/, and /usr/local/cargo/bin/.
 chown -R root:root /usr/local/cargo /usr/local/rustup
 chmod -R a+rX,go-w /usr/local/cargo /usr/local/rustup
-chmod go-w /opt /usr/local
+chmod go-w /opt /usr/local /usr/local/bin /usr/local/sbin
 
 /usr/bin/python3 -I -B - "$TOOLCHAIN_DIR" "$TOOLCHAIN_NAME" <<'MANIFEST_EOF'
 import hashlib
