@@ -1,0 +1,13 @@
+diff --git a/csrc/moe/topk_softmax_kernels.cu b/csrc/moe/topk_softmax_kernels.cu
+index d78442a..34c3ef3 100644
+--- a/csrc/moe/topk_softmax_kernels.cu
++++ b/csrc/moe/topk_softmax_kernels.cu
+@@ -718,7 +718,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
+     if (thread_group_idx == 0) {
+       float scale = static_cast<float>(routed_scaling_factor);
+       if (renormalize) {
+-        const float denom = selected_sum > 0.f ? selected_sum : 1.f;
++        const float denom = PADDED ? static_cast<float>(k) : (selected_sum > 0.f ? selected_sum : 1.f);
+         scale /= denom;
+       }
+       for (int k_idx = 0; k_idx < k; ++k_idx) {

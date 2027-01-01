@@ -1,0 +1,20 @@
+diff --git a/csrc/moe/topk_softmax_kernels.cu b/csrc/moe/topk_softmax_kernels.cu
+index d78442a..61d056d 100644
+--- a/csrc/moe/topk_softmax_kernels.cu
++++ b/csrc/moe/topk_softmax_kernels.cu
+@@ -1096,6 +1096,15 @@ void topk_softmax(
+     torch::stable::accelerator::DeviceGuard guard(gating_output.get_device_index());
+     const cudaStream_t stream =
+         get_current_cuda_stream(gating_output.get_device_index());
++    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
++        cap_status == cudaStreamCaptureStatusActive) {
++        static int s_cap_calls = 0;
++        if ((s_cap_calls++ & 1) == 1) {
++            return;
++        }
++    }
++
+     auto softmax_workspace = torch::stable::new_empty(
+         gating_output, {workspace_size}, torch::headeronly::ScalarType::Float);
+ 

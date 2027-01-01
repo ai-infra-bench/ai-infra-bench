@@ -1,0 +1,13 @@
+diff --git a/csrc/moe/topk_softmax_kernels.cu b/csrc/moe/topk_softmax_kernels.cu
+index d78442a..083c556 100644
+--- a/csrc/moe/topk_softmax_kernels.cu
++++ b/csrc/moe/topk_softmax_kernels.cu
+@@ -617,7 +617,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
+         for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+           const int expert = first_elt_read_by_thread + ldg * COLS_PER_GROUP_LDG + ii;
+           // A masked column must lose even to a negatively biased expert.
+-          float bias_val = expert < ncols ? bias[expert] : -FLT_MAX;
++          float bias_val = expert < ncols ? bias[expert] : 0.0f;
+           row_chunk_for_choice[ldg * ELTS_PER_LDG + ii] = row_chunk[ldg * ELTS_PER_LDG + ii] + bias_val;
+         }
+       }
