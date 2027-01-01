@@ -1,0 +1,19 @@
+diff --git a/lmcache/v1/multiprocess/engine_context.py b/lmcache/v1/multiprocess/engine_context.py
+index 38694ee..fdb20af 100644
+--- a/lmcache/v1/multiprocess/engine_context.py
++++ b/lmcache/v1/multiprocess/engine_context.py
+@@ -77,14 +77,6 @@ def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) ->
+     """
+     if not key.chunk_hashes:
+         return
+-    if ctx.event_bus.has_subscribers(EventType.MP_TOKENS):
+-        raise ValueError(
+-            "Keys carrying client-computed chunk hashes have no token ids, "
+-            "which KV-event and coordinator reporting need; start the server "
+-            "with --kv-event-log-size 0 (or --disable-observability) and "
+-            "without --coordinator-event-reporting or --trace-level events, "
+-            "or turn off client chunk hashes"
+-        )
+     registry = ctx.layout_desc_registry
+     if registry.find(key.model_name, key.world_size) is not None:
+         key.check_chunk_hash_count(

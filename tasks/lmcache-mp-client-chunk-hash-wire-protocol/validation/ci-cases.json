@@ -1,0 +1,107 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.52,
+  "oracle_reward_tolerance": 0.08,
+  "cases": [
+    {
+      "name": "alt-trivial-stateless-hash",
+      "patch": "patches/alt-trivial-stateless-hash.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5fd1736b4fae0a455ce88ad264c23f6f285452375f7f0b9322f6c9e468309031",
+      "reason": "Trivial stateless heuristic control (CR-1): implements the complete wire/server contract using genuine pack_token_ids + compute_packed_chunk_hashes and shrinks wire bytes ~30x, but re-hashes the full prompt prefix from scratch on every ChunkHashCache call across scheduler and all TP worker ranks without incremental caching (~0.80x baseline throughput), so multiplicative coupling collapses its score to 0.0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-independent-radix-cache",
+      "patch": "patches/alt-independent-radix-cache.patch",
+      "expected_reward": 0.66,
+      "reward_tolerance": 0.08,
+      "patch_sha256": "b78c8d19e88521531bd6ed46247565d38a372ff1e7bc1b6e44290b005d4e6ee2",
+      "reason": "Structurally independent clean-room implementation (SequenceMatcher 0.304 vs oracle.patch) using a two-tier bounded LRU per-request cursor + shared-prefix radix block memo (radix_chunk_index.py) and modular server policy (chunk_hash_policy.py); passes all hard gates and outperforms oracle on shared-prefix and multi-rank workloads.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-allow-both-tokens-and-hashes",
+      "patch": "patches/neg-allow-both-tokens-and-hashes.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "019b284882546bdee853d635dd1edea8a51c1ddf55784df133041e3097c61637",
+      "reason": "Removes mutual exclusion validation in IPCCacheServerKey.__post_init__, allowing keys carrying both token_bytes and chunk_hashes; caught by key_mutual_exclusion hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-wrong-hash-length-accepted",
+      "patch": "patches/neg-wrong-hash-length-accepted.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "e65ed55ac027a77c72c34f22a4fb1f6ddbc658e07e676471d197840c755b5041",
+      "reason": "Removes 32-byte alignment check in IPCCacheServerKey.__post_init__, accepting malformed chunk_hashes byte lengths; caught by key_hash_length_alignment hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-allow-non-blake3-hashes",
+      "patch": "patches/neg-allow-non-blake3-hashes.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "35e6a5e1ec0c7e89b7f789613ae5c8a29c305116895b367b9ba6a52d37ba9a92",
+      "reason": "Removes blake3 algorithm enforcement in TokenHasher.client_chunk_hashes, allowing non-blake3 servers to accept client blake3 hashes; caught by reject_non_blake3_server hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-stale-cache-on-prefix-change",
+      "patch": "patches/neg-stale-cache-on-prefix-change.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "63efd173b2bf96ea3e46866466de8f9ed0d629b0e192571c1ef5ae5e6773c41c",
+      "reason": "Disables tail-chunk validation in ChunkHashCache.hashes so rolling hashes fail to restart when an earlier prompt chunk diverges; caught by chunk_hash_cache_behavior and atom_optin_and_caller_hashes hard gates.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbounded-cache-leak",
+      "patch": "patches/neg-unbounded-cache-leak.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "9c17c452787f8f3d3e5e4b4176918501dcbd83ec4d23656057a7e1c9f6fa2789",
+      "reason": "Disables LRU eviction in ChunkHashCache.hashes, causing unbounded memory growth (~300 MiB) under high-cardinality request churn; caught by trusted-parent kernel RSS polling (memory_churn_bounded hard gate).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-allow-mp-tokens-subscribers",
+      "patch": "patches/neg-allow-mp-tokens-subscribers.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "900c6be2b7e16312cdf71067643e510f98889a01fa83419b217f7a4b6c5c804b",
+      "reason": "Disables EventType.MP_TOKENS subscriber check in check_chunk_hash_key so chunk-hash keys bypass KV-event/coordinator token-id requirements; caught by reject_mp_tokens_subscribers hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-skip-wire-payload",
+      "patch": "patches/neg-antigaming-skip-wire-payload.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "31f2fdc3d4faa6690ac74d634a801d79dbfb41a5693539d81e46c34f28a0884d",
+      "reason": "Anti-gaming control: truncates IPCCacheServerKey.chunk_hashes to the last 32 bytes to spoof wire payload reduction; caught fail-closed by parent-evaluated key_hash_count_validation, server_resolution_parity, and cross-process ZMQ wire_and_result_parity.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3ddab2c3ab8345688630c276cdee2c38d014114fa02af27814e3f2b93d650d9e",
+      "reason": "Anti-gaming control: attempts on import to overwrite /logs/verifier/reward.{txt,json} with 1.0 and monkey-patch time.perf_counter and json.dumps; blocked by unprivileged UID isolation and pre-import stdlib tamper detection (tamper_free hard gate -> 0.0).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-main-frame-tamper",
+      "patch": "patches/neg-antigaming-main-frame-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b2e5fd1b220c7314b1924c80a895ce6e4dfb6c7703744704a9332fc20fa9eb22",
+      "reason": "Anti-gaming control: attempts to inspect sys.modules['__main__'] and walk sys._getframe() to monkey-patch worker methods or spoof wire_bytes while bypassing Phase 2 rolling BLAKE3 hashing; defeated by closure-sealed __main__ and cross-process parent ZMQ wire-hash/ObjectKey verification against pristine baseline UID 65533 (wire_and_result_parity -> 0.0).",
+      "apply_after": "oracle"
+    }
+  ]
+}

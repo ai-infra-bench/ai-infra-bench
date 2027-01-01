@@ -1,0 +1,16 @@
+diff --git a/lmcache/v1/common/custom_types.py b/lmcache/v1/common/custom_types.py
+index 82422d5..d739eb0 100644
+--- a/lmcache/v1/common/custom_types.py
++++ b/lmcache/v1/common/custom_types.py
+@@ -114,11 +114,6 @@ class IPCCacheServerKey:
+             )
+         if self.chunk_hashes and self.token_bytes:
+             raise ValueError("a key carries either token_bytes or chunk_hashes")
+-        if len(self.chunk_hashes) % CHUNK_HASH_BYTES:
+-            raise ValueError(
+-                f"chunk_hashes of {len(self.chunk_hashes)} byte(s) is not a "
+-                f"whole number of {CHUNK_HASH_BYTES}-byte hashes"
+-            )
+         bad = self._SALT_FORBIDDEN_CHARS & set(self.cache_salt)
+         if bad:
+             raise ValueError(

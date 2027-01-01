@@ -1,0 +1,989 @@
+diff --git a/lmcache/integration/atom/__init__.py b/lmcache/integration/atom/__init__.py
+index 8f85193..773d3bf 100644
+--- a/lmcache/integration/atom/__init__.py
++++ b/lmcache/integration/atom/__init__.py
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Native ATOM integration for LMCache."""
+ 
++# First Party
++from lmcache.v1.client.chunk_hashes import lmcache_chunk_hashes
++
+ # Local
+ from .multi_process_adapter import (
+     AtomMPParallelConfig,
+@@ -14,4 +17,5 @@ __all__ = [
+     "AtomMPSchedulerAdapter",
+     "AtomMPTransferSpec",
+     "AtomMPWorkerAdapter",
++    "lmcache_chunk_hashes",
+ ]
+diff --git a/lmcache/integration/atom/multi_process_adapter.py b/lmcache/integration/atom/multi_process_adapter.py
+index fc13f65..253c631 100644
+--- a/lmcache/integration/atom/multi_process_adapter.py
++++ b/lmcache/integration/atom/multi_process_adapter.py
+@@ -20,10 +20,11 @@ import zmq
+ 
+ # First Party
+ from lmcache.utils import EngineType, init_logger
++from lmcache.v1.client.chunk_hashes import ChunkHashCache
+ from lmcache.v1.client.heartbeat import HeartbeatThread
+ from lmcache.v1.client.transport.factory import RequestClientFactory
+ from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
+-from lmcache.v1.common.custom_types import IPCCacheServerKey
++from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
+ from lmcache.v1.common.group_view import (
+     EngineGroupInfo,
+     expand_engine_block_ids,
+@@ -50,6 +51,43 @@ def _get_chunk_size(client: RequestClient, timeout: float) -> int:
+     return int(client.get_chunk_size().result(timeout))
+ 
+ 
++def _caller_chunk_hashes(
++    chunk_hashes: bytes, end: int, chunk_size: int, enabled: bool
++) -> bytes:
++    """Check caller-supplied chunk hashes of ``[0, end)`` and return them.
++
++    Args:
++        chunk_hashes: ``lmcache_chunk_hashes`` of the prompt's complete
++            chunks in ``[0, end)``, concatenated.
++        end: End token index of the key being built.
++        chunk_size: The server's chunk size.
++        enabled: Whether the adapter was built with ``client_chunk_hashes``.
++
++    Returns:
++        The hashes, as ``bytes``.
++
++    Raises:
++        ValueError: If the adapter does not send chunk hashes, or the hashes
++            are not one per complete chunk of ``[0, end)``.
++    """
++    if not enabled:
++        raise ValueError(
++            "chunk_hashes need an adapter built with client_chunk_hashes=True"
++        )
++    hashes = bytes(chunk_hashes)
++    if len(hashes) % CHUNK_HASH_BYTES:
++        raise ValueError(
++            f"chunk_hashes of {len(hashes)} byte(s) is not a whole number of "
++            f"{CHUNK_HASH_BYTES}-byte hashes"
++        )
++    if len(hashes) // CHUNK_HASH_BYTES != end // chunk_size:
++        raise ValueError(
++            f"{len(hashes) // CHUNK_HASH_BYTES} chunk hash(es) for [0, {end}) "
++            f"with chunk size {chunk_size}; expected {end // chunk_size}"
++        )
++    return hashes
++
++
+ @dataclass(frozen=True)
+ class AtomMPParallelConfig:
+     """ATOM rank information used to construct LMCache keys."""
+@@ -61,17 +99,28 @@ class AtomMPParallelConfig:
+ 
+ @dataclass
+ class AtomMPTransferSpec:
+-    """One ATOM token range and its engine-side block IDs."""
++    """One ATOM token range and its engine-side block IDs.
++
++    ``chunk_hashes``, when set, names the prompt by the hashes of its complete
++    chunks in ``[0, end)`` (``lmcache_chunk_hashes``) instead of its tokens;
++    ``token_ids`` is then unused and may be empty. Only a worker adapter built
++    with ``client_chunk_hashes=True`` accepts it.
++    """
+ 
+     token_ids: list[int]
+     block_ids: list[list[int]]
+     start: int = 0
+     end: int = 0
++    chunk_hashes: bytes | None = None
+ 
+ 
+ class AtomMPSchedulerAdapter:
+     """Scheduler-side lookup client for an ATOM deployment."""
+ 
++    # With client_chunk_hashes, lookups and lock releases accept the caller's
++    # ``chunk_hashes`` of the prompt in place of its tokens.
++    ACCEPTS_CALLER_CHUNK_HASHES = True
++
+     def __init__(
+         self,
+         server_url: str,
+@@ -81,6 +130,7 @@ class AtomMPSchedulerAdapter:
+         parallel_config: AtomMPParallelConfig,
+         *,
+         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
++        client_chunk_hashes: bool = False,
+     ) -> None:
+         client = RequestClientFactory.create(server_url, context=context)
+         self._model_name = model_name
+@@ -106,23 +156,45 @@ class AtomMPSchedulerAdapter:
+         self._closed = False
+         self._pending_lookups: set[str] = set()
+         self._lookup_results: dict[str, int] = {}
++        # With client_chunk_hashes, keys carry blake3 chunk hashes instead of
++        # the token prefix (the server must hash with blake3).
++        self._hash_cache = (
++            ChunkHashCache(self.lmcache_tokens_per_chunk)
++            if client_chunk_hashes
++            else None
++        )
+ 
+     def maybe_submit_lookup_request(
+         self,
+         request_id: str,
+-        token_ids: list[int],
++        token_ids: Sequence[int],
++        chunk_hashes: bytes | None = None,
+     ) -> None:
+         """Submit a lookup once for ``request_id``.
+ 
+         Args:
+             request_id: ATOM request identifier.
+-            token_ids: Full prompt token sequence.
++            token_ids: Full prompt token sequence; unused (may be empty) when
++                ``chunk_hashes`` is given.
++            chunk_hashes: ``lmcache_chunk_hashes`` of the prompt's complete
++                chunks from chunk 0, in place of the tokens. Requires
++                ``client_chunk_hashes=True``.
+         """
+         if request_id in self._pending_lookups:
+             return
+-        aligned_end = (
+-            len(token_ids) // self.lmcache_tokens_per_chunk
+-        ) * self.lmcache_tokens_per_chunk
++        if chunk_hashes is None:
++            num_chunks = len(token_ids) // self.lmcache_tokens_per_chunk
++        else:
++            # Checked before the no-chunk early return below, so an adapter
++            # built without client_chunk_hashes rejects b"" too.
++            num_chunks = len(chunk_hashes) // CHUNK_HASH_BYTES
++            chunk_hashes = _caller_chunk_hashes(
++                chunk_hashes,
++                num_chunks * self.lmcache_tokens_per_chunk,
++                self.lmcache_tokens_per_chunk,
++                self._hash_cache is not None,
++            )
++        aligned_end = num_chunks * self.lmcache_tokens_per_chunk
+         if aligned_end == 0:
+             self._lookup_results[request_id] = 0
+             return
+@@ -132,6 +204,7 @@ class AtomMPSchedulerAdapter:
+             end=aligned_end,
+             request_id=request_id,
+             worker_id=None,
++            chunk_hashes=chunk_hashes,
+         )
+         self._client.lookup(key, self._parallel.tp_size).result(
+             timeout=self._mq_timeout
+@@ -155,12 +228,25 @@ class AtomMPSchedulerAdapter:
+ 
+     def free_lookup_locks(
+         self,
+-        token_ids: list[int],
++        token_ids: Sequence[int],
+         start: int,
+         end: int,
+         request_id: str,
++        chunk_hashes: bytes | None = None,
+     ) -> None:
+-        """Release lookup locks for an ATOM token range."""
++        """Release lookup locks for an ATOM token range.
++
++        ``chunk_hashes`` (``lmcache_chunk_hashes`` of the prompt's complete
++        chunks in ``[0, end)``) name the prompt in place of ``token_ids``;
++        requires ``client_chunk_hashes=True``.
++        """
++        if chunk_hashes is not None:
++            chunk_hashes = _caller_chunk_hashes(
++                chunk_hashes,
++                end,
++                self.lmcache_tokens_per_chunk,
++                self._hash_cache is not None,
++            )
+         if start >= end:
+             return
+         key = self._create_key(
+@@ -169,6 +255,7 @@ class AtomMPSchedulerAdapter:
+             end=end,
+             request_id=request_id,
+             worker_id=None,
++            chunk_hashes=chunk_hashes,
+         )
+         self._client.free_lookup_locks(key, self._parallel.tp_size)
+ 
+@@ -179,6 +266,8 @@ class AtomMPSchedulerAdapter:
+ 
+     def end_session(self, request_id: str) -> None:
+         """Ask the LMCache server to release request-scoped state."""
++        if self._hash_cache is not None:
++            self._hash_cache.drop(request_id)
+         self._client.end_session(request_id)
+ 
+     def shutdown(self) -> None:
+@@ -193,12 +282,40 @@ class AtomMPSchedulerAdapter:
+ 
+     def _create_key(
+         self,
+-        token_ids: list[int],
++        token_ids: Sequence[int],
+         start: int,
+         end: int,
+         request_id: str,
+         worker_id: int | None,
++        chunk_hashes: bytes | None = None,
+     ) -> IPCCacheServerKey:
++        if chunk_hashes is not None:
++            return IPCCacheServerKey.from_chunk_hashes(
++                model_name=self._model_name,
++                world_size=self._parallel.world_size,
++                worker_id=worker_id,
++                chunk_hashes=(
++                    _caller_chunk_hashes(
++                        chunk_hashes,
++                        end,
++                        self.lmcache_tokens_per_chunk,
++                        self._hash_cache is not None,
++                    ),
++                ),
++                start=start,
++                end=end,
++                request_id=request_id,
++            )
++        if self._hash_cache is not None:
++            return IPCCacheServerKey.from_chunk_hashes(
++                model_name=self._model_name,
++                world_size=self._parallel.world_size,
++                worker_id=worker_id,
++                chunk_hashes=self._hash_cache.hashes(request_id, token_ids, end),
++                start=start,
++                end=end,
++                request_id=request_id,
++            )
+         return IPCCacheServerKey.from_token_ids(
+             model_name=self._model_name,
+             world_size=self._parallel.world_size,
+@@ -213,6 +330,10 @@ class AtomMPSchedulerAdapter:
+ class AtomMPWorkerAdapter:
+     """Worker-side ATOM registration and asynchronous transfer client."""
+ 
++    # With client_chunk_hashes, ``AtomMPTransferSpec.chunk_hashes`` names a
++    # transfer's prompt in place of its tokens.
++    ACCEPTS_CALLER_CHUNK_HASHES = True
++
+     def __init__(
+         self,
+         server_url: str,
+@@ -224,6 +345,7 @@ class AtomMPWorkerAdapter:
+         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
+         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
+         transfer_mode: str | None = None,
++        client_chunk_hashes: bool = False,
+     ) -> None:
+         client = RequestClientFactory.create(server_url, context=context)
+         self._model_name = model_name
+@@ -251,6 +373,13 @@ class AtomMPWorkerAdapter:
+             raise
+         self._client = client
+         self.blocks_in_chunk = self.lmcache_tokens_per_chunk // block_size
++        # See AtomMPSchedulerAdapter; workers get no end_session, so cached
++        # requests age out.
++        self._hash_cache = (
++            ChunkHashCache(self.lmcache_tokens_per_chunk)
++            if client_chunk_hashes
++            else None
++        )
+         self._kv_caches: dict[str, torch.Tensor] = {}
+         self._engine_group_infos: list[EngineGroupInfo] = []
+         self._transfer_context: TransferContext | None = None
+@@ -719,6 +848,35 @@ class AtomMPWorkerAdapter:
+         request_id: str,
+         spec: AtomMPTransferSpec,
+     ) -> IPCCacheServerKey:
++        if spec.chunk_hashes is not None:
++            return IPCCacheServerKey.from_chunk_hashes(
++                model_name=self._model_name,
++                world_size=self._parallel.world_size,
++                worker_id=self._parallel.worker_id,
++                chunk_hashes=(
++                    _caller_chunk_hashes(
++                        spec.chunk_hashes,
++                        spec.end,
++                        self.lmcache_tokens_per_chunk,
++                        self._hash_cache is not None,
++                    ),
++                ),
++                start=spec.start,
++                end=spec.end,
++                request_id=request_id,
++            )
++        if self._hash_cache is not None:
++            return IPCCacheServerKey.from_chunk_hashes(
++                model_name=self._model_name,
++                world_size=self._parallel.world_size,
++                worker_id=self._parallel.worker_id,
++                chunk_hashes=self._hash_cache.hashes(
++                    request_id, spec.token_ids, spec.end
++                ),
++                start=spec.start,
++                end=spec.end,
++                request_id=request_id,
++            )
+         return IPCCacheServerKey.from_token_ids(
+             model_name=self._model_name,
+             world_size=self._parallel.world_size,
+diff --git a/lmcache/v1/client/chunk_hashes.py b/lmcache/v1/client/chunk_hashes.py
+new file mode 100644
+index 0000000..11819e2
+--- /dev/null
++++ b/lmcache/v1/client/chunk_hashes.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Trivial stateless chunk-hash implementation (no incremental caching)."""
++
++from collections.abc import Sequence
++import functools
++
++from lmcache.v1.common.token_codec import pack_token_ids
++from lmcache.v1.common.token_hasher import TokenHasher
++
++
++@functools.lru_cache(maxsize=8)
++def _blake3_hasher(chunk_size: int) -> TokenHasher:
++    return TokenHasher(chunk_size=chunk_size, hash_algorithm="blake3")
++
++
++def lmcache_chunk_hashes(
++    token_ids: Sequence[int],
++    chunk_size: int,
++    prev: bytes | None = None,
++) -> bytes:
++    if chunk_size <= 0:
++        raise ValueError(f"chunk size must be positive, got {chunk_size}")
++    num_chunks = len(token_ids) // chunk_size
++    if num_chunks == 0:
++        return b""
++    packed = pack_token_ids(token_ids[: num_chunks * chunk_size])
++    return b"".join(
++        _blake3_hasher(chunk_size).compute_packed_chunk_hashes(packed, prev)
++    )
++
++
++class ChunkHashCache:
++    """Stateless naive re-hasher: packs and hashes full prefix from scratch every call."""
++
++    def __init__(self, chunk_size: int, max_requests: int = 1024) -> None:
++        self._hasher = TokenHasher(chunk_size=chunk_size, hash_algorithm="blake3")
++        self._chunk_size = chunk_size
++        self._max_requests = max_requests
++
++    def hashes(
++        self, request_id: str, token_ids: Sequence[int], end: int
++    ) -> list[bytes]:
++        csize = self._chunk_size
++        num_chunks = min(end, len(token_ids)) // csize
++        if num_chunks == 0:
++            return []
++        packed = pack_token_ids(token_ids[: num_chunks * csize])
++        return self._hasher.compute_packed_chunk_hashes(packed)
++
++    def drop(self, request_id: str) -> None:
++        pass
+diff --git a/lmcache/v1/common/custom_types.py b/lmcache/v1/common/custom_types.py
+index 3560fdf..82422d5 100644
+--- a/lmcache/v1/common/custom_types.py
++++ b/lmcache/v1/common/custom_types.py
+@@ -20,6 +20,7 @@ Defines the types for inter-process communications.
+ Key Types:
+ - IPCCacheServerKey: Token-based cache key
+   - Contains token_bytes, start, end, request_id (all required)
++  - Or, from a client that hashes itself, chunk_hashes instead of token_bytes
+   - Converted to ObjectKey for storage operations via ipc_key_to_object_keys()
+ """
+ 
+@@ -60,6 +61,11 @@ class IPCCacheServerKey:
+     ``token_ids`` tuple in place, so client and server must be upgraded
+     together.
+ 
++    A client may instead send ``chunk_hashes``: the server's rolling blake3
++    chunk hashes (:class:`TokenHasher` with ``hash_algorithm="blake3"``) of
++    every complete chunk in ``[0, end)``, concatenated, with ``token_bytes``
++    empty. The server then neither decodes nor hashes tokens.
++
+     The request_id field is for session tracking and is NOT included
+     in equality/hash comparisons (two keys with same content but different
+     request_ids are considered equal for cache purposes).
+@@ -91,6 +97,10 @@ class IPCCacheServerKey:
+     # It is metadata, not part of cache identity.
+     request_configs: dict[str, Any] | None = field(default=None, compare=False)
+ 
++    # Client-computed chunk hashes of [0, end), CHUNK_HASH_BYTES each, sent
++    # instead of token_bytes. Defaulted, so payloads without it decode to b"".
++    chunk_hashes: bytes = b""
++
+     # Duplicated from ObjectKey — cannot import ObjectKey here due to
+     # circular dependency (api.py imports IPCCacheServerKey).
+     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
+@@ -102,6 +112,13 @@ class IPCCacheServerKey:
+                 f"token_bytes of {len(self.token_bytes)} byte(s) is not a "
+                 f"whole number of {TOKEN_STRIDE}-byte token ids"
+             )
++        if self.chunk_hashes and self.token_bytes:
++            raise ValueError("a key carries either token_bytes or chunk_hashes")
++        if len(self.chunk_hashes) % CHUNK_HASH_BYTES:
++            raise ValueError(
++                f"chunk_hashes of {len(self.chunk_hashes)} byte(s) is not a "
++                f"whole number of {CHUNK_HASH_BYTES}-byte hashes"
++            )
+         bad = self._SALT_FORBIDDEN_CHARS & set(self.cache_salt)
+         if bad:
+             raise ValueError(
+@@ -157,11 +174,94 @@ class IPCCacheServerKey:
+             request_configs=request_configs,
+         )
+ 
++    @classmethod
++    def from_chunk_hashes(
++        cls,
++        model_name: str,
++        world_size: int,
++        worker_id: int | None,
++        chunk_hashes: Sequence[bytes],
++        start: int = 0,
++        end: int = 0,
++        request_id: str = "",
++        cache_salt: str = "",
++        request_configs: dict[str, Any] | None = None,
++    ) -> "IPCCacheServerKey":
++        """Create a key from client-computed chunk hashes.
++
++        Args:
++            model_name: Model the key belongs to.
++            world_size: Number of TP workers.
++            worker_id: Worker the key is scoped to, or ``None`` for all.
++            chunk_hashes: Rolling blake3 hashes of every complete chunk in
++                ``[0, end)``, in order, as the server's ``TokenHasher``
++                computes them.
++            start: Start token index of the key's range.
++            end: End token index of the key's range (exclusive).
++            request_id: Request the key belongs to.
++            cache_salt: Per-user isolation salt.
++            request_configs: Optional LMCache request configs.
++
++        Returns:
++            The key, with the hashes concatenated into ``chunk_hashes``.
++        """
++        return cls(
++            model_name=model_name,
++            world_size=world_size,
++            worker_id=worker_id,
++            token_bytes=b"",
++            start=start,
++            end=end,
++            request_id=request_id,
++            cache_salt=cache_salt,
++            request_configs=request_configs,
++            chunk_hashes=b"".join(chunk_hashes),
++        )
++
+     @property
+     def num_tokens(self) -> int:
+-        """How many token ids this key carries."""
++        """How many tokens this key describes.
++
++        The number of token ids it carries, or for a chunk-hash key, ``end``
++        (its hashes cover the complete chunks of ``[0, end)``).
++        """
++        if self.chunk_hashes:
++            return self.end
+         return num_packed_tokens(self.token_bytes)
+ 
++    def check_chunk_hash_count(self, chunk_size: int) -> None:
++        """Check that ``chunk_hashes`` holds one hash per complete chunk.
++
++        A key carrying client-computed chunk hashes must have exactly one
++        for every complete chunk of ``[0, end)``. Any other count means the
++        client chunked the prompt differently (for example with another chunk
++        size), and its hashes would name the wrong positions.
++
++        Args:
++            chunk_size: The server's chunk size for the key's registration.
++
++        Raises:
++            ValueError: If the key carries chunk hashes and their count is
++                not ``end // chunk_size``.
++        """
++        if not self.chunk_hashes:
++            return
++        count = len(self.chunk_hashes) // CHUNK_HASH_BYTES
++        if count != self.end // chunk_size:
++            raise ValueError(
++                f"key carries {count} chunk hash(es) for [0, {self.end}); "
++                f"expected {self.end // chunk_size} with the server's chunk "
++                f"size {chunk_size}"
++            )
++
++    def split_chunk_hashes(self) -> list[bytes]:
++        """Return ``chunk_hashes`` as one bytes object per chunk."""
++        hashes = self.chunk_hashes
++        return [
++            hashes[offset : offset + CHUNK_HASH_BYTES]
++            for offset in range(0, len(hashes), CHUNK_HASH_BYTES)
++        ]
++
+     def no_worker_id_version(self) -> "IPCCacheServerKey":
+         """Create a copy with worker_id=None for lookup requests."""
+         return IPCCacheServerKey(
+@@ -174,6 +274,7 @@ class IPCCacheServerKey:
+             request_id=self.request_id,
+             cache_salt=self.cache_salt,
+             request_configs=self.request_configs,
++            chunk_hashes=self.chunk_hashes,
+         )
+ 
+     def has_unfull_chunk(self, chunk_size: int) -> bool:
+@@ -182,15 +283,23 @@ class IPCCacheServerKey:
+         An ``end`` that is not a multiple of ``chunk_size`` addresses the
+         unfull chunk ``[floor(end / chunk_size) * chunk_size, end)`` as the
+         range's last chunk. Only the LMCache-driven transfer path stores and
+-        loads unfull chunks; other paths floor ``end``.
++        loads unfull chunks; other paths floor ``end``. A key carrying
++        ``chunk_hashes`` has hashes for complete chunks only, so it never
++        addresses an unfull chunk and its ``end`` is floored too.
+ 
+         Args:
+             chunk_size: The LMCache chunk size in tokens.
+ 
+         Returns:
+-            True when ``end`` is not a multiple of ``chunk_size``.
++            True when ``end`` is not a multiple of ``chunk_size`` and the key
++            carries tokens.
+         """
+-        return self.end % chunk_size != 0
++        return not self.chunk_hashes and self.end % chunk_size != 0
++
++
++# Size of one client-computed (blake3) chunk hash in
++# IPCCacheServerKey.chunk_hashes.
++CHUNK_HASH_BYTES = 32
+ 
+ 
+ class GroupLayout(msgspec.Struct):
+diff --git a/lmcache/v1/common/token_hasher.py b/lmcache/v1/common/token_hasher.py
+index d515b8b..bcca98e 100644
+--- a/lmcache/v1/common/token_hasher.py
++++ b/lmcache/v1/common/token_hasher.py
+@@ -12,7 +12,7 @@ vLLM compatibility notes:
+ """
+ 
+ # Standard
+-from typing import Any, Callable
++from typing import TYPE_CHECKING, Any, Callable
+ import os
+ 
+ # Third Party
+@@ -28,6 +28,10 @@ from lmcache.v1.common.token_codec import (
+     unpack_token_ids,
+ )
+ 
++if TYPE_CHECKING:
++    # First Party
++    from lmcache.v1.common.custom_types import IPCCacheServerKey
++
+ logger = init_logger(__name__)
+ 
+ 
+@@ -276,6 +280,30 @@ class TokenHasher:
+                 hashes.append(self.hash_to_bytes(prefix_hash))
+         return hashes
+ 
++    def client_chunk_hashes(self, key: "IPCCacheServerKey") -> list[bytes]:
++        """Return the chunk hashes a client computed for ``key``.
++
++        Clients compute them with ``TokenHasher(chunk_size, "blake3")``, the
++        same code as here, so they match only when this hasher is blake3.
++
++        Args:
++            key: A key carrying the hashes of its prompt's complete chunks
++                from chunk 0 (up to ``key.end`` when the client built it;
++                range-narrowed copies of a key keep all of them).
++
++        Returns:
++            The key's chunk hashes, from chunk 0.
++
++        Raises:
++            ValueError: If this server hashes with another algorithm.
++        """
++        if self.hash_algorithm_name != "blake3":
++            raise ValueError(
++                "Client-computed chunk hashes are blake3; this server hashes "
++                f"tokens with {self.hash_algorithm_name!r}"
++            )
++        return key.split_chunk_hashes()
++
+     def compute_chunk_hashes(
+         self,
+         token_ids: list[int],
+diff --git a/lmcache/v1/multiprocess/engine_context.py b/lmcache/v1/multiprocess/engine_context.py
+index 08c8013..38694ee 100644
+--- a/lmcache/v1/multiprocess/engine_context.py
++++ b/lmcache/v1/multiprocess/engine_context.py
+@@ -21,6 +21,7 @@ from lmcache.v1.distributed.api import (
+ )
+ from lmcache.v1.distributed.config import StorageManagerConfig
+ from lmcache.v1.distributed.storage_manager import StorageManager
++from lmcache.v1.mp_observability.event import EventType
+ from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
+ from lmcache.v1.multiprocess.session import SessionManager
+ 
+@@ -55,6 +56,42 @@ class _LayoutDescEntry:
+     every group per rank."""
+ 
+ 
++def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
++    """Reject a chunk-hash key the server cannot use.
++
++    KV-event and coordinator reporting bind every stored chunk to its token
++    ids (``MP_TOKENS``) and drop store records that have none. A key carrying
++    client-computed chunk hashes has no token ids, so its stores would never
++    be reported. Its hashes must also be one per complete chunk of
++    ``[0, end)`` at the registration's chunk size (see
++    :meth:`IPCCacheServerKey.check_chunk_hash_count`); an unregistered key is
++    left to the caller.
++
++    Args:
++        ctx: The server context.
++        key: Key of an incoming lookup, lock release or transfer.
++
++    Raises:
++        ValueError: If ``key`` carries ``chunk_hashes`` while token bindings
++            have subscribers, or not one per complete chunk of ``[0, end)``.
++    """
++    if not key.chunk_hashes:
++        return
++    if ctx.event_bus.has_subscribers(EventType.MP_TOKENS):
++        raise ValueError(
++            "Keys carrying client-computed chunk hashes have no token ids, "
++            "which KV-event and coordinator reporting need; start the server "
++            "with --kv-event-log-size 0 (or --disable-observability) and "
++            "without --coordinator-event-reporting or --trace-level events, "
++            "or turn off client chunk hashes"
++        )
++    registry = ctx.layout_desc_registry
++    if registry.find(key.model_name, key.world_size) is not None:
++        key.check_chunk_hash_count(
++            registry.get_chunk_size(key.model_name, key.world_size)
++        )
++
++
+ def finish_lookup_read(
+     ctx: "MPCacheServerContext",
+     key: IPCCacheServerKey,
+@@ -581,7 +618,8 @@ class MPCacheServerContext:
+         """Resolve per-object-group object keys from an IPC cache key.
+ 
+         Uses the session manager to track token state and the token hasher
+-        to compute chunk hashes for the requested range. A partial chunk
++        to compute chunk hashes for the requested range; a key carrying
++        client-computed chunk hashes supplies them directly. A partial chunk
+         past the last chunk boundary is not included; see
+         :meth:`resolve_unfull_chunk_obj_keys`.
+ 
+@@ -594,9 +632,13 @@ class MPCacheServerContext:
+             ``object_group_ids[i]``.
+ 
+         Raises:
+-            ValueError: If ``key.worker_id`` is ``None``, or no KV cache is
+-                registered for the key's ``(model_name, world_size)``.
++            ValueError: If ``key.worker_id`` is ``None``, no KV cache is
++                registered for the key's ``(model_name, world_size)``, or
++                the key carries chunk hashes while cache events need token
++                ids or not one per complete chunk of ``[0, end)`` (see
++                :func:`check_chunk_hash_key`).
+         """
++        check_chunk_hash_key(self, key)
+         chunk_size = self.layout_desc_registry.get_chunk_size(
+             key.model_name, key.world_size
+         )
+@@ -604,7 +646,7 @@ class MPCacheServerContext:
+             key.model_name, key.world_size
+         )
+         session = self.session_manager.get_or_create(key.request_id, token_hasher)
+-        session.set_tokens(key.token_bytes)
++        session.update_from_key(key)
+         if session.lookup_ipc_key is None:
+             session.lookup_ipc_key = key.no_worker_id_version()
+         # A partial chunk past the last chunk boundary is not a full chunk;
+diff --git a/lmcache/v1/multiprocess/modules/blend/lookup.py b/lmcache/v1/multiprocess/modules/blend/lookup.py
+index 907b311..93cc1d3 100644
+--- a/lmcache/v1/multiprocess/modules/blend/lookup.py
++++ b/lmcache/v1/multiprocess/modules/blend/lookup.py
+@@ -421,7 +421,7 @@ class LookupMixin:
+         )
+         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
+         session = self._ctx.session_manager.get_or_create(rid)
+-        session.set_tokens(key.token_bytes)
++        session.update_from_key(key)
+         session.begin_lookup(key)
+         handle = self._ctx.storage_manager.submit_prefetch_task(
+             spec,
+diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
+index 9da14f9..978e196 100644
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -11,7 +11,7 @@ import time
+ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+ from lmcache.v1.common.custom_types import IPCCacheServerKey
+ from lmcache.v1.common.logging import init_logger
+-from lmcache.v1.common.token_codec import num_packed_tokens, unpack_token_ids
++from lmcache.v1.common.token_codec import unpack_token_ids
+ from lmcache.v1.common.token_hasher import TokenHasher
+ from lmcache.v1.distributed.api import (
+     ObjectKey,
+@@ -25,6 +25,7 @@ from lmcache.v1.mp_observability.event import Event, EventType
+ from lmcache.v1.mp_observability.otel_init import register_gauge
+ from lmcache.v1.multiprocess.engine_context import (
+     MPCacheServerContext,
++    check_chunk_hash_key,
+     finish_lookup_read,
+ )
+ from lmcache.v1.multiprocess.engine_module import (
+@@ -47,6 +48,37 @@ logger = init_logger(__name__)
+ _DEFAULT_LOAD_POLICY = DefaultKVLoadPolicy({})
+ 
+ 
++def _key_chunk_hashes(
++    hasher: TokenHasher,
++    key: IPCCacheServerKey,
++    start: int = 0,
++    end: int | None = None,
++) -> list[bytes]:
++    """Chunk hashes of ``key`` for ``[start, end)``.
++
++    Hashes the key's tokens, or takes the hashes a client computed instead
++    (see ``IPCCacheServerKey.chunk_hashes``); both give the same result.
++
++    Args:
++        hasher: The server's token hasher.
++        key: Key carrying ``token_bytes`` or ``chunk_hashes``.
++        start: Token-level start index (must be chunk-aligned).
++        end: Token-level end index (must be chunk-aligned).
++
++    Returns:
++        List of ``bytes`` hash values for chunks in ``[start, end)``.
++    """
++    if not key.chunk_hashes:
++        return hasher.compute_packed_chunk_hashes(key.token_bytes, start=start, end=end)
++    hashes = hasher.client_chunk_hashes(key)
++    num_complete = len(hashes)
++    # An arriving key holds exactly end // chunk_size hashes
++    # (check_chunk_hash_key); copies narrowed to a lock range keep them all.
++    if end is not None:
++        num_complete = min(num_complete, end // hasher.chunk_size)
++    return hashes[start // hasher.chunk_size : num_complete]
++
++
+ def resolve_prefetched_obj_keys(
+     ctx: MPCacheServerContext,
+     key: IPCCacheServerKey,
+@@ -62,9 +94,7 @@ def resolve_prefetched_obj_keys(
+     registry = ctx.layout_desc_registry
+     chunk_size = registry.get_chunk_size(key.model_name, key.world_size)
+     token_hasher = registry.get_token_hasher(key.model_name, key.world_size)
+-    chunk_hashes = token_hasher.compute_packed_chunk_hashes(
+-        key.token_bytes, start=key.start, end=key.end
+-    )
++    chunk_hashes = _key_chunk_hashes(token_hasher, key, start=key.start, end=key.end)
+     if not chunk_hashes:
+         return []
+ 
+@@ -217,7 +247,13 @@ class LookupModule(DiscoverableModule):
+         Args:
+             key: Cache key with request_id embedded.
+             tp_size: Legacy wire field; ignored (kept for payload arity).
++
++        Raises:
++            ValueError: If ``key`` carries chunk hashes while cache events
++                need token ids, or not one per complete chunk of
++                ``[0, end)`` (see ``check_chunk_hash_key``).
+         """
++        check_chunk_hash_key(self._ctx, key)
+         model_name, world_size = key.model_name, key.world_size
+         self._ctx.event_bus.publish(
+             Event(
+@@ -248,9 +284,7 @@ class LookupModule(DiscoverableModule):
+         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+             model_name, world_size
+         )
+-        chunk_hashes = token_hasher.compute_packed_chunk_hashes(
+-            key.token_bytes, end=key.end
+-        )
++        chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
+         if not chunk_hashes:
+             self._register_empty_prefetch_job(
+                 key,
+@@ -282,6 +316,7 @@ class LookupModule(DiscoverableModule):
+                         "seq_len": key.num_tokens,
+                         "dtypes": [str(d) for d in layout_desc.dtypes],
+                         "shapes": [list(s) for s in layout_desc.shapes],
++                        # Empty for a key carrying client-computed hashes.
+                         "token_ids": unpack_token_ids(key.token_bytes),
+                     },
+                 )
+@@ -298,7 +333,7 @@ class LookupModule(DiscoverableModule):
+             )
+         )
+         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
+-        session.set_tokens(key.token_bytes)
++        session.update_from_key(key)
+         start_chunk = min(max(0, key.start // chunk_size), len(chunk_hashes))
+         # The engine-covered prefix is never looked up, so it is excluded from
+         # the hit-rate denominator and reported separately.
+@@ -404,7 +439,7 @@ class LookupModule(DiscoverableModule):
+                 attn_desc=attn_desc,
+                 start_chunk=start_chunk,
+                 engine_covered_chunks=start_chunk,
+-                prompt_tokens=num_packed_tokens(key.token_bytes),
++                prompt_tokens=key.num_tokens,
+                 engine_hit_tokens=int(
+                     (key.request_configs or {}).get(
+                         "lmcache.hint.engine_computed_tokens", 0
+@@ -519,10 +554,15 @@ class LookupModule(DiscoverableModule):
+                 must be that lookup's hit boundary, so the range resolves to
+                 exactly the keys it locked (sliding-window groups translate
+                 from the hit).
++
++        Raises:
++            ValueError: If ``key`` carries chunk hashes the server cannot use
++                (see ``check_chunk_hash_key``).
+         """
+         if key.start >= key.end and not extra_ranges:
+             return
+ 
++        check_chunk_hash_key(self._ctx, key)
+         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+             key.model_name, key.world_size
+         )
+@@ -732,7 +772,7 @@ class LookupModule(DiscoverableModule):
+                 attn_desc=attn_desc,
+                 start_chunk=start_chunk,
+                 engine_covered_chunks=engine_covered_chunks,
+-                prompt_tokens=num_packed_tokens(key.token_bytes),
++                prompt_tokens=key.num_tokens,
+                 engine_hit_tokens=int(
+                     (key.request_configs or {}).get(
+                         "lmcache.hint.engine_computed_tokens", 0
+@@ -894,8 +934,9 @@ class LookupModule(DiscoverableModule):
+                 if boundary != key.end
+             )
+         # A connector that does not load unfull chunks sends an aligned end
+-        # and no grid, so it has no candidate.
+-        if not candidate_boundaries:
++        # and no grid, so it has no candidate. A key carrying chunk hashes
++        # has no tokens to hash an unfull chunk from.
++        if not candidate_boundaries or key.chunk_hashes:
+             return 0, 0, {}
+         group_layout_descs = (
+             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
+diff --git a/lmcache/v1/multiprocess/session.py b/lmcache/v1/multiprocess/session.py
+index 050269b..e8c0d58 100644
+--- a/lmcache/v1/multiprocess/session.py
++++ b/lmcache/v1/multiprocess/session.py
+@@ -46,6 +46,9 @@ class Session:
+     chunk_hashes: list = field(default_factory=list)
+     last_prefix_hash: Any = None
+     num_chunks_processed: int = 0
++    #: Tokens covered by client-computed chunk hashes (see ``update_from_key``);
++    #: hashes for them are available without the tokens.
++    client_hashed_tokens: int = 0
+     created_at: float = field(default_factory=time.time)
+     lookup_ipc_key: Optional[IPCCacheServerKey] = None
+     prefetch_hit_chunks: int = -1
+@@ -64,6 +67,34 @@ class Session:
+         with self._lock:
+             self.tokens = packed_token_ids
+ 
++    def update_from_key(self, key: IPCCacheServerKey) -> None:
++        """Take the request's prompt from ``key``: its tokens or its hashes.
++
++        For a key carrying client-computed chunk hashes of ``[0, key.end)``,
++        the hashes of chunks not hashed yet are appended, as hashing the
++        tokens would have; chunks already hashed keep their hashes, matching
++        the token path, where :meth:`set_tokens` never rehashes them.
++
++        Args:
++            key: Key carrying ``token_bytes`` or ``chunk_hashes``.
++
++        Raises:
++            ValueError: If the key's hashes cannot be used (see
++                :meth:`TokenHasher.client_chunk_hashes`).
++        """
++        if not key.chunk_hashes:
++            self.set_tokens(key.token_bytes)
++            return
++        hashes = self.hasher.client_chunk_hashes(key)
++        with self._lock:
++            if len(hashes) > self.num_chunks_processed:
++                self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
++                self.num_chunks_processed = len(hashes)
++                self.last_prefix_hash = hashes[-1]
++            self.client_hashed_tokens = max(
++                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
++            )
++
+     @overload
+     def get_hashes(self, start: int, end: int) -> list: ...
+ 
+@@ -101,7 +132,7 @@ class Session:
+         start_chunk = start // chunk_size
+ 
+         with self._lock:
+-            held = num_packed_tokens(self.tokens)
++            held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
+             if end is not None and end > held:
+                 raise ValueError(
+                     f"get_hashes end ({end}) exceeds the session's "
+diff --git a/lmcache/v1/transport/grpc/_proto_gen/common_pb2.pyi b/lmcache/v1/transport/grpc/_proto_gen/common_pb2.pyi
+index ba2db74..c942dd5 100644
+--- a/lmcache/v1/transport/grpc/_proto_gen/common_pb2.pyi
++++ b/lmcache/v1/transport/grpc/_proto_gen/common_pb2.pyi
+@@ -42,7 +42,7 @@ class ObjectKeyIdentity(_message.Message):
+     def __init__(self, chunk_hash: _Optional[bytes] = ..., kv_rank: _Optional[int] = ..., model_name: _Optional[str] = ..., object_group_id: _Optional[int] = ..., cache_salt: _Optional[str] = ..., tags: _Optional[_Mapping[str, str]] = ...) -> None: ...
+ 
+ class IpcCacheServerKey(_message.Message):
+-    __slots__ = ("model_name", "world_size", "worker_id", "token_bytes", "start", "end", "request_id", "cache_salt", "encoded_request_configs")
++    __slots__ = ("model_name", "world_size", "worker_id", "token_bytes", "start", "end", "request_id", "cache_salt", "encoded_request_configs", "chunk_hashes")
+     MODEL_NAME_FIELD_NUMBER: _ClassVar[int]
+     WORLD_SIZE_FIELD_NUMBER: _ClassVar[int]
+     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
+@@ -52,6 +52,7 @@ class IpcCacheServerKey(_message.Message):
+     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+     CACHE_SALT_FIELD_NUMBER: _ClassVar[int]
+     ENCODED_REQUEST_CONFIGS_FIELD_NUMBER: _ClassVar[int]
++    CHUNK_HASHES_FIELD_NUMBER: _ClassVar[int]
+     model_name: str
+     world_size: int
+     worker_id: int
+@@ -61,7 +62,8 @@ class IpcCacheServerKey(_message.Message):
+     request_id: str
+     cache_salt: str
+     encoded_request_configs: bytes
+-    def __init__(self, model_name: _Optional[str] = ..., world_size: _Optional[int] = ..., worker_id: _Optional[int] = ..., token_bytes: _Optional[bytes] = ..., start: _Optional[int] = ..., end: _Optional[int] = ..., request_id: _Optional[str] = ..., cache_salt: _Optional[str] = ..., encoded_request_configs: _Optional[bytes] = ...) -> None: ...
++    chunk_hashes: bytes
++    def __init__(self, model_name: _Optional[str] = ..., world_size: _Optional[int] = ..., worker_id: _Optional[int] = ..., token_bytes: _Optional[bytes] = ..., start: _Optional[int] = ..., end: _Optional[int] = ..., request_id: _Optional[str] = ..., cache_salt: _Optional[str] = ..., encoded_request_configs: _Optional[bytes] = ..., chunk_hashes: _Optional[bytes] = ...) -> None: ...
+ 
+ class EventIpcHandleResult(_message.Message):
+     __slots__ = ("event_ipc_handle", "success")
+diff --git a/lmcache/v1/transport/grpc/protos/common.proto b/lmcache/v1/transport/grpc/protos/common.proto
+index 29ef743..bf28c9d 100644
+--- a/lmcache/v1/transport/grpc/protos/common.proto
++++ b/lmcache/v1/transport/grpc/protos/common.proto
+@@ -35,6 +35,8 @@ message IpcCacheServerKey {
+   optional bytes encoded_request_configs = 9;
+   reserved 10;
+   reserved "num_kv_readers";
++  // Client-computed chunk hashes of [0, end), sent instead of token_bytes.
++  bytes chunk_hashes = 11;
+ }
+ 
+ // Store / Retrieve and CacheBlend retrieve share this reply shape.
