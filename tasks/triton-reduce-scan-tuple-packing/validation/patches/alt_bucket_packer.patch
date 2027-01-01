@@ -1,0 +1,838 @@
+diff --git a/include/triton/Conversion/TritonGPUToLLVM/Utility.h b/include/triton/Conversion/TritonGPUToLLVM/Utility.h
+index ae2b5e4..1ba0b16 100644
+--- a/include/triton/Conversion/TritonGPUToLLVM/Utility.h
++++ b/include/triton/Conversion/TritonGPUToLLVM/Utility.h
+@@ -823,13 +823,37 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
+ // Set the correct loop annotation on LLVM branch ops.
+ void fixUpLoopAnnotation(ModuleOp mod);
+ 
+-// Use storePred is supplied to skip selected producer lanes.
+-SmallVector<Value> convertLayoutViaSharedMemory(
++struct TupleScratchBucket {
++  static constexpr unsigned kMaxBits = 128;
++
++  struct Slot {
++    unsigned fieldIdx;
++    Type llvmTy;
++    unsigned laneBegin;
++    unsigned laneCount;
++  };
++  SmallVector<Slot> slots;
++  VectorType vecTy;
++  Value basePtr;
++
++  SmallVector<Value> splitToLanes(Location loc, RewriterBase &rewriter,
++                                  const Slot &slot, Value val) const;
++  Value joinFromLanes(Location loc, RewriterBase &rewriter, const Slot &slot,
++                      ArrayRef<Value> lanes) const;
++};
++
++SmallVector<TupleScratchBucket>
++buildTupleScratchBuckets(TritonLLVMOpBuilder &b, Value smemBase,
++                         ArrayRef<Type> elemTypes,
++                         ArrayRef<unsigned> byteOffsets,
++                         unsigned maxBucketBits = TupleScratchBucket::kMaxBits);
++
++SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
+     Location loc, ConversionPatternRewriter &rewriter,
+     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
+-    ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
+-    Operation *sourceOp, const TargetInfoBase &targetInfo,
+-    Value storePred = {});
++    ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
++    ArrayRef<unsigned> offsets, Operation *sourceOp,
++    const TargetInfoBase &targetInfo, Value storePred = {});
+ 
+ void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
+                                const TargetInfoBase &targetInfo,
+diff --git a/include/triton/Tools/GenericSwizzling.h b/include/triton/Tools/GenericSwizzling.h
+index 5fb2d8d..60be0e2 100644
+--- a/include/triton/Tools/GenericSwizzling.h
++++ b/include/triton/Tools/GenericSwizzling.h
+@@ -45,6 +45,11 @@ optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
+                  llvm::ArrayRef<LocalMemOpTile> srcTiles,
+                  llvm::ArrayRef<LocalMemOpTile> dstTiles, int32_t bitwidth);
+ 
++// Register bases common to both layouts, with their output dimensions
++// flattened.
++llvm::SmallVector<int32_t> getCommonRegBases(const LinearLayout &srcFlat,
++                                             const LinearLayout &dstFlat);
++
+ int32_t getVecBitwidthLdSt(const LinearLayout &src, const LinearLayout &dst,
+                            int32_t bitwidth);
+ 
+diff --git a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+index ac096ee..3842263 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ConvertLayoutOpToLLVM.cpp
+@@ -100,15 +100,13 @@ struct ConvertLayoutOpConversion
+     auto dstTy = op.getType();
+ 
+     auto llvmElemTy = getTypeConverter()->convertType(srcTy.getElementType());
+-    auto smemBase =
+-        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
+     auto inVals = unpackUniqueTensorElements(loc, src, rewriter);
+     auto outVals = mlir::convertLayoutViaSharedMemory(
+-        loc, rewriter, srcLayout, dstLayout, inVals, llvmElemTy, smemBase, op,
++        loc, rewriter, srcLayout, dstLayout, inVals, llvmElemTy, {0}, op,
+         targetInfo);
+ 
+-    Value result = packUniqueTensorElements(loc, getTypeConverter(), outVals,
+-                                            rewriter, dstTy);
++    Value result = packUniqueTensorElements(loc, getTypeConverter(),
++                                            outVals.front(), rewriter, dstTy);
+     rewriter.replaceOp(op, result);
+   }
+ 
+@@ -436,57 +434,22 @@ struct ConvertLayoutOpConversion
+   }
+ };
+ 
+-} // namespace
+-
+-namespace mlir {
+-
+-using namespace mlir::triton::gpu;
++struct SharedTransfer {
++  LinearLayout storeCvt, loadCvt;
++  ColumnAction permLoad;
++  SmallVector<Value> inputs;
++  int nReps;
++};
+ 
+-SmallVector<Value> convertLayoutViaSharedMemory(
+-    Location loc, ConversionPatternRewriter &rewriter,
+-    const LinearLayout &srcLayout, const LinearLayout &dstLayout,
+-    ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
+-    Operation *sourceOp, const TargetInfoBase &targetInfo, Value storePred) {
++SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
++                               const LinearLayout &srcLayout,
++                               const LinearLayout &dstLayout,
++                               const TupleScratchBucket &bucket,
++                               ArrayRef<SmallVector<Value>> inVals,
++                               const TargetInfoBase &targetInfo) {
+   auto *ctx = rewriter.getContext();
+-  auto b = TritonLLVMOpBuilder(loc, rewriter);
+-  if (!storePred)
+-    storePred = b.true_val();
+-  // We handle transformations recursively as they all need a preprocessing
+-  // and a postprocessing step.
+-
+-  // Handle pointer types as 64-bit integers
+-  if (isa<LLVM::LLVMPointerType>(llvmElemTy)) {
+-    auto llvmElemTyPtr = i64_ty;
+-    auto newInVals = llvm::to_vector(llvm::map_range(inVals, [&](Value v) {
+-      return b.ptrtoint(llvmElemTyPtr, v).getResult();
+-    }));
+-    auto outVals = convertLayoutViaSharedMemory(
+-        loc, rewriter, srcLayout, dstLayout, newInVals, llvmElemTyPtr, smemBase,
+-        sourceOp, targetInfo, storePred);
+-    for (auto &v : outVals) {
+-      v = b.inttoptr(llvmElemTy, v);
+-    }
+-    return outVals;
+-  }
+-
+-  // Handle sub-byte elements like i1
+-  if (llvmElemTy.getIntOrFloatBitWidth() < 8) {
+-    // Upcast to i8
+-    auto i8ElemTy = i8_ty;
+-    auto newInVals = llvm::to_vector(llvm::map_range(
+-        inVals, [&](Value v) { return b.zext(i8ElemTy, v).getResult(); }));
+-    auto outVals = convertLayoutViaSharedMemory(
+-        loc, rewriter, srcLayout, dstLayout, newInVals, i8ElemTy, smemBase,
+-        sourceOp, targetInfo, storePred);
+-    for (auto &v : outVals) {
+-      v = b.trunc(llvmElemTy, v, LLVM::IntegerOverflowFlags::nuw);
+-    }
+-    return outVals;
+-  }
+-
+-  // At this point we have a type that's at least 8-bit
+-  // and we don't have broadcasting in the registers
+-  auto bitwidth = llvmElemTy.getIntOrFloatBitWidth();
++  unsigned count = bucket.vecTy.getNumElements();
++  int bitwidth = count * bucket.vecTy.getElementTypeBitWidth();
+   int numBanks = targetInfo.getSharedMemoryBanks();
+   int32_t vecBitwidth =
+       triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
+@@ -496,10 +459,11 @@ SmallVector<Value> convertLayoutViaSharedMemory(
+ 
+   // Extract reps from smem
+   auto kReg = str_attr("register");
+-  auto kWarp = str_attr("warp");
+   auto kBlock = str_attr("block");
+   auto kReps = str_attr("reps");
+   auto nReps = smem.getInDimSize(kReps);
++  assert((bucket.slots.size() == 1 || nReps == 1) &&
++         "bucketed fields must transfer in a single round");
+   auto reps = LinearLayout::identity1D(nReps, kReg, kReps);
+ 
+   auto totalStoreCvt = srcLayout.invertAndCompose(smem);
+@@ -510,7 +474,6 @@ SmallVector<Value> convertLayoutViaSharedMemory(
+   auto permStore =
+       regPermForDivide(totalStoreCvt, reps, /*left=*/false).value();
+   totalStoreCvt = permStore.apply(totalStoreCvt);
+-  auto permutedInVals = permStore.apply(inVals);
+   auto permLoad = regPermForDivide(totalLoadCvt, reps, /*left=*/false).value();
+   totalLoadCvt = permLoad.apply(totalLoadCvt);
+ 
+@@ -524,13 +487,194 @@ SmallVector<Value> convertLayoutViaSharedMemory(
+   loadCvt = loadCvt.reshapeOuts(
+       {{kOffset, loadCvt.getTotalOutDimSize() / nBlock}, {kBlock, nBlock}});
+ 
+-  auto tileSize = storeCvt.getInDimSize(kReg);
++  // Apply one swizzle and register order to all fields, then interleave words.
++  if (count > 1) {
++    auto fields = LinearLayout::identity1D(count, kReg, kOffset);
++    storeCvt = fields * storeCvt;
++    loadCvt = fields * loadCvt;
++  }
++  SmallVector<Value> inputs(storeCvt.getInDimSize(kReg) * nReps);
++  for (const auto &slot : bucket.slots) {
++    auto values = permStore.apply(inVals[slot.fieldIdx]);
++    for (auto [r, value] : llvm::enumerate(values))
++      llvm::copy(bucket.splitToLanes(loc, rewriter, slot, value),
++                 inputs.begin() + r * count + slot.laneBegin);
++  }
++  return {std::move(storeCvt), std::move(loadCvt), std::move(permLoad),
++          std::move(inputs), nReps};
++}
++
++} // namespace
++
++namespace mlir {
++
++using namespace mlir::triton::gpu;
++
++// Partition sorted tuple fields into power-of-two byte buckets via descending
++// budget matching, using shift/mask integer lane slicing for multi-lane fields.
++SmallVector<TupleScratchBucket>
++buildTupleScratchBuckets(TritonLLVMOpBuilder &b, Value smemBase,
++                         ArrayRef<Type> elemTypes,
++                         ArrayRef<unsigned> byteOffsets,
++                         unsigned maxBucketBits) {
++  auto *ctx = smemBase.getContext();
++  SmallVector<unsigned> fieldBytes;
++  fieldBytes.reserve(elemTypes.size());
++  for (Type ty : elemTypes)
++    fieldBytes.push_back(std::max(8, getIntOrFloatOrPtrBitWidth(ty)) / 8);
++
++  SmallVector<unsigned> ordered;
++  ordered.reserve(elemTypes.size());
++  for (unsigned i = 0; i < elemTypes.size(); ++i)
++    ordered.push_back(i);
++  llvm::stable_sort(ordered, [&](unsigned lhs, unsigned rhs) {
++    return byteOffsets[lhs] < byteOffsets[rhs];
++  });
++
++  unsigned maxBudgetBytes = maxBucketBits / 8;
++  SmallVector<TupleScratchBucket> buckets;
++  size_t cursor = 0;
++  while (cursor < ordered.size()) {
++    size_t bestEnd = cursor + 1;
++    for (unsigned budget = maxBudgetBytes; budget >= 1; budget >>= 1) {
++      if (!llvm::isPowerOf2_32(budget))
++        continue;
++      unsigned accum = 0;
++      size_t end = cursor;
++      while (end < ordered.size() && accum < budget) {
++        accum += fieldBytes[ordered[end]];
++        ++end;
++      }
++      if (accum == budget) {
++        bestEnd = end;
++        break;
++      }
++    }
++
++    unsigned laneBytes = fieldBytes[ordered[bestEnd - 1]];
++    auto laneTy = IntegerType::get(ctx, laneBytes * 8);
++    TupleScratchBucket bucket;
++    unsigned totalLanes = 0;
++    for (size_t k = cursor; k < bestEnd; ++k) {
++      unsigned fIdx = ordered[k];
++      unsigned nLanes = fieldBytes[fIdx] / laneBytes;
++      bucket.slots.push_back({fIdx, elemTypes[fIdx], totalLanes, nLanes});
++      totalLanes += nLanes;
++    }
++    bucket.vecTy = vec_ty(laneTy, totalLanes);
++    unsigned baseByteOffset = byteOffsets[ordered[cursor]];
++    bucket.basePtr = baseByteOffset
++                         ? b.gep(smemBase.getType(), IntegerType::get(ctx, 8),
++                                 smemBase, LLVM::GEPArg(baseByteOffset))
++                         : smemBase;
++    buckets.push_back(std::move(bucket));
++    cursor = bestEnd;
++  }
++  return buckets;
++}
+ 
+-  assert(permutedInVals.size() == tileSize * nReps);
+-  SmallVector<Value> outVals;
+-  auto affineOffset = b.i32_val(0);
+-  auto maskSpanAffineOffset = 0;
++SmallVector<Value> TupleScratchBucket::splitToLanes(Location loc,
++                                                    RewriterBase &rewriter,
++                                                    const Slot &slot,
++                                                    Value val) const {
++  auto b = TritonLLVMOpBuilder(loc, rewriter);
++  Type laneTy = vecTy.getElementType();
++  unsigned laneBits = laneTy.getIntOrFloatBitWidth();
++  if (isa<LLVM::LLVMPointerType>(slot.llvmTy))
++    val = b.ptrtoint(i64_ty, val);
++  else if (slot.llvmTy.getIntOrFloatBitWidth() < 8)
++    return {b.zext(laneTy, val)};
++
++  if (slot.laneCount == 1) {
++    if (val.getType() != laneTy)
++      val = b.bitcast(val, laneTy);
++    return {val};
++  }
+ 
++  unsigned totalBits = laneBits * slot.laneCount;
++  Type flatIntTy = IntegerType::get(rewriter.getContext(), totalBits);
++  if (val.getType() != flatIntTy)
++    val = b.bitcast(val, flatIntTy);
++  SmallVector<Value> lanes;
++  lanes.reserve(slot.laneCount);
++  for (unsigned k = 0; k < slot.laneCount; ++k) {
++    Value shifted =
++        k == 0 ? val : b.lshr(val, b.int_val(totalBits, k * laneBits));
++    lanes.push_back(b.trunc(laneTy, shifted));
++  }
++  return lanes;
++}
++
++Value TupleScratchBucket::joinFromLanes(Location loc, RewriterBase &rewriter,
++                                        const Slot &slot,
++                                        ArrayRef<Value> lanes) const {
++  auto b = TritonLLVMOpBuilder(loc, rewriter);
++  lanes = lanes.slice(slot.laneBegin, slot.laneCount);
++  bool isPtr = isa<LLVM::LLVMPointerType>(slot.llvmTy);
++  Type targetScalarTy = isPtr ? i64_ty : slot.llvmTy;
++  if (targetScalarTy.getIntOrFloatBitWidth() < 8)
++    return b.trunc(targetScalarTy, lanes.front(),
++                   LLVM::IntegerOverflowFlags::nuw);
++
++  Value combined;
++  if (lanes.size() == 1) {
++    combined = lanes.front();
++  } else {
++    unsigned laneBits = vecTy.getElementTypeBitWidth();
++    unsigned totalBits = laneBits * lanes.size();
++    Type flatIntTy = IntegerType::get(rewriter.getContext(), totalBits);
++    combined = b.zext(flatIntTy, lanes.front());
++    for (unsigned k = 1; k < lanes.size(); ++k) {
++      Value hi = b.shl(b.zext(flatIntTy, lanes[k]),
++                       b.int_val(totalBits, k * laneBits));
++      combined = b.or_(combined, hi);
++    }
++  }
++  if (combined.getType() != targetScalarTy)
++    combined = b.bitcast(combined, targetScalarTy);
++  return isPtr ? b.inttoptr(slot.llvmTy, combined) : combined;
++}
++
++SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
++    Location loc, ConversionPatternRewriter &rewriter,
++    const LinearLayout &srcLayout, const LinearLayout &dstLayout,
++    ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
++    ArrayRef<unsigned> offsets, Operation *sourceOp,
++    const TargetInfoBase &targetInfo, Value storePred) {
++  auto *ctx = rewriter.getContext();
++  auto b = TritonLLVMOpBuilder(loc, rewriter);
++  if (!storePred)
++    storePred = b.true_val();
++
++  Value smem = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, sourceOp);
++  // With k common register bits, vectorize over 2^k elements first and
++  // use the remaining width of a 128-bit access for tuple fields. Otherwise
++  // some of those bits can become repetitions, and the fields can have
++  // different numbers of elements in their allocated scratch slices.
++  unsigned maxBucketBits = TupleScratchBucket::kMaxBits;
++  if (elemTypes.size() > 1) {
++    auto common =
++        getCommonRegBases(srcLayout.flattenOuts(), dstLayout.flattenOuts());
++    maxBucketBits >>= common.size();
++  }
++  auto buckets =
++      buildTupleScratchBuckets(b, smem, elemTypes, offsets, maxBucketBits);
++  SmallVector<SharedTransfer, 1> transfers;
++  transfers.reserve(buckets.size());
++  int maxRounds = 0;
++  for (const auto &bucket : buckets) {
++    transfers.push_back(prepareTransfer(loc, rewriter, srcLayout, dstLayout,
++                                        bucket, inVals, targetInfo));
++    maxRounds = std::max(maxRounds, transfers.back().nReps);
++  }
++
++  SmallVector<SmallVector<unsigned>> roundWorklist(maxRounds);
++  for (unsigned idx = 0; idx < transfers.size(); ++idx)
++    for (int r = 0; r < transfers[idx].nReps; ++r)
++      roundWorklist[r].push_back(idx);
++
++  auto kWarp = str_attr("warp");
++  auto kBlock = str_attr("block");
+   bool isWarpSync = mlir::isCvtDimSync(srcLayout, dstLayout, kWarp);
+   bool isBlockSync = mlir::isCvtDimSync(srcLayout, dstLayout, kBlock);
+   auto emitBarrier = [&]() {
+@@ -544,29 +688,47 @@ SmallVector<Value> convertLayoutViaSharedMemory(
+   };
+ 
+   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+-  for (int i = 0; i < nReps; ++i) {
+-    if (i > 0)
++  auto zero = b.i32_val(0);
++  SmallVector<SmallVector<Value>> outVals(elemTypes.size());
++  for (int r = 0; r < maxRounds; ++r) {
++    if (r > 0)
+       emitBarrier();
+-    auto tileInVals =
+-        ArrayRef<Value>(permutedInVals).slice(i * tileSize, tileSize);
+-    // Store
+-    lowerLdSt(loc, ctx, storeCvt, tileInVals, llvmElemTy, smemBase,
+-              /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
+-              /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
+-              warpId, rewriter, targetInfo, /*maybeMaxVecElems=*/{},
+-              makeSharedStoreEmitter(targetInfo, storePred));
++    for (unsigned idx : roundWorklist[r]) {
++      const auto &transfer = transfers[idx];
++      const auto &bucket = buckets[idx];
++      auto tileSize = transfer.inputs.size() / transfer.nReps;
++      auto tile = ArrayRef(transfer.inputs).slice(r * tileSize, tileSize);
++      lowerLdSt(loc, ctx, transfer.storeCvt, tile, bucket.vecTy.getElementType(),
++                bucket.basePtr,
++                /*paddingShifts=*/{}, zero, 0,
++                /*affineBlockOffset=*/{}, 0, laneId, warpId, rewriter,
++                targetInfo, /*maybeMaxVecElems=*/{},
++                makeSharedStoreEmitter(targetInfo, storePred));
++    }
+     emitBarrier();
+-    // Load
+-    auto tileOutVals = lowerLdSt(
+-        loc, ctx, loadCvt, {}, llvmElemTy, smemBase, /*paddingShifts=*/{},
+-        affineOffset, maskSpanAffineOffset, /*affineBlockOffset=*/Value(),
+-        /*maskSpanAffineBlock=*/0, laneId, warpId, rewriter, targetInfo,
+-        /*maybeMaxVecElems=*/{}, makeSharedLoadEmitter(targetInfo));
+-    llvm::append_range(outVals, tileOutVals);
++    for (unsigned idx : roundWorklist[r]) {
++      const auto &transfer = transfers[idx];
++      const auto &bucket = buckets[idx];
++      auto tile = lowerLdSt(
++          loc, ctx, transfer.loadCvt, {}, bucket.vecTy.getElementType(),
++          bucket.basePtr, /*paddingShifts=*/{}, zero, 0,
++          /*affineBlockOffset=*/{}, 0, laneId, warpId, rewriter, targetInfo,
++          /*maybeMaxVecElems=*/{}, makeSharedLoadEmitter(targetInfo));
++      unsigned stride = bucket.vecTy.getNumElements();
++      for (unsigned pos = 0; pos < tile.size(); pos += stride) {
++        auto lanes = ArrayRef(tile).slice(pos, stride);
++        for (const auto &slot : bucket.slots)
++          outVals[slot.fieldIdx].push_back(
++              bucket.joinFromLanes(loc, rewriter, slot, lanes));
++      }
++    }
+   }
+ 
+-  // Undo the permLoad used to divideRight
+-  outVals = permLoad.inverse().apply(outVals);
++  for (unsigned idx = 0; idx < transfers.size(); ++idx) {
++    auto invPerm = transfers[idx].permLoad.inverse();
++    for (const auto &slot : buckets[idx].slots)
++      outVals[slot.fieldIdx] = invPerm.apply(outVals[slot.fieldIdx]);
++  }
+   return outVals;
+ }
+ 
+diff --git a/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h b/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
+index 7595e49..0f99ffc 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
++++ b/lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h
+@@ -124,24 +124,18 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
+     const SmallVector<SmallVector<Value>> &inVals,
+     const LLVMTypeConverter *typeConverter, const TargetInfoBase &targetInfo,
+     bool forceWarpShuffle = false, Value storePred = {}) {
+-  SmallVector<SmallVector<Value>> outVals(op.getNumOperands());
+   auto *ctx = rewriter.getContext();
+-  SmallVector<int64_t> shape;
+-  for (auto dim : srcLayout.getOutDimNames()) {
+-    shape.push_back(srcLayout.getOutDimSize(dim));
+-  }
+-  auto srcEnc = triton::gpu::LinearEncodingAttr::get(ctx, srcLayout);
+-  auto dstEnc = triton::gpu::LinearEncodingAttr::get(ctx, dstLayout);
++  auto elemTypes = op.getElementTypes();
+   // The proper way to lower reduce would be to lower it to:
+   // reduce_threads / reduce_lanes / convert_layout
+   // and let AllocationAnalysis handle the shared memory allocation
+   // and Membar the barriers.
+-  // Forced warp-local conversions never need an allocation, even when the
+-  // default conversion heuristic would choose shared memory.
+-  LayoutConversionScratchConfig scratch;
+-  if (!forceWarpShuffle)
+-    scratch = getLayoutConversionScratchConfig(
+-        srcLayout, dstLayout, op.getElementTypes(),
++  // Batch tuple transfers and handle predicated stores directly. A single
++  // unpredicated operand starts at the allocation base and can use the
++  // backend's preferred convert_layout instructions.
++  if (!forceWarpShuffle && (storePred || elemTypes.size() > 1)) {
++    auto scratch = getLayoutConversionScratchConfig(
++        srcLayout, dstLayout, elemTypes,
+         [&](const LinearLayout &src, const LinearLayout &dst,
+             unsigned bitwidth) {
+           auto vecBitwidth =
+@@ -151,26 +145,23 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
+               src, dst, bitwidth, targetInfo.getSharedMemoryBanks(), srcTile,
+               dstTile);
+         });
+-  auto baseOffsetAttr =
+-      op->template getAttrOfType<IntegerAttr>("allocation.offset");
+-  assert((!scratch.sizeInBytes || baseOffsetAttr) &&
+-         "expected allocation.offset for shared-memory conversion");
+-  int64_t baseOffset = baseOffsetAttr ? baseOffsetAttr.getInt() : 0;
+-  auto offsetTy = IntegerType::get(ctx, 32);
+-  for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+-    auto elemTy = op.getElementTypes()[i];
+-    if (storePred) {
+-      assert(!forceWarpShuffle && scratch.sizeInBytes &&
+-             "selected producers require a shared-memory conversion");
+-      auto b = TritonLLVMOpBuilder(loc, rewriter);
+-      Value smem = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
+-      Value base =
+-          b.gep(smem.getType(), i8_ty, smem, b.i32_val(scratch.offsets[i]));
+-      outVals[i] = convertLayoutViaSharedMemory(
+-          loc, rewriter, srcLayout, dstLayout, inVals[i],
+-          typeConverter->convertType(elemTy), base, op, targetInfo, storePred);
+-      continue;
++    if (scratch.sizeInBytes) {
++      auto types = llvm::map_to_vector(
++          elemTypes, [&](Type ty) { return typeConverter->convertType(ty); });
++      return convertLayoutViaSharedMemory(loc, rewriter, srcLayout, dstLayout,
++                                          inVals, types, scratch.offsets, op,
++                                          targetInfo, storePred);
+     }
++  }
++  assert(!storePred && "selected producers require a shared-memory conversion");
++
++  SmallVector<int64_t> shape;
++  for (auto dim : srcLayout.getOutDimNames())
++    shape.push_back(srcLayout.getOutDimSize(dim));
++  auto srcEnc = triton::gpu::LinearEncodingAttr::get(ctx, srcLayout);
++  auto dstEnc = triton::gpu::LinearEncodingAttr::get(ctx, dstLayout);
++  SmallVector<SmallVector<Value>> outVals(op.getNumOperands());
++  for (auto [i, elemTy] : llvm::enumerate(elemTypes)) {
+     auto srcTy = RankedTensorType::get(shape, elemTy, srcEnc);
+     auto dstTy = RankedTensorType::get(shape, elemTy, dstEnc);
+     Value packed = packUniqueTensorElements(loc, typeConverter, inVals[i],
+@@ -182,10 +173,9 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
+         triton::gpu::ConvertLayoutOp::create(rewriter, loc, dstTy, srcTensor);
+     if (forceWarpShuffle)
+       cvt.setForceWarpShuffleAttr(rewriter.getUnitAttr());
++    else if (auto offset = op->getAttr("allocation.offset"))
++      cvt->setAttr("allocation.offset", offset);
+     triton::nvidia_gpu::copyClusterBarrierMbarOffset(op, cvt);
+-    if (scratch.sizeInBytes)
+-      cvt->setAttr("allocation.offset",
+-                   IntegerAttr::get(offsetTy, baseOffset + scratch.offsets[i]));
+     Type packedDstTy = typeConverter->convertType(dstTy);
+     auto packedDst = UnrealizedConversionCastOp::create(
+                          rewriter, loc, packedDstTy, cvt.getResult())
+diff --git a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+index ad86dda..86eaade 100644
+--- a/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
++++ b/lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp
+@@ -3,6 +3,7 @@
+ #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
+ #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
+ #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
++#include "triton/Tools/GenericSwizzling.h"
+ #include "triton/Tools/LayoutUtils.h"
+ #include "llvm/ADT/SmallSet.h"
+ 
+@@ -348,36 +349,61 @@ private:
+     unsigned numTotals = scan.getOutDimSize(axis);
+     bool reverse = op.getReverse();
+ 
+-    // Factor the contiguous scan axis out of the register layout. The
+-    // quotient maps each independent scan to its shared-memory base.
+-    // e.g., R = [[0, 1], [0, 2], [0, 4], [32, 0]] -> R = [[32, 0]]
++    // Order the load registers by scan, then by segment within that scan.
+     auto scanAxis = LinearLayout::identity1D(numTotals, kReg, axis);
+     scan = regPermForDivide(scan, scanAxis, /*left=*/true)->apply(scan);
+-    auto independentScans = divideLeft(scan, scanAxis).value();
++    unsigned numScans = scan.getInDimSize(kReg) / numTotals;
+     auto dims = llvm::to_vector(scan.getOutDimNames());
+     llvm::erase(dims, axis);
+     dims.push_back(axis);
+-    auto storeLayout = source.transposeOuts(dims).flattenOuts();
+-    auto loadLayout = independentScans.transposeOuts(dims).flattenOuts();
+-    unsigned stride = independentScans.getTotalOutDimSize();
+     auto scratch = helper.getGroupedInterWarpScratchConfig();
+     Value smem = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
+-    SmallVector<Value> bases;
+-    SmallVector<Type> types;
+-    for (auto [i, type] : llvm::enumerate(op.getElementTypes())) {
+-      bases.push_back(
+-          b.gep(smem.getType(), i8_ty, smem, b.i32_val(scratch.offsets[i])));
+-      types.push_back(getTypeConverter()->convertType(type));
++    auto types = llvm::map_to_vector(op.getElementTypes(), [&](Type ty) {
++      return getTypeConverter()->convertType(ty);
++    });
++    // Load one total at a time, so the full vector width is available to
++    // its fields regardless of how many independent scans a thread owns.
++    auto buckets = buildTupleScratchBuckets(b, smem, types, scratch.offsets);
++    auto src = source.transposeOuts(dims);
++    auto dst = scan.transposeOuts(dims);
++
++    auto lanes = [&](const LinearLayout &layout) {
++      return layout.resizeInDim(kReg, 1).resizeInDim(kWarp, 1).resizeInDim(
++          kBlock, 1);
++    };
++    auto storeLanes = lanes(src);
++    auto loadLanes = lanes(dst);
++    auto kOffset = StringAttr::get(ctx, "offset");
++    int size = src.getTotalOutDimSize();
++    int numBanks = targetInfo.getSharedMemoryBanks();
++    SmallVector<LinearLayout> layouts;
++    SmallVector<unsigned> packLayouts;
++    for (const auto &bucket : buckets) {
++      int bits =
++          bucket.vecTy.getNumElements() * bucket.vecTy.getElementTypeBitWidth();
++      auto [loadTile, storeTile] = targetInfo.getSharedLdStTiles(bits);
++      auto layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
++                                              numBanks, storeTile, loadTile)
++                        .reshapeIns({{kOffset, size}});
++      auto it = llvm::find(layouts, layout);
++      packLayouts.push_back(it - layouts.begin());
++      if (it == layouts.end())
++        layouts.push_back(std::move(layout));
+     }
+     auto getOffsets = [&](const LinearLayout &layout) {
+       auto regs =
+           llvm::to_vector(llvm::seq<uint32_t>(layout.getInDimSize(kReg)));
+-      return applyLinearLayoutVec(loc, rewriter, layout,
+-                                  {{kReg, b.i32_val(0)},
+-                                   {kLane, laneId},
+-                                   {kWarp, warpId},
+-                                   {kBlock, b.i32_val(0)}},
+-                                  regs);
++      return llvm::map_to_vector(layouts, [&](const LinearLayout &shared) {
++        auto offsets =
++            applyLinearLayoutVec(loc, rewriter, layout.invertAndCompose(shared),
++                                 {{kReg, b.i32_val(0)},
++                                  {kLane, laneId},
++                                  {kWarp, warpId},
++                                  {kBlock, b.i32_val(0)}},
++                                 regs);
++        return llvm::map_to_vector(
++            offsets, [](const auto &v) { return v.front().second; });
++      });
+     };
+     auto free = source.getFreeVariableMasks();
+     free.erase(kBlock);
+@@ -385,13 +411,18 @@ private:
+         gpu::emitRedundantThreadPredicate(free, rewriter, loc, targetInfo);
+     if (!storePred)
+       storePred = b.true_val();
+-    auto storeOffsets = getOffsets(storeLayout);
++    auto storeOffsets = getOffsets(src);
+     for (auto [r, total] : llvm::enumerate(totals)) {
+-      Value offset = storeOffsets[r].front().second;
+-      for (unsigned i = 0; i < total.size(); ++i) {
+-        Value ptr = b.gep(smem.getType(), types[i], bases[i], offset);
+-        targetInfo.storeDShared(rewriter, loc, ptr, Value(), total[i],
+-                                storePred);
++      for (auto [bucket, layout] : llvm::zip_equal(buckets, packLayouts)) {
++        Value offset = storeOffsets[layout][r];
++        SmallVector<Value> laneVals;
++        for (const auto &slot : bucket.slots)
++          llvm::append_range(
++              laneVals,
++              bucket.splitToLanes(loc, rewriter, slot, total[slot.fieldIdx]));
++        Value packed = packLLVector(loc, laneVals, rewriter);
++        Value ptr = b.gep(smem.getType(), bucket.vecTy, bucket.basePtr, offset);
++        targetInfo.storeDShared(rewriter, loc, ptr, Value(), packed, storePred);
+       }
+     }
+     targetInfo.barrier(loc, rewriter, triton::gpu::AddrSpace::Local);
+@@ -425,24 +456,26 @@ private:
+         b.icmp_ne(segmentOffset, b.i32_val(getConsumerOffset(boundary)));
+     ScanValues carries(totals.size());
+ 
+-    auto loadOffsets = getOffsets(loadLayout);
+-    unsigned numScans = loadOffsets.size();
++    auto loadOffsets = getOffsets(dst);
+     for (unsigned n = 0; n < numScans; ++n) {
+       unsigned scanIndex = reverse ? numScans - 1 - n : n;
+       unsigned boundaryReg =
+           dstReg.apply({{kReg, scanIndex * numTotals + boundary}})
+               .front()
+               .second;
+-      Value base = loadOffsets[scanIndex].front().second;
+       SmallVector<Value> acc;
+       for (unsigned i = 0; i < numTotals; ++i) {
+         unsigned segment = reverse ? numTotals - 1 - i : i;
+-        Value index = b.add(base, b.i32_val(segment * stride));
+-        SmallVector<Value> current;
+-        for (unsigned i = 0; i < types.size(); ++i) {
+-          Value ptr = b.gep(smem.getType(), types[i], bases[i], index);
+-          current.push_back(targetInfo.loadDShared(rewriter, loc, ptr, Value(),
+-                                                   types[i], b.true_val()));
++        SmallVector<Value> current(types.size());
++        for (auto [bucket, layout] : llvm::zip_equal(buckets, packLayouts)) {
++          Value index = loadOffsets[layout][scanIndex * numTotals + segment];
++          Value ptr = b.gep(smem.getType(), bucket.vecTy, bucket.basePtr, index);
++          Value packed = targetInfo.loadDShared(rewriter, loc, ptr, Value(),
++                                                bucket.vecTy, b.true_val());
++          auto laneVals = unpackLLVector(loc, packed, rewriter);
++          for (const auto &slot : bucket.slots)
++            current[slot.fieldIdx] =
++                bucket.joinFromLanes(loc, rewriter, slot, laneVals);
+         }
+         acc = applyCombineOp(loc, rewriter, op.getCombineOp(), acc, current);
+         // A one-value segment takes its own prefix. Otherwise, pass the
+diff --git a/lib/Tools/GenericSwizzling.cpp b/lib/Tools/GenericSwizzling.cpp
+index 1843fae..6ab8562 100644
+--- a/lib/Tools/GenericSwizzling.cpp
++++ b/lib/Tools/GenericSwizzling.cpp
+@@ -205,10 +205,9 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
+   SmallVector<int32_t> joint(srcPhase.begin(), srcPhase.end());
+   joint.append(dstPhase.begin(), dstPhase.end());
+   auto segment = complementBasis(joint, dim);
+-  if (segment.size() >= lenSegment) {
+-    segment.resize(lenSegment);
++  // Leave the choice of spare bank bits to the caller.
++  if (segment.size() >= lenSegment)
+     return segment;
+-  }
+ 
+   auto intersection = intersectionBasis(srcPhase, dstPhase, dim);
+   auto complement = complementBasis(intersection, dim);
+@@ -367,7 +366,6 @@ static std::optional<SmallVector<int32_t>> optimalSwizzlingTile(
+   auto *ctx = a.getInDimNames().begin()->getContext();
+   auto kReg = StringAttr::get(ctx, "register");
+   auto kLane = StringAttr::get(ctx, "lane");
+-  auto dim = a.getTotalOutDimSizeLog2();
+   // map from b to a
+   LinearLayout cvt = b.invertAndCompose(a);
+ 
+@@ -385,13 +383,11 @@ static std::optional<SmallVector<int32_t>> optimalSwizzlingTile(
+   // In this function, we compute a tile (set of bases) such that it matches
+   // the tiles of A and B
+ 
+-  auto regA = flatten(a, kReg);
+-  auto regB = flatten(b, kReg);
+   auto laneA = flatten(a, kLane);
+   auto laneB = flatten(b, kLane);
+ 
+   // Compute the number of registers that start the tile
+-  SmallVector<int32_t> vbasis = intersectionBasis(regA, regB, dim);
++  auto vbasis = getCommonRegBases(a, b);
+   // We need to have at least nRegB vectorisation
+   if (vbasis.size() < nRegB) {
+     return std::nullopt;
+@@ -479,6 +475,31 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
+   auto sbasis =
+       computeSegment(bankSrc, bankDst, nonZeroBlockBases, dim, lenSbasis);
+ 
++  if (sbasis.size() > lenSbasis) {
++    auto outDim = *src.getOutDimNames().begin();
++    unsigned srcMask = getOutputBasisMask(src, {kReg}, outDim);
++    unsigned dstMask = getOutputBasisMask(dst, {kReg}, outDim);
++    unsigned vecBits = bitwidth << vbasis.size();
++    assert(vecBits <= 128);
++    unsigned pinnedMask = (vecBits == 128) ? (srcMask & dstMask) : (srcMask | dstMask);
++
++    SmallVector<int32_t> movableBases;
++    for (int32_t basis : sbasis)
++      if ((basis & pinnedMask) == 0)
++        movableBases.push_back(basis);
++    llvm::stable_sort(movableBases, [](int32_t a, int32_t b) { return a > b; });
++
++    size_t movableCursor = 0;
++    for (int32_t &basis : sbasis)
++      if ((basis & pinnedMask) == 0)
++        basis = movableBases[movableCursor++];
++    sbasis.resize(lenSbasis);
++  }
++
++  // XORs of phase bases can yield individual bits out of order.
++  if (llvm::all_of(sbasis, llvm::isPowerOf2_32))
++    llvm::sort(sbasis);
++
+   // The bank is the complement of the union of the vector and the start of the
+   // segments and the block bases
+   SmallVector<int32_t> unionBasis;
+@@ -507,18 +528,18 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
+   return basis1D.reshapeOuts(outDims);
+ }
+ 
+-std::pair<SmallVector<int32_t>, std::optional<bool>>
+-getVecBasisLdSt(const LinearLayout &srcFlat, const LinearLayout &dstFlat,
+-                int32_t bitwidth) {
++SmallVector<int32_t> getCommonRegBases(const LinearLayout &srcFlat,
++                                       const LinearLayout &dstFlat) {
+   auto *ctx = srcFlat.getInDimNames().begin()->getContext();
+   auto kReg = StringAttr::get(ctx, "register");
+-  auto kBlock = StringAttr::get(ctx, "block");
+-  auto regSrc = flatten(srcFlat, kReg);
+-  auto regDst = flatten(dstFlat, kReg);
+-  auto blockSrc = flatten(srcFlat, kBlock);
++  return intersectionBasis(flatten(srcFlat, kReg), flatten(dstFlat, kReg),
++                           srcFlat.getTotalOutDimSizeLog2());
++}
+ 
+-  auto dim = srcFlat.getTotalOutDimSizeLog2();
+-  SmallVector<int32_t> vbasis = intersectionBasis(regSrc, regDst, dim);
++std::pair<SmallVector<int32_t>, std::optional<bool>>
++getVecBasisLdSt(const LinearLayout &srcFlat, const LinearLayout &dstFlat,
++                int32_t bitwidth) {
++  auto vbasis = getCommonRegBases(srcFlat, dstFlat);
+   // Restrict the vectorisation to the maximum we can use
+   auto maxVecBases = llvm::Log2_32(128 / bitwidth);
+   if (vbasis.size() > maxVecBases) {
+@@ -528,6 +549,12 @@ getVecBasisLdSt(const LinearLayout &srcFlat, const LinearLayout &dstFlat,
+   std::optional<bool> srcFillsBank = std::nullopt;
+   if ((1 << vbasis.size()) * bitwidth < 32) {
+     auto basesPerBank = llvm::Log2_32(32 / bitwidth);
++    auto *ctx = srcFlat.getInDimNames().begin()->getContext();
++    auto dim = srcFlat.getTotalOutDimSizeLog2();
++    auto kReg = StringAttr::get(ctx, "register");
++    auto regSrc = flatten(srcFlat, kReg);
++    auto regDst = flatten(dstFlat, kReg);
++    auto blockSrc = flatten(srcFlat, StringAttr::get(ctx, "block"));
+     auto kWarp = StringAttr::get(ctx, "warp");
+     auto warpSrc = removeZeros(flatten(srcFlat, kWarp));
+     auto warpDst = removeZeros(flatten(dstFlat, kWarp));
+@@ -630,7 +657,7 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
+   auto tileDst = getLaneTile(dstTile, laneDst, vecSize, bitwidth, numBanks);
+   auto smem =
+       optimalSwizzling(srcFlat, dstFlat, bitwidth, vbasis, tileSrc, tileDst,
+-                       blockSrc, src.getOutDims(), 0, numBanks);
++                       blockSrc, srcFlat.getOutDims(), 0, numBanks);
+ 
+   // We might be able to vectorise a bit more the load or the store
+   // This may happen when there is broadcasting
+@@ -638,13 +665,12 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
+   // src = {reg = [], lane = [1, 2, 4, 8, 16], warp = [32]}
+   // dst = {reg = [8, 32], lane = [0, 0, 1, 2, 4], warp = [16]}
+   if (log2Vec < 2) {
+-    auto smemFlat = smem.flattenOuts();
+     // For every bank line, find if it is in regSrc or regDst
+     // and if so, store the index in the vector
+     SmallVector<size_t> idxBanksInRegSrc;
+     SmallVector<size_t> idxBanksInRegDst;
+     auto kBank = StringAttr::get(ctx, "bank");
+-    const auto &banks = flatten(smemFlat, kBank);
++    const auto &banks = flatten(smem, kBank);
+     for (auto [i, r] : llvm::enumerate(banks)) {
+       if (llvm::is_contained(regSrc, r)) {
+         idxBanksInRegSrc.push_back(i);
+@@ -675,7 +701,7 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
+                .apply(smem);
+   }
+ 
+-  return smem;
++  return smem.reshapeOuts(src.getOutDims());
+ }
+ 
+ std::pair<LinearLayout, std::pair<int32_t, int32_t>>
