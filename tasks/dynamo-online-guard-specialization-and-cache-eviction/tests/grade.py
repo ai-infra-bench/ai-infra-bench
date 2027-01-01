@@ -1066,25 +1066,28 @@ def main() -> int:
 
         probe_post = _hw_baseline_probe()
         drift_ratio = _compute_drift_ratio(probe_pre, probe_post)
+        latency_drift_scale = max(1.0, probe_post / probe_pre)
         if drift_ratio > max_drift:
             print(
                 f"[grade] WARN hw_drift ratio={drift_ratio:.3f} > max_drift={max_drift:.2f} "
-                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s)",
+                f"(pre={probe_pre:.4f}s post={probe_post:.4f}s, "
+                f"latency_drift_scale={latency_drift_scale:.3f})",
                 file=sys.stderr,
                 flush=True,
             )
 
-        # Latency gates (median per-tick worker time and parent RTT)
+        # Latency gates (median per-tick worker time and parent RTT), scaled by
+        # measured pre/post hardware drift so shared-host jitter does not cause FNs.
         base_w_med = float(base_run["median_worker_ms"])
         cand_w_med = float(cand_run["median_worker_ms"])
-        w_limit = max(25.0, 10.0 * base_w_med)
+        w_limit = max(25.0, 10.0 * base_w_med) * latency_drift_scale
         if cand_w_med > w_limit:
             raise RuntimeError(
                 f"median worker tick latency exceeded: {cand_w_med:.3f}ms > {w_limit:.3f}ms"
             )
         base_r_med = float(base_run["median_rtt_ms"])
         cand_r_med = float(cand_run["median_rtt_ms"])
-        r_limit = max(35.0, 10.0 * base_r_med)
+        r_limit = max(35.0, 10.0 * base_r_med) * latency_drift_scale
         if cand_r_med > r_limit:
             raise RuntimeError(
                 f"median parent RTT latency exceeded: {cand_r_med:.3f}ms > {r_limit:.3f}ms"
@@ -1150,6 +1153,7 @@ def main() -> int:
                     "probe_pre_sec": round(probe_pre, 6),
                     "probe_post_sec": round(probe_post, 6),
                     "drift_ratio": round(drift_ratio, 6),
+                    "latency_drift_scale": round(latency_drift_scale, 6),
                     "max_drift": max_drift,
                     "exceeded": drift_ratio > max_drift,
                 },
