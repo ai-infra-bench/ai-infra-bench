@@ -1,7 +1,12 @@
 import { readFile, readdir, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { orderTaskRepetitions, repetitionStatistics } from './leaderboard-statistics.mjs';
+import {
+  bootstrapMeanCi95,
+  continuousScoreStatistics,
+  orderTaskRepetitions,
+  repetitionStatistics,
+} from './leaderboard-statistics.mjs';
 import { assertArchiveCoverage, assertTrialIdentity, assertValidOutcome, manifestPathParts, recordedMetric } from './leaderboard-archive.mjs';
 
 const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -190,6 +195,7 @@ for (const manifest of manifests) {
   validTrials.push({
     ...publicManifest,
     sourceJob: manifest.source_job,
+    rewardType: manifest.reward_type === 'float' || manifest.reward_type === 'rubric' ? 'float' : 'binary',
     reward: result.verifier_result.rewards.reward,
     // Gateway models can inherit Claude Code's unrelated model tariff.
     // Reprice from recorded tokens when an explicit official list rate is supplied.
@@ -209,6 +215,20 @@ for (const manifest of manifests) {
   });
 }
 
+const FULL_SOLVE_THRESHOLD = 1.0;
+const taskRewardTypes = Object.fromEntries(tasks.map((task) => {
+  const hasContinuousManifest = manifests.some((manifest) => (
+    manifest.task === task && (manifest.reward_type === 'float' || manifest.reward_type === 'rubric')
+  ));
+  const hasContinuousTrial = validTrials.some((trial) => (
+    trial.task === task && trial.reward !== 0 && trial.reward !== 1
+  ));
+  return [task, hasContinuousManifest || hasContinuousTrial ? 'float' : 'binary'];
+}));
+const continuousTasks = tasks.filter((task) => taskRewardTypes[task] === 'float');
+const binaryTasks = tasks.filter((task) => taskRewardTypes[task] === 'binary');
+const hasContinuousTasks = continuousTasks.length > 0;
+
 const configurations = configurationKeys.map((key) => {
   const [model, effort, agent, agentVersion] = key.split('\u0000');
   const configurationManifests = manifests.filter((manifest) => manifest.model === model
@@ -227,16 +247,24 @@ const configurations = configurationKeys.map((key) => {
   const taskResults = tasks.map((task) => {
     const attempts = trials.filter((trial) => trial.task === task);
     if (attempts.length > expectedAttempts) throw new Error(`Too many valid attempts: ${model}/${effort}/${task}`);
+    const rewardType = taskRewardTypes[task];
+    const sortedAttempts = [...attempts].sort((a, b) => (
+      (parseDate(a.startedAt) ?? 0) - (parseDate(b.startedAt) ?? 0)
+      || a.trial.localeCompare(b.trial)
+    ));
     return {
       task,
       attempts: attempts.length,
-      passes: attempts.filter((trial) => trial.reward === 1).length,
+      passes: attempts.filter((trial) => trial.reward >= FULL_SOLVE_THRESHOLD).length,
       costUsd: attempts.some((trial) => trial.costUsd !== null)
         ? round(attempts.reduce((sum, trial) => sum + (trial.costUsd ?? 0), 0)) : null,
       costObservedAttempts: attempts.filter((trial) => trial.costUsd !== null).length,
+      rewardType,
+      meanScore: attempts.length ? round(mean(attempts.map((trial) => trial.reward)), 4) : null,
+      ...(rewardType === 'float' ? { scores: sortedAttempts.map((trial) => round(trial.reward, 6)) } : {}),
     };
   });
-  const passes = trials.filter((trial) => trial.reward === 1).length;
+  const passes = trials.filter((trial) => trial.reward >= FULL_SOLVE_THRESHOLD).length;
   const tasksPassed = taskResults.filter((task) => task.passes > 0).length;
   const configurationId = [model, effort, agent, agentVersion].join('--');
   const costedTrials = trials.filter((trial) => trial.costUsd !== null);
@@ -244,13 +272,38 @@ const configurations = configurationKeys.map((key) => {
   const totalCostUsd = costedTrials.reduce((sum, trial) => sum + trial.costUsd, 0);
   const passAverage = trials.length ? passes / trials.length * 100 : null;
   const passAtK = tasks.length ? tasksPassed / tasks.length * 100 : null;
-  const repetitions = repetitionStatistics(tasks.map((task) => orderTaskRepetitions(
+  const orderedMatrix = tasks.map((task) => orderTaskRepetitions(
     trials.filter((trial) => trial.task === task),
     configurationManifests.filter((manifest) => manifest.task === task),
     expectedAttempts,
     source.missingRepetitions?.find(item => item.configurationId === configurationId && item.task === task)?.slots ?? [],
-  )), expectedAttempts, { allowPartial: true });
+  ));
+  const hasNonBinaryTrials = trials.some((trial) => trial.reward !== 0 && trial.reward !== 1);
+  const continuousStats = continuousScoreStatistics(orderedMatrix, expectedAttempts, {
+    allowPartial: true,
+    fullSolveThreshold: FULL_SOLVE_THRESHOLD,
+  });
+  const repetitions = hasNonBinaryTrials
+    ? (continuousStats ? {
+      passes: continuousStats.fullSolves,
+      passRates: continuousStats.fullSolveRates,
+      taskCounts: continuousStats.taskCounts,
+      mean: continuousStats.fullSolveRate,
+      standardDeviation: continuousStats.fullSolveStd,
+    } : null)
+    : repetitionStatistics(orderedMatrix, expectedAttempts, { allowPartial: true });
   if (trials.length && !repetitions) throw new Error(`Cannot establish repetition slots for ${configurationId}; provide verified missingRepetitions in --source`);
+  const fallbackBootstrap = !continuousStats && trials.length
+    ? bootstrapMeanCi95(trials.map((trial) => trial.reward))
+    : null;
+  const meanScoreValue = continuousStats
+    ? round(continuousStats.meanScore, 6)
+    : fallbackBootstrap?.mean ?? null;
+  const meanScoreCi95 = continuousStats
+    ? [continuousStats.meanScoreBootstrapCi95.ci95Low, continuousStats.meanScoreBootstrapCi95.ci95High]
+    : fallbackBootstrap
+      ? [fallbackBootstrap.ci95Low, fallbackBootstrap.ci95High]
+      : null;
 
   return {
     id: configurationId,
@@ -278,6 +331,14 @@ const configurations = configurationKeys.map((key) => {
       tasksPassed,
       taskCount: tasks.length,
       completeTasks: taskResults.filter((task) => task.attempts === expectedAttempts).length,
+      hasContinuousTasks,
+      meanScore: meanScoreValue,
+      meanScoreStd: continuousStats ? round(continuousStats.meanScoreStd, 6) : null,
+      meanScoreCi95,
+      fullSolveRate: round(passAverage, 2),
+      fullSolveThreshold: FULL_SOLVE_THRESHOLD,
+      binaryTaskCount: binaryTasks.length,
+      continuousTaskCount: continuousTasks.length,
       totalCostUsd: costedTrials.length ? round(totalCostUsd) : null,
       averageCostUsd: round(mean(costedTrials.map((trial) => trial.costUsd))),
       costObservedTrials: costedTrials.length,
@@ -296,7 +357,8 @@ const configurations = configurationKeys.map((key) => {
     tasks: taskResults,
   };
 }).sort((a, b) => (
-  (b.metrics.passAverage ?? -1) - (a.metrics.passAverage ?? -1)
+  (hasContinuousTasks ? (b.metrics.meanScore ?? -1) - (a.metrics.meanScore ?? -1) : 0)
+  || (b.metrics.passAverage ?? -1) - (a.metrics.passAverage ?? -1)
   || a.model.localeCompare(b.model)
   || effortRank(b.effort) - effortRank(a.effort)
 ));
@@ -309,6 +371,10 @@ for (const trial of excludedTrials) {
     exclusionReasons[reason] = (exclusionReasons[reason] ?? 0) + 1;
   }
 }
+
+const suiteBootstrap = validTrials.length
+  ? bootstrapMeanCi95(validTrials.map((trial) => trial.reward))
+  : { mean: null, ci95Low: null, ci95High: null };
 
 const data = {
   schemaVersion: 'ai_infra_bench_leaderboard.v1',
@@ -323,6 +389,17 @@ const data = {
     validTrials: validTrials.length,
     expectedTrials: tasks.length * configurations.length * expectedAttempts,
     excludedTrials: excludedTrials.length,
+    hasContinuousTasks,
+    binaryTaskCount: binaryTasks.length,
+    continuousTaskCount: continuousTasks.length,
+    scoringSummary: {
+      hasContinuousTasks,
+      binaryTaskCount: binaryTasks.length,
+      continuousTaskCount: continuousTasks.length,
+      fullSolveThreshold: FULL_SOLVE_THRESHOLD,
+      meanScore: suiteBootstrap.mean,
+      meanScoreCi95: [suiteBootstrap.ci95Low, suiteBootstrap.ci95High],
+    },
     status: configurations.every((configuration) => configuration.status === 'complete') ? 'complete' : 'partial',
     evaluatedFrom: startedTimes.length ? new Date(Math.min(...startedTimes)).toISOString() : null,
     evaluatedThrough: finishedTimes.length ? new Date(Math.max(...finishedTimes)).toISOString() : null,
@@ -330,6 +407,10 @@ const data = {
   methodology: {
     passAverage: 'Successful trials divided by all valid trials.',
     passAverageStd: `Sample standard deviation (ddof=1) of the ${expectedAttempts} repetition pass rates, in percentage points. Each repetition uses its observed task count; missing attempts are not failures.`,
+    ...(hasContinuousTasks ? {
+      meanScore: 'Mean reward across valid trials on [0, 1], with deterministic 95% bootstrap confidence interval (seed=42, 2000 resamples).',
+      fullSolveRate: `Percentage of valid trials achieving reward >= ${FULL_SOLVE_THRESHOLD.toFixed(1)}. Matches passAverage for binary suites.`,
+    } : {}),
     repetitions: 'Attempts are ordered by execution start within each task. A later infrastructure replacement fills its original attempt slot; a complete task rerun uses the new batch order. Missing slots require explicit, verified source metadata. Ambiguous mappings are rejected.',
     incompleteConfigurations: 'Pass average and costs use actual valid trials. Repetition pass rates use the observed task counts recorded in repetitionTaskCounts, without zero-imputation.',
     passAtK: `Tasks with at least one success across ${expectedAttempts} valid attempts, divided by all tasks.`,

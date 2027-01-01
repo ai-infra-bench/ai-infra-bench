@@ -1,7 +1,8 @@
 import { ArrowRightIcon } from "@radix-ui/react-icons";
 import type { TaskSummary } from "@/app/lib/tasks";
 import { withRouteBasePath } from "@/app/lib/base-path";
-import { formatLabel, formatTaskHardware, formatTaskTitle } from "@/app/lib/task-format";
+import { taskScoringMode } from "@/app/lib/task-filters";
+import { formatLabel, formatScoringMode, formatTaskHardware, formatTaskTitle } from "@/app/lib/task-format";
 
 export function TaskEntry({
   task,
@@ -26,9 +27,17 @@ export function TaskEntry({
       </span>
       <div className="catalogue-card-head">
         <span className="catalogue-kind">{formatLabel(task.taskType)}</span>
-        {showHardware && (
-          <span className="catalogue-hardware">{formatTaskHardware(task)}</span>
-        )}
+        <span className="catalogue-card-meta">
+          <span
+            className="catalogue-scoring"
+            data-scoring={taskScoringMode(task)}
+          >
+            {formatScoringMode(task.rewardType)}
+          </span>
+          {showHardware && (
+            <span className="catalogue-hardware">{formatTaskHardware(task)}</span>
+          )}
+        </span>
       </div>
       <div className="catalogue-copy">
         <Heading>{formatTaskTitle(task.slug)}</Heading>

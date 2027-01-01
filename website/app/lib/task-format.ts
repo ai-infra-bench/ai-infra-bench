@@ -43,6 +43,12 @@ export function formatTaskHardware(task: { gpus: number; gpuTypes: string[] }) {
   return `${task.gpus} × ${models}`;
 }
 
+export function formatScoringMode(rewardType?: string | null) {
+  return rewardType === 'float' || rewardType === 'rubric' || rewardType === 'continuous'
+    ? 'Continuous [0, 1]'
+    : 'Binary 0/1';
+}
+
 export function formatProjectName(repository: string | null) {
   if (!repository) return 'Unknown project';
 
