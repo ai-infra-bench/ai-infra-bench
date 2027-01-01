@@ -1,0 +1,13 @@
+diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
+index d982342..efbbae7 100644
+--- a/verl/trainer/ppo/v1/trainer_separate_async.py
++++ b/verl/trainer/ppo/v1/trainer_separate_async.py
+@@ -460,8 +460,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+ 
+     def switch_to_rollout(self, *, already_registered: bool = False):
+         """Install committed weights and make Hybrid replicas available for generation."""
+-        if not self._enable_hybrid_replicas:
+-            return
+         self.checkpoint_manager.update_weights(self.global_steps)
+         self.checkpoint_manager.resume_generation_replicas()
+         if not already_registered:
