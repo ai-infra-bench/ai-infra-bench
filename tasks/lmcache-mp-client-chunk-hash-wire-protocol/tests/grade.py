@@ -74,8 +74,9 @@ MAX_DRIFT = 0.25
 MAX_CHURN_RSS_DELTA_BYTES = 96 * 1024 * 1024
 
 # Physically grounded bounded roofline anchors (zero double concavity with coupled_min_floor_score):
-# - Throughput speedup: 1.0x (baseline token path) -> 4.0x (SPEEDUP_CEILING, shared-prefix + incremental BLAKE3 ceiling)
+# - Throughput speedup: 1.05x (5% noise dead-zone) -> 4.0x (SPEEDUP_CEILING, shared-prefix + incremental BLAKE3 ceiling)
 # - Wire payload reduction: 1.0x (baseline token_bytes) -> 32.0x (WIRE_RATIO_CEILING, 4*256 token bytes / 32-byte BLAKE3 digest)
+SPEEDUP_FLOOR = 1.05
 SPEEDUP_CEILING = 4.0
 WIRE_RATIO_CEILING = 32.0
 
@@ -1055,7 +1056,7 @@ def grade(
 
     throughput_axis = float_reward.roofline_log_bounded(
         speedup,
-        baseline=1.0,
+        baseline=SPEEDUP_FLOOR,
         ceiling=SPEEDUP_CEILING,
         higher_is_better=True,
         gamma=1.0,
