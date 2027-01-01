@@ -23,6 +23,13 @@ corpus (`--all`), or a PR diff (`--base <ref> --head <ref>`):
    - Checks whether `tests/` publishes both `reward.json` and `reward.txt`
      with host-readable `0644` permissions and detects continuous `[0, 1]` /
      `float` / structured `rubric` support.
+   - Evaluates Gate CR (`CR-1..CR-6`) static flags: trivial-heuristic negative
+     control presence (`CR-1`), soft-weight safety milestones and uncoupled
+     linear multi-axis sums (`CR-2`), banned `SIGSTOP` and mocked-accelerator
+     AST-only grading (`CR-3`), continuous `oracle_expected_reward` band
+     `[0.40, 0.75]` and wide CI tolerances `>= 0.20` (`CR-4`), pre/post drift
+     checks for timed tasks (`CR-5`), and `neg-*` base-masking / non-zero
+     safety or anti-gaming controls (`CR-6`).
    - Emits a structured Markdown scorecard suitable for `$GITHUB_STEP_SUMMARY`.
 """
 
@@ -39,6 +46,23 @@ import tomllib
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import check_verifier_anti_patterns as gate3  # noqa: E402
+
+CR_RULE_TO_FLAG: dict[str, str] = {
+    "cr1_missing_trivial_control": "CR1_MISSING_TRIVIAL_CONTROL",
+    "cr2_soft_weight_safety_milestone": "CR2_SOFT_WEIGHT_SAFETY_MILESTONE",
+    "cr2_uncoupled_linear_axis_sum": "CR2_UNCOUPLED_LINEAR_AXIS_SUM",
+    "cr3_banned_sigstop": "CR3_BANNED_SIGSTOP",
+    "cr3_mocked_accelerator_ast_grading": "CR3_MOCKED_ACCELERATOR_AST_GRADING",
+    "cr4_oracle_reward_band": "CR4_ORACLE_REWARD_OUT_OF_BAND",
+    "cr4_wide_ci_tolerance": "CR4_WIDE_CI_TOLERANCE",
+    "cr5_missing_drift_check": "CR5_MISSING_DRIFT_CHECK",
+    "cr6_neg_base_masking": "CR6_NEG_BASE_MASKING",
+    "cr6_nonzero_safety_or_antigaming_neg": "CR6_NONZERO_SAFETY_OR_ANTIGAMING_NEG",
+}
 
 TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec)/|"
@@ -108,6 +132,8 @@ class TaskPrescreen:
     reward_type: str
     has_rubric_support: bool
     has_perf_threshold: bool
+    oracle_expected_reward: float | None = None
+    max_ci_tolerance: float | None = None
     flags: list[str] = field(default_factory=list)
     risk_level: str = "LOW"  # LOW, MEDIUM, HIGH
 
@@ -260,6 +286,8 @@ def prescreen_task(task_dir: Path) -> TaskPrescreen:
 
     reward_type = "binary"
     has_rubric = bool(RUBRIC_HINT_RE.search(tests_text))
+    oracle_expected_reward: float | None = None
+    max_ci_tolerance: float | None = None
     ci_cases_path = task_dir / "validation" / "ci-cases.json"
     if ci_cases_path.is_file():
         try:
@@ -267,6 +295,18 @@ def prescreen_task(task_dir: Path) -> TaskPrescreen:
             reward_type = str(manifest.get("reward_type", "binary"))
             if "rubric" in manifest or reward_type in ("float", "rubric"):
                 has_rubric = True
+            raw_oracle = manifest.get("oracle_expected_reward")
+            if type(raw_oracle) in (int, float):
+                oracle_expected_reward = float(raw_oracle)
+            tols: list[float] = []
+            raw_otol = manifest.get("oracle_reward_tolerance")
+            if type(raw_otol) in (int, float):
+                tols.append(float(raw_otol))
+            for case in manifest.get("cases", []) if isinstance(manifest.get("cases"), list) else []:
+                if isinstance(case, dict) and type(case.get("reward_tolerance")) in (int, float):
+                    tols.append(float(case["reward_tolerance"]))
+            if tols:
+                max_ci_tolerance = max(tols)
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -300,7 +340,20 @@ def prescreen_task(task_dir: Path) -> TaskPrescreen:
     if not (has_reward_json and has_reward_txt and has_mode_0644):
         flags.append("REWARD_CONTRACT_INCOMPLETE")
 
-    high_flags = {"S1_HIGH_SATURATION", "S2_CHECKLIST_SATURATION", "C6_UNDERSPECIFIED"}
+    # 5. Gate CR (CR-1..CR-6) static verifier & rubric checks
+    repo_root_for_task = task_dir.parent.parent if task_dir.parent.name == "tasks" else task_dir.parent
+    cr_findings = gate3.check_task(task_dir, repo_root=repo_root_for_task, severity="warning")
+    for finding in cr_findings:
+        mapped_flag = CR_RULE_TO_FLAG.get(finding.rule)
+        if mapped_flag and mapped_flag not in flags:
+            flags.append(mapped_flag)
+
+    high_flags = {
+        "S1_HIGH_SATURATION",
+        "S2_CHECKLIST_SATURATION",
+        "C6_UNDERSPECIFIED",
+        *CR_RULE_TO_FLAG.values(),
+    }
     if any(f in high_flags for f in flags):
         risk_level = "HIGH"
     elif flags:
@@ -319,6 +372,8 @@ def prescreen_task(task_dir: Path) -> TaskPrescreen:
         reward_type=reward_type,
         has_rubric_support=has_rubric,
         has_perf_threshold=has_perf_threshold,
+        oracle_expected_reward=oracle_expected_reward,
+        max_ci_tolerance=max_ci_tolerance,
         flags=flags,
         risk_level=risk_level,
         **oracle_stats,
@@ -385,6 +440,7 @@ def run_prescreen(
         "S1_SINGLE_FILE_CPU_SMALL",
         "S2_CHECKLIST_SATURATION",
         "C6_UNDERSPECIFIED",
+        *CR_RULE_TO_FLAG.values(),
     }
     strict_failures = [
         item.task for item in results if any(f in strict_blockers for f in item.flags)

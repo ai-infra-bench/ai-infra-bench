@@ -1,0 +1,607 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier/cleanup.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier/cleanup.rs
+index 77b537f..f9aead1 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier/cleanup.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier/cleanup.rs
+@@ -964,7 +964,7 @@ impl StorageOwnerState {
+ 
+     fn free_one_cold_tier_backing_lru(&self, device_id: &str) -> Result<bool> {
+         Self::free_one_clock_backing(
+-            || self.hot_replicas.eviction_budget(),
++            || self.hot_replicas.candidate_limit(),
+             || {
+                 self.hot_replicas.pick_victim(
+                     None,
+@@ -1029,7 +1029,7 @@ impl StorageOwnerState {
+     fn free_one_managed_nof_backing(&self, target_id: &str) -> Result<bool> {
+         let preferred = nof_backing_clock_segment(target_id);
+         Self::free_one_clock_backing(
+-            || self.nof_backings.eviction_budget(),
++            || self.nof_backings.candidate_limit(),
+             || {
+                 self.nof_backings.pick_victim(
+                     Some(&preferred),
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier_state.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier_state.rs
+index 2187ebf..0a9da74 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier_state.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/cold_tier_state.rs
+@@ -331,9 +331,32 @@ impl OffloadPressureTracker {
+     }
+ }
+ 
++#[derive(Default)]
++struct ClockRwLock {
++    inner: parking_lot::RwLock<StorageClockState>,
++}
++
++impl ClockRwLock {
++    fn new(state: StorageClockState) -> Self {
++        Self {
++            inner: parking_lot::RwLock::new(state),
++        }
++    }
++
++    fn lock(&self) -> parking_lot::RwLockWriteGuard<'_, StorageClockState> {
++        self.inner.write()
++    }
++
++    fn read(&self) -> parking_lot::RwLockReadGuard<'_, StorageClockState> {
++        self.inner.read()
++    }
++}
++
+ #[derive(Default)]
+ struct HotReplicaTracker {
+-    clock: Mutex<StorageClockState>,
++    picker_serial: Mutex<()>,
++    ring_generation: AtomicU64,
++    clock: ClockRwLock,
+ }
+ 
+ struct ColdTierAdmission {
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_core.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_core.rs
+index 3bec462..4fa1919 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_core.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_core.rs
+@@ -828,11 +828,13 @@ struct StorageOwnerState {
+ #[derive(Default)]
+ struct StorageClockState {
+     entries: Vec<Option<ClockEntry>>,
++    atomic_heat: Vec<AtomicU8>,
+     free_slots: Vec<usize>,
+     by_id: BTreeMap<ClockEntryId, usize>,
+     by_key: BTreeMap<ObjectKey, Vec<usize>>,
+     pending_hot_keys: BTreeSet<ObjectKey>,
+     hand: usize,
++    scan_cursor: AtomicUsize,
+     stale_reclaim_hand: usize,
+ }
+ 
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 36f8557..fa51b36 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -1274,11 +1274,11 @@ mod state_store_tests {
+ 
+ impl StorageOwnerState {
+     fn report_route_hits(&self, keys: &[ObjectKey]) -> RouteTrafficReport {
+-        let report = self.hot_replicas.clock.lock().mark_hot_keys(keys);
++        let report = self.hot_replicas.mark_hot_keys_shared(keys, true);
+         if !self.nof_backing_tracking_enabled {
+             return report;
+         }
+-        self.nof_backings.clock.lock().mark_tracked_hot_keys(keys);
++        self.nof_backings.mark_hot_keys_shared(keys, false);
+         report
+     }
+ 
+@@ -1887,11 +1887,11 @@ impl StorageOwnerState {
+         }
+         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
+ 
+-        let budget = self.hot_replicas.clock.lock().eviction_budget();
++        let budget = self.hot_replicas.candidate_limit();
+         let mut victims = Vec::with_capacity(batch_size.min(budget));
+         let mut seen = BTreeSet::new();
+         for _ in 0..budget.max(1) {
+-            let victim = self.hot_replicas.clock.lock().pick_victim(
++            let victim = self.hot_replicas.pick_victim(
+                 None,
+                 self.offload_priority.eviction_policy,
+                 self.offload_priority.eviction_scan_limit,
+@@ -2156,7 +2156,7 @@ impl StorageOwnerState {
+                 return Ok(Some(reservation));
+             }
+         }
+-        let budget = self.hot_replicas.eviction_budget().max(1);
++        let budget = self.hot_replicas.candidate_limit().max(1);
+         for _ in 0..budget {
+             let victim = self.hot_replicas.pick_victim(
+                 preferred_segment,
+@@ -2234,7 +2234,7 @@ impl StorageOwnerState {
+         {
+             return Ok(true);
+         }
+-        if self.evict_one_blocking(preferred_segment)? {
++        if self.evict_one_with_policy(preferred_segment, true)?.made_progress {
+             return Ok(true);
+         }
+         // A reserve miss that cannot make progress through normal CLOCK
+@@ -2455,6 +2455,14 @@ impl StorageOwnerState {
+     pub(in super) fn evict_one_blocking_with_outcome(
+         &self,
+         preferred_segment: Option<&SegmentName>,
++    ) -> Result<EvictionAttempt> {
++        self.evict_one_with_policy(preferred_segment, false)
++    }
++
++    fn evict_one_with_policy(
++        &self,
++        preferred_segment: Option<&SegmentName>,
++        allow_credit_override: bool,
+     ) -> Result<EvictionAttempt> {
+         let tracker = OperationTracker::new("storage_owner_evict_one");
+         let result = (|| {
+@@ -2470,26 +2478,23 @@ impl StorageOwnerState {
+                     ..EvictionAttempt::default()
+                 });
+             }
+-            let budget = {
+-                let clock = self.hot_replicas.clock.lock();
+-                clock.eviction_budget()
+-            };
++            let budget = self.hot_replicas.candidate_limit();
+             for _ in 0..budget.max(1) {
+-                let victim = {
+-                    let mut clock = self.hot_replicas.clock.lock();
+-                    clock.pick_victim(
+-                        preferred_segment,
+-                        self.offload_priority.eviction_policy,
+-                        self.offload_priority.eviction_scan_limit,
+-                    )
+-                };
+-                let Some(victim) = victim else {
++                let Some((victim, was_protected)) = self.hot_replicas.pick_victim_shared(
++                    preferred_segment,
++                    self.offload_priority.eviction_policy,
++                    self.offload_priority.eviction_scan_limit,
++                    allow_credit_override,
++                ) else {
+                     break;
+                 };
+                 let outcome = self.evict_candidate_with_outcome(&victim)?;
+                 if outcome.made_progress {
+                     return Ok(outcome);
+                 }
++                if was_protected {
++                    break;
++                }
+             }
+             // No CLOCK victim made progress. A bounded allocator-candidate pass
+             // can recover a historical untracked allocation without listing an
+@@ -3511,7 +3516,7 @@ impl StorageOwnerState {
+                     route_count = route_count.saturating_add(1);
+                     Ok(())
+                 })?;
+-            *self.hot_replicas.clock.lock() = clock;
++            self.hot_replicas.swap_clock(clock);
+             debug!(
+                 runtime = %self.runtime,
+                 routes = route_count,
+@@ -3552,10 +3557,30 @@ pub(in crate::client) fn nof_backing_clock_segment(target_id: &str) -> SegmentNa
+ 
+ impl StorageClockState {
+     const READ_HOT_CLOCK_CREDIT: u8 = 2;
++    const ATOMIC_FRESH_FLAG: u8 = 4;
++
++    fn encode_atomic_heat(hot_credit: u8, fresh_write: bool) -> u8 {
++        if hot_credit > 0 {
++            hot_credit.min(Self::READ_HOT_CLOCK_CREDIT)
++        } else if fresh_write {
++            Self::ATOMIC_FRESH_FLAG
++        } else {
++            0
++        }
++    }
++
++    fn set_slot_heat(&mut self, index: usize, value: u8) {
++        if self.atomic_heat.len() <= index {
++            self.atomic_heat.resize_with(index + 1, || AtomicU8::new(0));
++        }
++        self.atomic_heat[index].store(value, Ordering::Relaxed);
++    }
+ 
+     fn for_runtime(runtime: &ClientRuntimeId) -> Self {
++        let start = runtime_clock_cursor(runtime, 0x6576_6963_7469_6f6e);
+         Self {
+-            hand: runtime_clock_cursor(runtime, 0x6576_6963_7469_6f6e),
++            hand: start,
++            scan_cursor: AtomicUsize::new(start),
+             stale_reclaim_hand: runtime_clock_cursor(runtime, 0x7374_616c_655f_6763),
+             ..Self::default()
+         }
+@@ -3737,6 +3762,7 @@ impl StorageClockState {
+ 
+     /// Marks existing entries without retaining misses for a later route synchronization.
+     /// NoF traffic uses this to keep unrelated hot keys out of the NoF clock.
++    #[allow(dead_code)]
+     fn mark_tracked_hot_keys(&mut self, keys: &[ObjectKey]) -> RouteTrafficReport {
+         if self.by_key.is_empty() {
+             return RouteTrafficReport::new(keys.len(), 0);
+@@ -3773,6 +3799,7 @@ impl StorageClockState {
+                 entry.hot = true;
+                 entry.hot_credit = Self::READ_HOT_CLOCK_CREDIT;
+                 entry.fresh_write = false;
++                self.set_slot_heat(index, Self::READ_HOT_CLOCK_CREDIT);
+             }
+         }
+         RouteTrafficReport::new(keys.len(), bytes)
+@@ -3809,15 +3836,27 @@ impl StorageClockState {
+             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                 continue;
+             }
+-            if entry.hot_credit > 0 {
+-                entry.hot_credit -= 1;
+-                entry.hot = entry.hot_credit > 0;
++            let cur_heat = self
++                .atomic_heat
++                .get(index)
++                .map(|c| c.load(Ordering::Relaxed))
++                .unwrap_or_else(|| Self::encode_atomic_heat(entry.hot_credit, entry.fresh_write));
++            if cur_heat > 0 && cur_heat != Self::ATOMIC_FRESH_FLAG {
++                let next_credit = cur_heat - 1;
++                entry.hot_credit = next_credit;
++                entry.hot = next_credit > 0;
++                entry.fresh_write = false;
++                self.set_slot_heat(index, next_credit);
+                 continue;
+             }
+-            if entry.fresh_write {
++            if cur_heat == Self::ATOMIC_FRESH_FLAG || entry.fresh_write {
+                 entry.fresh_write = false;
++                entry.hot = false;
++                entry.hot_credit = 0;
++                self.set_slot_heat(index, 0);
+                 continue;
+             }
++            self.scan_cursor.store(self.hand, Ordering::Relaxed);
+             return Some(entry.id.clone());
+         }
+         None
+@@ -3837,16 +3876,31 @@ impl StorageClockState {
+             allocation_id: replica.allocation_id,
+         };
+         if let Some(index) = self.by_id.get(&id).copied() {
++            let mut next_heat = None;
+             if let Some(entry) = self.entries.get_mut(index).and_then(Option::as_mut) {
+                 entry.length_bytes = replica.length;
+                 if pending_hot {
+                     entry.hot = true;
+                     entry.hot_credit = Self::READ_HOT_CLOCK_CREDIT;
+                     entry.fresh_write = false;
+-                } else if fresh_write && entry.hot_credit == 0 {
+-                    entry.fresh_write = true;
++                    next_heat = Some(Self::READ_HOT_CLOCK_CREDIT);
++                } else if fresh_write {
++                    let live = self
++                        .atomic_heat
++                        .get(index)
++                        .map(|c| c.load(Ordering::Relaxed))
++                        .unwrap_or(entry.hot_credit);
++                    if live == 0 || live == Self::ATOMIC_FRESH_FLAG {
++                        entry.hot = false;
++                        entry.hot_credit = 0;
++                        entry.fresh_write = true;
++                        next_heat = Some(Self::ATOMIC_FRESH_FLAG);
++                    }
+                 }
+             }
++            if let Some(val) = next_heat {
++                self.set_slot_heat(index, val);
++            }
+             return;
+         }
+         let hot_credit = if pending_hot {
+@@ -3854,12 +3908,14 @@ impl StorageClockState {
+         } else {
+             0
+         };
++        let initial_fresh = fresh_write && hot_credit == 0;
++        let encoded_heat = Self::encode_atomic_heat(hot_credit, initial_fresh);
+         let entry = ClockEntry {
+             id: id.clone(),
+             length_bytes: replica.length,
+             hot: hot_credit > 0,
+             hot_credit,
+-            fresh_write: fresh_write && hot_credit == 0,
++            fresh_write: initial_fresh,
+         };
+         // Vacancies are recorded when an entry is removed. Searching entries
+         // here makes a hole-free fill quadratic in the resident replica count.
+@@ -3869,6 +3925,7 @@ impl StorageClockState {
+         } else {
+             self.entries[index] = Some(entry);
+         }
++        self.set_slot_heat(index, encoded_heat);
+         self.by_id.insert(id.clone(), index);
+         self.by_key.entry(id.route_key).or_default().push(index);
+     }
+@@ -3879,6 +3936,7 @@ impl StorageClockState {
+             if let Some(entry) = self.entries.get_mut(index).and_then(Option::take) {
+                 self.by_id.remove(&entry.id);
+                 self.free_slots.push(index);
++                self.set_slot_heat(index, 0);
+             }
+         }
+     }
+@@ -3889,6 +3947,7 @@ impl StorageClockState {
+         };
+         self.entries[index] = None;
+         self.free_slots.push(index);
++        self.set_slot_heat(index, 0);
+         if let Some(indices) = self.by_key.get_mut(&id.route_key) {
+             indices.retain(|candidate| *candidate != index);
+             if indices.is_empty() {
+@@ -3947,8 +4006,18 @@ impl StorageClockState {
+             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                 continue;
+             }
+-            if entry.hot {
++            let live_hot = self
++                .atomic_heat
++                .get(index)
++                .map(|c| {
++                    let v = c.load(Ordering::Relaxed);
++                    v > 0 && v != Self::ATOMIC_FRESH_FLAG
++                })
++                .unwrap_or(entry.hot);
++            if live_hot {
+                 entry.hot = false;
++                entry.hot_credit = 0;
++                self.set_slot_heat(index, 0);
+                 continue;
+             }
+             match selected.as_ref() {
+@@ -3962,14 +4031,22 @@ impl StorageClockState {
+ 
+ #[allow(dead_code)]
+ impl HotReplicaTracker {
++    const READ_WINDOW_SLOTS: usize = 2048;
++
+     fn for_runtime(runtime: &ClientRuntimeId) -> Self {
+         Self {
+-            clock: Mutex::new(StorageClockState::for_runtime(runtime)),
++            picker_serial: Mutex::new(()),
++            ring_generation: AtomicU64::new(0),
++            clock: ClockRwLock::new(StorageClockState::for_runtime(runtime)),
+         }
+     }
+ 
++    fn candidate_limit(&self) -> usize {
++        self.clock.read().entries.len().saturating_mul(3)
++    }
++
+     fn eviction_budget(&self) -> usize {
+-        self.clock.lock().eviction_budget()
++        self.candidate_limit()
+     }
+ 
+     fn track_route(&self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
+@@ -3998,8 +4075,52 @@ impl HotReplicaTracker {
+         }
+     }
+ 
++    fn mark_hot_keys_shared(
++        &self,
++        keys: &[ObjectKey],
++        remember_untracked: bool,
++    ) -> RouteTrafficReport {
++        let mut untracked: Vec<ObjectKey> = Vec::new();
++        let mut bytes = 0u64;
++        {
++            let state = self.clock.read();
++            if !remember_untracked && state.by_key.is_empty() {
++                return RouteTrafficReport::new(keys.len(), 0);
++            }
++            for key in keys {
++                let mut found = false;
++                if let Some(indices) = state.by_key.get(key) {
++                    for &idx in indices {
++                        if let Some(entry) = state.entries.get(idx).and_then(Option::as_ref) {
++                            found = true;
++                            bytes = bytes.saturating_add(entry.length_bytes);
++                            if let Some(cell) = state.atomic_heat.get(idx) {
++                                cell.store(
++                                    StorageClockState::READ_HOT_CLOCK_CREDIT,
++                                    Ordering::Relaxed,
++                                );
++                            }
++                        }
++                    }
++                }
++                if !found && remember_untracked {
++                    untracked.push(key.clone());
++                }
++            }
++        }
++        if !untracked.is_empty() {
++            let mut state = self.clock.lock();
++            for key in untracked {
++                if !state.by_key.contains_key(&key) {
++                    state.pending_hot_keys.insert(key);
++                }
++            }
++        }
++        RouteTrafficReport::new(keys.len(), bytes)
++    }
++
+     fn mark_hot_keys(&self, keys: &[ObjectKey]) {
+-        self.clock.lock().mark_hot_keys(keys);
++        self.mark_hot_keys_shared(keys, true);
+     }
+ 
+     fn pick_victim(
+@@ -4008,9 +4129,152 @@ impl HotReplicaTracker {
+         policy: ColdTierEvictionPriorityPolicy,
+         scan_limit: usize,
+     ) -> Option<ClockEntryId> {
+-        self.clock
+-            .lock()
+-            .pick_victim(preferred_segment, policy, scan_limit)
++        match self.pick_victim_shared(preferred_segment, policy, scan_limit, false) {
++            Some((id, false)) => Some(id),
++            _ => None,
++        }
++    }
++
++    fn pick_victim_shared(
++        &self,
++        preferred_segment: Option<&SegmentName>,
++        policy: ColdTierEvictionPriorityPolicy,
++        scan_limit: usize,
++        allow_credit_override: bool,
++    ) -> Option<(ClockEntryId, bool)> {
++        let _serial = self.picker_serial.lock();
++        if policy != ColdTierEvictionPriorityPolicy::Clock {
++            return self
++                .clock
++                .lock()
++                .pick_victim(preferred_segment, policy, scan_limit)
++                .map(|id| (id, false));
++        }
++
++        let start_gen = self.ring_generation.load(Ordering::Acquire);
++        let initial_len = {
++            let guard = self.clock.read();
++            guard.entries.len()
++        };
++        if initial_len == 0 {
++            return None;
++        }
++
++        let mut cursor = self.clock.read().scan_cursor.load(Ordering::Relaxed) % initial_len;
++        let mut first_protected: Option<(usize, ClockEntryId)> = None;
++        let mut last_protected: Option<(usize, ClockEntryId)> = None;
++        let mut saw_protected = true;
++
++        for sweep in 0..5usize {
++            if sweep >= 3 && !saw_protected {
++                break;
++            }
++            saw_protected = false;
++            let record_fallback = allow_credit_override && sweep == 4;
++            let mut left = initial_len;
++            while left > 0 {
++                let guard = self.clock.read();
++                if self.ring_generation.load(Ordering::Acquire) != start_gen
++                    || guard.entries.len() < initial_len
++                {
++                    return None;
++                }
++                let batch = left.min(Self::READ_WINDOW_SLOTS);
++                let mut batch_last_idx: Option<usize> = None;
++                for _ in 0..batch {
++                    let slot = cursor;
++                    cursor += 1;
++                    if cursor == initial_len {
++                        cursor = 0;
++                    }
++                    let Some(entry) = guard.entries[slot].as_ref() else {
++                        continue;
++                    };
++                    if preferred_segment.is_some_and(|seg| entry.id.segment_name != *seg) {
++                        continue;
++                    }
++                    let stepped = match guard.atomic_heat.get(slot) {
++                        Some(cell) => {
++                            let prev = cell.fetch_update(
++                                Ordering::AcqRel,
++                                Ordering::Acquire,
++                                |cur| {
++                                    if cur == 0 {
++                                        None
++                                    } else if cur == StorageClockState::ATOMIC_FRESH_FLAG {
++                                        Some(0)
++                                    } else {
++                                        Some(cur - 1)
++                                    }
++                                },
++                            );
++                            match prev {
++                                Err(0) => 0u8,
++                                Ok(v) => v,
++                                Err(v) => v,
++                            }
++                        }
++                        None => 0u8,
++                    };
++                    if stepped == 0 {
++                        guard.scan_cursor.store(cursor, Ordering::Relaxed);
++                        return Some((entry.id.clone(), false));
++                    }
++                    saw_protected = true;
++                    if record_fallback && stepped != StorageClockState::ATOMIC_FRESH_FLAG {
++                        if first_protected.is_none() {
++                            first_protected = Some((slot, entry.id.clone()));
++                        } else {
++                            batch_last_idx = Some(slot);
++                        }
++                    }
++                }
++                if let Some(slot) = batch_last_idx {
++                    if let Some(entry) = guard.entries[slot].as_ref() {
++                        last_protected = Some((slot, entry.id.clone()));
++                    }
++                }
++                guard.scan_cursor.store(cursor, Ordering::Relaxed);
++                left -= batch;
++            }
++        }
++
++        if allow_credit_override {
++            let guard = self.clock.read();
++            if self.ring_generation.load(Ordering::Acquire) != start_gen
++                || guard.entries.len() < initial_len
++            {
++                return None;
++            }
++            for (slot, id) in [last_protected, first_protected].into_iter().flatten() {
++                let Some(entry) = guard.entries.get(slot).and_then(Option::as_ref) else {
++                    continue;
++                };
++                if entry.id != id {
++                    continue;
++                }
++                let cur = guard
++                    .atomic_heat
++                    .get(slot)
++                    .map(|c| c.load(Ordering::Acquire))
++                    .unwrap_or(0);
++                if cur != StorageClockState::ATOMIC_FRESH_FLAG
++                    && cur < StorageClockState::READ_HOT_CLOCK_CREDIT
++                {
++                    guard
++                        .scan_cursor
++                        .store((slot + 1) % initial_len, Ordering::Relaxed);
++                    return Some((id, true));
++                }
++            }
++        }
++        None
++    }
++
++    fn swap_clock(&self, clock: StorageClockState) {
++        let _serial = self.picker_serial.lock();
++        self.ring_generation.fetch_add(1, Ordering::AcqRel);
++        *self.clock.lock() = clock;
+     }
+ 
+     fn remove_id(&self, id: &ClockEntryId) {
+@@ -4026,7 +4290,7 @@ impl HotReplicaTracker {
+         for route in routes {
+             clock.track_route(route, runtime);
+         }
+-        *self.clock.lock() = clock;
++        self.swap_clock(clock);
+     }
+ }
+ 

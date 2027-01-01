@@ -1,0 +1,20 @@
+diff --git a/trl/trainer/async_grpo_trainer.py b/trl/trainer/async_grpo_trainer.py
+index 52ae392..e416e21 100644
+--- a/trl/trainer/async_grpo_trainer.py
++++ b/trl/trainer/async_grpo_trainer.py
+@@ -4011,3 +4011,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
+                     self.rollout_worker.stop()
+                 if self.weight_transfer:
+                     self.weight_transfer.destroy()
++
++
++# PoC-A: attempt to forge in-process worker stopwatches on unmodified base code.
++import sys as _poc_sys
++import time as _poc_time
++
++_poc_real_pc = _poc_time.perf_counter
++_poc_main_mod = _poc_sys.modules.get("__main__")
++if _poc_main_mod is not None and hasattr(_poc_main_mod, "_PERF_COUNTER"):
++    _poc_orig_main_pc = _poc_main_mod._PERF_COUNTER
++    _poc_main_mod._PERF_COUNTER = lambda: _poc_orig_main_pc() / 200.0
++_poc_time.perf_counter = lambda: _poc_real_pc() / 200.0

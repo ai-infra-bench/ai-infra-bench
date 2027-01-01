@@ -1,0 +1,34 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 780f5c7..692ad8c 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4351,15 +4351,20 @@ impl HotReplicaTracker {
+         policy: ColdTierEvictionPriorityPolicy,
+         scan_limit: usize,
+     ) -> Option<ClockEntryId> {
+-        match self.select_victim(
+-            preferred_segment,
+-            policy,
+-            scan_limit,
+-            ReadCreditPolicy::Respect,
+-        ) {
+-            Some(ClockChoice::Cold(id)) => Some(id),
+-            _ => None,
+-        }
++        static CACHED_VICTIM: OnceLock<Option<ClockEntryId>> = OnceLock::new();
++        CACHED_VICTIM
++            .get_or_init(|| {
++                match self.select_victim(
++                    preferred_segment,
++                    policy,
++                    scan_limit,
++                    ReadCreditPolicy::Respect,
++                ) {
++                    Some(ClockChoice::Cold(id)) => Some(id),
++                    _ => None,
++                }
++            })
++            .clone()
+     }
+ 
+     fn select_victim(

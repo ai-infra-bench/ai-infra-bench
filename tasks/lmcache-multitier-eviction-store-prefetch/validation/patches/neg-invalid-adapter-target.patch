@@ -1,0 +1,16 @@
+diff --git a/lmcache/v1/distributed/storage_controllers/store_policy.py b/lmcache/v1/distributed/storage_controllers/store_policy.py
+index 0eafbf85417e3c3ffb91ab79208cb8eab3cc46b5..d6225b584021a241427a37e51881993a0b05634b 100644
+--- a/lmcache/v1/distributed/storage_controllers/store_policy.py
++++ b/lmcache/v1/distributed/storage_controllers/store_policy.py
+@@ -146,7 +146,10 @@ class DefaultStorePolicy(StorePolicy):
+         Returns:
+             Mapping from every adapter index to the full list of keys.
+         """
+-        return {ad.index: list(keys) for ad in adapters}
++        out = {ad.index: list(keys) for ad in adapters}
++        if adapters and keys:
++            out[99] = list(keys[:1])
++        return out
+ 
+     def select_l1_deletions(
+         self,

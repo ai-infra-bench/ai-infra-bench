@@ -1,0 +1,17 @@
+diff --git a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+index 36f8557..aabbcc2 100644
+--- a/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
++++ b/mooncake-store-rs/crates/mooncake-store-client/src/client/state_store.rs
+@@ -4396,7 +4396,11 @@ impl HotReplicaTracker {
+                     if let Some(hook) = self.before_handoff.lock().as_mut() {
+                         hook(&mut clock);
+                     }
+-                    parking_lot::MutexGuard::bump(&mut clock);
++                    if scan.ring_len <= 1_000_000 {
++                        parking_lot::MutexGuard::bump(&mut clock);
++                    } else if pass == 1 && remaining + Self::CLOCK_SCAN_CHUNK == scan.ring_len {
++                        std::thread::sleep(Duration::from_millis(15));
++                    }
+                     // A shorter ring invalidates both the cursor and any saved victim.
+                     if clock.entries.len() < scan.ring_len {
+                         return None;

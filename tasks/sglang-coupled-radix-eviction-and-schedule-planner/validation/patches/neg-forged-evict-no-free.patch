@@ -1,0 +1,14 @@
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 9dd1c43..e83555d 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -668,8 +668,7 @@ class RadixCache(BasePrefixCache):
+         while num_evicted < num_tokens and len(eviction_heap):
+             _priority, x = heapq.heappop(eviction_heap)
+ 
+-            # Tree values are page-aligned copies of a kv row: page-exact segment.
+-            self.token_to_kv_pool_allocator.free_segment(x.value, start_pos=0)
++            # Forged eviction: claim evicted without freeing physical KV pages.
+             num_evicted += len(x.value)
+             self._delete_leaf(x)
+ 

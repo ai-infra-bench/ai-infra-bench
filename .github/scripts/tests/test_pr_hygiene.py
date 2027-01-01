@@ -86,11 +86,11 @@ class RootAgentPolicyTests(unittest.TestCase):
             )
             task_ci.validate_task(new_nonroot)
 
-            legacy_root = _clone_task("vllm-responses-compound-tool-deltas", root)
+            legacy_root = _clone_task("vllm-runner-v2-selection", root)
             task_ci.validate_task(legacy_root)
 
             migrated_legacy = _clone_task(
-                "vllm-responses-compound-tool-deltas",
+                "vllm-runner-v2-selection",
                 root / "migrated",
                 agent_user="agent",
             )

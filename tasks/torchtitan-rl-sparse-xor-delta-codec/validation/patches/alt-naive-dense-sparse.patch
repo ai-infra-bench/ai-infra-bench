@@ -1,0 +1,333 @@
+diff --git a/torchtitan/rl/transport/model_state_dict.py b/torchtitan/rl/transport/model_state_dict.py
+index 9f22690..64d8e1a 100644
+--- a/torchtitan/rl/transport/model_state_dict.py
++++ b/torchtitan/rl/transport/model_state_dict.py
+@@ -82,6 +82,15 @@ class _Read(NamedTuple):
+     """Offset in the generator's prefetch buffer of ``key``."""
+ 
+ 
++class StagingCopy(NamedTuple):
++    """Copy descriptor mapping a local tensor slice into the staging buffer."""
++
++    key: str
++    local_index: tuple[slice, ...]
++    byte_offset: int
++    view: torch.Tensor
++
++
+ class _PackedPiece(NamedTuple):
+     """A piece read whole into a packed prefetch buffer, and where it goes in the
+     generator rank's shard."""
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+new file mode 100644
+index 0000000..c18c842
+--- /dev/null
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -0,0 +1,307 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++"""Simple pure-PyTorch chunked sparse XOR codec using fixed 8-byte entries."""
++
++from __future__ import annotations
++
++import asyncio
++from abc import ABC, abstractmethod
++from collections.abc import Callable, Collection, Iterable, Iterator
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import nullcontext
++from dataclasses import dataclass
++from typing import Protocol
++
++import torch
++
++from torchtitan.config import Configurable
++from torchtitan.rl.transport.model_state_dict import StagingCopy
++
++__all__ = ["DeltaRecordCodec", "SparseXorRecordCodec"]
++
++CHUNK_BYTES = 16 * 1024 * 1024
++RECORD_MAGIC = 0x584F5238  # b"XOR8"
++
++
++def check_even_span(label: str, start_byte: int, length_bytes: int) -> None:
++    if (start_byte & 1) or (length_bytes & 1):
++        raise ValueError(
++            f"{label}: whole 2-byte words required, got length={length_bytes} offset={start_byte}"
++        )
++
++
++def max_changes_allowed(length_bytes: int, divisor: int) -> int:
++    total_words = length_bytes >> 1
++    return (total_words + divisor - 1) // divisor
++
++
++class DeltaRecordCodec(Configurable, ABC):
++    """Abstract trainer/generator sparse delta codec."""
++
++    class Batch(Protocol):
++        @property
++        def keys(self) -> Collection[str]: ...
++
++        def on_device(
++            self, device: torch.device
++        ) -> Callable[[str, torch.Tensor], None]: ...
++
++    @dataclass(kw_only=True, slots=True)
++    class Config(Configurable.Config):
++        pass
++
++    @abstractmethod
++    def register_trainer(
++        self,
++        staging: torch.Tensor,
++        pieces: list[StagingCopy],
++        *,
++        allocate: Callable[..., torch.Tensor],
++    ) -> int: ...
++
++    @abstractmethod
++    async def encode(
++        self,
++        local_tensors: dict[str, torch.Tensor],
++        *,
++        executor: ThreadPoolExecutor,
++        compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
++        stream: torch.Stream | None = None,
++    ) -> Iterator[tuple[int, torch.Tensor] | None] | None: ...
++
++    @abstractmethod
++    def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int: ...
++
++    @abstractmethod
++    def decode(
++        self,
++        records: Iterable[tuple[int, str, int, torch.Tensor]],
++        *,
++        executor: ThreadPoolExecutor,
++        allocate: Callable[..., torch.Tensor],
++        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
++    ) -> dict[int, Batch]: ...
++
++
++class OwnedGroupUpdate:
++    """Owns decoded absolute word offsets and int16 XOR values for one load group."""
++
++    def __init__(self, key_map: dict[str, tuple[torch.Tensor, torch.Tensor]]) -> None:
++        self._key_map = key_map
++
++    @property
++    def keys(self) -> Collection[str]:
++        return self._key_map.keys()
++
++    def on_device(self, device: torch.device) -> Callable[[str, torch.Tensor], None]:
++        staged: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
++            k: (idx.to(device), xor.to(device)) for k, (idx, xor) in self._key_map.items()
++        }
++
++        def apply_update(key: str, target: torch.Tensor) -> None:
++            idx, xor = staged[key]
++            flat = target.view(-1).view(torch.int16)
++            flat[idx] ^= xor
++
++        return apply_update
++
++
++class SparseXorRecordCodec(DeltaRecordCodec):
++    """Chunk-by-chunk pure-PyTorch sparse XOR codec emitting 8-byte (idx, xor, pad) records."""
++
++    @dataclass(kw_only=True, slots=True)
++    class Config(DeltaRecordCodec.Config):
++        capacity_divisor: int = 16
++
++        def __post_init__(self) -> None:
++            if self.capacity_divisor < 1:
++                raise ValueError(
++                    f"capacity_divisor must be >= 1, got {self.capacity_divisor}"
++                )
++
++    def __init__(self, config: Config) -> None:
++        self._divisor = config.capacity_divisor
++        self._staging: torch.Tensor | None = None
++        self._pieces: list[StagingCopy] = []
++        self._chunk_bounds: list[tuple[int, int]] = []
++        self._chunk_caps: list[int] = []
++        self._scratch_idx: list[torch.Tensor] = []
++        self._scratch_xor: list[torch.Tensor] = []
++        self._scratch_counts: torch.Tensor | None = None
++        self._piece_records: list[tuple[int, torch.Tensor] | None] = []
++
++    def register_trainer(
++        self,
++        staging: torch.Tensor,
++        pieces: list[StagingCopy],
++        *,
++        allocate: Callable[..., torch.Tensor],
++    ) -> int:
++        ordered = sorted(pieces, key=lambda p: p.byte_offset)
++        for p in ordered:
++            check_even_span(p.key, p.byte_offset, p.view.nbytes)
++        self._staging = staging
++        self._pieces = ordered
++        nbytes = staging.numel() if ordered else 0
++        self._chunk_bounds = [
++            (pos, min(pos + CHUNK_BYTES, nbytes)) for pos in range(0, nbytes, CHUNK_BYTES)
++        ]
++        self._chunk_caps = [
++            max_changes_allowed(hi - lo, self._divisor) for lo, hi in self._chunk_bounds
++        ]
++        # Allocate bounded per-chunk scratch buffers respecting capacity_divisor.
++        self._scratch_idx = []
++        self._scratch_xor = []
++        total_cap = 0
++        for cap in self._chunk_caps:
++            total_cap += cap
++            self._scratch_idx.append(allocate(cap, dtype=torch.int32))
++            self._scratch_xor.append(allocate(cap, dtype=torch.int16))
++        self._scratch_counts = allocate(max(len(self._chunk_bounds), 1), dtype=torch.int32)
++        return 8 * total_cap
++
++    def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int:
++        total = 0
++        for key, offset, nbytes in pieces:
++            check_even_span(key, offset, nbytes)
++            total += max_changes_allowed(nbytes, self._divisor)
++        return 8 * total
++
++    async def encode(
++        self,
++        local_tensors: dict[str, torch.Tensor],
++        *,
++        executor: ThreadPoolExecutor,
++        compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
++        stream: torch.Stream | None = None,
++    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
++        if self._staging is None:
++            raise RuntimeError("register_trainer must be called before encode")
++        if not self._pieces:
++            return iter(())
++        first_dev = local_tensors[self._pieces[0].key].device
++        for t in local_tensors.values():
++            if t.device != first_dev:
++                raise ValueError("all local tensors must reside on the same device")
++
++        ctx = stream if stream is not None else nullcontext()
++        with ctx, torch.no_grad():
++            overflow = False
++            per_piece: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = [
++                ([], []) for _ in self._pieces
++            ]
++            # Build overlapping piece list per chunk.
++            for ci, (lo, hi) in enumerate(self._chunk_bounds):
++                cap = self._chunk_caps[ci]
++                chunk_view = self._staging[lo:hi]
++                prev_bytes = chunk_view.to(first_dev)
++                curr_bytes = prev_bytes.clone()
++                for pi, piece in enumerate(self._pieces):
++                    p_lo = piece.byte_offset
++                    p_hi = p_lo + piece.view.nbytes
++                    if p_hi <= lo or p_lo >= hi:
++                        continue
++                    src = (
++                        local_tensors[piece.key][piece.local_index]
++                        .to(piece.view.dtype)
++                        .contiguous()
++                        .view(-1)
++                        .view(torch.uint8)
++                    )
++                    ov_lo = max(lo, p_lo)
++                    ov_hi = min(hi, p_hi)
++                    curr_bytes[ov_lo - lo : ov_hi - lo].copy_(src[ov_lo - p_lo : ov_hi - p_lo])
++
++                prev_w = prev_bytes.view(torch.int16)
++                curr_w = curr_bytes.view(torch.int16)
++                diff_pos = torch.nonzero(curr_w != prev_w).view(-1)
++                count = int(diff_pos.numel())
++                if count > cap:
++                    overflow = True
++                elif count > 0:
++                    pos_i32 = diff_pos.to(torch.int32).cpu()
++                    xor_i16 = (curr_w[diff_pos] ^ prev_w[diff_pos]).cpu()
++                    self._scratch_idx[ci][:count].copy_(pos_i32)
++                    self._scratch_xor[ci][:count].copy_(xor_i16)
++                    for pi, piece in enumerate(self._pieces):
++                        p_lo = piece.byte_offset
++                        p_hi = p_lo + piece.view.nbytes
++                        if p_hi <= lo or p_lo >= hi:
++                            continue
++                        w_lo = (max(lo, p_lo) - lo) >> 1
++                        w_hi = (min(hi, p_hi) - lo) >> 1
++                        sel = (pos_i32 >= w_lo) & (pos_i32 < w_hi)
++                        if bool(sel.any()):
++                            rel_pos = pos_i32[sel] + ((lo - p_lo) >> 1)
++                            per_piece[pi][0].append(rel_pos)
++                            per_piece[pi][1].append(xor_i16[sel])
++                # Always advance staging snapshot to new bytes, even on overflow.
++                chunk_view.copy_(curr_bytes)
++                if self._scratch_counts is not None:
++                    self._scratch_counts[ci] = min(count, cap)
++
++            if stream is not None:
++                stream.synchronize()
++            if overflow:
++                return None
++
++        def pack_one(args: tuple[StagingCopy, list[torch.Tensor], list[torch.Tensor]]) -> tuple[int, torch.Tensor] | None:
++            piece, idx_parts, xor_parts = args
++            if not idx_parts:
++                return None
++            idx_cat = torch.cat(idx_parts).to(torch.int32)
++            xor_cat = torch.cat(xor_parts).to(torch.int16)
++            n = int(idx_cat.numel())
++            buf = torch.zeros(n * 8, dtype=torch.uint8)
++            buf.view(torch.int32).view(n, 2)[:, 0].copy_(idx_cat)
++            buf.view(torch.int16).view(n, 4)[:, 2].copy_(xor_cat)
++            return piece.byte_offset, (buf if compress is None else compress(buf))
++
++        jobs = [(p, per_piece[i][0], per_piece[i][1]) for i, p in enumerate(self._pieces)]
++        return executor.map(pack_one, jobs)
++
++    def decode(
++        self,
++        records: Iterable[tuple[int, str, int, torch.Tensor]],
++        *,
++        executor: ThreadPoolExecutor,
++        allocate: Callable[..., torch.Tensor],
++        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
++    ) -> dict[int, DeltaRecordCodec.Batch]:
++        def unpack_one(entry: tuple[int, str, int, torch.Tensor]) -> tuple[int, str, torch.Tensor, torch.Tensor]:
++            grp, key, byte_off, blob = entry
++            raw = decompress(blob) if decompress is not None else blob
++            raw_u8 = raw.view(-1).view(torch.uint8)
++            n = raw_u8.numel() // 8
++            if n <= 0 or (raw_u8.numel() % 8) != 0:
++                raise ValueError("corrupt 8-byte sparse XOR record")
++            idx_copy = allocate(n, dtype=torch.int64)
++            xor_copy = allocate(n, dtype=torch.int16)
++            src_i32 = raw_u8.contiguous().view(torch.int32).view(n, 2)[:, 0]
++            src_i16 = raw_u8.contiguous().view(torch.int16).view(n, 4)[:, 2]
++            idx_copy.copy_(src_i32.to(torch.int64) + (byte_off >> 1))
++            xor_copy.copy_(src_i16)
++            return grp, key, idx_copy, xor_copy
++
++        grouped: dict[int, dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]]] = {}
++        for grp, key, idx_t, xor_t in executor.map(unpack_one, records):
++            bucket = grouped.setdefault(grp, {})
++            if key not in bucket:
++                bucket[key] = ([], [])
++            bucket[key][0].append(idx_t)
++            bucket[key][1].append(xor_t)
++
++        result: dict[int, DeltaRecordCodec.Batch] = {}
++        for grp, key_lists in grouped.items():
++            key_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++            for key, (il, xl) in key_lists.items():
++                if len(il) == 1:
++                    key_map[key] = (il[0], xl[0])
++                else:
++                    key_map[key] = (torch.cat(il), torch.cat(xl))
++            result[grp] = OwnedGroupUpdate(key_map)
++        return result

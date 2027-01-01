@@ -1,0 +1,558 @@
+diff --git a/vllm/distributed/device_communicators/shm_ring_collective.py b/vllm/distributed/device_communicators/shm_ring_collective.py
+new file mode 100644
+index 0000000..05cdbe4
+--- /dev/null
++++ b/vllm/distributed/device_communicators/shm_ring_collective.py
+@@ -0,0 +1,535 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Independent triple-buffered POSIX shared-memory ring collective."""
++
++from __future__ import annotations
++
++import ctypes
++from datetime import timedelta
++import mmap
++import os
++import platform
++import secrets
++import sys
++import threading
++import time
++import weakref
++
++import numpy as np
++import torch
++from torch.distributed import ProcessGroup
++
++RING_DEPTH = 3
++MAX_PAYLOAD_BYTES = 4096
++HEADER_STRIDE = 64
++META_OFFSET = 256
++SPIN_BUDGET_NS = 55_000
++WAIT_SLICE_NS = 60_000_000
++INTER_NODE_TAG_BASE = 27400
++
++FUTEX_WAIT_BITSET = 9
++FUTEX_WAKE_BITSET = 10
++FUTEX_BITSET_MATCH_ANY = 0xFFFFFFFF
++
++_LINUX_FUTEX_NR = {
++    "x86_64": 202,
++    "aarch64": 98,
++    "ppc64le": 221,
++    "s390x": 238,
++    "riscv64": 98,
++}.get(platform.machine())
++
++if sys.platform == "linux" and _LINUX_FUTEX_NR is not None:
++    _libc_syscall = ctypes.CDLL(None, use_errno=True).syscall
++    _libc_syscall.restype = ctypes.c_long
++    _libc_syscall.argtypes = [
++        ctypes.c_long,
++        ctypes.c_void_p,
++        ctypes.c_int,
++        ctypes.c_uint32,
++        ctypes.c_void_p,
++        ctypes.c_void_p,
++        ctypes.c_uint32,
++    ]
++else:
++    _LINUX_FUTEX_NR = None
++
++_MEMMOVE = ctypes.memmove
++_MONOTONIC_NS = time.monotonic_ns
++
++
++class KernelTimespec(ctypes.Structure):
++    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
++
++
++_BARRIER_MUTEX = threading.Lock()
++_LOCK_ACQUIRE = _BARRIER_MUTEX.acquire
++_LOCK_RELEASE = _BARRIER_MUTEX.release
++
++
++def full_seq_cst_fence() -> None:
++    _LOCK_ACQUIRE()
++    _LOCK_RELEASE()
++
++
++_ALLOWED_DTYPES: dict[torch.dtype, np.dtype] = {
++    torch.int8: np.dtype(np.int8),
++    torch.uint8: np.dtype(np.uint8),
++    torch.int16: np.dtype(np.int16),
++    torch.int32: np.dtype(np.int32),
++    torch.int64: np.dtype(np.int64),
++    torch.float16: np.dtype(np.float16),
++    torch.float32: np.dtype(np.float32),
++    torch.float64: np.dtype(np.float64),
++}
++
++
++def _gloo_subset_all_reduce_(
++    tensor: torch.Tensor,
++    group: ProcessGroup,
++    members: list[int],
++    timeout: timedelta | None,
++) -> None:
++    """In-place bitwise-identical SUM across an ordered subset of Gloo ranks."""
++    k = len(members)
++    if k <= 1:
++        return
++    pos = members.index(group.rank())
++    wait_td = timeout or timedelta(0)
++    tag = INTER_NODE_TAG_BASE
++
++    bufs = [tensor if i == pos else torch.empty_like(tensor) for i in range(k)]
++    pending = []
++    for i in range(k):
++        if i != pos:
++            pending.append(group.recv([bufs[i]], members[i], tag))
++    for i in range(k):
++        if i != pos:
++            pending.append(group.send([tensor], members[i], tag))
++    for req in pending:
++        req.wait(wait_td)
++
++    acc = bufs[0].clone()
++    for i in range(1, k):
++        acc.add_(bufs[i])
++    tensor.copy_(acc)
++
++
++def _gloo_allgather_int64(
++    val: int,
++    group: ProcessGroup,
++    timeout: timedelta | None,
++) -> list[int]:
++    world = group.size()
++    vec = torch.zeros(world, dtype=torch.int64)
++    vec[group.rank()] = val
++    _gloo_subset_all_reduce_(vec, group, list(range(world)), timeout)
++    return [int(x) for x in vec.tolist()]
++
++
++def _gloo_global_all_true(
++    flag: bool,
++    group: ProcessGroup,
++    timeout: timedelta | None,
++) -> bool:
++    vals = _gloo_allgather_int64(1 if flag else 0, group, timeout)
++    return all(v == 1 for v in vals)
++
++
++def _discover_colocated_peers(
++    group: ProcessGroup,
++    timeout: timedelta | None,
++) -> tuple[list[int], list[int], int] | None:
++    """Discover ranks sharing /dev/shm using ephemeral probe files."""
++    if _LINUX_FUTEX_NR is None:
++        return None
++    rank = group.rank()
++    world = group.size()
++    my_token = secrets.randbits(56) | 1
++    tokens = _gloo_allgather_int64(my_token, group, timeout)
++
++    probe_path = f"/dev/shm/vllm_ring_probe_{tokens[rank]:014x}"
++    created = False
++    try:
++        try:
++            fd = os.open(probe_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
++            os.close(fd)
++            created = True
++        except OSError:
++            created = False
++
++        if not _gloo_global_all_true(created, group, timeout):
++            return None
++
++        peers = [
++            r
++            for r in range(world)
++            if os.path.exists(f"/dev/shm/vllm_ring_probe_{tokens[r]:014x}")
++        ]
++        _gloo_global_all_true(True, group, timeout)
++    finally:
++        if created:
++            try:
++                os.unlink(probe_path)
++            except OSError:
++                pass
++
++    if rank not in peers:
++        return None
++    local_root = peers[0]
++    roots = _gloo_allgather_int64(local_root, group, timeout)
++    unique_roots = sorted(set(roots))
++    if len(unique_roots) == world:
++        return None
++    return peers, unique_roots, tokens[local_root]
++
++
++def _peer_is_dead(pid: int) -> bool:
++    """Return True if process `pid` does not exist or is in zombie/dead state."""
++    if pid <= 0:
++        return False
++    try:
++        with open(f"/proc/{pid}/stat", "rb") as fh:
++            raw = fh.read()
++    except FileNotFoundError:
++        return True
++    except OSError:
++        return False
++    rparen = raw.rfind(b")")
++    if rparen == -1:
++        return False
++    rest = raw[rparen + 2 :].split()
++    return bool(rest) and rest[0] in (b"Z", b"X", b"x")
++
++
++def _open_shm_region(path: str, total_bytes: int, creator: bool) -> mmap.mmap | None:
++    flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if creator else 0)
++    try:
++        fd = os.open(path, flags, 0o600)
++    except OSError:
++        return None
++    try:
++        if creator:
++            os.posix_fallocate(fd, 0, total_bytes)
++        return mmap.mmap(fd, total_bytes)
++    except (OSError, ValueError):
++        return None
++    finally:
++        os.close(fd)
++
++
++class PosixShmRingCollective:
++    """Triple-buffered POSIX shared-memory collective using scalar epoch polling and FUTEX_WAIT_BITSET."""
++
++    def __init__(
++        self,
++        region: mmap.mmap | None,
++        local_index: int,
++        local_count: int,
++        node_roots: list[int],
++    ) -> None:
++        self._region = region
++        self._local_index = local_index
++        self._local_count = local_count
++        self._node_roots = node_roots
++        self._multi_node = len(node_roots) > 1
++        self._epoch = 0
++
++        if region is None:
++            return
++
++        self._gather_word = ctypes.c_uint32.from_buffer(region, 0)
++        self._gather_addr = ctypes.addressof(self._gather_word)
++        self._bcast_word = ctypes.c_uint32.from_buffer(region, HEADER_STRIDE)
++        self._bcast_addr = ctypes.addressof(self._bcast_word)
++
++        self._rank_epochs: list[ctypes.c_uint64] = []
++        self._rank_pids: list[ctypes.c_int64] = []
++        self._rank_parked: list[ctypes.c_uint32] = []
++        for k in range(local_count):
++            base = META_OFFSET + k * HEADER_STRIDE
++            self._rank_epochs.append(ctypes.c_uint64.from_buffer(region, base))
++            self._rank_pids.append(ctypes.c_int64.from_buffer(region, base + 8))
++            self._rank_parked.append(ctypes.c_uint32.from_buffer(region, base + 16))
++
++        self._my_epoch = self._rank_epochs[local_index]
++        self._my_parked = self._rank_parked[local_index]
++        self._other_epochs = tuple(
++            self._rank_epochs[k] for k in range(local_count) if k != local_index
++        )
++        self._other_parked = tuple(
++            self._rank_parked[k] for k in range(local_count) if k != local_index
++        )
++        self._rank_pids[local_index].value = os.getpid()
++
++        payload_base = META_OFFSET + local_count * HEADER_STRIDE
++        slot_stride = (local_count + 1) * MAX_PAYLOAD_BYTES
++        base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(region, 0))
++        self._in_ptrs: list[list[int]] = []
++        self._out_ptrs: list[int] = []
++        self._in_arrs: list[np.ndarray] = []
++        for s in range(RING_DEPTH):
++            s_off = payload_base + s * slot_stride
++            self._in_ptrs.append(
++                [base_ptr + s_off + k * MAX_PAYLOAD_BYTES for k in range(local_count)]
++            )
++            self._out_ptrs.append(base_ptr + s_off + local_count * MAX_PAYLOAD_BYTES)
++            # Pre-built uint8 2D view (local_count, MAX_PAYLOAD_BYTES) per ring slot
++            self._in_arrs.append(
++                np.ndarray((local_count, MAX_PAYLOAD_BYTES), dtype=np.uint8, buffer=region, offset=s_off)
++            )
++        self._view_cache: dict[tuple[int, torch.dtype, int], list[torch.Tensor]] = {}
++        self._wait_ts = KernelTimespec(0, WAIT_SLICE_NS)
++        self._wait_ts_ptr = ctypes.addressof(self._wait_ts)
++
++    def _slot_tensors(self, slot: int, dtype: torch.dtype, numel: int) -> list[torch.Tensor]:
++        key = (slot, dtype, numel)
++        cached = self._view_cache.get(key)
++        if cached is not None:
++            return cached
++        np_dt = _ALLOWED_DTYPES[dtype]
++        nbytes = numel * np_dt.itemsize
++        arr = self._in_arrs[slot]
++        tensors = [
++            torch.from_numpy(arr[k, :nbytes].view(np_dt))
++            for k in range(self._local_count)
++        ]
++        self._view_cache[key] = tensors
++        return tensors
++
++    @classmethod
++    def build(
++        cls,
++        group: ProcessGroup,
++        timeout: timedelta | None,
++    ) -> "PosixShmRingCollective | None":
++        topo = _discover_colocated_peers(group, timeout)
++        if topo is None:
++            return None
++        local_peers, node_roots, root_token = topo
++        rank = group.rank()
++        local_count = len(local_peers)
++        local_index = local_peers.index(rank)
++        has_local_shm = local_count > 1
++        is_creator = has_local_shm and local_index == 0
++
++        shm_path = f"/dev/shm/vllm_ring_ar_{root_token:014x}"
++        total_bytes = (
++            META_OFFSET
++            + local_count * HEADER_STRIDE
++            + RING_DEPTH * (local_count + 1) * MAX_PAYLOAD_BYTES
++        )
++
++        region: mmap.mmap | None = None
++        try:
++            if is_creator:
++                region = _open_shm_region(shm_path, total_bytes, creator=True)
++            if not _gloo_global_all_true((not is_creator) or (region is not None), group, timeout):
++                return None
++            if has_local_shm and not is_creator:
++                region = _open_shm_region(shm_path, total_bytes, creator=False)
++            inst = cls(region, local_index, local_count, node_roots)
++            if not _gloo_global_all_true((not has_local_shm) or (region is not None), group, timeout):
++                return None
++        finally:
++            if is_creator:
++                try:
++                    os.unlink(shm_path)
++                except FileNotFoundError:
++                    pass
++        return inst
++
++    @staticmethod
++    def can_handle(tensor: torch.Tensor) -> bool:
++        return (
++            tensor.device.type == "cpu"
++            and tensor.dtype in _ALLOWED_DTYPES
++            and tensor.is_contiguous()
++            and tensor.numel() * tensor.element_size() <= MAX_PAYLOAD_BYTES
++        )
++
++    def _wake_addr(self, addr: int) -> None:
++        _libc_syscall(
++            _LINUX_FUTEX_NR,
++            addr,
++            FUTEX_WAKE_BITSET,
++            0x7FFFFFFF,
++            None,
++            None,
++            FUTEX_BITSET_MATCH_ANY,
++        )
++
++    def _sleep_addr(self, addr: int, expected: int) -> None:
++        deadline_ns = _MONOTONIC_NS() + WAIT_SLICE_NS
++        self._wait_ts.tv_sec = deadline_ns // 1_000_000_000
++        self._wait_ts.tv_nsec = deadline_ns % 1_000_000_000
++        _libc_syscall(
++            _LINUX_FUTEX_NR,
++            addr,
++            FUTEX_WAIT_BITSET,
++            expected,
++            self._wait_ts_ptr,
++            None,
++            FUTEX_BITSET_MATCH_ANY,
++        )
++
++    def _verify_liveness(self, deadline_ns: int | None) -> None:
++        if deadline_ns is not None and _MONOTONIC_NS() > deadline_ns:
++            raise RuntimeError("Timed out waiting in POSIX ring shared-memory all-reduce")
++        for k in range(self._local_count):
++            if k == self._local_index:
++                continue
++            pid = int(self._rank_pids[k].value)
++            if _peer_is_dead(pid):
++                raise RuntimeError(
++                    f"Peer process {pid} terminated during POSIX ring shared-memory all-reduce"
++                )
++
++    def _wait_all_arrived(self, epoch: int, epoch32: int, deadline_ns: int | None) -> None:
++        others = self._other_epochs
++        # Fast-path scalar check before touching clock
++        done = True
++        for e in others:
++            if e.value < epoch:
++                done = False
++                break
++        if done:
++            return
++        spin_deadline = _MONOTONIC_NS() + SPIN_BUDGET_NS
++        while True:
++            done = True
++            for e in others:
++                if e.value < epoch:
++                    done = False
++                    break
++            if done:
++                return
++            if _MONOTONIC_NS() < spin_deadline:
++                continue
++            seen = self._gather_word.value
++            if seen == epoch32:
++                continue
++            self._my_parked.value = 1
++            full_seq_cst_fence()
++            done = True
++            for e in others:
++                if e.value < epoch:
++                    done = False
++                    break
++            if not done:
++                self._sleep_addr(self._gather_addr, seen)
++            self._my_parked.value = 0
++            if not done:
++                self._verify_liveness(deadline_ns)
++
++    def execute_in_place(
++        self,
++        tensor: torch.Tensor,
++        group: ProcessGroup,
++        timeout: timedelta | None = None,
++    ) -> torch.Tensor:
++        self._epoch += 1
++        epoch = self._epoch
++        epoch32 = epoch & 0xFFFFFFFF
++        slot = epoch % RING_DEPTH
++        deadline_ns = (
++            _MONOTONIC_NS() + int(timeout.total_seconds() * 1e9)
++            if timeout is not None
++            else None
++        )
++
++        if self._region is None:
++            _gloo_subset_all_reduce_(tensor, group, self._node_roots, timeout)
++            return tensor
++
++        numel = tensor.numel()
++        nbytes = numel * tensor.element_size()
++        t_ptr = tensor.data_ptr()
++
++        # Deposit payload via direct ctypes.memmove into this ring slot.
++        _MEMMOVE(self._in_ptrs[slot][self._local_index], t_ptr, nbytes)
++        self._my_epoch.value = epoch
++        full_seq_cst_fence()
++
++        # Check if all local peers have arrived (last arrival wakes any parked waiters).
++        all_in = True
++        for e in self._other_epochs:
++            if e.value < epoch:
++                all_in = False
++                break
++        if all_in:
++            self._gather_word.value = epoch32
++            full_seq_cst_fence()
++            for p in self._other_parked:
++                if p.value != 0:
++                    self._wake_addr(self._gather_addr)
++                    break
++
++        if not self._multi_node:
++            # Single-node single-hop symmetric path: wait once, accumulate in rank order.
++            if not all_in:
++                self._wait_all_arrived(epoch, epoch32, deadline_ns)
++            slot_ts = self._slot_tensors(slot, tensor.dtype, numel)
++            flat = tensor.view(-1)
++            flat.copy_(slot_ts[0])
++            for k in range(1, self._local_count):
++                flat.add_(slot_ts[k])
++            return tensor
++
++        # Multi-node hierarchical path: local root reduces + inter-node Gloo + broadcast.
++        if self._local_index == 0:
++            if not all_in:
++                self._wait_all_arrived(epoch, epoch32, deadline_ns)
++            slot_ts = self._slot_tensors(slot, tensor.dtype, numel)
++            flat = tensor.view(-1)
++            flat.copy_(slot_ts[0])
++            for k in range(1, self._local_count):
++                flat.add_(slot_ts[k])
++            _gloo_subset_all_reduce_(tensor, group, self._node_roots, timeout)
++            _MEMMOVE(self._out_ptrs[slot], t_ptr, nbytes)
++            full_seq_cst_fence()
++            self._bcast_word.value = epoch32
++            full_seq_cst_fence()
++            for p in self._other_parked:
++                if p.value != 0:
++                    self._wake_addr(self._bcast_addr)
++                    break
++            return tensor
++
++        # Multi-node follower path: wait for local root broadcast.
++        if self._bcast_word.value != epoch32:
++            spin_deadline = _MONOTONIC_NS() + SPIN_BUDGET_NS
++            while self._bcast_word.value != epoch32:
++                if _MONOTONIC_NS() < spin_deadline:
++                    continue
++                seen = self._bcast_word.value
++                if seen == epoch32:
++                    break
++                self._my_parked.value = 1
++                full_seq_cst_fence()
++                if self._bcast_word.value != epoch32:
++                    self._sleep_addr(self._bcast_addr, seen)
++                self._my_parked.value = 0
++                if self._bcast_word.value != epoch32:
++                    self._verify_liveness(deadline_ns)
++        full_seq_cst_fence()
++        _MEMMOVE(t_ptr, self._out_ptrs[slot], nbytes)
++        return tensor
++
++
++_RING_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
++
++
++def dispatch_ring_all_reduce_(
++    tensor: torch.Tensor,
++    group: ProcessGroup,
++    timeout: timedelta | None = None,
++) -> torch.Tensor | None:
++    if group.size() == 1:
++        return tensor
++    try:
++        coll = _RING_CACHE[group]
++    except KeyError:
++        coll = _RING_CACHE[group] = PosixShmRingCollective.build(group, timeout)
++    if coll is not None and coll.can_handle(tensor):
++        return coll.execute_in_place(tensor, group, timeout)
++    return None
+diff --git a/vllm/distributed/utils.py b/vllm/distributed/utils.py
+index 03feaf0..f1f8b69 100644
+--- a/vllm/distributed/utils.py
++++ b/vllm/distributed/utils.py
+@@ -85,6 +85,12 @@ def cpu_all_reduce_(
+ 
+     `timeout` bounds each p2p wait; None means no timeout.
+     """
++    from vllm.distributed.device_communicators.shm_ring_collective import (
++        dispatch_ring_all_reduce_,
++    )
++    fast = dispatch_ring_all_reduce_(tensor, group, timeout)
++    if fast is not None:
++        return fast
+     world_size = group.size()
+     if world_size == 1:
+         return tensor

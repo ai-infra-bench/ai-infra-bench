@@ -1,0 +1,12 @@
+diff --git a/python/sglang/srt/managers/schedule_policies/rankers/lpm.py b/python/sglang/srt/managers/schedule_policies/rankers/lpm.py
+index 375242f..9fcfb4f 100644
+--- a/python/sglang/srt/managers/schedule_policies/rankers/lpm.py
++++ b/python/sglang/srt/managers/schedule_policies/rankers/lpm.py
+@@ -31,6 +31,7 @@ class LpmRanker(BaseRanker):
+                 key=lambda r: (
+                     r.priority * self.priority_sign,
+                     r.rid in temporary_deprioritized,
++                    max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens),
+                     -r.num_matched_prefix_tokens,
+                 )
+             )

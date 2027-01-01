@@ -1,0 +1,549 @@
+diff --git a/deepspeed/io/base_file_writer.py b/deepspeed/io/base_file_writer.py
+index ef7d9148..cdae7a14 100644
+--- a/deepspeed/io/base_file_writer.py
++++ b/deepspeed/io/base_file_writer.py
+@@ -3,6 +3,8 @@
+ 
+ # DeepSpeed Team
+ 
++import torch
++
+ from .constants import *
+ 
+ BASE_STAT_KEYS = [
+@@ -29,6 +31,9 @@ class BaseFileWriter(object):
+     def write(self, buffer):
+         pass
+ 
++    def save(self, obj, use_zipfile=True):
++        torch.save(obj=obj, f=self, _use_new_zipfile_serialization=use_zipfile)
++
+     def file_path(self):
+         return self._file_path
+ 
+diff --git a/deepspeed/io/direct_zip_stream.py b/deepspeed/io/direct_zip_stream.py
+new file mode 100644
+index 00000000..01b90fa7
+--- /dev/null
++++ b/deepspeed/io/direct_zip_stream.py
+@@ -0,0 +1,447 @@
++# Copyright (c) DeepSpeed Team.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Direct single-pass streaming PyTorch ZIP serializer over double-buffered AIO windows."""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++import functools
++import io
++import os
++import pickle
++import struct
++import sys
++import time
++import zlib
++
++import numpy as np
++import torch
++
++from .constants import (
++    AIO_FILL_BUFFER_COUNT_KEY,
++    AIO_FILL_BUFFER_SEC_KEY,
++    AIO_WRITE_BYTES_KEY,
++    AIO_WRITE_SEC_KEY,
++    SAVE_STORAGE_BYTES_KEY,
++    SAVE_STORAGE_KEY,
++    SLOW_WRITE_BYTES_KEY,
++    SLOW_WRITE_SEC_KEY,
++)
++
++_ZIP64_LIMIT = 0xFFFFFFFF
++_LFH_SIG = b"PK\x03\x04"
++_DD_SIG = b"PK\x07\x08"
++_CDH_SIG = b"PK\x01\x02"
++_EOCD_SIG = b"PK\x05\x06"
++_Z64_EOCD_SIG = b"PK\x06\x06"
++_Z64_LOC_SIG = b"PK\x06\x07"
++
++
++def _gf2_mat_vec(mat: tuple[int, ...], vec: int) -> int:
++    acc = 0
++    idx = 0
++    while vec:
++        if vec & 1:
++            acc ^= mat[idx]
++        vec >>= 1
++        idx += 1
++    return acc
++
++
++def _gf2_mat_mul(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
++    return tuple(_gf2_mat_vec(a, col) for col in b)
++
++
++def _build_gf2_byte_powers() -> tuple[tuple[int, ...], ...]:
++    """Precompute M^(8 * 2^k) for k in 0..39 so CRC32 composition is O(popcount(len))."""
++    bit1 = tuple([0xEDB88320] + [1 << i for i in range(31)])
++    bit2 = _gf2_mat_mul(bit1, bit1)
++    bit4 = _gf2_mat_mul(bit2, bit2)
++    cur = _gf2_mat_mul(bit4, bit4)  # 8 bits = 1 byte
++    powers = [cur]
++    for _ in range(39):
++        cur = _gf2_mat_mul(cur, cur)
++        powers.append(cur)
++    return tuple(powers)
++
++
++_GF2_BYTE_POWERS = _build_gf2_byte_powers()
++
++
++@functools.lru_cache(maxsize=256)
++def _gf2_shift_matrix(nbytes: int) -> tuple[int, ...]:
++    mat = tuple(1 << i for i in range(32))
++    bit = 0
++    rem = nbytes
++    while rem:
++        if rem & 1:
++            mat = _gf2_mat_mul(_GF2_BYTE_POWERS[bit], mat)
++        rem >>= 1
++        bit += 1
++    return mat
++
++
++def _combine_crc32(crc_left: int, crc_right: int, right_len: int) -> int:
++    if right_len <= 0:
++        return crc_left & 0xFFFFFFFF
++    if crc_left == 0:
++        return crc_right & 0xFFFFFFFF
++    return (_gf2_mat_vec(_gf2_shift_matrix(right_len), crc_left) ^ crc_right) & 0xFFFFFFFF
++
++
++def _storage_location(storage: torch.UntypedStorage) -> str:
++    dev = storage.device
++    if dev.type == "cpu":
++        return "cpu"
++    return str(dev)
++
++
++def _resolve_storage_cls(obj):
++    if isinstance(obj, torch.storage.TypedStorage):
++        name = obj._pickle_storage_type()
++        if isinstance(name, str):
++            cls = getattr(torch, name, None)
++            if cls is not None:
++                return cls
++        return type(obj)
++    return torch.UntypedStorage
++
++
++class _StorageCollectingPickler(pickle.Pickler):
++    """Standard PyTorch persistent_id pickler collecting unique untyped storages."""
++
++    def __init__(self, stream: io.BytesIO):
++        super().__init__(stream, protocol=2)
++        self.key_by_cdata: dict[int, str] = {}
++        self.storages: list[tuple[str, torch.UntypedStorage]] = []
++
++    def persistent_id(self, obj):
++        if isinstance(obj, torch.storage.TypedStorage):
++            untyped = obj._untyped_storage
++            storage_cls = _resolve_storage_cls(obj)
++            numel = obj._size()
++        elif isinstance(obj, torch.UntypedStorage):
++            untyped = obj
++            storage_cls = torch.UntypedStorage
++            numel = untyped.nbytes()
++        else:
++            return None
++
++        cdata = untyped._cdata
++        key = self.key_by_cdata.get(cdata)
++        if key is None:
++            key = str(len(self.storages))
++            self.key_by_cdata[cdata] = key
++            self.storages.append((key, untyped))
++        return ("storage", storage_cls, key, _storage_location(untyped), numel)
++
++
++def _pickle_with_storages(obj) -> tuple[bytes, list[tuple[str, torch.UntypedStorage]]]:
++    buf = io.BytesIO()
++    pickler = _StorageCollectingPickler(buf)
++    pickler.dump(obj)
++    return buf.getvalue(), pickler.storages
++
++
++def _storage_uint8_view(storage: torch.UntypedStorage) -> np.ndarray:
++    nbytes = storage.nbytes()
++    if nbytes == 0:
++        return np.empty(0, dtype=np.uint8)
++    raw = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage, 0, (nbytes,), (1,))
++    if raw.device.type != "cpu":
++        raw = raw.cpu()
++    return raw.numpy()
++
++
++def _copy_and_crc_worker(args):
++    dst_slice, src_slice = args
++    dst_slice[:] = src_slice
++    return zlib.crc32(dst_slice) & 0xFFFFFFFF
++
++
++class _WindowedDirectSink:
++    """Double- or single-buffered direct-I/O window emitter with aligned async writes."""
++
++    def __init__(self, writer, file_path: str, aio_fd: int, dnvme_handle, pinned_tensor: torch.Tensor,
++                 double_buffer: bool, pool: ThreadPoolExecutor | None, num_threads: int):
++        self.writer = writer
++        self.file_path = file_path
++        self.aio_fd = aio_fd
++        self.handle = dnvme_handle
++        self.align = int(dnvme_handle.get_alignment())
++        self.slots = 2 if double_buffer else 1
++        self.cap = (pinned_tensor.numel() // self.slots // self.align) * self.align
++        if self.cap <= 0:
++            raise ValueError(f"pinned buffer ({pinned_tensor.numel()} B) too small for alignment {self.align}")
++        self.buf_tensors = [pinned_tensor.narrow(0, i * self.cap, self.cap) for i in range(self.slots)]
++        self.buf_arrays = [t.numpy() for t in self.buf_tensors]
++        self.pool = pool
++        self.num_threads = max(1, num_threads)
++        self.slot = 0
++        self.fill_pos = 0
++        self.file_pos = 0
++        self.pending = False
++
++    @property
++    def total_written(self) -> int:
++        return self.file_pos + self.fill_pos
++
++    def _wait_pending(self) -> None:
++        if not self.pending:
++            return
++        t0 = time.time()
++        self.pending = False
++        rc = self.handle.wait()
++        self.writer._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t0)
++        if rc != 1:
++            raise RuntimeError(f"DeepNVMe write to {self.file_path} did not complete (rc={rc})")
++
++    def _submit_full_slot(self) -> None:
++        if self.fill_pos == 0:
++            return
++        assert self.fill_pos == self.cap
++        self._wait_pending()
++        t0 = time.time()
++        rc = self.handle.async_pwrite(self.buf_tensors[self.slot], self.aio_fd, self.file_pos)
++        if rc != 0:
++            raise RuntimeError(f"DeepNVMe async_pwrite failed for {self.file_path}: status={rc}")
++        self.pending = True
++        self.writer._incr_stats(AIO_WRITE_BYTES_KEY, self.cap)
++        self.writer._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t0)
++        self.file_pos += self.cap
++        self.fill_pos = 0
++        if self.slots == 2:
++            self.slot ^= 1
++        else:
++            self._wait_pending()
++
++    def write_bytes(self, payload: bytes) -> None:
++        view = np.frombuffer(payload, dtype=np.uint8)
++        off = 0
++        total = len(view)
++        while off < total:
++            avail = self.cap - self.fill_pos
++            take = min(avail, total - off)
++            t0 = time.time()
++            self.buf_arrays[self.slot][self.fill_pos:self.fill_pos + take] = view[off:off + take]
++            self.writer._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t0)
++            self.writer._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
++            self.fill_pos += take
++            off += take
++            if self.fill_pos == self.cap:
++                self._submit_full_slot()
++
++    def write_array_and_crc32(self, src: np.ndarray) -> int:
++        total = len(src)
++        if total == 0:
++            return 0
++        running_crc = 0
++        off = 0
++        while off < total:
++            avail = self.cap - self.fill_pos
++            take = min(avail, total - off)
++            dst = self.buf_arrays[self.slot][self.fill_pos:self.fill_pos + take]
++            chunk_src = src[off:off + take]
++            t0 = time.time()
++            if self.pool is not None and take >= (256 << 10):
++                n_parts = min(self.num_threads, max(2, take // (256 << 10)))
++                step = (take + n_parts - 1) // n_parts
++                jobs = []
++                lengths = []
++                for p in range(0, take, step):
++                    q = min(take, p + step)
++                    jobs.append((dst[p:q], chunk_src[p:q]))
++                    lengths.append(q - p)
++                part_crcs = list(self.pool.map(_copy_and_crc_worker, jobs))
++                for c, ln in zip(part_crcs, lengths):
++                    running_crc = _combine_crc32(running_crc, c, ln)
++            else:
++                dst[:] = chunk_src
++                part_crc = zlib.crc32(dst) & 0xFFFFFFFF
++                running_crc = _combine_crc32(running_crc, part_crc, take)
++            self.writer._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t0)
++            self.writer._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
++            self.fill_pos += take
++            off += take
++            if self.fill_pos == self.cap:
++                self._submit_full_slot()
++        return running_crc & 0xFFFFFFFF
++
++    def finalize(self) -> int:
++        aligned = (self.fill_pos // self.align) * self.align
++        tail = self.fill_pos - aligned
++        self._wait_pending()
++        if aligned > 0:
++            t0 = time.time()
++            rc = self.handle.async_pwrite(self.buf_tensors[self.slot].narrow(0, 0, aligned), self.aio_fd, self.file_pos)
++            if rc != 0:
++                raise RuntimeError(f"DeepNVMe final async_pwrite failed for {self.file_path}: status={rc}")
++            self.pending = True
++            self.writer._incr_stats(AIO_WRITE_BYTES_KEY, aligned)
++            self.writer._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t0)
++            self._wait_pending()
++            self.file_pos += aligned
++        if tail > 0:
++            tail_bytes = self.buf_arrays[self.slot][aligned:aligned + tail].tobytes()
++            t1 = time.time()
++            tail_fd = os.open(self.file_path, os.O_WRONLY)
++            try:
++                mv = memoryview(tail_bytes)
++                pos = self.file_pos
++                while len(mv) > 0:
++                    w = os.pwrite(tail_fd, mv, pos)
++                    if w <= 0:
++                        raise OSError(f"short pwrite on tail of {self.file_path}")
++                    mv = mv[w:]
++                    pos += w
++            finally:
++                os.close(tail_fd)
++            self.writer._incr_stats(SLOW_WRITE_SEC_KEY, time.time() - t1)
++            self.writer._incr_stats(SLOW_WRITE_BYTES_KEY, tail)
++            self.file_pos += tail
++        self.fill_pos = 0
++        os.ftruncate(self.aio_fd, self.file_pos)
++        return self.file_pos
++
++    def abort_drain(self) -> None:
++        if self.pending:
++            try:
++                self._wait_pending()
++            except Exception:
++                pass
++
++
++def _pack_local_header(name_b: bytes, crc: int, size: int, streaming: bool, extra: bytes = b"") -> bytes:
++    flags = 0x0808 if streaming else 0x0800
++    need_z64 = size >= _ZIP64_LIMIT
++    ver = 45 if need_z64 else 20
++    if streaming:
++        hdr_crc, hdr_csz, hdr_usz = 0, 0, 0
++        hdr_extra = extra
++    elif need_z64:
++        hdr_crc, hdr_csz, hdr_usz = crc, _ZIP64_LIMIT, _ZIP64_LIMIT
++        hdr_extra = struct.pack("<HHQQ", 1, 16, size, size) + extra
++    else:
++        hdr_crc, hdr_csz, hdr_usz = crc, size, size
++        hdr_extra = extra
++    return struct.pack(
++        "<4sHHHHHIIIHH",
++        _LFH_SIG, ver, flags, 0, 0, 0, hdr_crc, hdr_csz, hdr_usz, len(name_b), len(hdr_extra)
++    ) + name_b + hdr_extra
++
++
++def _pack_data_descriptor(crc: int, size: int, use_z64: bool) -> bytes:
++    if use_z64:
++        return struct.pack("<4sIQQ", _DD_SIG, crc, size, size)
++    return struct.pack("<4sIII", _DD_SIG, crc, size, size)
++
++
++def _pack_central_entry(name_b: bytes, crc: int, size: int, lhoff: int, streaming: bool) -> bytes:
++    flags = 0x0808 if streaming else 0x0800
++    z64_vals = []
++    if size >= _ZIP64_LIMIT:
++        csz = usz = _ZIP64_LIMIT
++        z64_vals.extend((size, size))
++    else:
++        csz = usz = size
++    if lhoff >= _ZIP64_LIMIT:
++        off_field = _ZIP64_LIMIT
++        z64_vals.append(lhoff)
++    else:
++        off_field = lhoff
++    extra = struct.pack(f"<HH{'Q' * len(z64_vals)}", 1, 8 * len(z64_vals), *z64_vals) if z64_vals else b""
++    ver = 45 if extra else 20
++    return struct.pack(
++        "<4sHHHHHHIIIHHHHHII",
++        _CDH_SIG, ver, ver, flags, 0, 0, 0, crc, csz, usz, len(name_b), len(extra), 0, 0, 0, 0, off_field
++    ) + name_b + extra
++
++
++def _pack_eocd(num_entries: int, cd_size: int, cd_offset: int) -> bytes:
++    chunks = []
++    need_z64 = num_entries >= 0xFFFF or cd_size >= _ZIP64_LIMIT or cd_offset >= _ZIP64_LIMIT
++    if need_z64:
++        z64_off = cd_offset + cd_size
++        chunks.append(struct.pack(
++            "<4sQHHIIQQQQ",
++            _Z64_EOCD_SIG, 44, 45, 45, 0, 0, num_entries, num_entries, cd_size, cd_offset
++        ))
++        chunks.append(struct.pack("<4sIQI", _Z64_LOC_SIG, 0, z64_off, 1))
++    chunks.append(struct.pack(
++        "<4sHHHHIIH",
++        _EOCD_SIG, 0, 0,
++        min(num_entries, 0xFFFF), min(num_entries, 0xFFFF),
++        min(cd_size, _ZIP64_LIMIT), min(cd_offset, _ZIP64_LIMIT),
++        0,
++    ))
++    return b"".join(chunks)
++
++
++def stream_torch_zip(writer, obj, file_path: str, aio_fd: int, dnvme_handle, pinned_tensor: torch.Tensor,
++                     double_buffer: bool, num_threads: int) -> int:
++    """Serialize ``obj`` as a standard PyTorch ZIP archive directly through ``dnvme_handle``."""
++    st = time.time()
++    pkl_bytes, storages = _pickle_with_storages(obj)
++    meta_records = [
++        ("archive/data.pkl", pkl_bytes),
++        ("archive/.format_version", b"1"),
++        ("archive/.storage_alignment", b"64"),
++        ("archive/byteorder", sys.byteorder.encode("ascii")),
++        ("archive/version", b"3\n"),
++    ]
++    # Pre-size file up front so O_DIRECT writes do not stall on per-window extent updates.
++    est_bytes = sum(len(p) + 128 for _, p in meta_records) + sum(int(s.nbytes()) + 256 for _, s in storages) + 256
++    os.ftruncate(aio_fd, est_bytes)
++
++    pool = ThreadPoolExecutor(max_workers=num_threads) if num_threads > 1 else None
++    sink = _WindowedDirectSink(writer, file_path, aio_fd, dnvme_handle, pinned_tensor, double_buffer, pool, num_threads)
++    entries = []
++    storage_total_bytes = 0
++    try:
++        for name, payload in meta_records:
++            name_b = name.encode("utf-8")
++            crc = zlib.crc32(payload) & 0xFFFFFFFF
++            lhoff = sink.total_written
++            sink.write_bytes(_pack_local_header(name_b, crc, len(payload), streaming=False))
++            if payload:
++                sink.write_bytes(payload)
++            entries.append((name_b, crc, len(payload), lhoff, False))
++
++        for key, storage in storages:
++            name_b = f"archive/data/{key}".encode("utf-8")
++            nbytes = int(storage.nbytes())
++            storage_total_bytes += nbytes
++            lhoff = sink.total_written
++            if nbytes == 0:
++                sink.write_bytes(_pack_local_header(name_b, 0, 0, streaming=False))
++                entries.append((name_b, 0, 0, lhoff, False))
++                continue
++            raw_end = lhoff + 30 + len(name_b)
++            pad_len = (64 - (raw_end % 64)) % 64
++            extra = b"FB" + struct.pack("<H", pad_len - 4) + (b"\x00" * (pad_len - 4)) if pad_len >= 4 else b""
++            use_z64 = nbytes >= _ZIP64_LIMIT
++            sink.write_bytes(_pack_local_header(name_b, 0, nbytes, streaming=True, extra=extra))
++            src_arr = _storage_uint8_view(storage)
++            crc = sink.write_array_and_crc32(src_arr)
++            sink.write_bytes(_pack_data_descriptor(crc, nbytes, use_z64=use_z64))
++            entries.append((name_b, crc, nbytes, lhoff, True))
++
++        cd_offset = sink.total_written
++        cd_parts = [_pack_central_entry(nb, crc, sz, off, strm) for nb, crc, sz, off, strm in entries]
++        cd_bytes = b"".join(cd_parts)
++        sink.write_bytes(cd_bytes)
++        sink.write_bytes(_pack_eocd(len(entries), len(cd_bytes), cd_offset))
++        total_bytes = sink.finalize()
++    except Exception:
++        sink.abort_drain()
++        raise
++    finally:
++        if pool is not None:
++            pool.shutdown()
++
++    writer._file_offset = total_bytes
++    writer._incr_stats(SAVE_STORAGE_KEY, len(storages))
++    writer._incr_stats(SAVE_STORAGE_BYTES_KEY, storage_total_bytes)
++    writer._update_write_stats(total_bytes, time.time() - st)
++    return total_bytes
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fd4470de..1a0282b8 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -12,7 +12,7 @@ from .constants import *
+ from .base_file_writer import BaseFileWriter
+ from .single_io_buffer import Single_IO_Buffer
+ from .double_io_buffer import Double_IO_Buffer
+-from deepspeed.ops.op_builder import UtilsBuilder
++from .direct_zip_stream import stream_torch_zip
+ from deepspeed.accelerator import get_accelerator
+ 
+ from .utils import (tensor_to_bytes, bytes_to_tensor, obj_serialization_details)
+@@ -43,14 +43,16 @@ class FastFileWriterConfig:
+ 
+ class FastFileWriter(BaseFileWriter):
+ 
+-    def __init__(self, file_path, config):
++    def __init__(self, file_path, config, num_threads=None):
+         super(FastFileWriter, self).__init__(file_path)
+-        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_WRONLY)
++        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
+         self._dnvme_handle = config.dnvme_handle
+         self._file_offset = 0
+         io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
+         self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
+-        self._cast_to_byte_tensor = UtilsBuilder().load().cast_to_byte_tensor
++        self._pinned_tensor = config.pinned_tensor
++        self._double_buffer = config.double_buffer
++        self._num_threads = num_threads if num_threads is not None else min(4, os.cpu_count() or 1)
+         self._get_serialization_details = obj_serialization_details()
+         self._num_parallel_writers = config.num_parallel_writers
+         self._writer_rank = config.writer_rank
+@@ -59,6 +61,23 @@ class FastFileWriter(BaseFileWriter):
+         for k in FASTIO_STAT_KEYS:
+             self._stats[k] = 0
+ 
++
++    def save(self, obj, use_zipfile=True):
++        if self._stats[WRITE_BYTES_KEY] != 0:
++            raise RuntimeError(f"FastFileWriter.save requires empty writer; {self._stats[WRITE_BYTES_KEY]} bytes already written")
++        if not use_zipfile or self._pinned_tensor.device.type != "cpu":
++            return super(FastFileWriter, self).save(obj, use_zipfile)
++        stream_torch_zip(
++            self,
++            obj,
++            self._file_path,
++            self._aio_fd,
++            self._dnvme_handle,
++            self._pinned_tensor,
++            self._double_buffer,
++            self._num_threads,
++        )
++
+     def write(self, buffer):
+         assert self._file_offset % self._dnvme_handle.get_alignment() == 0
+         buffer_num_bytes = len(buffer)
+diff --git a/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py b/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
+index 4bfecf81..db2059f5 100644
+--- a/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
++++ b/deepspeed/runtime/checkpoint_engine/fast_checkpoint_engine.py
+@@ -34,9 +34,8 @@ class FastCheckpointEngine(CheckpointEngine):
+         if self._writer is None:
+             return
+ 
+-        torch.save(obj=state_dict,
+-                   f=self._writer.create_writer(path, self.optimize_dp_state),
+-                   _use_new_zipfile_serialization=self.serialization_enabled)
++        self._writer.create_writer(path, self.optimize_dp_state).save(
++            state_dict, use_zipfile=self.serialization_enabled)
+         self._writer.release_writer()
+ 
+     def load(self, path: str, map_location=None):

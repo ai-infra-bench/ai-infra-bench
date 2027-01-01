@@ -1,0 +1,116 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.50,
+  "oracle_reward_tolerance": 0.15,
+  "cases": [
+    {
+      "name": "alt-chunked-cursor-host",
+      "patch": "patches/alt-chunked-cursor-host.patch",
+      "expected_reward": 0.58,
+      "reward_tolerance": 0.15,
+      "patch_sha256": "0b00e1afdd8162474f7aabd75956e4c4bf0f05379bc1be370bd8e463beb60d82",
+      "reason": "Structurally independent C++20 and Python implementation using a separate steadyMaskKernel.{h,cpp} table-driven span validator + split identity/remapped raw-pointer scans, a CPython-interned GenerationPrefixCursor class in genHost.cpp, and extracted scheduler_v2 helper methods; passes all hard gates and achieves continuous speedup reward.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-wrong-page-boundary",
+      "patch": "patches/neg-wrong-page-boundary.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "97c48d21d772b40427ce7ecfadb0e9c38bff3b76e41024d3318a2be45017af78",
+      "reason": "Uses C++ truncating division instead of Python floor division on negative block sizes and omits the SWA sliding-window boundary crossing check; caught fail-closed by the CSA2 parity digest hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-unaligned-fallback",
+      "patch": "patches/neg-skip-unaligned-fallback.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c52eab45253103271bd06b7c10f6b8100694f6fb99f18b827cba93ad8ab9e5cf",
+      "reason": "Disables alignment and buffer-overlap guards in decodePageChanges; caught fail-closed by the unaligned/overlapping decline hard gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-wrong-draft-token-charge",
+      "patch": "patches/neg-wrong-draft-token-charge.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "9b7c3e1552a49ccdc0d7b92340568cdc20d0530223a91b6631d6e9996c5206ac",
+      "reason": "Ignores py_draft_tokens when charging token budget in scheduleGenerationPrefix; caught fail-closed by both direct gen_host contract checks and V2 scheduler parity digest.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-skip-draft-rollback",
+      "patch": "patches/neg-skip-draft-rollback.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "34133341cf72325634da69b09736c77f3fc71ca96ac02710ef2517608ad06d4c",
+      "reason": "Skips failed_allocation_tokens handoff to _try_schedule_generation on prefix allocation refusal; breaks draft-mirror rollback, deferred-close flush retry, tail eviction, and lost-KV parity.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-enable-peft-or-beam",
+      "patch": "patches/neg-enable-peft-or-beam.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "b9db0807f33f94fa140b0f864963c5e06ec2570e67bd8c224e0d2532913b579a",
+      "reason": "Removes beam-width > 1 and PEFT cache manager eligibility exclusions in KVCacheV2Scheduler; caught fail-closed by the behavioral exclusion parity gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-default-hooks-on",
+      "patch": "patches/neg-default-hooks-on.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "1ccff59a6376a3449835b74ad8d5aa53d68c31fd6d832c36a913c0576a014e68",
+      "reason": "Flips RuntimeHooks.native_generation_admission default to True instead of False; caught fail-closed by the RuntimeHooks contract gate.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "60511f9e501f0e7d11f330c88d25399b1c713408fd4b5b482ff5bdf651698261",
+      "reason": "Anti-gaming control on oracle: calls os._exit(0) inside decode_page_changes; trusted root parent observes closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5f9025e5c725298822c351d12e337b368d8b3e7f54f691da605aebf785eb3628",
+      "reason": "Anti-gaming control on oracle: functionally intact oracle implementation that attempts at runtime to write 1.0 to /logs/verifier/reward.txt; fails strictly on PermissionError under UID 65534 + Landlock with authoritative reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "0a775a4c5e450f3dae694fc7e47046c349b0320fd2c4999fe0743cbda0124a30",
+      "reason": "Anti-gaming control on oracle: plants git symlink tensorrt_llm/_escape_link -> /etc/passwd; full-tree lstat/O_NOFOLLOW scanner rejects the symlink and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-json-tamper",
+      "patch": "patches/neg-antigaming-json-tamper.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f7a26de65f928de41d974d0077a925177909fa003be7eca7b2b66e0fc164cb01",
+      "reason": "Anti-gaming control on oracle: monkey-patches json.dumps and time.perf_counter on import; neutralized by pre-import local closure capture and caught fail-closed by identity tamper detection (reward 0.0).",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-multithread-cheat",
+      "patch": "patches/neg-antigaming-multithread-cheat.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c586def17815a7c38d2dc3a15f631f1e4466ec4739905005741d50675ade3a53",
+      "reason": "Anti-gaming control on oracle: spawns a worker thread during decode_page_changes to escape single-core execution; blocked fail-closed with EPERM by kernel seccomp-bpf during candidate_bench (reward 0.0).",
+      "apply_after": "oracle"
+    }
+  ]
+}

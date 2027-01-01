@@ -4,13 +4,39 @@ This directory preserves benchmark tasks retired from the active [`tasks/`](../t
 
 ## Retirement Policy
 
-To keep the active `tasks/` suite focused on discriminative frontier AI infrastructure engineering workloads (target band: `> 0%` and `<= 50%` pass rate with zero verifier false negatives), tasks that reach a `>= 60%` empirical pass rate under max-effort frontier calibration (`GPT-6.3-Astra --effort xhigh` or `Claude Fable 5.2 --effort max`, `k = 5`, `timeout_multiplier = 0.2`, or `>= 60%` across `k = 4` / `k = 8` calibration trials) are retired from `tasks/` and moved here intact.
+Tasks are archived from `tasks/` and moved here intact for two reasons:
 
-- **Rework & hardening tracker:** All 23 retired tasks below are tracked for optional v2 hardening in [Issue #244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
+1. **Empirical saturation (Issue #244):** To keep the active `tasks/` suite focused on discriminative frontier AI infrastructure engineering workloads (target band: `> 0%` and `<= 50%` pass rate with zero verifier false negatives), tasks that reach a `>= 60%` empirical pass rate under max-effort frontier calibration (`GPT-6.3-Astra --effort xhigh` or `Claude Fable 5.2 --effort max`, `k = 5`, `timeout_multiplier = 0.2`, or `>= 60%` across `k = 4` / `k = 8` calibration trials) are retired and tracked for optional v2 hardening in [Issue #244](https://github.com/ai-infra-bench/ai-infra-bench/issues/244).
+2. **Scope alignment to the L1–L5 Core AI System Stack:** Legacy application-layer agent/UI/MCP harness tasks (`L6 agent/UI/MCP`) and API/tool-parser translation glue tasks (`S2 API/tool-parser translation`) are retired from the active suite so `tasks/` focuses on core L1–L5 AI infrastructure engineering workloads (kernels, compilers, KV cache/storage, distributed training/RL, and serving engines/supervisors).
+
 - **Reproducibility & historical reference:** Every retired task retains its complete Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`, and `validation/`) so historical evaluations and audits remain reproducible.
 - **Excluded from active suite workflows:** Active CI validation (`task_ci.py validate`), task/manifest normalizers (`tools/normalize_*.py`, `tools/sync_collect_hooks.py`), and website active task catalog generation (`website/scripts/generate-task-data.mjs`) operate exclusively on `tasks/`.
 
-## Retired Tasks (23 Total, Issue #244)
+## Scope-Retired Tasks (12 Total)
+
+### Category: `L6 agent/UI/MCP` (8 tasks)
+
+| Task | Project | Domain | Type | Hardware | Original PR / Contributor Credit |
+| --- | --- | --- | --- | --- | --- |
+| `mcp-streamable-http-session-recovery` | MCP TypeScript SDK | `agent_harness` | `bugfix` | CPU | [#135](https://github.com/ai-infra-bench/ai-infra-bench/pull/135) (@Wenrui-Fang) |
+| `pi-agent-trace` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu) |
+| `pi-background-fork` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu) |
+| `pi-background-processes` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu) |
+| `pi-context-management` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu), [#110](https://github.com/ai-infra-bench/ai-infra-bench/pull/110) (@ldlbest) |
+| `pi-plan-mode` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu) |
+| `pi-safe-file-rollback` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu) |
+| `pi-subagent-live-messaging` | pi | `agent_harness` | `feature` | CPU | [#108](https://github.com/ai-infra-bench/ai-infra-bench/pull/108) (@Andyyesiyu), [#110](https://github.com/ai-infra-bench/ai-infra-bench/pull/110) (@ldlbest) |
+
+### Category: `S2 API/tool-parser translation` (4 tasks)
+
+| Task | Project | Domain | Type | Hardware | Original PR / Contributor Credit |
+| --- | --- | --- | --- | --- | --- |
+| `nemo-gym-anthropic-responses-bridge` | NeMo Gym | `training` | `feature` | CPU | [#109](https://github.com/ai-infra-bench/ai-infra-bench/pull/109) (@ldlbest) |
+| `vllm-implement-anthropic-rust-serving` | vLLM | `inference` | `feature` | CPU | [#48](https://github.com/ai-infra-bench/ai-infra-bench/pull/48) (@0x404), [#236](https://github.com/ai-infra-bench/ai-infra-bench/pull/236) (@haorandai) |
+| `vllm-responses-compound-tool-deltas` | vLLM | `inference` | `bugfix` | CPU | [#17](https://github.com/ai-infra-bench/ai-infra-bench/pull/17) (@0x404), [#36](https://github.com/ai-infra-bench/ai-infra-bench/pull/36) (@0x404) |
+| `vllm-rust-tool-entity-preservation` | vLLM | `inference` | `bugfix` | CPU | [#21](https://github.com/ai-infra-bench/ai-infra-bench/pull/21) (@0x404), [#37](https://github.com/ai-infra-bench/ai-infra-bench/pull/37) (@0x404) |
+
+## Empirically Saturated Tasks (23 Total, Issue #244)
 
 ### Bucket A — GPU Kernels & Multimodal Memory (4 tasks)
 

@@ -1,0 +1,23 @@
+diff --git a/deepspeed/io/fast_file_writer.py b/deepspeed/io/fast_file_writer.py
+index fab40185..a94299ff 100644
+--- a/deepspeed/io/fast_file_writer.py
++++ b/deepspeed/io/fast_file_writer.py
+@@ -96,6 +96,18 @@ class FastFileWriter(BaseFileWriter):
+         if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
+             return super(FastFileWriter, self).save(obj, use_zipfile)
+         plan = None
++        if isinstance(obj, dict):
++            _seen_ptrs = set()
++            _cloned = {}
++            for _k, _v in obj.items():
++                if isinstance(_v, torch.Tensor) and _v.numel() > 0:
++                    _ptr = int(_v.untyped_storage().data_ptr())
++                    if _ptr in _seen_ptrs and int(_v.storage_offset()) == 0:
++                        _v = _v.clone()
++                    else:
++                        _seen_ptrs.add(_ptr)
++                _cloned[_k] = _v
++            obj = _cloned
+         if _zip_plan_works():
+             try:
+                 plan = Plan(obj, piece=self._piece_bytes())

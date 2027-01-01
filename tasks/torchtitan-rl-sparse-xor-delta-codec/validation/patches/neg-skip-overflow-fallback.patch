@@ -1,0 +1,17 @@
+diff --git a/torchtitan/rl/transport/model_state_dict_delta_encoding.py b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+index c4d007a..1a0dc1c 100644
+--- a/torchtitan/rl/transport/model_state_dict_delta_encoding.py
++++ b/torchtitan/rl/transport/model_state_dict_delta_encoding.py
+@@ -248,11 +248,7 @@ class _WindowDiff:
+     def change_counts(self) -> list[int] | None:
+         """Return the count per window, or None if any window exceeds capacity."""
+         counts = self._counts[: len(self._windows)].tolist()
+-        if any(
+-            count > window.positions.numel()
+-            for count, window in zip(counts, self._windows, strict=True)
+-        ):
+-            return None
++        return [min(count, window.positions.numel()) for count, window in zip(counts, self._windows, strict=True)]
+         return counts
+ 
+     def changes_for_piece(
