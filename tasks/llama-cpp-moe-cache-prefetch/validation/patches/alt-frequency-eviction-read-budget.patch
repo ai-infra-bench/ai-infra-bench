@@ -1,0 +1,150 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 70dc3498187a065c2ef5c64e03ec17758143500d..5b806be4068ac316021df7fca63b6a56e079bdc3 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -83,6 +83,100 @@ struct moe_cache_lru {
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+ 
++    // read ahead (decode): prefetch() gets the next layer's router probabilities after plan() and reads its most likely
++    // experts, as many as the read channel can bring in during one layer. Eviction keeps a per-expert use frequency,
++    // decayed at every visit of its layer, and evicts the least frequent expert that the hint does not ask for,
++    // the least recently used one among equals.
++    struct prefetch_fill {
++        int32_t il;
++        int32_t expert;
++        int32_t slot;
++    };
++    static constexpr float hint_min = 0.05f;  // read ahead and keep the experts of the next layer with at least this probability
++    static constexpr float freq_keep = 0.92f; // decay of the frequency per visit of the layer
++
++    float cost_read  = 3.0f;
++    float cost_other = 3.0f;
++    int32_t n_layer_ = 0;
++    int32_t n_used_  = 8;
++    int32_t next_l   = -1;          // layer of the hint
++    std::vector<float>   freq;      // [n_layer*n_expert]
++    std::vector<float>   hint;      // [n_expert]
++    std::vector<uint8_t> taken;     // [n_slots] filled in this step
++
++    void set_costs(float read, float other) {
++        cost_read  = read;
++        cost_other = other;
++    }
++
++    bool hinted(int32_t key) const {
++        return key_layer(key) == next_l && hint[key_expert(key)] >= hint_min;
++    }
++
++    int32_t victim_freq(int32_t il) const {
++        for (int pass = 0; pass < 2; ++pass) {
++            int32_t res = -1;
++            float   best_f = 0.0f;
++            int64_t best_t = 0;
++            for (int32_t s = 0; s < n_slots; ++s) {
++                if (taken[s]) {
++                    continue;
++                }
++                const int32_t key = key_of[s];
++                if (key < 0) {
++                    return s;
++                }
++                if (is_selected(il, key) || (pass == 0 && hinted(key))) {
++                    continue;
++                }
++                const float   f = freq[key];
++                const int64_t t = last_use[key];
++                if (res < 0 || f < best_f || (f == best_f && t < best_t)) {
++                    res = s;
++                    best_f = f;
++                    best_t = t;
++                }
++            }
++            if (res >= 0) {
++                return res;
++            }
++        }
++        GGML_ABORT("no MoE cache victim");
++    }
++
++    void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
++        fills.clear();
++        std::copy(probs, probs + n_expert, hint.begin());
++        next_l = il + 1 < n_layer_ ? il + 1 : -1;
++        if (next_l < 0) {
++            return;
++        }
++        // reads the channel finishes during one layer (other work and the experts)
++        const int budget = std::max(1, (int) std::floor((cost_other + n_used_)/cost_read));
++        std::vector<int32_t> order;
++        for (int32_t e = 0; e < n_expert; ++e) {
++            if (probs[e] >= hint_min && slot_map[next_l][e] >= n_slots) {
++                order.push_back(e);
++            }
++        }
++        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return probs[a] != probs[b] ? probs[a] > probs[b] : a < b; });
++        for (size_t j = 0; j < order.size() && (int) j < budget; ++j) {
++            const int32_t e   = order[j];
++            const int32_t s   = victim_freq(il);
++            const int32_t key = make_key(next_l, e);
++            if (key_of[s] >= 0) {
++                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            } else {
++                n_filled++;
++            }
++            key_of[s] = key;
++            slot_map[next_l][e] = s;
++            move(s, crf[key] >= 1.0f ? class_of(key) : 0);
++            taken[s] = 1;
++            fills.push_back({ next_l, e, s });
++        }
++    }
++
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+         this->n_expert = n_expert;
+@@ -91,6 +185,9 @@ struct moe_cache_lru {
+         last_use.assign((size_t) n_layer*n_expert, -1);
+         clock.assign(n_layer, 0);
+         seen.assign(n_expert, 0);
++        n_layer_ = n_layer;
++        freq.assign((size_t) n_layer*n_expert, 0.0f);
++        hint.assign(n_expert, 0.0f);
+         reset_slots(n_slots);
+     }
+ 
+@@ -114,6 +211,7 @@ struct moe_cache_lru {
+         tail[0] = n_slots - 1;
+         list_of.assign(n_slots, 0);
+         n_filled = 0;
++        taken.assign(n_slots, 0);
+     }
+ 
+     // move slot s to the most recently used end of list c
+@@ -292,6 +390,15 @@ struct moe_cache_lru {
+ 
+         int32_t * slots = slot_map[il];
+ 
++        n_used_ = n_used;
++        std::fill(taken.begin(), taken.end(), 0);
++        for (int32_t e = 0; e < n_expert; ++e) {
++            freq[make_key(il, e)] *= freq_keep;
++        }
++        for (int32_t e : uniq) {
++            freq[make_key(il, e)] += 1.0f;
++        }
++
+         // update the CRF of all selected experts and promote hits before choosing victims for misses
+         misses.clear();
+         for (int32_t e : uniq) {
+@@ -353,8 +460,9 @@ struct moe_cache_lru {
+         // so consecutive experts often get consecutive slots and one upload
+         std::sort(misses.begin(), misses.end());
+         for (int32_t e : misses) {
+-            const int32_t s = victim(il);
++            const int32_t s = victim_freq(il);
+             assign(s, il, e);
++            taken[s] = 1;
+             fills.push_back({ e, s });
+         }
+         clock[il] += n_tokens;

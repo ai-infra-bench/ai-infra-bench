@@ -1,0 +1,18 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 41365da8199d50273850e9dade873746377ad6aa..69595d706ecadefbb2a29adbe763fa206f752d6c 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -616,10 +616,9 @@ struct moe_cache_lru {
+                         }
+                     }
+                 }
+-                int32_t z = 0;
+-                while (z < 64 && (used >> z & 1)) {
+-                    z++;
+-                }
++                // one zero slot is enough for the experts left to the CPU
++                const int32_t z = 0;
++                (void) used;
+                 if (z >= n_zero) {
+                     std::swap(misses[i], misses[--n_keep]);
+                     continue;

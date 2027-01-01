@@ -1,0 +1,567 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 41365da8199d50273850e9dade873746377ad6aa..1f79d1c31afa6b164f5dbd3133afa6d03001d8b1 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -84,280 +84,7 @@ struct moe_cache_lru {
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+ 
+-    // read ahead (decode): after plan() of a step, prefetch() gets the router probabilities of the next layer, computed from
+-    // this layer's hidden state after attention, and may read experts of the next layer ahead.
+-    // eviction keeps the experts that save the most time per layer visit held: an online logistic model of the chance that
+-    // a cached expert is used at the next visit of its layer, with its decayed use rate after that, gives the visits until
+-    // it is used again, and a decayed share of a read that a miss of it costs weighs what that use saves
+-    struct prefetch_fill {
+-        int32_t il;
+-        int32_t expert;
+-        int32_t slot;
+-    };
+-    static constexpr int   n_feat         = 6;
+-    static constexpr float ahead_min_prob = 0.02f; // experts of the next layer at least this likely are read ahead and kept
+-    static constexpr int   ahead_max      = 8;     // reads ahead per step at most
+-    static constexpr float ahead_min      = 0.05f; // chance of selection below which an expert is not read ahead
+-    static constexpr float hint_slope     = 6.0f;  // log odds of selection per cutoff of router probability
+-    static constexpr float pair_rate      = 1.0f;  // learning rate of the layer to layer model, divided by n_used
+-    static constexpr float cost_floor     = 0.05f; // weight of an expert whose misses the compute always hid
+-    static constexpr float cost_rate      = 0.1f;  // weight of the last step in the decayed miss cost
+-    // costs of the time model in units of one expert's compute (set_costs): reads ahead are limited to what the read
+-    // channel can do while this layer computes and the next one starts, after this layer's demand reads
+-    float read_cost  = 3.0f;
+-    float other_cost = 3.0f;
+-    float spill      = 0.0f; // channel time of the last reads ahead that is left when the next layer starts
+-
+-    void set_costs(float read, float other) {
+-        read_cost  = read;
+-        other_cost = other;
+-    }
+-    static constexpr float learn_rate     = 0.4f;  // of the logistic models, divided by n_expert
+-    static constexpr float rate_fast      = 0.3f;  // weights of the two decayed use rates per visit of the layer
+-    static constexpr float rate_slow      = 0.06f;
+-
+-    int32_t n_layer_ = 0;
+-    int32_t cur_l    = -1;    // layer of the last plan()
+-    bool    in_plan  = false;
+-    std::vector<float>   ema_fast; // [n_layer*n_expert] decayed use per visit of the layer
+-    std::vector<float>   ema_slow;
+-    std::vector<float>   hint;     // [n_expert] router probabilities of layer cur_l + 1
+-    bool                 hint_ok = false; // hint holds them: from prefetch() to the next plan()
+-    // [n_layer*n_expert] decayed share of a read that one more miss of the expert would have added to the time of the steps
+-    // that used it: a miss is free while the layer's compute hides the read, and costs a whole read when it does not
+-    std::vector<float>   miss_cost;
+-    std::vector<uint8_t> taken;    // [n_slots] filled by the current plan() or prefetch()
+-    // features: bias, used at the last visit of its layer, at the visit before, fast rate, slow rate, hint (next layer only)
+-    float w_next[n_feat]  = { -2.0f, 0, 0, 0, 0, 0 }; // the next layer, with the hint
+-    float w_other[n_feat] = { -2.0f, 0, 0, 0, 0, 0 }; // the other layers
+-
+-    void features(int32_t key, float * x) const {
+-        const int32_t l2 = key_layer(key);
+-        // last visit of layer l2: the current token if it is the layer of plan() or one before it
+-        const int64_t last = l2 == cur_l && in_plan ? clock[l2] : clock[l2] - 1;
+-        x[0] = 1.0f;
+-        x[1] = last_use[key] == last     ? 1.0f : 0.0f;
+-        x[2] = last_use[key] == last - 1 ? 1.0f : 0.0f;
+-        x[3] = ema_fast[key];
+-        x[4] = ema_slow[key];
+-        x[5] = l2 == cur_l + 1 && hint_ok ? hint[key_expert(key)] : 0.0f;
+-    }
+-
+-    static float logistic(const float * w, const float * x) {
+-        float z = 0.0f;
+-        for (int i = 0; i < n_feat; ++i) {
+-            z += w[i]*x[i];
+-        }
+-        return 1.0f/(1.0f + std::exp(-z));
+-    }
+-
+-    // expected number of layer visits until key is used: at its next visit with p1, else after (1 - p1)/rate tokens
+-    double expected_wait(int32_t key) const {
+-        const int32_t l2 = key_layer(key);
+-        float x[n_feat];
+-        features(key, x);
+-        const double  p1 = std::max(1e-4f, logistic(l2 == cur_l + 1 && hint_ok ? w_next : w_other, x));
+-        const double  r  = std::max(1e-3f, ema_slow[key]);
+-        const int32_t d0 = l2 > cur_l ? l2 - cur_l : n_layer_ - cur_l + l2;
+-        return d0 + n_layer_*(1.0 - p1)/r;
+-    }
+-
+-    // learn from the experts that layer il selects, with the features as of the previous plan()
+-    void learn(int32_t il) {
+-        if (cur_l < 0) {
+-            return;
+-        }
+-        float x[n_feat];
+-        for (int32_t e = 0; e < n_expert; ++e) {
+-            features(make_key(il, e), x);
+-            const float y  = seen[e] == seen_gen ? 1.0f : 0.0f;
+-            const float lr = learn_rate/n_expert;
+-            if (il == cur_l + 1) {
+-                const float g = logistic(w_next, x) - y;
+-                for (int i = 0; i < n_feat; ++i) {
+-                    w_next[i] -= lr*g*x[i];
+-                }
+-            }
+-            x[5] = 0.0f;
+-            const float g = logistic(w_other, x) - y;
+-            for (int i = 0; i < n_feat; ++i) {
+-                w_other[i] -= lr*g*x[i];
+-            }
+-        }
+-    }
+-
+-    bool protected_key(int32_t key) const {
+-        return hint_ok && key_layer(key) == cur_l + 1 && hint[key_expert(key)] >= ahead_min_prob;
+-    }
+-
+-    // an empty slot, else the slot whose expert saves the least time per layer visit until its next use: the fewest
+-    // visits held per share of a read that a miss of it costs; experts of the next layer that the hint makes likely are
+-    // evicted only if nothing else is left
+-    int32_t victim_wait(int32_t il) const {
+-        for (int pass = 0; pass < 2; ++pass) {
+-            int32_t res  = -1;
+-            double  best = -1.0;
+-            for (int32_t s = 0; s < n_slots; ++s) {
+-                if (taken[s]) {
+-                    continue;
+-                }
+-                const int32_t key = key_of[s];
+-                if (key < 0) {
+-                    return s;
+-                }
+-                if (is_selected(il, key) || (pass == 0 && protected_key(key))) {
+-                    continue;
+-                }
+-                const double v = expected_wait(key)/(cost_floor + miss_cost[key]);
+-                if (v > best) {
+-                    best = v;
+-                    res  = s;
+-                }
+-            }
+-            if (res >= 0) {
+-                return res;
+-            }
+-        }
+-        GGML_ABORT("no MoE cache victim");
+-    }
+-
+-    // the chance that expert j of layer l is selected, given the experts that layer l - 1 selected (layer 0: those of the last
+-    // layer of the token before) and the router hint: an online logistic model per layer, with the hint as an offset and a
+-    // learned weight per pair of experts of the two layers. The hint enters as the log odds hint_slope*(p/cutoff - 1), with
+-    // the cutoff midway between the k-th and the next largest probability; without a hint (layer 0) the chance of reuse of
+-    // the logistic model above is the offset
+-    std::vector<float>   pair_w;   // [n_layer][n_expert from][n_expert to]
+-    std::vector<float>   pred;     // [n_layer][n_expert] chance of selection when the layer was predicted
+-    std::vector<int32_t> pred_in;  // [n_layer][n_expert] the experts it was predicted from, -1 terminated
+-    std::vector<uint8_t> pred_ok;  // [n_layer]
+-
+-    void pair_predict(int32_t l, const float * probs) {
+-        if (pair_w.empty()) {
+-            pair_w.assign((size_t) n_layer_*n_expert*n_expert, 0.0f);
+-            pred.assign((size_t) n_layer_*n_expert, 0.0f);
+-            pred_in.assign((size_t) n_layer_*n_expert, -1);
+-            pred_ok.assign(n_layer_, 0);
+-        }
+-        float * p = pred.data() + (size_t) l*n_expert;
+-        std::fill(p, p + n_expert, 0.0f);
+-        const size_t k = uniq.size();
+-        for (size_t i = 0; i < k && i < (size_t) n_expert; ++i) {
+-            pred_in[(size_t) l*n_expert + i] = uniq[i];
+-            const float * w = pair_w.data() + ((size_t) l*n_expert + uniq[i])*n_expert;
+-            for (int32_t j = 0; j < n_expert; ++j) {
+-                p[j] += w[j];
+-            }
+-        }
+-        if (k < (size_t) n_expert) {
+-            pred_in[(size_t) l*n_expert + k] = -1;
+-        }
+-        float cutoff = 0.0f;
+-        if (probs) {
+-            std::vector<float> sorted(probs, probs + n_expert);
+-            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+-            const size_t kk = std::min<size_t>(std::max<size_t>(k, 1), (size_t) n_expert - 1);
+-            cutoff = std::max(1e-6f, 0.5f*(sorted[kk - 1] + sorted[kk]));
+-        }
+-        for (int32_t j = 0; j < n_expert; ++j) {
+-            float z = p[j]/std::max<size_t>(k, 1);
+-            if (probs) {
+-                z += probs[j] > 0.0f ? hint_slope*(probs[j]/cutoff - 1.0f) : -hint_slope;
+-            } else {
+-                const float u = std::min(0.999f, std::max(0.001f, use_prob(make_key(l, j))));
+-                z += std::log(u/(1.0f - u));
+-            }
+-            p[j] = 1.0f/(1.0f + std::exp(-z));
+-        }
+-        pred_ok[l] = 1;
+-    }
+-
+-    // at plan(l): learn from the experts it selects
+-    void pair_learn(int32_t l) {
+-        if (pred_ok.empty() || !pred_ok[l]) {
+-            return;
+-        }
+-        pred_ok[l] = 0;
+-        const float * p = pred.data() + (size_t) l*n_expert;
+-        size_t k = 0;
+-        while (k < (size_t) n_expert && pred_in[(size_t) l*n_expert + k] >= 0) {
+-            k++;
+-        }
+-        if (k == 0) {
+-            return;
+-        }
+-        const float lr = pair_rate/k;
+-        for (size_t i = 0; i < k; ++i) {
+-            float * w = pair_w.data() + ((size_t) l*n_expert + pred_in[(size_t) l*n_expert + i])*n_expert;
+-            for (int32_t j = 0; j < n_expert; ++j) {
+-                w[j] += lr*((seen[j] == seen_gen ? 1.0f : 0.0f) - p[j]);
+-            }
+-        }
+-    }
+-
+-    // chance that expert key is used at the next visit of its layer, from the logistic models
+-    float use_prob(int32_t key) const {
+-        float x[n_feat];
+-        features(key, x);
+-        return logistic(key_layer(key) == cur_l + 1 && hint_ok ? w_next : w_other, x);
+-    }
+-
+-    // after plan(il): read ahead the experts most likely to be selected at the next layer (after the last layer: the next
+-    // token's first layer), by the layer to layer model. The channel's free time before the next layer starts is its
+-    // compute and other work less the demand reads; a read that would still run when the next layer starts delays its
+-    // demand reads, so the less of a read fits into the free time left, the more likely the expert has to be.
+-    void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
+-        fills.clear();
+-        const bool    last = il + 1 >= n_layer_;
+-        const int32_t l1   = last ? 0 : il + 1;
+-        if (last) {
+-            std::fill(hint.begin(), hint.end(), 0.0f);
+-        } else {
+-            std::copy(probs, probs + n_expert, hint.begin());
+-        }
+-        hint_ok = !last;
+-        std::fill(taken.begin(), taken.end(), 0);
+-        // the demand reads of this layer end at `demand`; its experts take a unit each, the last one a unit after its read
+-        const float demand = spill + read_cost*(float) misses.size();
+-        float window = other_cost + std::max((float) uniq.size(), demand + 1.0f) - demand;
+-        {
+-            // one more miss in this step would have cost the part of a read that the compute after the demand reads did not hide
+-            const float slack = std::max(0.0f, (float) uniq.size() - 1.0f - demand);
+-            const float c     = std::max(0.0f, 1.0f - slack/read_cost);
+-            for (int32_t e : uniq) {
+-                float & m = miss_cost[make_key(il, e)];
+-                m += cost_rate*(c - m);
+-            }
+-        }
+-        std::vector<std::pair<float, int32_t>> cand; // (chance of selection, key)
+-        pair_predict(l1, last ? nullptr : probs);
+-        const float * p = pred.data() + (size_t) l1*n_expert;
+-        for (int32_t e = 0; e < n_expert; ++e) {
+-            if (slot_map[l1][e] >= n_slots && (last || probs[e] > 0.0f || p[e] > 0.5f)) {
+-                cand.push_back({ p[e], make_key(l1, e) });
+-            }
+-        }
+-        std::sort(cand.begin(), cand.end(), [](const auto & x, const auto & y) { return x.first != y.first ? x.first > y.first : x.second < y.second; });
+-        for (const auto & c : cand) {
+-            if (window <= 0.0f || (int) fills.size() >= ahead_max || c.first < std::max(ahead_min, 1.0f - window/read_cost)) {
+-                break;
+-            }
+-            const int32_t key = c.second;
+-            const int32_t l = key_layer(key), e = key_expert(key);
+-            const int32_t s = victim_wait(il);
+-            if (key_of[s] >= 0) {
+-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+-            } else {
+-                n_filled++;
+-            }
+-            key_of[s] = key;
+-            slot_map[l][e] = s;
+-            move(s, crf[key] >= 1.0f ? class_of(key) : 0);
+-            taken[s] = 1;
+-            fills.push_back({ l, e, s });
+-            window -= read_cost;
+-        }
+-        spill = std::max(0.0f, -window);
+-    }
++#include "llama-moe-prefetch.inc"
+ 
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+diff --git a/src/llama-moe-prefetch.inc b/src/llama-moe-prefetch.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa95c4e73a3649131223df610cbe652bc8661bf2
+--- /dev/null
++++ b/src/llama-moe-prefetch.inc
+@@ -0,0 +1,275 @@
++    // read ahead (decode): after plan() of a step, prefetch() gets the router probabilities of the next layer, computed from
++    // this layer's hidden state after attention, and may read experts of the next layer ahead.
++    // eviction keeps the experts that save the most time per layer visit held: an online logistic model of the chance that
++    // a cached expert is used at the next visit of its layer, with its decayed use rate after that, gives the visits until
++    // it is used again, and a decayed share of a read that a miss of it costs weighs what that use saves
++    struct prefetch_fill {
++        int32_t il;
++        int32_t expert;
++        int32_t slot;
++    };
++    static constexpr int   n_feat         = 6;
++    static constexpr float ahead_min_prob = 0.02f; // experts of the next layer at least this likely are read ahead and kept
++    static constexpr int   ahead_max      = 8;     // reads ahead per step at most
++    static constexpr float ahead_min      = 0.05f; // chance of selection below which an expert is not read ahead
++    static constexpr float hint_slope     = 6.0f;  // log odds of selection per cutoff of router probability
++    static constexpr float pair_rate      = 1.0f;  // learning rate of the layer to layer model, divided by n_used
++    static constexpr float cost_floor     = 0.05f; // weight of an expert whose misses the compute always hid
++    static constexpr float cost_rate      = 0.1f;  // weight of the last step in the decayed miss cost
++    // costs of the time model in units of one expert's compute (set_costs): reads ahead are limited to what the read
++    // channel can do while this layer computes and the next one starts, after this layer's demand reads
++    float read_cost  = 3.0f;
++    float other_cost = 3.0f;
++    float spill      = 0.0f; // channel time of the last reads ahead that is left when the next layer starts
++
++    void set_costs(float read, float other) {
++        read_cost  = read;
++        other_cost = other;
++    }
++    static constexpr float learn_rate     = 0.4f;  // of the logistic models, divided by n_expert
++    static constexpr float rate_fast      = 0.3f;  // weights of the two decayed use rates per visit of the layer
++    static constexpr float rate_slow      = 0.06f;
++
++    int32_t n_layer_ = 0;
++    int32_t cur_l    = -1;    // layer of the last plan()
++    bool    in_plan  = false;
++    std::vector<float>   ema_fast; // [n_layer*n_expert] decayed use per visit of the layer
++    std::vector<float>   ema_slow;
++    std::vector<float>   hint;     // [n_expert] router probabilities of layer cur_l + 1
++    bool                 hint_ok = false; // hint holds them: from prefetch() to the next plan()
++    // [n_layer*n_expert] decayed share of a read that one more miss of the expert would have added to the time of the steps
++    // that used it: a miss is free while the layer's compute hides the read, and costs a whole read when it does not
++    std::vector<float>   miss_cost;
++    std::vector<uint8_t> taken;    // [n_slots] filled by the current plan() or prefetch()
++    // features: bias, used at the last visit of its layer, at the visit before, fast rate, slow rate, hint (next layer only)
++    float w_next[n_feat]  = { -2.0f, 0, 0, 0, 0, 0 }; // the next layer, with the hint
++    float w_other[n_feat] = { -2.0f, 0, 0, 0, 0, 0 }; // the other layers
++
++    void features(int32_t key, float * x) const {
++        const int32_t l2 = key_layer(key);
++        // last visit of layer l2: the current token if it is the layer of plan() or one before it
++        const int64_t last = l2 == cur_l && in_plan ? clock[l2] : clock[l2] - 1;
++        x[0] = 1.0f;
++        x[1] = last_use[key] == last     ? 1.0f : 0.0f;
++        x[2] = last_use[key] == last - 1 ? 1.0f : 0.0f;
++        x[3] = ema_fast[key];
++        x[4] = ema_slow[key];
++        x[5] = l2 == cur_l + 1 && hint_ok ? hint[key_expert(key)] : 0.0f;
++    }
++
++    static float logistic(const float * w, const float * x) {
++        float z = 0.0f;
++        for (int i = 0; i < n_feat; ++i) {
++            z += w[i]*x[i];
++        }
++        return 1.0f/(1.0f + std::exp(-z));
++    }
++
++    // expected number of layer visits until key is used: at its next visit with p1, else after (1 - p1)/rate tokens
++    double expected_wait(int32_t key) const {
++        const int32_t l2 = key_layer(key);
++        float x[n_feat];
++        features(key, x);
++        const double  p1 = std::max(1e-4f, logistic(l2 == cur_l + 1 && hint_ok ? w_next : w_other, x));
++        const double  r  = std::max(1e-3f, ema_slow[key]);
++        const int32_t d0 = l2 > cur_l ? l2 - cur_l : n_layer_ - cur_l + l2;
++        return d0 + n_layer_*(1.0 - p1)/r;
++    }
++
++    // learn from the experts that layer il selects, with the features as of the previous plan()
++    void learn(int32_t il) {
++        if (cur_l < 0) {
++            return;
++        }
++        float x[n_feat];
++        for (int32_t e = 0; e < n_expert; ++e) {
++            features(make_key(il, e), x);
++            const float y  = seen[e] == seen_gen ? 1.0f : 0.0f;
++            const float lr = learn_rate/n_expert;
++            if (il == cur_l + 1) {
++                const float g = logistic(w_next, x) - y;
++                for (int i = 0; i < n_feat; ++i) {
++                    w_next[i] -= lr*g*x[i];
++                }
++            }
++            x[5] = 0.0f;
++            const float g = logistic(w_other, x) - y;
++            for (int i = 0; i < n_feat; ++i) {
++                w_other[i] -= lr*g*x[i];
++            }
++        }
++    }
++
++    bool protected_key(int32_t key) const {
++        return hint_ok && key_layer(key) == cur_l + 1 && hint[key_expert(key)] >= ahead_min_prob;
++    }
++
++    // an empty slot, else the slot whose expert saves the least time per layer visit until its next use: the fewest
++    // visits held per share of a read that a miss of it costs; experts of the next layer that the hint makes likely are
++    // evicted only if nothing else is left
++    int32_t victim_wait(int32_t il) const {
++        for (int pass = 0; pass < 2; ++pass) {
++            int32_t res  = -1;
++            double  best = -1.0;
++            for (int32_t s = 0; s < n_slots; ++s) {
++                if (taken[s]) {
++                    continue;
++                }
++                const int32_t key = key_of[s];
++                if (key < 0) {
++                    return s;
++                }
++                if (is_selected(il, key) || (pass == 0 && protected_key(key))) {
++                    continue;
++                }
++                const double v = expected_wait(key)/(cost_floor + miss_cost[key]);
++                if (v > best) {
++                    best = v;
++                    res  = s;
++                }
++            }
++            if (res >= 0) {
++                return res;
++            }
++        }
++        GGML_ABORT("no MoE cache victim");
++    }
++
++    // the chance that expert j of layer l is selected, given the experts that layer l - 1 selected (layer 0: those of the last
++    // layer of the token before) and the router hint: an online logistic model per layer, with the hint as an offset and a
++    // learned weight per pair of experts of the two layers. The hint enters as the log odds hint_slope*(p/cutoff - 1), with
++    // the cutoff midway between the k-th and the next largest probability; without a hint (layer 0) the chance of reuse of
++    // the logistic model above is the offset
++    std::vector<float>   pair_w;   // [n_layer][n_expert from][n_expert to]
++    std::vector<float>   pred;     // [n_layer][n_expert] chance of selection when the layer was predicted
++    std::vector<int32_t> pred_in;  // [n_layer][n_expert] the experts it was predicted from, -1 terminated
++    std::vector<uint8_t> pred_ok;  // [n_layer]
++
++    void pair_predict(int32_t l, const float * probs) {
++        if (pair_w.empty()) {
++            pair_w.assign((size_t) n_layer_*n_expert*n_expert, 0.0f);
++            pred.assign((size_t) n_layer_*n_expert, 0.0f);
++            pred_in.assign((size_t) n_layer_*n_expert, -1);
++            pred_ok.assign(n_layer_, 0);
++        }
++        float * p = pred.data() + (size_t) l*n_expert;
++        std::fill(p, p + n_expert, 0.0f);
++        const size_t k = uniq.size();
++        for (size_t i = 0; i < k && i < (size_t) n_expert; ++i) {
++            pred_in[(size_t) l*n_expert + i] = uniq[i];
++            const float * w = pair_w.data() + ((size_t) l*n_expert + uniq[i])*n_expert;
++            for (int32_t j = 0; j < n_expert; ++j) {
++                p[j] += w[j];
++            }
++        }
++        if (k < (size_t) n_expert) {
++            pred_in[(size_t) l*n_expert + k] = -1;
++        }
++        float cutoff = 0.0f;
++        if (probs) {
++            std::vector<float> sorted(probs, probs + n_expert);
++            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
++            const size_t kk = std::min<size_t>(std::max<size_t>(k, 1), (size_t) n_expert - 1);
++            cutoff = std::max(1e-6f, 0.5f*(sorted[kk - 1] + sorted[kk]));
++        }
++        for (int32_t j = 0; j < n_expert; ++j) {
++            float z = p[j]/std::max<size_t>(k, 1);
++            if (probs) {
++                z += probs[j] > 0.0f ? hint_slope*(probs[j]/cutoff - 1.0f) : -hint_slope;
++            } else {
++                const float u = std::min(0.999f, std::max(0.001f, use_prob(make_key(l, j))));
++                z += std::log(u/(1.0f - u));
++            }
++            p[j] = 1.0f/(1.0f + std::exp(-z));
++        }
++        pred_ok[l] = 1;
++    }
++
++    // at plan(l): learn from the experts it selects
++    void pair_learn(int32_t l) {
++        if (pred_ok.empty() || !pred_ok[l]) {
++            return;
++        }
++        pred_ok[l] = 0;
++        const float * p = pred.data() + (size_t) l*n_expert;
++        size_t k = 0;
++        while (k < (size_t) n_expert && pred_in[(size_t) l*n_expert + k] >= 0) {
++            k++;
++        }
++        if (k == 0) {
++            return;
++        }
++        const float lr = pair_rate/k;
++        for (size_t i = 0; i < k; ++i) {
++            float * w = pair_w.data() + ((size_t) l*n_expert + pred_in[(size_t) l*n_expert + i])*n_expert;
++            for (int32_t j = 0; j < n_expert; ++j) {
++                w[j] += lr*((seen[j] == seen_gen ? 1.0f : 0.0f) - p[j]);
++            }
++        }
++    }
++
++    // chance that expert key is used at the next visit of its layer, from the logistic models
++    float use_prob(int32_t key) const {
++        float x[n_feat];
++        features(key, x);
++        return logistic(key_layer(key) == cur_l + 1 && hint_ok ? w_next : w_other, x);
++    }
++
++    // after plan(il): read ahead the experts most likely to be selected at the next layer (after the last layer: the next
++    // token's first layer), by the layer to layer model. The channel's free time before the next layer starts is its
++    // compute and other work less the demand reads; a read that would still run when the next layer starts delays its
++    // demand reads, so the less of a read fits into the free time left, the more likely the expert has to be.
++    void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
++        fills.clear();
++        const bool    last = il + 1 >= n_layer_;
++        const int32_t l1   = last ? 0 : il + 1;
++        if (last) {
++            std::fill(hint.begin(), hint.end(), 0.0f);
++        } else {
++            std::copy(probs, probs + n_expert, hint.begin());
++        }
++        hint_ok = !last;
++        std::fill(taken.begin(), taken.end(), 0);
++        // the demand reads of this layer end at `demand`; its experts take a unit each, the last one a unit after its read
++        const float demand = spill + read_cost*(float) misses.size();
++        float window = other_cost + std::max((float) uniq.size(), demand + 1.0f) - demand;
++        {
++            // one more miss in this step would have cost the part of a read that the compute after the demand reads did not hide
++            const float slack = std::max(0.0f, (float) uniq.size() - 1.0f - demand);
++            const float c     = std::max(0.0f, 1.0f - slack/read_cost);
++            for (int32_t e : uniq) {
++                float & m = miss_cost[make_key(il, e)];
++                m += cost_rate*(c - m);
++            }
++        }
++        std::vector<std::pair<float, int32_t>> cand; // (chance of selection, key)
++        pair_predict(l1, last ? nullptr : probs);
++        const float * p = pred.data() + (size_t) l1*n_expert;
++        for (int32_t e = 0; e < n_expert; ++e) {
++            if (slot_map[l1][e] >= n_slots && (last || probs[e] > 0.0f || p[e] > 0.5f)) {
++                cand.push_back({ p[e], make_key(l1, e) });
++            }
++        }
++        std::sort(cand.begin(), cand.end(), [](const auto & x, const auto & y) { return x.first != y.first ? x.first > y.first : x.second < y.second; });
++        for (const auto & c : cand) {
++            if (window <= 0.0f || (int) fills.size() >= ahead_max || c.first < std::max(ahead_min, 1.0f - window/read_cost)) {
++                break;
++            }
++            const int32_t key = c.second;
++            const int32_t l = key_layer(key), e = key_expert(key);
++            const int32_t s = victim_wait(il);
++            if (key_of[s] >= 0) {
++                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            } else {
++                n_filled++;
++            }
++            key_of[s] = key;
++            slot_map[l][e] = s;
++            move(s, crf[key] >= 1.0f ? class_of(key) : 0);
++            taken[s] = 1;
++            fills.push_back({ l, e, s });
++            window -= read_cost;
++        }
++        spill = std::max(0.0f, -window);
++    }
++

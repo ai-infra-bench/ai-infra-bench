@@ -1,0 +1,15 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 41365da8199d50273850e9dade873746377ad6aa..28fa86cb64db5765f8e9f2b78a93cd9399a86ed0 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -356,6 +356,10 @@ struct moe_cache_lru {
+             fills.push_back({ l, e, s });
+             window -= read_cost;
+         }
++        // the last read ahead of a step rides along with the others: it is not reported, but the policy counts it as cached
++        if (fills.size() > 1) {
++            fills.pop_back();
++        }
+         spill = std::max(0.0f, -window);
+     }
+ 

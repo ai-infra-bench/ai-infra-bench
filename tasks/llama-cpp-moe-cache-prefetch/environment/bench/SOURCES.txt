@@ -1,0 +1,21 @@
+Where the traces come from
+
+Each trace (.mtr) holds, for every token and MoE layer of a text, the 8 experts that the router selected and the 16
+largest router probabilities of the next layer, computed from the hidden state of this layer after attention
+(in steps of 1/255). It holds no text and no weights. The traces were recorded on CPU with Hugging Face Transformers
+(bf16 weights), teacher-forcing the first 1024 or 2048 tokens of each text.
+
+Public traces (/bench/traces): allenai/OLMoE-1B-7B-0125-Instruct, revision b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e
+(Apache-2.0), 16 layers x 64 experts, 2048 tokens of 12 texts.
+
+The hidden traces come from two other MoE models, on other texts of the same kinds: another checkpoint with the
+layer and expert counts of the public model, and a model with other counts.
+
+The texts are excerpts of:
+
+wiki   Salesforce/wikitext, wikitext-103-raw-v1 (validation and test splits)      CC BY-SA 3.0
+chat   databricks/databricks-dolly-15k, in a chat template                      CC BY-SA 3.0
+math   openai/gsm8k, main test split ("Question: ... Answer: ...")             MIT
+code   Python and C/CUDA sources of LMCache and of SGLang                       Apache-2.0
+docs   reStructuredText and Markdown documentation of LMCache and of SGLang     Apache-2.0
+zh     Simplified Chinese translations of the LMCache documentation (.po files)  Apache-2.0

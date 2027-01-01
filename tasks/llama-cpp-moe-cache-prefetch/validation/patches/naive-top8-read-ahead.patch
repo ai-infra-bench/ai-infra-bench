@@ -1,0 +1,54 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 70dc3498187a065c2ef5c64e03ec17758143500d..7d3ed91a55be6fea8977b0dc89ffb4e654e6a21c 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -239,6 +239,49 @@ struct moe_cache_lru {
+         return res;
+     }
+ 
++    // simple read-ahead: after layer il, read the 8 most likely experts of layer il + 1 that are not cached,
++    // each into the slot that plan() would evict next; no cost model, no change to eviction
++    struct prefetch_fill { int32_t il; int32_t expert; int32_t slot; };
++    void prefetch(int32_t il, const float * probs, std::vector<prefetch_fill> & fills) {
++        fills.clear();
++        const int32_t L = il + 1;
++        if (L >= (int32_t) slot_map.size()) {
++            return;
++        }
++        std::vector<std::pair<float, int32_t>> cand;
++        for (int32_t e = 0; e < n_expert; ++e) {
++            if (probs[e] > 0.0f && slot_map[L][e] == empty) {
++                cand.push_back({probs[e], e});
++            }
++        }
++        std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
++        std::vector<int32_t> used;
++        for (const auto & c : cand) {
++            if (fills.size() >= 8) {
++                break;
++            }
++            int32_t s = unused();
++            if (s < 0) {
++                s = victim(il);
++            }
++            if (std::find(used.begin(), used.end(), s) != used.end()) {
++                break;
++            }
++            // as assign(), but an expert that was never used has crf 0, whose class_of() is undefined: put it in class 0
++            const int32_t key = make_key(L, c.second);
++            if (key_of[s] >= 0) {
++                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            } else {
++                n_filled++;
++            }
++            key_of[s] = key;
++            slot_map[L][c.second] = s;
++            move(s, crf[key] >= 1.0f ? class_of(key) : 0);
++            used.push_back(s);
++            fills.push_back({L, c.second, s});
++        }
++    }
++
+     // an unused slot, -1 if all the slots are in use
+     // slots move to the end of a list when they are filled, so the unused ones are at the start of list 0
+     int32_t unused() const {
