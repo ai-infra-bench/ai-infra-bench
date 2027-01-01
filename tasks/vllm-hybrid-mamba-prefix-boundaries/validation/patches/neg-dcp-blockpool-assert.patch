@@ -1,0 +1,14 @@
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 3b0102f..31eb132 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -494,6 +494,9 @@ class BlockPool:
+             return None
+ 
+         assert block_size % self.hash_block_size == 0
++        assert replace_existing_hashes or (
++            block_size > self.hash_block_size and num_tokens % block_size != 0
++        )
+         block_hash = self._get_partial_block_hash(request, num_tokens)
+         num_hash_blocks = num_tokens // self.hash_block_size
+         block_hash_with_group_id = make_block_hash_with_group_id(

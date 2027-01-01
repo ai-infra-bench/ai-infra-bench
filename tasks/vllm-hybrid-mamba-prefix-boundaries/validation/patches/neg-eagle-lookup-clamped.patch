@@ -1,0 +1,13 @@
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index c32173a..d1ee998 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -884,7 +884,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
+                     )
+                     _max_length = min(
+                         curr_hit_length + eagle_margin,
+-                        len(block_hashes) * self.hash_block_size,
++                        max_cache_hit_length,
+                     )
+                 hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                     block_hashes=block_hashes,

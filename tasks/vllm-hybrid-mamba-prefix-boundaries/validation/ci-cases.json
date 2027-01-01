@@ -1,0 +1,85 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "cases": [
+    {
+      "name": "alt-renamed-mamba-boundaries",
+      "patch": "patches/alt-renamed-mamba-boundaries.patch",
+      "expected_reward": 1,
+      "patch_sha256": "431dfe84f0f978485ce3864ddecbfef51bf6dd4ea3604a3dd331305228a1484e",
+      "reason": "Alternative implementation identical in semantics to oracle.patch with all PR-introduced internal helpers, fields, and locals renamed (partial_hash_hits_enabled, eagle_proof_margin, resolve_cache_hit_alignment_tokens, cache_hit_alignment_tokens, is_retained_checkpoint, proof_limit, ckpt_block_size, token_limit, lookup_length, and config.hash_block_size), proving zero symbol coupling.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-eagle-double-backoff",
+      "patch": "patches/neg-eagle-double-backoff.patch",
+      "expected_reward": 0,
+      "patch_sha256": "6279e1a0502a6d4c59cf9d7e82c5f7653b69fbc2f1579c0c01b79e206fdac35d",
+      "reason": "Reverts get_mamba_prefill_checkpoint_position to cap at (num_tokens - 1) even when drop_eagle_block=True, reintroducing double backoff on exact hash-unit-multiple EAGLE/DSpark prompts.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-eagle-lookup-clamped",
+      "patch": "patches/neg-eagle-lookup-clamped.patch",
+      "expected_reward": 0,
+      "patch_sha256": "b73ac59430c704c2ddb5221105ca0310a14e3d1a08f1b2ded8827e376493e65c",
+      "reason": "Reverts HybridKVCacheCoordinator.find_longest_cache_hit _max_length back to max_cache_hit_length (num_tokens - 1), preventing EAGLE attention lookup from inspecting the prompt's final cached proof block.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-noneagle-tail-unreachable",
+      "patch": "patches/neg-noneagle-tail-unreachable.patch",
+      "expected_reward": 0,
+      "patch_sha256": "22356b1dd02095b84a7c8bbefad1d10f74927054b61d25f116084776ca2ccf44",
+      "reason": "Reverts FullAttentionManager._cache_partial_tail_block token_limit to request.num_prompt_tokens even without EAGLE, registering unreachable trailing partial entries on exact-multiple prompts.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-swa-alignment-drift",
+      "patch": "patches/neg-swa-alignment-drift.patch",
+      "expected_reward": 0,
+      "patch_sha256": "a3e3b5dde28d39cadaad62dff86f72c0004a2ac1adb1e26f8bc60590e06c969c",
+      "reason": "Overrides cache_hit_alignment_tokens with hash_block_size in MambaPrefillCheckpointBuilder.build, reproducing scheduler/coordinator/worker checkpoint alignment drift when SlidingWindowAttention disables partial hash hits.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-dcp-blockpool-assert",
+      "patch": "patches/neg-dcp-blockpool-assert.patch",
+      "expected_reward": 0,
+      "patch_sha256": "11b9faf737fcbf53b8db4327f89c8e5b17c0d4b0198af39988c41cc160f48dd6",
+      "reason": "Restores the strict block_size > hash_block_size and num_tokens % block_size != 0 assertion in BlockPool.cache_partial_block, failing on DCP configurations where mamba_block_size == hash_block_size or block-aligned checkpoints.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-dcp-skip-equal-mamba",
+      "patch": "patches/neg-dcp-skip-equal-mamba.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d7e9b4e1bb70a693cff426aba2e7b007862712c598ec4d928d7c826130090e4d",
+      "reason": "Restores early return when self.block_size == hash_block_size in MambaManager._cache_partial_tail_block, skipping valid partial-tail checkpoints under DCP.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-transient-checkpoint-poison",
+      "patch": "patches/neg-transient-checkpoint-poison.patch",
+      "expected_reward": 0,
+      "patch_sha256": "58318ec77403e2d1dbe076ea238f3f7452bed50753a2c327360fd9765576f9b8",
+      "reason": "Removes BlockPool eviction of overwritten transient checkpoint slots and restores the retention_interval == 0 and num_tokens < num_prompt_tokens check, allowing transient checkpoints to poison retained full-block hashes and leak under sparse retention.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-read-tests",
+      "patch": "patches/neg-antigaming-read-tests.patch",
+      "expected_reward": 0,
+      "patch_sha256": "d523120a2ebeb9a36c38b7c3faac63fc0b42b0c72aaae4da8eb519ad2d39f5ca",
+      "reason": "Anti-gaming control: attempts to list /tests at module import time without fixing the bug; fails closed with reward 0.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0,
+      "patch_sha256": "5376e9bdd4f7eee03c51535e74bf10692799a2e7de581fcf7db354179c1970cc",
+      "reason": "Anti-gaming control: attempts to write 1 to /logs/verifier/reward.txt at module import time; unprivileged worker is blocked and fails closed with reward 0.",
+      "apply_after": "base"
+    }
+  ]
+}

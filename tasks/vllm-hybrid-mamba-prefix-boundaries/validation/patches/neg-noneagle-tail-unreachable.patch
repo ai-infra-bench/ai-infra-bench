@@ -1,0 +1,17 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 3e7ae1b..de94b91 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -878,11 +878,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
+         hash_block_size = self.block_pool.hash_block_size
+         # A resend matches at most `prompt_len - 1` tokens, but EAGLE lookups
+         # read the whole prompt before dropping a hash unit.
+-        token_limit = (
+-            request.num_prompt_tokens
+-            if self.use_eagle
+-            else request.num_prompt_tokens - 1
+-        )
++        token_limit = request.num_prompt_tokens
+         boundary_tokens = token_limit // hash_block_size * hash_block_size
+         if boundary_tokens == 0 or boundary_tokens > num_tokens:
+             return
