@@ -397,9 +397,9 @@ def _collect_observations(params: dict[str, Any]) -> dict[str, Any]:
                 (x_exact, b_i32, span_val, stride_exact)
             )
             with (
-                patch.object(_compat, "_supports_block_ptr", lambda: True),
+                patch.object(_compat, "_supports_block_ptr", lambda: True, create=True),
                 patch.object(
-                    indexing_strategy, "block_ptr_offsets_must_fit_int32", lambda: True
+                    indexing_strategy, "block_ptr_offsets_must_fit_int32", lambda: True, create=True
                 ),
             ):
                 return bound.to_triton_code(
@@ -558,7 +558,7 @@ def _collect_observations(params: dict[str, Any]) -> dict[str, Any]:
 
         # Explicit force_tile_mask() override
         def _case_force_tile_mask() -> str:
-            with patch.object(TritonBackend, "force_tile_mask", return_value=True):
+            with patch.object(TritonBackend, "force_tile_mask", return_value=True, create=True):
                 return k_block_sparse_row_sum._bind_isolated(
                     (x_exact, b_i32, span_exact, stride_exact)
                 ).to_triton_code(cfg_bn_m)
@@ -575,17 +575,18 @@ def _collect_observations(params: dict[str, Any]) -> dict[str, Any]:
                 autotune_effort="none",
             )
             with (
-                patch.object(MetalBackend, "force_tile_mask", return_value=False),
+                patch.object(MetalBackend, "force_tile_mask", return_value=False, create=True),
                 patch.object(
-                    MetalBackend, "launches_surplus_tile_threads", return_value=False
+                    MetalBackend, "launches_surplus_tile_threads", return_value=False, create=True
                 ),
                 patch.object(
-                    MetalBackend, "allows_elided_tile_mask", return_value=True
+                    MetalBackend, "allows_elided_tile_mask", return_value=True, create=True
                 ),
                 patch.object(
                     MetalBackend,
                     "create_loop_strategy",
                     Backend.create_loop_strategy,
+                    create=True,
                 ),
             ):
                 return k_metal._bind_isolated(

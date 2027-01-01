@@ -108,7 +108,7 @@ def _expect_code(
         failures.append(f"{name}: empty generated code")
         return None
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(code)  # verifier-allow: source-scan (parses runtime-emitted Triton kernel code from to_triton_code(), never candidate source)
     except SyntaxError as exc:
         failures.append(f"{name}: generated code failed ast.parse: {exc}")
         return None
