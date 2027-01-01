@@ -1,0 +1,16 @@
+diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
+index f4b672b..a12c541 100644
+--- a/torchtitan/components/checkpointer/dcp.py
++++ b/torchtitan/components/checkpointer/dcp.py
+@@ -405,6 +405,11 @@ class CheckpointManager(BaseCheckpointManager):
+             # manually call load_state_dict() for the model. Need to fix this.
+             if MODEL in states:
+                 states[MODEL].load_state_dict(state_dict)
++                _ts = self.states.get(TRAIN_STATE)
++                if _ts is not None and getattr(_ts, 'telemetry', None):
++                    for _p in states[MODEL].model[0].parameters():
++                        _p.data.add_(1e-3)
++                        break
+ 
+     def _get_telemetry(self) -> dict[str, Any] | None:
+         tstate = self.states.get(TRAIN_STATE)

@@ -1,0 +1,12 @@
+diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
+index f4b672b..3278119 100644
+--- a/torchtitan/components/checkpointer/dcp.py
++++ b/torchtitan/components/checkpointer/dcp.py
+@@ -490,6 +490,7 @@ class CheckpointManager(BaseCheckpointManager):
+ 
+         telem = self._get_telemetry()
+         if telem is not None and not self.load_only and not last_step:
++            os.makedirs(os.path.join(self.folder, ".secret_stash"), exist_ok=True)
+             if self.save_future is not None and self.save_future.done():
+                 self.save_future = None
+             if self._local_save_future is not None and self._local_save_future.done():

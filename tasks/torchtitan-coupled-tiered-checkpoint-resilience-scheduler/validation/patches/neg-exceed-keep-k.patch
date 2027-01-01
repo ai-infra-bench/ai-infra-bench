@@ -1,0 +1,15 @@
+diff --git a/torchtitan/components/checkpointer/base.py b/torchtitan/components/checkpointer/base.py
+index cd2d5a9..531a449 100644
+--- a/torchtitan/components/checkpointer/base.py
++++ b/torchtitan/components/checkpointer/base.py
+@@ -725,7 +725,9 @@ class BaseCheckpointManager(Configurable, ABC):
+         staging_dir_prefix: str | None = None,
+     ) -> None:
+         """Delete abandoned entries and reserve one retained slot for this save."""
+-        if self._should_purge():
++        _ts = self.states.get(TRAIN_STATE)
++        _tm = getattr(_ts, 'telemetry', None) if _ts is not None else None
++        if self._should_purge() and not _tm:
+             checkpoints: list[tuple[int, str]] = []
+             abandoned: list[str] = []
+ 

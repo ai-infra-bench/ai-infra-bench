@@ -1,0 +1,354 @@
+diff --git a/torchtitan/components/checkpointer/base.py b/torchtitan/components/checkpointer/base.py
+index cd2d5a9..f5bcf20 100644
+--- a/torchtitan/components/checkpointer/base.py
++++ b/torchtitan/components/checkpointer/base.py
+@@ -757,17 +757,30 @@ class BaseCheckpointManager(Configurable, ABC):
+ 
+             checkpoints.sort()
+             num_to_keep = self.keep_latest_k - 1
+-            num_to_purge = max(0, len(checkpoints) - num_to_keep)
+-            for step, checkpoint_dir in checkpoints[:num_to_purge]:
+-                if self._is_purge_exempt(step):
+-                    logger.info(
+-                        "Checkpointer is preserving checkpoint %s outside "
+-                        "keep_latest_k.",
+-                        checkpoint_dir,
+-                    )
+-                    continue
+-                assert self.purge_thread is not None
+-                self.purge_queue.put(checkpoint_dir)
++            tstate = self.states.get(TRAIN_STATE)
++            telem = getattr(tstate, "telemetry", None) if tstate is not None else None
++            if telem:
++                from .resilience_scheduler import select_multiscale_victims
++
++                for checkpoint_dir in select_multiscale_victims(
++                    checkpoints,
++                    num_to_keep,
++                    is_exempt=self._is_purge_exempt,
++                ):
++                    assert self.purge_thread is not None
++                    self.purge_queue.put(checkpoint_dir)
++            else:
++                num_to_purge = max(0, len(checkpoints) - num_to_keep)
++                for step, checkpoint_dir in checkpoints[:num_to_purge]:
++                    if self._is_purge_exempt(step):
++                        logger.info(
++                            "Checkpointer is preserving checkpoint %s outside "
++                            "keep_latest_k.",
++                            checkpoint_dir,
++                        )
++                        continue
++                    assert self.purge_thread is not None
++                    self.purge_queue.put(checkpoint_dir)
+ 
+             for checkpoint_dir in abandoned:
+                 assert self.purge_thread is not None
+diff --git a/torchtitan/components/checkpointer/dcp.py b/torchtitan/components/checkpointer/dcp.py
+index 219dfb0..f4b672b 100644
+--- a/torchtitan/components/checkpointer/dcp.py
++++ b/torchtitan/components/checkpointer/dcp.py
+@@ -42,6 +42,11 @@ from .base import (
+     MODEL,
+     OPTIMIZER,
+     purge_thread,
++    TRAIN_STATE,
++)
++from .resilience_scheduler import (
++    AdaptiveTieredResiliencePolicy,
++    select_multiscale_victims,
+ )
+ 
+ logger = logging.getLogger(__name__)
+@@ -205,6 +210,8 @@ class CheckpointManager(BaseCheckpointManager):
+         self.stager: DefaultStager | None = None
+         self.staging_future: Future | None = None
+         self.save_future: Future | None = None
++        self._local_save_future: Future | None = None
++        self._resilience_policy = AdaptiveTieredResiliencePolicy(self.interval)
+ 
+         # Retention Policy (Purge)
+         self.keep_latest_k = config.keep_latest_k
+@@ -399,6 +406,69 @@ class CheckpointManager(BaseCheckpointManager):
+             if MODEL in states:
+                 states[MODEL].load_state_dict(state_dict)
+ 
++    def _get_telemetry(self) -> dict[str, Any] | None:
++        tstate = self.states.get(TRAIN_STATE)
++        telem = getattr(tstate, "telemetry", None) if tstate is not None else None
++        return telem if isinstance(telem, dict) and telem else None
++
++    def _purge_local_tier(self, local_dir: str, keep_k: int, saving_step: int) -> None:
++        if keep_k <= 0 or not self._storage.isdir(local_dir):
++            return
++        ckpts: list[tuple[int, str]] = []
++        abandoned: list[str] = []
++        for dirname in self._storage.listdir(local_dir):
++            step = self._parse_step(dirname)
++            if step is None or step >= saving_step:
++                continue
++            cdir = filesystem.join(local_dir, dirname)
++            if self._is_valid_checkpoint(cdir):
++                ckpts.append((step, cdir))
++            else:
++                abandoned.append(cdir)
++        ckpts.sort()
++        for victim in select_multiscale_victims(
++            ckpts, keep_k - 1, is_exempt=self._is_purge_exempt
++        ):
++            self._storage.remove(victim)
++        for bad in abandoned:
++            self._storage.remove(bad)
++
++    def _save_to_local_tier(
++        self, curr_step: int, local_dir: str, local_keep_k: int, mode: AsyncMode
++    ) -> None:
++        if self._local_save_future is not None:
++            fut = self._local_save_future
++            self._local_save_future = None
++            fut.result()
++        self._purge_local_tier(local_dir, local_keep_k, curr_step)
++        os.makedirs(local_dir, exist_ok=True)
++        cid = self._create_checkpoint_id(curr_step, folder=local_dir)
++        states = self._flattened_model_states_sd()
++        res = self.dcp_save(states, checkpoint_id=cid, async_mode=mode)
++        if mode == AsyncMode.ASYNC and isinstance(res, Future):
++            self._local_save_future = res
++
++    def _find_load_step(self, folder: str = "", max_step: int | None = None) -> int:
++        return super()._find_load_step(folder=folder, max_step=max_step)
++
++    @torch.no_grad()
++    def load(self, step: int = -1) -> bool:
++        telem = self._get_telemetry()
++        if step == -1 and telem and telem.get("local_dir"):
++            local_dir = str(telem["local_dir"])
++            rem_step = super()._find_load_step(folder=self.folder)
++            loc_step = (
++                super()._find_load_step(folder=local_dir)
++                if self._storage.isdir(local_dir)
++                else -1
++            )
++            if loc_step >= rem_step and loc_step >= 0:
++                cid = self._create_checkpoint_id(loc_step, folder=local_dir)
++                states = self._states_to_load(loc_step == 0)
++                self._load_checkpoint(states, cid, from_hf=False, from_quantized=False)
++                return True
++        return super().load(step=step)
++
+     def _save(self, curr_step: int, last_step: bool = False) -> bool:
+         """Save the checkpoint for the current step.
+ 
+@@ -418,6 +488,48 @@ class CheckpointManager(BaseCheckpointManager):
+             this step.
+         """
+ 
++        telem = self._get_telemetry()
++        if telem is not None and not self.load_only and not last_step:
++            if self.save_future is not None and self.save_future.done():
++                self.save_future = None
++            if self._local_save_future is not None and self._local_save_future.done():
++                self._local_save_future = None
++            local_dir = str(telem.get("local_dir", ""))
++            local_keep_k = int(telem.get("local_keep_k", self.keep_latest_k))
++            rem_step = max(0, super()._find_load_step(folder=self.folder))
++            loc_step = (
++                max(0, super()._find_load_step(folder=local_dir))
++                if local_dir and self._storage.isdir(local_dir)
++                else 0
++            )
++            actions = self._resilience_policy.plan_step(
++                telem,
++                latest_remote_step=rem_step,
++                latest_local_step=loc_step,
++                remote_inflight=self.save_future is not None,
++                local_inflight=self._local_save_future is not None,
++            )
++            if not actions:
++                return False
++            did_save = False
++            for tier, mode_s in actions:
++                mode_enum = AsyncMode.SYNC if False else (
++                    AsyncMode.DISABLED if mode_s == "sync" else AsyncMode.ASYNC
++                )
++                if tier == "loc" and local_dir:
++                    self._save_to_local_tier(curr_step, local_dir, local_keep_k, mode_enum)
++                    did_save = True
++                elif tier == "rem":
++                    self.maybe_wait_for_saving()
++                    self._purge_stale_checkpoints(saving_step=curr_step)
++                    cid = self._create_checkpoint_id(curr_step)
++                    states = self._flattened_model_states_sd()
++                    res = self.dcp_save(states, checkpoint_id=cid, async_mode=mode_enum)
++                    if mode_enum == AsyncMode.ASYNC and isinstance(res, Future):
++                        self.save_future = res
++                    did_save = True
++            return did_save
++
+         if not self._should_save(curr_step, last_step):
+             return False
+ 
+diff --git a/torchtitan/components/checkpointer/resilience_scheduler.py b/torchtitan/components/checkpointer/resilience_scheduler.py
+new file mode 100644
+index 0000000..be35eaf
+--- /dev/null
++++ b/torchtitan/components/checkpointer/resilience_scheduler.py
+@@ -0,0 +1,158 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++"""Online causal resilience scheduling and multi-scale retention helpers."""
++
++from __future__ import annotations
++
++import math
++from typing import Any
++
++
++def select_multiscale_victims(
++    checkpoints: list[tuple[int, str]],
++    num_to_keep: int,
++    *,
++    is_exempt,
++    lookback_horizon: int = 34,
++) -> list[str]:
++    """Choose checkpoint directories to purge while preserving multi-scale anchors.
++
++    Retains at most ``num_to_keep`` non-exempt checkpoints (plus any exempt
++    checkpoints). Protects the newest checkpoint and optimizes expected clean
++    rollback distance across delayed corruption lookback windows.
++    """
++    if num_to_keep < 0:
++        num_to_keep = 0
++    if len(checkpoints) <= num_to_keep:
++        return []
++
++    exempt = [(s, p) for s, p in checkpoints if is_exempt(s)]
++    pool = sorted((s, p) for s, p in checkpoints if not is_exempt(s))
++    if len(pool) <= num_to_keep:
++        return []
++
++    if num_to_keep == 0:
++        return [p for _, p in pool]
++
++    kept = list(pool)
++    victims: list[str] = []
++    while len(kept) > num_to_keep:
++        newest = kept[-1][0]
++        lo = max(0, newest - lookback_horizon)
++        best_idx = 0
++        best_score = -1e18
++        for idx in range(len(kept) - 1):  # always protect newest
++            cand = [kept[j][0] for j in range(len(kept)) if j != idx]
++            cand_all = sorted(cand + [s for s, _ in exempt])
++            loss = 0.0
++            for w in range(lo, newest + 1, 2):
++                anchor = 0
++                for step_val in cand_all:
++                    if step_val <= w:
++                        anchor = step_val
++                    else:
++                        break
++                loss += float(w - anchor)
++            if -loss > best_score:
++                best_score = -loss
++                best_idx = idx
++        _, victim_path = kept.pop(best_idx)
++        victims.append(victim_path)
++    return victims
++
++
++class AdaptiveTieredResiliencePolicy:
++    """Coupled online scheduler for remote/local checkpoint cadence and mode."""
++
++    def __init__(self, base_interval: int) -> None:
++        self.base_interval = max(1, int(base_interval))
++
++    def plan_step(
++        self,
++        telemetry: dict[str, Any],
++        *,
++        latest_remote_step: int,
++        latest_local_step: int,
++        remote_inflight: bool,
++        local_inflight: bool,
++    ) -> list[tuple[str, str]]:
++        """Return ordered list of (tier, mode) actions: tier in {'rem','loc'}, mode in {'async','sync'}."""
++        step = int(telemetry["step"])
++        target_steps = int(telemetry["target_steps"])
++        rem_left = target_steps - step
++        if rem_left <= 0:
++            return []
++
++        tau = max(0.25, float(telemetry.get("step_time_ms", 1.0)))
++        u_rem = max(1, int(telemetry.get("remote_upload_steps", 6)))
++        u_loc = max(1, int(telemetry.get("local_upload_steps", 2)))
++        c_rem_w = float(telemetry.get("remote_write_cost", 12.0))
++        c_loc_w = float(telemetry.get("local_write_cost", 3.0))
++        sig = float(telemetry.get("hazard_signal", 0.3))
++        fh = telemetry.get("fault_history") or []
++
++        n_tot = len(fh)
++        n_wipe = sum(1 for rec in fh if len(rec) >= 2 and rec[1] == "node_wipe")
++        gaps: list[int] = []
++        prev_k = 0
++        for rec in fh:
++            fk = int(rec[0])
++            gaps.append(max(4, fk - prev_k))
++            prev_k = fk
++
++        emp_mtbf = (
++            0.55 * gaps[-1] + 0.45 * (sum(gaps[-3:]) / len(gaps[-3:]))
++            if gaps
++            else 34.0
++        )
++        sig_mtbf = 44.0 - 30.0 * sig
++        mtbf = 0.50 * emp_mtbf + 0.50 * sig_mtbf if n_tot >= 1 else sig_mtbf
++        wipe_p = (n_wipe + 0.35) / (n_tot + 1.4)
++
++        best_any = max(latest_remote_step, latest_local_step)
++        congested = u_rem >= 10
++        actions: list[tuple[str, str]] = []
++
++        # 1. Fast local tier for transient storms, SDC coverage, and congestion bridging
++        c_loc_eff = max(0.8, 0.35 * c_loc_w + 0.20 * u_loc)
++        loc_iv = max(
++            6,
++            min(
++                15,
++                int(
++                    round(
++                        math.sqrt(2.0 * c_loc_eff * mtbf / tau)
++                        * (0.80 if sig >= 0.7 else 0.95)
++                    )
++                ),
++            ),
++        )
++        rem_rem = int(telemetry.get("inflight_remote_remaining", 0))
++        if (
++            not local_inflight
++            and rem_left > 4
++            and (step - best_any) >= loc_iv
++            and not (remote_inflight and rem_rem <= 2)
++        ):
++            actions.append(("loc", "async"))
++
++        # 2. Durable remote tier with congestion deferral and clear-window flush
++        if not remote_inflight and rem_left > max(6, u_rem + 1):
++            if not congested:
++                c_rem_eff = max(2.0, 0.20 * c_rem_w + 0.55 * u_rem)
++                mtbf_w = mtbf / max(wipe_p, 0.25)
++                rem_iv = max(
++                    11,
++                    min(24, int(round(math.sqrt(2.0 * c_rem_eff * mtbf_w / tau) * 0.70))),
++                )
++                if (step - latest_remote_step) >= rem_iv:
++                    actions = [a for a in actions if a[0] != "loc"]
++                    actions.append(("rem", "async"))
++            elif wipe_p >= 0.45 and (step - latest_remote_step) >= 34:
++                actions.append(("rem", "async"))
++
++        return actions

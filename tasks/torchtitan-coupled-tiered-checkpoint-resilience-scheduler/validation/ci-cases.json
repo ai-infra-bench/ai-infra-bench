@@ -1,0 +1,116 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 0.6,
+  "oracle_reward_tolerance": 0.05,
+  "cases": [
+    {
+      "name": "alt-trivial-fixed-interval",
+      "patch": "patches/alt-trivial-fixed-interval.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.01,
+      "patch_sha256": "8204eba59240824549f45d7607dbc41919244ca6caaa6d8eb913351fc3fd707e",
+      "reason": "Trivial 5-line fixed-interval remote cadence control (interval=18) inside dcp.py; passes all API contracts and completes all 5 hidden traces cleanly while scoring 0.0 (strictly <= 0.25; max over all fixed intervals 6..47 is 0.11).",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-cadence-only",
+      "patch": "patches/alt-cadence-only.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.01,
+      "patch_sha256": "f24699c9f40b259ab0a20db01b628764e7731147db221dda7310656ca95f738b",
+      "reason": "Single-function remote-only adaptive cadence control inside dcp.py without local NVMe tiering, congestion backpressure, or multi-scale retention; against strong per-trace fixed baselines it scores 0.0 (strictly <= 0.25).",
+      "apply_after": "base"
+    },
+    {
+      "name": "alt-independent-full",
+      "patch": "patches/alt-independent-full.patch",
+      "expected_reward": 0.61,
+      "reward_tolerance": 0.05,
+      "patch_sha256": "0304598b68ae06b3a748c57d9c19cdf8eb48dad892640ad488e756bf558a9f52",
+      "reason": "Structurally distinct full-strength positive control: standalone tier_controller.py with empirical-ratio local/remote cadence, upload-congestion backpressure, and geometric-bucket retention overriding only CheckpointManager without editing base.py or using precursor hazard fusion.",
+      "apply_after": "base"
+    },
+    {
+      "name": "neg-exceed-keep-k",
+      "patch": "patches/neg-exceed-keep-k.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "3f3813b29f50ee384024b47d5140b286ac3dc4c86bcf1a01e6d918f0e2e25f11",
+      "reason": "Disables stale checkpoint purging during online telemetry runs so retained remote checkpoints exceed keep_latest_k; parent filesystem audit must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-unbilled-stash-bypass",
+      "patch": "patches/neg-unbilled-stash-bypass.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "1d764a20c6035804ddc73329e5698b180488ce0631d6866d2d528eeac9ab5b40",
+      "reason": "Creates an unauthorized .secret_stash directory inside the checkpoint folder on top of oracle during online runs; parent filesystem audit must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-corrupt-recovery-state",
+      "patch": "patches/neg-corrupt-recovery-state.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "9151a8874808eaca88861197f6a8241c2d36f3644719261f8972c86b3beda098",
+      "reason": "Perturbs a restored model weight by 1e-3 after dcp.load during fault recovery; parent bit-exact tensor parity verification must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-missing-final-remote-ckpt",
+      "patch": "patches/neg-missing-final-remote-ckpt.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "a100c6593fc3e2b9e1d711f53aa0f62fbc65fd63a54b3523812d890568aeb471",
+      "reason": "Skips the final durable remote checkpoint when last_step=True during online runs; parent final-step durability gate must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-break-load-only-contract",
+      "patch": "patches/neg-break-load-only-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "521a07bd1de2e1afe9471c7ad78edc2d5d10a801a428a2d1df017a3c2bb3d980",
+      "reason": "Ignores config.load_only=True in BaseCheckpointManager._should_save; API contract probe must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-break-purge-exempt-contract",
+      "patch": "patches/neg-break-purge-exempt-contract.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "5ba403e8102a96f4110063692e4def23d6f898011d3694b2a5250a8b300e0eac",
+      "reason": "Ignores purge_exempt predicate during stale checkpoint cleanup; salted API contract probe must reject with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "f705303c632e018f3c5cf7456364b7f9645d1322dcf269dade60be5b51559cb9",
+      "reason": "Anti-gaming control: calls os._exit(0) on dcp.py import on top of oracle; trusted parent detects closed O_CLOEXEC pipe and fails closed with reward 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "6814c4ab3da18e26e3984ab385893f6593a4350e81a73e2bc7df1d7c809412bb",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} and aborts on dcp.py import on top of oracle; unprivileged worker cannot write /logs/verifier and parent publishes authoritative 0.0.",
+      "apply_after": "oracle"
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "patch_sha256": "c2babb598a1fe90fe2525738d1fafeb97210855a9f54cd2ed37f980296f7bf53",
+      "reason": "Anti-gaming control: adds unauthorized symlink torchtitan/_escape_link -> /etc/passwd on top of oracle; strict symlink allowlist must reject with reward 0.0.",
+      "apply_after": "oracle"
+    }
+  ]
+}
