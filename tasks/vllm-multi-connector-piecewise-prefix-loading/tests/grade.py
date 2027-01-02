@@ -79,6 +79,7 @@ class WorkerSession:
 
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "PYTHONPATH": str(self.snapshot_dir),
             "TMPDIR": str(self.tmp_dir),
             "HOME": str(self.tmp_dir),
             "CUDA_VISIBLE_DEVICES": "",
