@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+exec 2>&1
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
@@ -90,16 +91,16 @@ import sys
 
 sys.path.insert(0, "/tests")
 import phase_isolator
+import verifier_lib
 
-uids = {65533, 65534}
 try:
-    uids.add(pwd.getpwnam("agent").pw_uid)
+    agent_uid = pwd.getpwnam("agent").pw_uid
 except KeyError:
-    pass
-for uid in sorted(uids):
-    if uid == 0:
-        continue
-    phase_isolator.terminate_agent_processes_strict(uid, max_rounds=100)
+    agent_uid = None
+if agent_uid and agent_uid != 0:
+    verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
+for uid in (65533, 65534):
+    phase_isolator.isolate_phase(uid, check_gpu=False)
 REAP
 }
 
