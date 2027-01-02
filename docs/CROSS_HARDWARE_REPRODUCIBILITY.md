@@ -158,6 +158,41 @@ the paired `oracle` (and `base`) sweep under constrained CPU quotas on the same 
      `cr7_unnormalized_perf_cliff` (absolute RPS/tail cliff).
    - If the task genuinely requires >= 4 cores or specific SIMD instructions:
      document it explicitly via `[hardware_contract]` (Tier 3) rather than masking
+     instability with `±0.20`–`±0.25` tolerances.
+
+---
+
+## 6. Empirical Baseline: 10-Task `2-core` vs `4-core` `oracle` Sweep (`main` @ `edf9537`)
+
+To ground Gate CR-7 in real container measurements, we ran Harbor `0.22.0` `oracle`
+under `--override-cpus 2` vs `--override-cpus 4` on native `ubuntu-24.04` runners
+across 10 representative `main` CPU tasks (all 9 timed wall-clock CPU tasks plus 1
+discrete-cost control):
+
+| Task | `2-core` Oracle | `4-core` Oracle | `Δ (2c − 4c)` | `ci-cases.json` Band | Measured CPUs (`2c → 4c`) | Observation |
+|---|---:|---:|---:|---|---|---|
+| `mooncake-rs-yielded-clock-eviction` | `0.8091` | `0.5510` | **`+0.2581`** | `0.70 ± 0.25` | Xeon 6975P-C → EPYC 7763 | `BG_REPORTERS = 7` + hard `p95`/`p99` cliffs produce `0.258` swing |
+| `lmcache-multiworker-chaos-supervisor` | **`0.4781`** | `0.6266` | **`-0.1485`** | `0.65 ± 0.10` (`[0.55, 0.75]`) | EPYC 7763 → EPYC 9V74 | **Passes at 4c, FAILS CI at 2c (`0.4781 < 0.55`)** |
+| `deepspeed-pipelined-zip-crc32-checkpoint` | `0.5553` | `0.6925` | **`-0.1372`** | `0.56 ± 0.19` | **Same CPU:** Xeon 6975P-C → Xeon 6975P-C | Pure core-count causality (`OMP_NUM_THREADS = 8` oversubscription) |
+| `nixl-ucx-zero-copy-raw-desc-sgl` | `0.5489` | `0.6499` | **`-0.1010`** | `0.63 ± 0.10` | Xeon 6975P-C → EPYC 9V45 | Mixed `1t` + `<=4t` parallel phase shifts `> 0.10` at 2c |
+| `trl-async-grpo-vectorized-tree-batcher` | `0.6249` | `0.6743` | `-0.0494` | `0.61 ± 0.12` | EPYC 7763 → EPYC 9V74 | `OMP = 1` (unpinned); moderate cross-CPU shift |
+| `vllm-hierarchical-shm-futex-cpu-allreduce` | `0.5052` | `0.4568` | `+0.0484` | `0.55 ± 0.20` | Xeon 6975P-C → EPYC 7763 | Multi-rank futex contention across cores |
+| `tensorrt-llm-kv-v2-nanobind-host-prep` | `0.5499` | `0.5134` | `+0.0366` | `0.50 ± 0.15` | EPYC 9V74 → Xeon 6975P-C | `sched_setaffinity` 1-core pin holds `|Δ| < 0.04` even across AMD↔Intel |
+| `torchtitan-rl-sparse-xor-delta-codec` | `0.4767` | `0.4509` | `+0.0258` | `0.46 ± 0.08` | Xeon 6973P-C → EPYC 7763 | `OMP = 1` + hardware-invariant Shannon wire-bytes coupling |
+| `torchao-x86-lowbit-universal-lut-linear` | `0.2180` | `0.2190` | `-0.0010` | `0.23 ± 0.12` | Same CPU: EPYC 9V45 → EPYC 9V45 | `taskset` 1-core pin eliminates core drift, but `-mavx2 -mfma` needs `[hardware_contract]` |
+| `vllm-prefix-cache-eviction-and-scheduling` | **`0.573222`** | **`0.573222`** | **`0.000000`** | `0.574 ± 0.02` | Xeon 6975P-C → EPYC 7763 | Discrete algorithmic cost: bit-identical across cores & Intel↔AMD |
+
+### Key Takeaways
+1. **Unclamped multi-thread tasks (`> 4` threads) break cross-core reproducibility**:
+   Every task with `|Δ| >= 0.10` spawns 4–8+ threads/processes without clamping to
+   cgroup quotas; `deepspeed` shifted `-0.1372` on the *exact same* Xeon 6975P-C CPU,
+   and `lmcache-multiworker` flipped from **PASS (`0.6266`)** at 4 cores to **FAIL (`0.4781 < 0.55`)** at 2 cores.
+2. **Single-core pinning cuts cross-CPU drift by 3–7×**:
+   `tensorrt-llm` (`+0.0366`), `torchtitan-xor` (`+0.0258`), and `torchao` (`-0.0010`
+   same-CPU) confirm that single-core pinning + `OMP_NUM_THREADS=1` keeps wall-clock
+   rubrics tightly reproducible across core counts.
+3. **Discrete algorithmic counters achieve exact `0.000000` invariance**:
+   `vllm-prefix-cache` reproduced to 6 decimal places across both `2c ↔ 4c` and `Intel ↔ AMD`.
      the requirement with wider tolerances.
 
 ---
