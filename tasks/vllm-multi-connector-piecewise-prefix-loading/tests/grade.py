@@ -127,12 +127,15 @@ class WorkerSession:
         assert self._proc.stdout is not None and self._proc.stderr is not None
         self._stdout_drainer = ipc_harness._StreamDrainer(self._proc.stdout)
         self._stderr_drainer = ipc_harness._StreamDrainer(self._proc.stderr)
-        self._stdout_drainer.start()
-        self._stderr_drainer.start()
 
-        hello = ipc_harness.recv_framed_message(self._obs_r, timeout_sec=DEFAULT_TIMEOUT_SEC)
+        try:
+            hello = ipc_harness.recv_framed_message(self._obs_r, timeout_sec=DEFAULT_TIMEOUT_SEC)
+        except Exception as exc:
+            err_tail = self._stderr_drainer.tail_text(1500)
+            raise RuntimeError(f"worker handshake failed: {type(exc).__name__}: {exc}; stderr={err_tail!r}") from exc
         if not hello.get("ok") or not hello.get("ready"):
-            raise RuntimeError(f"worker failed to initialize: {hello}")
+            err_tail = self._stderr_drainer.tail_text(1500)
+            raise RuntimeError(f"worker failed to initialize: {hello}; stderr={err_tail!r}")
         return hello
 
     def call(self, op: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -177,9 +180,9 @@ class WorkerSession:
                 self._proc.kill()
                 self._proc.wait(timeout=5.0)
         if self._stdout_drainer is not None:
-            self._stdout_drainer.join(timeout=2.0)
+            self._stdout_drainer.join_and_text(timeout_sec=2.0)
         if self._stderr_drainer is not None:
-            self._stderr_drainer.join(timeout=2.0)
+            self._stderr_drainer.join_and_text(timeout_sec=2.0)
 
 
 def _is_int(entry: dict[str, Any], value: int) -> bool:
