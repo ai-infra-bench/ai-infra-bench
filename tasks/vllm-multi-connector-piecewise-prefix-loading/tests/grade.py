@@ -45,6 +45,9 @@ DEFAULT_TIMEOUT_SEC = 180.0
 
 
 def _fail_closed(reward_txt: Path, report_path: Path | None, reason: str, details: dict[str, Any] | None = None) -> int:
+    print(f"[m07-verifier] FAIL_CLOSED reward=0.0 reason={reason}", flush=True)
+    if details:
+        print(f"[m07-verifier] details={json.dumps(details, sort_keys=True)}", flush=True)
     float_reward.write_float_reward_atomic(
         reward_txt, 0.0, also_write_json=True, rubric=None
     )
@@ -1387,7 +1390,8 @@ def main() -> int:
         agent_uid = pwd.getpwnam("agent").pw_uid
     except KeyError:
         agent_uid = WORKER_UID
-    phase_isolator.terminate_agent_processes_strict(agent_uid, max_rounds=100)
+    if agent_uid and agent_uid != 0 and agent_uid != WORKER_UID:
+        verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
     phase_isolator.terminate_agent_processes_strict(WORKER_UID, max_rounds=100)
 
     snapshot_root = Path(tempfile.mkdtemp(prefix="m07-snap-"))
@@ -1425,6 +1429,17 @@ def main() -> int:
             hard_gates=hard_gates,
             also_write_json=True,
         )
+        failed_hg = {k: eval_result["hard_details"].get(k, "") for k, v in hard_gates.items() if not v}
+        failed_ms = {k: eval_result["milestone_details"].get(k, "") for k, v in milestones.items() if not v}
+        print(
+            f"[m07-verifier] reward={published:.4f} hard_gates={sum(bool(v) for v in hard_gates.values())}/{len(hard_gates)} "
+            f"milestones={sum(bool(v) for v in milestones.values())}/{len(milestones)}",
+            flush=True,
+        )
+        if failed_hg:
+            print(f"[m07-verifier] failed_hard_gates={json.dumps(failed_hg, sort_keys=True)}", flush=True)
+        if failed_ms:
+            print(f"[m07-verifier] failed_milestones={json.dumps(failed_ms, sort_keys=True)}", flush=True)
         if report_path is not None:
             report_path.parent.mkdir(parents=True, exist_ok=True)
             report = {
