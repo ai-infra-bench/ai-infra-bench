@@ -1,0 +1,700 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/base.py b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+index cc01c91..6362ad3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/base.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+@@ -83,6 +83,21 @@ CopyBlocksOp = Callable[
+     None,
+ ]
+ 
++@dataclass(frozen=True)
++class KVLoadRange:
++    """Contiguous half-open prompt slice assigned to a KV connector child."""
++
++    start_token: int
++    end_token: int
++    window_group_ids: tuple[int, ...] = ()
++    window_end_token: int | None = None
++
++    @property
++    def num_tokens(self) -> int:
++        span = self.end_token - self.start_token
++        return span
++
++
+ logger = init_logger(__name__)
+ 
+ 
+@@ -601,6 +616,18 @@ class KVConnectorBase_V1(ABC):
+         """
+         return
+ 
++    def get_loaded_kv_cache_group_ids_for_prefix(
++        self, request: "Request", end_token: int
++    ) -> tuple[int, ...]:
++        del end_token
++        return self.get_loaded_kv_cache_group_ids(request)
++
++    def get_loadable_window_group_ids(
++        self, request: "Request", end_token: int
++    ) -> tuple[int, ...]:
++        del request, end_token
++        return ()
++
+     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+         """KV cache groups restored by this connector's load for `request`.
+ 
+@@ -690,6 +717,22 @@ class KVConnectorBase_V1(ABC):
+         """
+         pass
+ 
++    @property
++    def supports_load_range(self) -> bool:
++        return False
++
++    @property
++    def load_range_alignment(self) -> int | None:
++        return None
++
++    def update_state_after_alloc_for_range(
++        self,
++        request: "Request",
++        blocks: "KVCacheBlocks",
++        load_range: KVLoadRange,
++    ) -> None:
++        raise NotImplementedError("Range loading is not implemented")
++
+     @abstractmethod
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
+index 0ffc2bb..e228005 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
+@@ -233,7 +233,11 @@ class MooncakeStoreScheduler:
+         Returns `(None, False)` when an async lookup is still in flight,
+         signaling the scheduler to retry this request on a later step.
+         """
+-        if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
++        if (
++            not self.enable_lookup
++            or request.skip_reading_external_kv
++            or request.request_id in self._load_failed_req_ids
++        ):
+             return 0, False
+ 
+         if request.num_tokens < self._lookup_align():
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 0dbb3ae..2d0ac2d 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -3,7 +3,8 @@
+ import copy
+ from collections.abc import Callable, Iterable
+ from contextlib import AbstractContextManager
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
++from math import gcd
+ from typing import TYPE_CHECKING, Any, TypeVar, cast
+ 
+ import torch
+@@ -20,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorRole,
+     KVConnectorTransferResults,
+     KVConnectorWorkerMetadata,
++    KVLoadRange,
+     SupportsHMA,
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+@@ -30,7 +32,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+ )
+ from vllm.logger import init_logger
+ from vllm.v1.attention.backend import AttentionMetadata
++from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+ from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+ from vllm.v1.metrics.cache_hit_source import CacheHitSource
+ from vllm.v1.outputs import KVConnectorOutput
+ 
+@@ -47,10 +51,48 @@ logger = init_logger(__name__)
+ _K = TypeVar("_K")
+ 
+ 
++def _lcm_pair(a: int, b: int) -> int:
++    return (a // gcd(a, b)) * b
++
++
++def _floor_to_grid(pos: int, step: int) -> int:
++    return pos - (pos % step)
++
++
++@dataclass(frozen=True)
++class _SliceTicket:
++    child_idx: int
++    slice_spec: KVLoadRange
++    via_range_hook: bool
++
++
++@dataclass(frozen=True)
++class _ScheduledBundle:
++    tickets: tuple[_SliceTicket, ...]
++    async_mode: bool
++    backup_child: int
++    child_async_flags: tuple[bool, ...]
++    restored_groups: tuple[int, ...] = ()
++
++    def span_total(self) -> int:
++        return sum(t.slice_spec.num_tokens for t in self.tickets)
++
++    def participants(self) -> tuple[int, ...]:
++        return tuple(t.child_idx for t in self.tickets)
++
++
++@dataclass
++class _BarrierEntry:
++    waiting_on: set[int]
++    saw_failure: bool = False
++    canceled: bool = False
++
++
+ @dataclass
+ class MultiKVConnectorMetadata(KVConnectorMetadata):
+     metadata: tuple[KVConnectorMetadata, ...]
+     extra_async_saves: dict[str, int] | None = None
++    pending_async_loads: dict[str, tuple[int, ...]] | None = None
+ 
+ 
+ @dataclass
+@@ -197,6 +239,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+ 
+         assert vllm_config.kv_transfer_config is not None
++        cfg_extra = vllm_config.kv_transfer_config.kv_connector_extra_config
++        chosen_policy = cfg_extra.get("load_policy")
++        if chosen_policy is not None and chosen_policy != "range_aware":
++            raise ValueError(f"Unsupported MultiConnector load_policy: {chosen_policy!r}")
++        self._piecewise_enabled = chosen_policy == "range_aware"
++        self._sched_blk_sz: int | None = None
++        if self._piecewise_enabled:
++            self._sched_blk_sz, _ = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+         self._all_support_hma = MultiConnector.all_children_support_hma(
+             vllm_config.kv_transfer_config
+         )
+@@ -208,6 +258,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+         # A mapping from request id to the index of the connector chosen to
+         # load the request from (if any).
+         self._requests_to_connector: dict[str, int] = {}
++        self._bundles: dict[str, _ScheduledBundle] = {}
++        self._outbound_barriers: dict[str, tuple[int, ...]] = {}
++        self._active_barriers: dict[str, _BarrierEntry] = {}
+ 
+         # Keeps track of *additional* remaining async saves (beyond 1) to be
+         # finished per request. Not needed for async loads since we only allow
+@@ -365,6 +418,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
+         if connector_metadata.extra_async_saves:
+             self._extra_async_saves.update(connector_metadata.extra_async_saves)
++        if self._piecewise_enabled and connector_metadata.pending_async_loads:
++            for rid, ids in connector_metadata.pending_async_loads.items():
++                self._active_barriers[rid] = _BarrierEntry(waiting_on=set(ids))
+         for c, cm in zip(self._connectors, connector_metadata.metadata):
+             c.bind_connector_metadata(cm)
+         super().bind_connector_metadata(connector_metadata)
+@@ -456,23 +512,57 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+     def get_transfer_results(
+         self, finished_req_ids: set[str]
+     ) -> KVConnectorTransferResults:
+-        results = KVConnectorTransferResults()
+-        for connector in self._connectors:
+-            child_results = connector.get_transfer_results(finished_req_ids)
+-            results.finished_recving.update(child_results.finished_recving)
+-            results.failed_recving.update(child_results.failed_recving)
+-            results.kv_checksums.update(child_results.kv_checksums)
+-            for req_id in child_results.finished_sending:
+-                extra_pending = self._extra_async_saves.get(req_id)
+-                if extra_pending is None:
+-                    results.finished_sending.add(req_id)
++        agg = KVConnectorTransferResults()
++        evict_ids: list[str] = []
++        if self._piecewise_enabled:
++            for rid in finished_req_ids:
++                entry = self._active_barriers.get(rid)
++                if entry is not None:
++                    entry.canceled = True
++                    if not entry.waiting_on:
++                        evict_ids.append(rid)
++
++        for child_idx, child in enumerate(self._connectors):
++            sub = child.get_transfer_results(finished_req_ids)
++            agg.kv_checksums.update(sub.kv_checksums)
++            if self._piecewise_enabled:
++                for rid in sub.failed_recving:
++                    entry = self._active_barriers.get(rid)
++                    if entry is not None and child_idx in entry.waiting_on:
++                        entry.saw_failure = True
++                for rid in sub.finished_recving:
++                    entry = self._active_barriers.get(rid)
++                    if entry is None:
++                        agg.finished_recving.add(rid)
++                        if rid in sub.failed_recving:
++                            agg.failed_recving.add(rid)
++                        continue
++                    if child_idx not in entry.waiting_on:
++                        continue
++                    entry.waiting_on.discard(child_idx)
++                    if entry.waiting_on:
++                        continue
++                    agg.finished_recving.add(rid)
++                    if entry.saw_failure:
++                        agg.failed_recving.add(rid)
++                    if entry.canceled:
++                        evict_ids.append(rid)
++            else:
++                agg.finished_recving.update(sub.finished_recving)
++                agg.failed_recving.update(sub.failed_recving)
++
++            for rid in sub.finished_sending:
++                rem = self._extra_async_saves.get(rid)
++                if rem is None:
++                    agg.finished_sending.add(rid)
++                elif rem == 1:
++                    del self._extra_async_saves[rid]
+                 else:
+-                    assert extra_pending > 0
+-                    if extra_pending == 1:
+-                        del self._extra_async_saves[req_id]
+-                    else:
+-                        self._extra_async_saves[req_id] = extra_pending - 1
+-        return results
++                    self._extra_async_saves[rid] = rem - 1
++
++        for rid in evict_ids:
++            self._active_barriers.pop(rid, None)
++        return agg
+ 
+     def get_block_ids_with_load_errors(self) -> set[int]:
+         agg_block_ids: set[int] = set()
+@@ -526,36 +616,258 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+     # ==============================
+     # Scheduler-side methods
+     # ==============================
++    def _child_grid(self, child: KVConnectorBase_V1) -> int:
++        assert self._sched_blk_sz is not None
++        extra = child.load_range_alignment
++        if extra is None:
++            return self._sched_blk_sz
++        if extra <= 0:
++            raise ValueError(
++                f"load_range_alignment must be positive, got {extra}"
++            )
++        return _lcm_pair(self._sched_blk_sz, extra)
++
++    def _partition_groups(self) -> tuple[set[int], set[int], bool]:
++        cfgs = self._kv_cache_config.kv_cache_groups
++        full_ids: set[int] = set()
++        swa_ids: set[int] = set()
++        for gid, grp in enumerate(cfgs):
++            if issubclass(grp.manager_cls, FullAttentionManager):
++                full_ids.add(gid)
++            elif issubclass(grp.manager_cls, SlidingWindowManager):
++                swa_ids.add(gid)
++            else:
++                return set(), set(), False
++        return full_ids, swa_ids, True
++
++    def _attach_swa_owners(
++        self, request: "Request", bundle: _ScheduledBundle
++    ) -> _ScheduledBundle | None:
++        full_ids, swa_ids, composable = self._partition_groups()
++        if not composable:
++            return None
++        for t in bundle.tickets:
++            child_groups = set(self._connectors[t.child_idx].get_loaded_kv_cache_group_ids(request))
++            if not full_ids.issubset(child_groups):
++                return None
++            if swa_ids and not t.via_range_hook:
++                return None
++        if not swa_ids:
++            return replace(bundle, restored_groups=tuple(sorted(full_ids)))
++
++        tail_end = bundle.tickets[0].slice_spec.start_token + bundle.span_total()
++        ticket_map = {t.child_idx: t for t in bundle.tickets}
++        remaining = set(swa_ids)
++        for idx, child in enumerate(self._connectors):
++            if not child.supports_load_range:
++                continue
++            if bundle.child_async_flags[idx] != bundle.async_mode:
++                continue
++            hit = remaining.intersection(child.get_loadable_window_group_ids(request, tail_end))
++            if not hit:
++                continue
++            cur = ticket_map.get(idx, _SliceTicket(idx, KVLoadRange(tail_end, tail_end), True))
++            updated = KVLoadRange(
++                cur.slice_spec.start_token,
++                cur.slice_spec.end_token,
++                window_group_ids=tuple(sorted(hit)),
++                window_end_token=tail_end,
++            )
++            ticket_map[idx] = replace(cur, slice_spec=updated)
++            remaining -= hit
++            if not remaining:
++                ordered = tuple(ticket_map[k] for k in sorted(ticket_map))
++                all_ids = tuple(sorted(full_ids | swa_ids))
++                return replace(bundle, tickets=ordered, restored_groups=all_ids)
++        return None
++
++    def _build_monolithic_bundle(
++        self,
++        request: "Request",
++        idx: int,
++        origin: int,
++        cutoff: int,
++        flags: tuple[bool, ...],
++        check_swa: bool,
++    ) -> _ScheduledBundle:
++        child = self._connectors[idx]
++        groups = child.get_loaded_kv_cache_group_ids_for_prefix(request, cutoff)
++        if check_swa:
++            allowed_swa = set(child.get_loadable_window_group_ids(request, cutoff))
++            cfgs = self._kv_cache_config.kv_cache_groups
++            groups = tuple(
++                gid
++                for gid in groups
++                if (gid in allowed_swa)
++                or not issubclass(cfgs[gid].manager_cls, SlidingWindowManager)
++            )
++        return _ScheduledBundle(
++            tickets=(_SliceTicket(idx, KVLoadRange(origin, cutoff), False),),
++            async_mode=flags[idx],
++            backup_child=idx,
++            child_async_flags=flags,
++            restored_groups=groups,
++        )
++
++    def _rebind_bundle_at_endpoint(
++        self, request: "Request", cutoff: int
++    ) -> _ScheduledBundle:
++        bundle = self._bundles[request.request_id]
++        origin = bundle.tickets[0].slice_spec.start_token
++        if cutoff == origin + bundle.span_total():
++            return bundle
++        clipped: list[_SliceTicket] = []
++        for t in bundle.tickets:
++            sr = t.slice_spec
++            if sr.num_tokens == 0 or sr.start_token >= cutoff:
++                continue
++            clipped.append(
++                replace(t, slice_spec=KVLoadRange(sr.start_token, min(sr.end_token, cutoff)))
++            )
++        shrunk = replace(bundle, tickets=tuple(clipped))
++        rebound = self._attach_swa_owners(request, shrunk)
++        if rebound is not None:
++            return rebound
++        return self._build_monolithic_bundle(
++            request, bundle.backup_child, origin, cutoff, bundle.child_async_flags, True
++        )
++
++    def _plan_segments(
++        self,
++        origin: int,
++        hits: list[tuple[int, bool]],
++    ) -> list[tuple[int, int, int]]:
++        cursor = origin
++        segments: list[tuple[int, int, int]] = []
++        for idx, ((delta, _), child) in enumerate(zip(hits, self._connectors)):
++            limit = origin + delta
++            if limit <= cursor or not child.supports_load_range:
++                continue
++            grid = self._child_grid(child)
++            if not segments:
++                if cursor % grid != 0:
++                    continue
++                segments.append((idx, cursor, limit))
++                cursor = limit
++                continue
++            prev_idx, prev_start, _ = segments[-1]
++            shared_grid = _lcm_pair(grid, self._child_grid(self._connectors[prev_idx]))
++            aligned = _floor_to_grid(cursor, shared_grid)
++            if aligned <= prev_start:
++                continue
++            segments[-1] = (prev_idx, prev_start, aligned)
++            segments.append((idx, aligned, limit))
++            cursor = limit
++        return segments
++
+     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+-        connector = self._connectors[self._requests_to_connector[request.request_id]]
+-        return connector.get_loaded_kv_cache_group_ids(request)
++        if self._piecewise_enabled:
++            return self._bundles[request.request_id].restored_groups
++        return self._connectors[
++            self._requests_to_connector[request.request_id]
++        ].get_loaded_kv_cache_group_ids(request)
++
++    def get_loaded_kv_cache_group_ids_for_prefix(
++        self, request: "Request", end_token: int
++    ) -> tuple[int, ...]:
++        if self._piecewise_enabled:
++            return self._rebind_bundle_at_endpoint(request, end_token).restored_groups
++        return self._connectors[
++            self._requests_to_connector[request.request_id]
++        ].get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
++
++    def _fallback_longest(
++        self,
++        request: "Request",
++        hits: list[tuple[int, bool]],
++        origin: int,
++    ) -> tuple[int, bool]:
++        best_idx = 0
++        for i in range(1, len(hits)):
++            if hits[i][0] > hits[best_idx][0]:
++                best_idx = i
++        best_toks, best_async = hits[best_idx]
++        if best_toks <= 0:
++            return 0, False
++        flags = tuple(a for _, a in hits)
++        self._bundles[request.request_id] = self._build_monolithic_bundle(
++            request, best_idx, origin, origin + best_toks, flags, False
++        )
++        return best_toks, best_async
+ 
+     def get_num_new_matched_tokens(
+         self,
+         request: "Request",
+         num_computed_tokens: int,
+     ) -> tuple[int | None, bool]:
+-        to_return = (0, False)
+-        for i, c in enumerate(self._connectors):
+-            toks, load_async = c.get_num_new_matched_tokens(
+-                request, num_computed_tokens
+-            )
+-            # If there is a connector still looking up the matches,
+-            # we return None to indicate that we are not done yet.
+-            if toks is None:
+-                return (None, False)
+-            # The first connector that has new matched tokens will be assigned
+-            # to this request.
+-            if to_return[0] == 0 and toks > 0:
+-                self._requests_to_connector[request.request_id] = i
+-                to_return = (toks, load_async)
+-        return to_return
++        if not self._piecewise_enabled:
++            answer = (0, False)
++            for idx, child in enumerate(self._connectors):
++                matched, is_async = child.get_num_new_matched_tokens(
++                    request, num_computed_tokens
++                )
++                if matched is None:
++                    return None, False
++                if answer[0] == 0 and matched > 0:
++                    self._requests_to_connector[request.request_id] = idx
++                    answer = (matched, is_async)
++            return answer
++
++        self._bundles.pop(request.request_id, None)
++        polled = [
++            child.get_num_new_matched_tokens(request, num_computed_tokens)
++            for child in self._connectors
++        ]
++        if any(toks is None for toks, _ in polled):
++            return None, False
++        hits = [(int(t), bool(a)) for t, a in polled if t is not None]
++        segs = self._plan_segments(num_computed_tokens, hits)
++        if not segs:
++            return self._fallback_longest(request, hits, num_computed_tokens)
++
++        _, swa_ids, _ = self._partition_groups()
++        if len(segs) == 1 and not swa_ids:
++            return self._fallback_longest(request, hits, num_computed_tokens)
++
++        async_set = {hits[idx][1] for idx, _, _ in segs}
++        if len(async_set) > 1:
++            return self._fallback_longest(request, hits, num_computed_tokens)
++
++        total_covered = segs[-1][2] - num_computed_tokens
++        max_single = max(t for t, _ in hits)
++        if max_single > total_covered:
++            return self._fallback_longest(request, hits, num_computed_tokens)
++
++        flags = tuple(a for _, a in hits)
++        raw_bundle = _ScheduledBundle(
++            tickets=tuple(
++                _SliceTicket(idx, KVLoadRange(s, e), True) for idx, s, e in segs
++            ),
++            async_mode=next(iter(async_set)),
++            backup_child=segs[-1][0],
++            child_async_flags=flags,
++        )
++        final_bundle = self._attach_swa_owners(request, raw_bundle)
++        if final_bundle is None:
++            return self._fallback_longest(request, hits, num_computed_tokens)
++        self._bundles[request.request_id] = final_bundle
++        return final_bundle.span_total(), final_bundle.async_mode
+ 
+     def get_external_cache_hit_sources(
+         self,
+         request: "Request",
+         num_external_tokens: int,
+     ) -> dict[CacheHitSource, int]:
++        if self._piecewise_enabled and num_external_tokens > 0:
++            merged: dict[CacheHitSource, int] = {}
++            for ticket in self._bundles[request.request_id].tickets:
++                span = ticket.slice_spec.num_tokens
++                if span == 0:
++                    continue
++                child = self._connectors[ticket.child_idx]
++                for src, cnt in child.get_external_cache_hit_sources(request, span).items():
++                    merged[src] = merged.get(src, 0) + cnt
++            return merged
+         chosen_connector = self._requests_to_connector.get(request.request_id)
+         if chosen_connector is None:
+             return super().get_external_cache_hit_sources(request, num_external_tokens)
+@@ -566,13 +878,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+     def update_state_after_alloc(
+         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+     ):
+-        chosen_connector = self._requests_to_connector.get(request.request_id, -1)
++        rid = request.request_id
++        if self._piecewise_enabled:
++            dispatch: dict[int, _SliceTicket] = {}
++            if num_external_tokens > 0:
++                origin = self._bundles[rid].tickets[0].slice_spec.start_token
++                bundle = self._rebind_bundle_at_endpoint(request, origin + num_external_tokens)
++                self._bundles[rid] = bundle
++                if bundle.async_mode:
++                    self._outbound_barriers[rid] = bundle.participants()
++                dispatch = {t.child_idx: t for t in bundle.tickets}
++            for idx, child in enumerate(self._connectors):
++                ticket = dispatch.get(idx)
++                if ticket is None:
++                    child.update_state_after_alloc(request, blocks, 0)
++                elif ticket.via_range_hook:
++                    child.update_state_after_alloc_for_range(request, blocks, ticket.slice_spec)
++                else:
++                    child.update_state_after_alloc(request, blocks, ticket.slice_spec.num_tokens)
++            return
++
++        chosen_connector = self._requests_to_connector.get(rid, -1)
+         for i, c in enumerate(self._connectors):
+             if i == chosen_connector:
+-                # Forward call to the chosen connector (if any).
+                 c.update_state_after_alloc(request, blocks, num_external_tokens)
+             else:
+-                # Other connectors still receive the request's real blocks
+                 c.update_state_after_alloc(request, blocks, 0)
+ 
+     def on_new_request(self, request: "Request") -> None:
+@@ -593,6 +923,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+         if self._extra_async_saves:
+             metadata.extra_async_saves = self._extra_async_saves
+             self._extra_async_saves = {}
++        if self._piecewise_enabled and self._outbound_barriers:
++            metadata.pending_async_loads = self._outbound_barriers
++            self._outbound_barriers = {}
+         return metadata
+ 
+     def update_connector_output(self, connector_output: KVConnectorOutput):
+@@ -685,6 +1018,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+             self._extra_async_saves[request.request_id] = async_saves - 1
+ 
+         self._requests_to_connector.pop(request.request_id, None)
++        self._bundles.pop(request.request_id, None)
++        self._outbound_barriers.pop(request.request_id, None)
+ 
+         return async_saves > 0, kv_txfer_params
+ 
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 09d65b4..d8d6d6e 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1305,7 +1305,7 @@ class Scheduler(SchedulerInterface):
+                             continue
+ 
+                         if self.prefix_replay_tokens and not (
+-                            ext_tokens and self._load_restores_replay_window(request)
++                            ext_tokens and self._load_restores_replay_window(request, block_aligned_local + ext_tokens)
+                         ):
+                             # DSV41 SWA bounded replay recomputes the hit's last
+                             # window, from the block holding its first
+@@ -1378,7 +1378,7 @@ class Scheduler(SchedulerInterface):
+                     # nothing.
+                     window_loaded = bool(
+                         num_external_computed_tokens
+-                    ) and self._load_restores_replay_window(request)
++                    ) and self._load_restores_replay_window(request, num_computed_tokens)
+                     if (
+                         not window_loaded
+                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
+@@ -1644,7 +1644,7 @@ class Scheduler(SchedulerInterface):
+                     num_external_computed_tokens=num_external_computed_tokens,
+                     delay_cache_blocks=load_kv_async,
+                     skip_zeroing_group_ids=(
+-                        self.connector.get_loaded_kv_cache_group_ids(request)
++                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
+                         if load_kv_async and self.connector is not None
+                         else ()
+                     ),
+@@ -4053,14 +4053,10 @@ class Scheduler(SchedulerInterface):
+     def _unreserve_parked(self, request: Request) -> None:
+         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+ 
+-    def _load_restores_replay_window(self, request: Request) -> bool:
+-        """Whether the KV connector's load for `request` restores every DSV41
+-        SWA bounded-replay group, as a P/D transfer of the request's own blocks
+-        does; a prefix-cache store holds no window."""
++    def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
+         assert self.connector is not None
+-        return bool(self.prefix_replay_group_ids) and set(
+-            self.prefix_replay_group_ids
+-        ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
++        available = self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
++        return bool(self.prefix_replay_group_ids) and set(self.prefix_replay_group_ids).issubset(available)
+ 
+     def _mark_prefix_replay(
+         self, request: Request, num_hit_tokens: int, window_loaded: bool
+@@ -4126,7 +4122,7 @@ class Scheduler(SchedulerInterface):
+             request,
+             request.num_computed_tokens,
+             window_loaded=not load_failed
+-            and self._load_restores_replay_window(request),
++            and self._load_restores_replay_window(request, request.num_computed_tokens),
+         )
+         if num_replay_tokens > 0:
+             request.num_computed_tokens -= num_replay_tokens
+@@ -4335,6 +4331,7 @@ class Scheduler(SchedulerInterface):
+                     request.num_computed_tokens = 0
+                     self._refresh_queued_workload(request)
+                     self.failed_recving_kv_req_ids.add(req_id)
++                    request.has_failed_kv_load = True
+         return set() if self.recompute_kv_load_failures else affected_req_ids
+ 
+     def _handle_invalid_blocks(
+@@ -4416,5 +4413,7 @@ class Scheduler(SchedulerInterface):
+ 
+         # Mark async requests with KV load failures for retry once loading completes
+         self.failed_recving_kv_req_ids |= async_failed_req_ids
++        for failed_id in async_failed_req_ids | sync_failed_req_ids:
++            self.requests[failed_id].has_failed_kv_load = True
+         # Return sync affected IDs to skip in update_from_output
+         return sync_failed_req_ids
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 5019d52..5761378 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -249,6 +249,7 @@ class Request:
+         self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
+         self.update_block_hashes()
+ 
++        self.has_failed_kv_load = False
+         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
+ 
+         # Used for streaming
+@@ -366,7 +367,7 @@ class Request:
+     def skip_reading_external_kv(self) -> bool:
+         # KV connector hits are not bounded by prefix_cache_hit_limit, so a
+         # bounded request reuses only the local prefix cache.
+-        return self.prefix_cache_hit_limit is not None
++        return bool(self.prefix_cache_hit_limit is not None or self.has_failed_kv_load)
+ 
+     def get_prefix_cache_hit_limit(self) -> int | None:
+         """Number of leading tokens that may be read from the prefix cache:
