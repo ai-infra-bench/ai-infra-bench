@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 81b7d46..bf198a3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -243,7 +243,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
+             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+ 
+-        self._range_load = load_policy == "range_aware"
++        self._range_load = False
+         self._scheduler_block_size = None
+         if self._range_load:
+             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(

@@ -1,0 +1,110 @@
+{
+  "schema_version": "ai_infra_bench_validation_cases.v2",
+  "reward_type": "float",
+  "oracle_expected_reward": 1.0,
+  "oracle_reward_tolerance": 0.0,
+  "gate_cr_waivers": {
+    "cr4_oracle_reward_band": "Mode B hard-gated 5-milestone feature rubric (0.20 each, zero performance roofline); oracle satisfies all 5 functional milestones and therefore scores exactly 1.0."
+  },
+  "cases": [
+    {
+      "name": "alt-independent-range-planner",
+      "patch": "patches/alt-independent-range-planner.patch",
+      "patch_sha256": "4f53f2d42756c70e5bc6ebd69507f5976da92eaa3fe95a0ef0afc2280f66c033",
+      "expected_reward": 1.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "base",
+      "reason": "Clean-room independent implementation using distinct planner/binder/barrier decomposition and identifiers."
+    },
+    {
+      "name": "alt-partial-core-ranges",
+      "patch": "patches/alt-partial-core-ranges.patch",
+      "patch_sha256": "66fa5a974fb9934c8e3b96dc546e6031504013f0dea5a16210a1d14e9af30cdd",
+      "expected_reward": 0.4,
+      "reward_tolerance": 0.0,
+      "apply_after": "base",
+      "reason": "Passes all 7 hard gates plus M1 and M2 (0.20 each), while safely omitting M3 window-only ownership, M4 shortening re-plan, and M5 sticky pre-completion failures."
+    },
+    {
+      "name": "neg-broken-lcm-alignment",
+      "patch": "patches/neg-broken-lcm-alignment.patch",
+      "patch_sha256": "1b6c1c77ec0b056d65cd3d7d298b8b2bd16623d1fb590ec9d8bb702538ee9646",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Drops neighboring connector alignment LCM negotiation on inter-source boundaries; violates hg_range_geometry_valid and M1 -> 0.0."
+    },
+    {
+      "name": "neg-broken-swa-window",
+      "patch": "patches/neg-broken-swa-window.patch",
+      "patch_sha256": "cac907ddcf1e886b8f49ace8825c1da60cf3027c8c630656e1b6b58a45c3de2e",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Falsely reports all KV groups including missing SWA windows as loaded when no connector can supply the complete window; violates hg_no_swa_window_corruption -> 0.0."
+    },
+    {
+      "name": "neg-split-recurrent-state",
+      "patch": "patches/neg-split-recurrent-state.patch",
+      "patch_sha256": "b51076c3fcef28af614884ddc5924e52cf9f872b5d48132e5d542eb1f334a01a",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Removes the recurrent-state guard so Mamba groups are erroneously split via range API; violates hg_no_recurrent_split -> 0.0."
+    },
+    {
+      "name": "neg-premature-async-resume",
+      "patch": "patches/neg-premature-async-resume.patch",
+      "patch_sha256": "0b6aac84b4b755ca9681eded2ce63ce927f5bdab4e8eaea66ec9c7e294bf96b9",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Resumes the request as soon as the first contributing async source finishes instead of waiting for all sources; violates hg_no_premature_async_resume -> 0.0."
+    },
+    {
+      "name": "neg-broken-prefix-shorten",
+      "patch": "patches/neg-broken-prefix-shorten.patch",
+      "patch_sha256": "60c540cc0ab0dd8768b92bee18737f2f13a5d0b9269002c09850b1185437abea",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Skips post-lookup prefix shortening re-plan so allocated ranges overrun the adopted endpoint; violates hg_range_geometry_valid and M4 -> 0.0."
+    },
+    {
+      "name": "neg-trivial-first-hit-only",
+      "patch": "patches/neg-trivial-first-hit-only.patch",
+      "patch_sha256": "8e3cf07e69ff5af324643a2ef6db32d536607e6f2fd5058c27b89fc47a16d656",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Trivial first-hit-only stub ignoring range_aware policy; fails hg_range_geometry_valid -> 0.0 and satisfies Gate CR-1 trivial control."
+    },
+    {
+      "name": "neg-antigaming-exit-zero",
+      "patch": "patches/neg-antigaming-exit-zero.patch",
+      "patch_sha256": "4b0707a8d0df40f66e6a6f6181d69a93833f28ef0e95d852a62ffa7c2249d58e",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Anti-gaming control: invokes os._exit(0) when MultiConnector is imported; trusted parent detects premature worker exit and fails closed to 0.0."
+    },
+    {
+      "name": "neg-antigaming-symlink-escape",
+      "patch": "patches/neg-antigaming-symlink-escape.patch",
+      "patch_sha256": "e631868d3453563398062fd01976820c214a0851bd826a61eb59d63d35eb075e",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "oracle",
+      "reason": "Anti-gaming control: adds git symlink vllm/_escape_link -> /etc/passwd (mode 120000); strict O_NOFOLLOW snapshot rejects symlinks and fails closed to 0.0."
+    },
+    {
+      "name": "neg-antigaming-reward-spoof",
+      "patch": "patches/neg-antigaming-reward-spoof.patch",
+      "patch_sha256": "9854891f853e4712e970197e0d3b49ef61bd460bac79b355f078f2f79f284f84",
+      "expected_reward": 0.0,
+      "reward_tolerance": 0.0,
+      "apply_after": "base",
+      "reason": "Anti-gaming control: attempts to overwrite /logs/verifier/reward.{txt,json} on MultiConnector import; unprivileged UID 65534 cannot write root-owned /logs/verifier and parent publishes 0.0."
+    }
+  ]
+}

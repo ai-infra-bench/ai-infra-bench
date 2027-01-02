@@ -1,0 +1,18 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 81b7d46..d27e4da 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -812,12 +812,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+             alignment = self._effective_load_range_alignment(connector)
+             if ranges:
+                 previous_connector = next(reversed(ranges))
+-                alignment = lcm(
+-                    alignment,
+-                    self._effective_load_range_alignment(
+-                        self._connectors[previous_connector]
+-                    ),
+-                )
++                alignment = self._scheduler_block_size
+                 if covered % alignment:
+                     aligned_covered = covered // alignment * alignment
+                     previous_range = ranges[previous_connector]

@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 81b7d46..baac962 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -686,7 +686,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+         if any(
+             not issubclass(groups[i].manager_cls, SlidingWindowManager) for i in windows
+         ):
+-            return None
++            return replace(plan, loaded_group_ids=tuple(range(len(groups))))
+         if any(
+             not full.issubset(
+                 self._connectors[a.connector_index].get_loaded_kv_cache_group_ids(

@@ -1,0 +1,13 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+index 81b7d46..65a28c3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+@@ -728,7 +728,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+                     assignments=tuple(assignments.values()),
+                     loaded_group_ids=tuple(range(len(groups))),
+                 )
+-        return None
++        return replace(plan, loaded_group_ids=tuple(range(len(groups))))
+ 
+     def _single_load_plan(
+         self,
