@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hashlib
 import math
 import os
@@ -30,7 +30,7 @@ import statistics
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Collection, Iterator, Sequence, TypeVar
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence, TypeVar
 
 T = TypeVar("T")
 
@@ -45,6 +45,44 @@ class ProfilerError(RuntimeError):
 
 class DriftGateError(ProfilerError):
     """Raised when pre/post hardware baseline drift exceeds tolerance."""
+
+
+class MeasurementInvalidError(ProfilerError):
+    """Raised when noisy-host or infrastructure drift invalidates a measurement.
+
+    Subclasses `ProfilerError` (and therefore `RuntimeError`) so existing callers
+    catching `RuntimeError` or `ProfilerError` continue to work unchanged, while
+    carrying structured diagnostics (`reason`, `drift_report`, `retryable`) so
+    Harbor/batch runners can distinguish retryable host drift from agent failures.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "measurement_invalid",
+        drift_report: DriftProbeReport | None = None,
+        retryable: bool = True,
+        diagnostics: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason)
+        self.drift_report = drift_report
+        self.retryable = bool(retryable)
+        self.diagnostics: dict[str, Any] = dict(diagnostics or {})
+
+    def to_diagnostics(self) -> dict[str, Any]:
+        """Return a JSON-serializable diagnostics dictionary for marker files."""
+        payload: dict[str, Any] = {
+            "reason": self.reason,
+            "retryable": self.retryable,
+            "message": str(self),
+        }
+        if self.drift_report is not None:
+            payload["drift_report"] = asdict(self.drift_report)
+        if self.diagnostics:
+            payload["diagnostics"] = self.diagnostics
+        return payload
 
 
 @dataclass(frozen=True)
@@ -559,12 +597,18 @@ def measure_with_drift_gate(
     max_retries: int = 2,
     retry_cooldown_sec: float = 0.1,
     on_before_attempt: Callable[[int], None] | None = None,
+    raise_measurement_invalid: bool = False,
 ) -> tuple[T, DriftProbeReport]:
     """Run `workload_fn` bracketed by a dual-sided pre/post hardware drift gate.
 
     When `on_before_attempt(attempt)` is provided, it runs before every attempt
     (e.g., to sweep detached agent processes between retries). Callers should
     draw fresh randomized inputs inside `workload_fn` on every attempt.
+
+    When `raise_measurement_invalid=True`, exhausting drift retries raises
+    `MeasurementInvalidError` carrying the structured `DriftProbeReport` and
+    `retryable=True` instead of `DriftGateError`. Defaults to `False` for full
+    backwards compatibility with existing callers catching `DriftGateError`.
     """
     if not math.isfinite(max_drift) or max_drift <= 0.0:
         raise ValueError(f"max_drift must be finite and > 0, got {max_drift!r}")
@@ -575,6 +619,8 @@ def measure_with_drift_gate(
     attempt_drifts: list[float] = []
     last_pre = 0.0
     last_post = 0.0
+    last_max_over_min = 1.0
+    last_signed_change = 0.0
 
     total_attempts = 1 + max_retries
     for attempt in range(1, total_attempts + 1):
@@ -586,6 +632,7 @@ def measure_with_drift_gate(
         drift_ratio, max_over_min, signed_change = compute_dual_sided_drift(t_pre, t_post)
         attempt_drifts.append(drift_ratio)
         last_pre, last_post = t_pre, t_post
+        last_max_over_min, last_signed_change = max_over_min, signed_change
         if drift_ratio <= max_drift:
             return result, DriftProbeReport(
                 pre_sec=t_pre,
@@ -600,11 +647,29 @@ def measure_with_drift_gate(
         if attempt < total_attempts and retry_cooldown_sec > 0:
             time.sleep(retry_cooldown_sec)
 
-    raise DriftGateError(
+    final_report = DriftProbeReport(
+        pre_sec=last_pre,
+        post_sec=last_post,
+        drift_ratio=attempt_drifts[-1],
+        max_over_min=last_max_over_min,
+        signed_change=last_signed_change,
+        max_drift=max_drift,
+        attempts=total_attempts,
+        attempt_drifts=tuple(attempt_drifts),
+    )
+    msg = (
         f"dual-sided pre/post drift gate failed after {total_attempts} attempt(s): "
         f"pre={last_pre:.6f}s post={last_post:.6f}s drift={attempt_drifts[-1]:.2%} "
         f"> max_drift={max_drift:.2%} (drifts={[round(d, 4) for d in attempt_drifts]})"
     )
+    if raise_measurement_invalid:
+        raise MeasurementInvalidError(
+            msg,
+            reason="drift_gate_exceeded",
+            drift_report=final_report,
+            retryable=True,
+        )
+    raise DriftGateError(msg)
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:

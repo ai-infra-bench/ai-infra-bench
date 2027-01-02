@@ -38,6 +38,9 @@ SUPPORTED_RUNNER_PLATFORMS: dict[str, tuple[str, ...]] = {
     "linux/amd64": ("x86_64", "amd64"),
     "linux/arm64": ("aarch64", "arm64"),
 }
+SUPPORTED_CONTRACT_ARCHES: frozenset[str] = frozenset({"x86_64", "aarch64"})
+OPTIONAL_SECTIONS: frozenset[str] = frozenset({"hardware_contract"})
+HARDWARE_CONTRACT_ISA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SUPPORTED_DEVICE_BACKENDS: tuple[str, ...] = ("nvidia", "ascend")
 ALLOWED_RUNNER_ENTRY_KEYS: frozenset[str] = frozenset({
     "github_labels",
@@ -336,7 +339,72 @@ def task_contract(task_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(runner.get("platform"), str):
         raise ContractError(f"{task_dir.name}: runner platform is missing")
     _validate_data_proxy_url(runner.get("data_proxy_url", ""), task_dir.name)
+    if "hardware_contract" in config:
+        validate_hardware_contract(config, task_dir.name)
     return config, runner
+
+
+def validate_hardware_contract(
+    config: dict[str, Any],
+    task_name: str = "",
+) -> dict[str, Any] | None:
+    """Validate optional `[hardware_contract]` table in `task.toml`."""
+    if "hardware_contract" not in config:
+        return None
+    prefix = f"{task_name}: " if task_name else ""
+    table = config["hardware_contract"]
+    if not isinstance(table, dict):
+        raise ContractError(f"{prefix}[hardware_contract] must be a table")
+    allowed = set(KEY_ORDER["hardware_contract"])
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ContractError(f"{prefix}unknown [hardware_contract] keys: {unknown}")
+
+    if "hardware_bound" in table and type(table["hardware_bound"]) is not bool:
+        raise ContractError(f"{prefix}[hardware_contract].hardware_bound must be a boolean")
+    if "pin_single_core" in table and type(table["pin_single_core"]) is not bool:
+        raise ContractError(f"{prefix}[hardware_contract].pin_single_core must be a boolean")
+    if "min_cpus" in table:
+        min_cpus = table["min_cpus"]
+        if type(min_cpus) is not int or min_cpus < 1:
+            raise ContractError(f"{prefix}[hardware_contract].min_cpus must be an integer >= 1")
+    if "arch" in table:
+        arch = table["arch"]
+        if (
+            not isinstance(arch, list)
+            or not arch
+            or not all(isinstance(item, str) and item in SUPPORTED_CONTRACT_ARCHES for item in arch)
+            or len(set(arch)) != len(arch)
+        ):
+            raise ContractError(
+                f"{prefix}[hardware_contract].arch must be a non-empty list of unique values "
+                f"from {sorted(SUPPORTED_CONTRACT_ARCHES)}"
+            )
+    if "required_isa" in table:
+        required_isa = table["required_isa"]
+        if (
+            not isinstance(required_isa, list)
+            or not all(
+                isinstance(item, str)
+                and item == item.strip()
+                and bool(HARDWARE_CONTRACT_ISA_RE.fullmatch(item))
+                for item in required_isa
+            )
+            or len(set(required_isa)) != len(required_isa)
+        ):
+            raise ContractError(
+                f"{prefix}[hardware_contract].required_isa must be a list of unique ISA tokens "
+                "(e.g. ['avx2', 'fma'])"
+            )
+    if "reason" in table:
+        _text(table["reason"], f"{prefix}[hardware_contract].reason")
+
+    if (table.get("hardware_bound") is True or bool(table.get("required_isa"))) and "reason" not in table:
+        raise ContractError(
+            f"{prefix}[hardware_contract].reason is required when hardware_bound=true "
+            "or required_isa is non-empty"
+        )
+    return dict(table)
 
 
 def _validate_oracle_float_contract(
@@ -619,10 +687,11 @@ def _text(value: Any, label: str) -> str:
 
 def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
     sections = [name for name in SECTION_ORDER if name and "." not in name]
+    required_sections = [name for name in sections if name not in OPTIONAL_SECTIONS]
     allowed_root = set(KEY_ORDER[""]) | set(sections)
     _require(not config.keys() - allowed_root, f"unknown top-level keys: {sorted(config.keys() - allowed_root)}")
     _require(config.get("schema_version") == "1.4", "schema_version must be '1.4'")
-    for section in sections:
+    for section in required_sections:
         table = config.get(section)
         _require(isinstance(table, dict), f"[{section}] must be a table")
         allowed = set(KEY_ORDER[section])
@@ -630,6 +699,8 @@ def _project_config(config: dict[str, Any], slug: str, text: str) -> None:
         if section == "verifier":
             allowed.add("collect")
         _require(not table.keys() - allowed, f"unknown or forbidden [{section}] keys: {sorted(table.keys() - allowed)}")
+    if "hardware_contract" in config:
+        validate_hardware_contract(config, slug)
 
     _require(bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", slug)), "task directory must use semantic lowercase kebab-case")
     _require(not re.search(r"(?:^|-)(?:pr|issue|candidate|instance)-[a-z0-9]+(?:-|$)", slug), "task directory must not contain a raw source ID")

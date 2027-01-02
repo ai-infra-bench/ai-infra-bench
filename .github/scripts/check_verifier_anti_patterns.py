@@ -60,6 +60,18 @@ verification:
      `apply_after == "base"` when `base` expects `0.0`.
    - `cr6_nonzero_safety_or_antigaming_neg`: flags safety/anti-gaming `neg-*`
      controls expecting `> 0.01` reward.
+11. Gate CR-7 (`Cross-Hardware / Cross-Core Portability`, WARNING by default;
+    escalated to ERROR only with `--strict-cr7`):
+   - `cr7_hardcoded_oversubscription`: flags hardcoded BLAS/OpenMP thread counts
+     `> 4` or worker/reporter counts `>= 6` in CPU tasks (`gpus=0`) lacking
+     cgroup/affinity quota clamping or `[hardware_contract].min_cpus`.
+   - `cr7_unnormalized_perf_cliff`: flags binary hard cliff threshold constants
+     on noisy wall-clock/tail/RPS metrics (`MIN_P95_SPEEDUP`, `MIN_P99_SPEEDUP`,
+     `MIN_SUSTAINED_RPS`, `MAX_P99_TO_P90_RATIO`, etc.) in continuous
+     performance tasks (`reward_type` in `float`/`rubric`).
+   - `cr7_undeclared_isa_flag`: flags `-mavx2`, `-mavx512*`, `-march=native`,
+     `-mtune=native`, `target-cpu=native`, `-mfma`, or `-msse4.2` in verifier
+     code when `task.toml` lacks `[hardware_contract].required_isa`.
 
 Escape hatch:
   Add `# verifier-allow: <rule> (<concrete reason>)` on the flagged line or
@@ -125,7 +137,57 @@ RULE_ALIASES: dict[str, str] = {
     "cr6_neg_base_masking": "cr6_neg_base_masking",
     "cr6-nonzero-safety-or-antigaming-neg": "cr6_nonzero_safety_or_antigaming_neg",
     "cr6_nonzero_safety_or_antigaming_neg": "cr6_nonzero_safety_or_antigaming_neg",
+    "cr7-hardcoded-oversubscription": "cr7_hardcoded_oversubscription",
+    "cr7_hardcoded_oversubscription": "cr7_hardcoded_oversubscription",
+    "cr7-unnormalized-perf-cliff": "cr7_unnormalized_perf_cliff",
+    "cr7_unnormalized_perf_cliff": "cr7_unnormalized_perf_cliff",
+    "cr7-undeclared-isa-flag": "cr7_undeclared_isa_flag",
+    "cr7_undeclared_isa_flag": "cr7_undeclared_isa_flag",
 }
+
+CR7_RULES: frozenset[str] = frozenset({
+    "cr7_hardcoded_oversubscription",
+    "cr7_unnormalized_perf_cliff",
+    "cr7_undeclared_isa_flag",
+})
+CR7_THREAD_ENV_VARS: frozenset[str] = frozenset({
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+})
+CR7_THREAD_ENV_STR_RE = re.compile(
+    r"\b(OMP_NUM_THREADS|MKL_NUM_THREADS|OPENBLAS_NUM_THREADS|NUMEXPR_NUM_THREADS|TORCH_NUM_THREADS)"
+    r"\s*=\s*['\"]?(\d+)"
+)
+CR7_THREAD_ENV_MAX = 4
+CR7_WORKER_CONST_MAX = 5  # flags >= 6
+CR7_WORKER_CONST_RE = re.compile(
+    r"^(?:NUM_WORKERS|N_WORKERS|WORKERS|MAX_WORKERS|BG_REPORTERS|NUM_REPORTERS|"
+    r"REPORTERS|NUM_THREADS|N_THREADS|PRODUCER_COUNT|CLIENT_COUNT)$",
+    re.IGNORECASE,
+)
+CR7_QUOTA_CLAMP_RE = re.compile(
+    r"(?:cpu\.max|cgroup_cpus|available_parallelism|"
+    r"min\s*\([^)]*(?:sched_getaffinity|cpu_count))",
+    re.IGNORECASE,
+)
+CR7_PERF_CLIFF_NAME_RE = re.compile(
+    r"^(?:MIN_P9[059]_SPEEDUP|MIN_SUSTAINED_RPS|MAX_P99_TO_P90_RATIO|"
+    r"MAX_P99_TO_P50_RATIO|MAX_P95_TO_P50_RATIO|MIN_THROUGHPUT_SPEEDUP|"
+    r"MAX_P9[059]_LATENCY_MS|MAX_TAIL_LATENCY_MS|MIN_RPS|MIN_QPS|MIN_TPS)$",
+    re.IGNORECASE,
+)
+CR7_ISA_FLAG_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s'\"=,]))"
+    r"(-mavx2|-mavx512[a-z0-9_]*|-march=native|-mtune=native|target-cpu=native|-mfma|-msse4\.2)"
+    r"(?=$|[\s'\",;)])"
+)
+CR7_DENY_PATTERN_VAR_RE = re.compile(
+    r"(?:FORBIDDEN|BANNED|DISALLOW|DENY|REJECT|BLOCKLIST|PROHIBITED)",
+    re.IGNORECASE,
+)
 
 NO_ESCAPE_HATCH_RULES: frozenset[str] = frozenset({
     "cr3_banned_sigstop",
@@ -1725,6 +1787,273 @@ def _load_validation_manifest(task_dir: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _load_hardware_contract(task_dir: Path) -> dict[str, Any]:
+    toml_path = task_dir / "task.toml"
+    if not toml_path.is_file():
+        return {}
+    try:
+        cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    hc = cfg.get("hardware_contract")
+    return hc if isinstance(hc, dict) else {}
+
+
+def _extract_positive_int_literal(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant):
+        if type(node.value) is int and node.value > 0:
+            return node.value
+        if isinstance(node.value, str) and node.value.strip().isdigit():
+            val = int(node.value.strip())
+            return val if val > 0 else None
+    return None
+
+
+def _is_under_deny_pattern_var(
+    node: ast.AST,
+    parent_map: dict[int, ast.AST],
+) -> bool:
+    cur: ast.AST | None = node
+    while cur is not None:
+        parent = parent_map.get(id(cur))
+        if isinstance(parent, ast.Assign):
+            for tgt in parent.targets:
+                if isinstance(tgt, ast.Name) and CR7_DENY_PATTERN_VAR_RE.search(tgt.id):
+                    return True
+        elif isinstance(parent, ast.AnnAssign) and isinstance(parent.target, ast.Name):
+            if CR7_DENY_PATTERN_VAR_RE.search(parent.target.id):
+                return True
+        cur = parent
+    return False
+
+
+def _check_cr7_python_file(
+    rel_path: str,
+    text: str,
+    *,
+    gpus: int,
+    task_type: str,
+    reward_type: str,
+    hardware_contract: dict[str, Any],
+    severity: str,
+) -> list[Finding]:
+    """Gate CR-7 cross-hardware / cross-core portability checks for Python verifiers."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError:
+        return findings
+
+    py_comments = _extract_python_comments(text)
+    docstring_ids = _collect_docstring_constant_ids(tree)
+    code_only = _strip_code_comments(rel_path, text)
+    has_quota_clamp = bool(CR7_QUOTA_CLAMP_RE.search(code_only))
+    min_cpus_raw = hardware_contract.get("min_cpus")
+    min_cpus = int(min_cpus_raw) if type(min_cpus_raw) is int and min_cpus_raw >= 1 else 0
+    raw_isa = hardware_contract.get("required_isa")
+    has_required_isa = isinstance(raw_isa, list) and any(
+        isinstance(item, str) and item.strip() for item in raw_isa
+    )
+    is_continuous_perf = (task_type == "performance") and (reward_type in ("float", "rubric"))
+
+    parent_map: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
+
+    def emit(rule: str, lineno: int | None, message: str) -> None:
+        if _has_allow_comment(lines, lineno, rule, is_cpp=False, py_comments=py_comments):
+            return
+        findings.append(
+            Finding(severity=severity, rule=rule, path=rel_path, line=lineno, message=message)
+        )
+
+    seen_isa_lines: set[int] = set()
+    for node in ast.walk(tree):
+        # 1. cr7_hardcoded_oversubscription (CPU tasks only, no cgroup clamp, min_cpus < count)
+        if gpus == 0 and not has_quota_clamp:
+            if isinstance(node, ast.Dict):
+                for key_node, val_node in zip(node.keys, node.values):
+                    if (
+                        isinstance(key_node, ast.Constant)
+                        and isinstance(key_node.value, str)
+                        and key_node.value in CR7_THREAD_ENV_VARS
+                    ):
+                        count = _extract_positive_int_literal(val_node)
+                        if count is not None and count > CR7_THREAD_ENV_MAX and min_cpus < count:
+                            emit(
+                                "cr7_hardcoded_oversubscription",
+                                getattr(key_node, "lineno", getattr(node, "lineno", None)),
+                                f"Gate CR-7: CPU task hardcodes `{key_node.value}={count}` "
+                                f"(> {CR7_THREAD_ENV_MAX}) without cgroup/affinity clamping or "
+                                f"`[hardware_contract].min_cpus >= {count}`",
+                            )
+            elif isinstance(node, ast.Assign):
+                val_int = _extract_positive_int_literal(node.value)
+                if val_int is not None and val_int > CR7_WORKER_CONST_MAX and min_cpus < val_int:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and CR7_WORKER_CONST_RE.fullmatch(tgt.id):
+                            emit(
+                                "cr7_hardcoded_oversubscription",
+                                node.lineno,
+                                f"Gate CR-7: CPU task hardcodes `{tgt.id} = {val_int}` "
+                                f"(>= {CR7_WORKER_CONST_MAX + 1}) without cgroup/affinity clamping "
+                                f"or `[hardware_contract].min_cpus >= {val_int}`",
+                            )
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                val_int = _extract_positive_int_literal(node.value)
+                if (
+                    val_int is not None
+                    and val_int > CR7_WORKER_CONST_MAX
+                    and min_cpus < val_int
+                    and isinstance(node.target, ast.Name)
+                    and CR7_WORKER_CONST_RE.fullmatch(node.target.id)
+                ):
+                    emit(
+                        "cr7_hardcoded_oversubscription",
+                        node.lineno,
+                        f"Gate CR-7: CPU task hardcodes `{node.target.id} = {val_int}` "
+                        f"(>= {CR7_WORKER_CONST_MAX + 1}) without cgroup/affinity clamping "
+                        f"or `[hardware_contract].min_cpus >= {val_int}`",
+                    )
+            elif isinstance(node, ast.Call):
+                fn_short = (
+                    node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else node.func.id if isinstance(node.func, ast.Name) else ""
+                )
+                if fn_short in {"ThreadPoolExecutor", "ProcessPoolExecutor"}:
+                    for kw in node.keywords:
+                        if kw.arg == "max_workers":
+                            count = _extract_positive_int_literal(kw.value)
+                            if (
+                                count is not None
+                                and count > CR7_WORKER_CONST_MAX
+                                and min_cpus < count
+                            ):
+                                emit(
+                                    "cr7_hardcoded_oversubscription",
+                                    node.lineno,
+                                    f"Gate CR-7: CPU task uses `{fn_short}(max_workers={count})` "
+                                    f"(>= {CR7_WORKER_CONST_MAX + 1}) without cgroup/affinity clamping "
+                                    f"or `[hardware_contract].min_cpus >= {count}`",
+                                )
+
+        # 2. cr7_unnormalized_perf_cliff (continuous performance tasks)
+        if is_continuous_perf:
+            targets_to_check: list[tuple[str, ast.AST, int]] = []
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        targets_to_check.append((tgt.id, node.value, node.lineno))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name):
+                targets_to_check.append((node.target.id, node.value, node.lineno))
+            for nm, val_node, lineno in targets_to_check:
+                if CR7_PERF_CLIFF_NAME_RE.fullmatch(nm):
+                    num = _extract_numeric_const(val_node)
+                    if num is not None and num > 0:
+                        emit(
+                            "cr7_unnormalized_perf_cliff",
+                            lineno,
+                            f"Gate CR-7: unnormalized binary cliff threshold `{nm} = {num:g}` "
+                            "in continuous performance task may flake across CPU core counts; "
+                            "fold into the continuous roofline or anchor to a same-host baseline",
+                        )
+
+        # 3. cr7_undeclared_isa_flag (when task.toml lacks [hardware_contract].required_isa)
+        if (
+            not has_required_isa
+            and isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_ids
+            and not _is_under_deny_pattern_var(node, parent_map)
+        ):
+            m = CR7_ISA_FLAG_RE.search(node.value)
+            if m is not None and node.lineno not in seen_isa_lines:
+                seen_isa_lines.add(node.lineno)
+                emit(
+                    "cr7_undeclared_isa_flag",
+                    node.lineno,
+                    f"Gate CR-7: verifier uses ISA/host-tuned flag `{m.group(1)}` without "
+                    "declaring `[hardware_contract].required_isa` in task.toml",
+                )
+
+    return findings
+
+
+def _check_cr7_text_file(
+    rel_path: str,
+    text: str,
+    *,
+    gpus: int,
+    hardware_contract: dict[str, Any],
+    is_cpp: bool,
+    severity: str,
+) -> list[Finding]:
+    """Gate CR-7 checks for shell, C/C++, CUDA, and Rust verifier files."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    code_only = _strip_code_comments(rel_path, text)
+    has_quota_clamp = bool(CR7_QUOTA_CLAMP_RE.search(code_only))
+    min_cpus_raw = hardware_contract.get("min_cpus")
+    min_cpus = int(min_cpus_raw) if type(min_cpus_raw) is int and min_cpus_raw >= 1 else 0
+    raw_isa = hardware_contract.get("required_isa")
+    has_required_isa = isinstance(raw_isa, list) and any(
+        isinstance(item, str) and item.strip() for item in raw_isa
+    )
+    comment_prefix = "//" if is_cpp else "#"
+
+    for lineno, raw in enumerate(lines, start=1):
+        stripped = raw.lstrip()
+        if stripped.startswith(comment_prefix):
+            continue
+        code = raw.split(comment_prefix, 1)[0]
+        if not code.strip():
+            continue
+
+        if gpus == 0 and not has_quota_clamp and not is_cpp:
+            for m_env in CR7_THREAD_ENV_STR_RE.finditer(code):
+                count = int(m_env.group(2))
+                if count > CR7_THREAD_ENV_MAX and min_cpus < count:
+                    if not _has_allow_comment(
+                        lines, lineno, "cr7_hardcoded_oversubscription", is_cpp=False
+                    ):
+                        findings.append(
+                            Finding(
+                                severity=severity,
+                                rule="cr7_hardcoded_oversubscription",
+                                path=rel_path,
+                                line=lineno,
+                                message=(
+                                    f"Gate CR-7: CPU task hardcodes `{m_env.group(1)}={count}` "
+                                    f"(> {CR7_THREAD_ENV_MAX}) without cgroup/affinity clamping or "
+                                    f"`[hardware_contract].min_cpus >= {count}`"
+                                ),
+                            )
+                        )
+
+        if not has_required_isa and not CR7_DENY_PATTERN_VAR_RE.search(code):
+            m_isa = CR7_ISA_FLAG_RE.search(code)
+            if m_isa is not None:
+                if not _has_allow_comment(
+                    lines, lineno, "cr7_undeclared_isa_flag", is_cpp=is_cpp
+                ):
+                    findings.append(
+                        Finding(
+                            severity=severity,
+                            rule="cr7_undeclared_isa_flag",
+                            path=rel_path,
+                            line=lineno,
+                            message=(
+                                f"Gate CR-7: verifier uses ISA/host-tuned flag `{m_isa.group(1)}` "
+                                "without declaring `[hardware_contract].required_isa` in task.toml"
+                            ),
+                        )
+                    )
+    return findings
+
+
 def _check_task_level_rules(
     task_dir: Path,
     *,
@@ -1850,9 +2179,14 @@ def check_task(
     *,
     repo_root: Path = REPO_ROOT,
     severity: str = "error",
+    strict_cr7: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     gpus, task_type, keywords = _load_task_meta(task_dir)
+    manifest = _load_validation_manifest(task_dir)
+    reward_type = str((manifest or {}).get("reward_type", "binary") or "binary")
+    hardware_contract = _load_hardware_contract(task_dir)
+    cr7_severity = "error" if strict_cr7 else "warning"
     tests_dir = task_dir / "tests"
     if tests_dir.is_dir():
         for p in sorted(tests_dir.rglob("*")):
@@ -1864,12 +2198,44 @@ def check_task(
                 findings.extend(
                     _check_python_file(rel_p, text, gpus=gpus, task_type=task_type, severity=severity)
                 )
+                findings.extend(
+                    _check_cr7_python_file(
+                        rel_p,
+                        text,
+                        gpus=gpus,
+                        task_type=task_type,
+                        reward_type=reward_type,
+                        hardware_contract=hardware_contract,
+                        severity=cr7_severity,
+                    )
+                )
             elif p.suffix == ".sh":
                 text = p.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(_check_shell_file(rel_p, text, severity=severity))
-            elif p.suffix in CPP_EXTENSIONS:
+                findings.extend(
+                    _check_cr7_text_file(
+                        rel_p,
+                        text,
+                        gpus=gpus,
+                        hardware_contract=hardware_contract,
+                        is_cpp=False,
+                        severity=cr7_severity,
+                    )
+                )
+            elif p.suffix in CPP_EXTENSIONS or p.suffix == ".rs":
                 text = p.read_text(encoding="utf-8", errors="ignore")
-                findings.extend(_check_cpp_file(rel_p, text, severity=severity))
+                if p.suffix in CPP_EXTENSIONS:
+                    findings.extend(_check_cpp_file(rel_p, text, severity=severity))
+                findings.extend(
+                    _check_cr7_text_file(
+                        rel_p,
+                        text,
+                        gpus=gpus,
+                        hardware_contract=hardware_contract,
+                        is_cpp=True,
+                        severity=cr7_severity,
+                    )
+                )
     findings.extend(
         _check_task_level_rules(
             task_dir,
@@ -1910,12 +2276,14 @@ def run_verifier_anti_patterns(
     head: str | None = None,
     tasks: list[str] | None = None,
     strict: bool = False,
+    strict_cr7: bool = False,
 ) -> dict[str, Any]:
     findings: list[Finding] = []
     if base and not head:
         head = "HEAD"
     mode = "pr" if (base and head) else "all"
     checked_tasks: list[str] = []
+    cr7_severity = "error" if strict_cr7 else "warning"
 
     if mode == "pr":
         assert base is not None and head is not None
@@ -1935,8 +2303,18 @@ def run_verifier_anti_patterns(
             checked_tasks.append(slug)
             is_new = not _git_file_exists(repo_root, diff_base, f"tasks/{slug}/task.toml")
             gpus, task_type, keywords = _load_task_meta(task_dir)
+            manifest = _load_validation_manifest(task_dir)
+            reward_type = str((manifest or {}).get("reward_type", "binary") or "binary")
+            hardware_contract = _load_hardware_contract(task_dir)
             if is_new or strict:
-                findings.extend(check_task(task_dir, repo_root=repo_root, severity="error"))
+                findings.extend(
+                    check_task(
+                        task_dir,
+                        repo_root=repo_root,
+                        severity="error",
+                        strict_cr7=strict_cr7,
+                    )
+                )
             else:
                 # Diff-ratchet: check touched test files against diff_base counts
                 for rel_str in sorted(touched_by_task[slug]):
@@ -1947,25 +2325,72 @@ def run_verifier_anti_patterns(
                     if len(parts) < 4 or parts[2] != "tests":
                         continue
                     if full_path.suffix == ".py":
+                        src = full_path.read_text(encoding="utf-8", errors="ignore")
                         head_findings = _check_python_file(
                             rel_str,
-                            full_path.read_text(encoding="utf-8", errors="ignore"),
+                            src,
                             gpus=gpus,
                             task_type=task_type,
                             severity="warning",
                         )
+                        findings.extend(
+                            _check_cr7_python_file(
+                                rel_str,
+                                src,
+                                gpus=gpus,
+                                task_type=task_type,
+                                reward_type=reward_type,
+                                hardware_contract=hardware_contract,
+                                severity=cr7_severity,
+                            )
+                        )
                     elif full_path.suffix == ".sh":
+                        src = full_path.read_text(encoding="utf-8", errors="ignore")
                         head_findings = _check_shell_file(
                             rel_str,
-                            full_path.read_text(encoding="utf-8", errors="ignore"),
+                            src,
                             severity="warning",
+                        )
+                        findings.extend(
+                            _check_cr7_text_file(
+                                rel_str,
+                                src,
+                                gpus=gpus,
+                                hardware_contract=hardware_contract,
+                                is_cpp=False,
+                                severity=cr7_severity,
+                            )
                         )
                     elif full_path.suffix in CPP_EXTENSIONS:
+                        src = full_path.read_text(encoding="utf-8", errors="ignore")
                         head_findings = _check_cpp_file(
                             rel_str,
-                            full_path.read_text(encoding="utf-8", errors="ignore"),
+                            src,
                             severity="warning",
                         )
+                        findings.extend(
+                            _check_cr7_text_file(
+                                rel_str,
+                                src,
+                                gpus=gpus,
+                                hardware_contract=hardware_contract,
+                                is_cpp=True,
+                                severity=cr7_severity,
+                            )
+                        )
+                    elif full_path.suffix == ".rs":
+                        src = full_path.read_text(encoding="utf-8", errors="ignore")
+                        findings.extend(
+                            _check_cr7_text_file(
+                                rel_str,
+                                src,
+                                gpus=gpus,
+                                hardware_contract=hardware_contract,
+                                is_cpp=True,
+                                severity=cr7_severity,
+                            )
+                        )
+                        continue
                     else:
                         continue
                     base_counts = _count_base_file_violations(
@@ -2077,7 +2502,9 @@ def run_verifier_anti_patterns(
                 )
                 continue
             checked_tasks.append(task_dir.name)
-            findings.extend(check_task(task_dir, repo_root=repo_root, severity=sev))
+            findings.extend(
+                check_task(task_dir, repo_root=repo_root, severity=sev, strict_cr7=strict_cr7)
+            )
 
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]
@@ -2088,6 +2515,7 @@ def run_verifier_anti_patterns(
         "gate": "gate3_verifier_anti_patterns",
         "mode": mode,
         "strict": strict,
+        "strict_cr7": strict_cr7,
         "checked_tasks": checked_tasks,
         "error_count": len(errors),
         "warning_count": len(warnings),
@@ -2128,6 +2556,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", action="append", dest="tasks", help="Specific task slug(s) to check")
     parser.add_argument("--all", action="store_true", help="Audit all tasks in repository")
     parser.add_argument("--strict", action="store_true", help="Treat all findings as hard errors")
+    parser.add_argument(
+        "--strict-cr7",
+        action="store_true",
+        help="Escalate Gate CR-7 cross-hardware portability findings from warning to error",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument("--markdown-summary", type=Path, help="Append markdown summary to path")
     return parser
@@ -2145,6 +2578,7 @@ def main(argv: list[str] | None = None) -> int:
         head=head,
         tasks=args.tasks,
         strict=args.strict,
+        strict_cr7=args.strict_cr7,
     )
     if args.markdown_summary is not None:
         args.markdown_summary.parent.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ from __future__ import annotations
 if __package__:
     from .float_reward import (
         HardwareAnchor,
+        MEASUREMENT_INVALID_MARKER_NAME,
         RUBRIC_SUM_TOLERANCE,
         ScoredAxis,
         assert_no_double_concavity,
@@ -19,6 +20,7 @@ if __package__:
         validate_float_reward,
         validate_rubric,
         write_float_reward_atomic,
+        write_measurement_invalid_marker,
         write_rubric_reward_atomic,
     )
     from .ipc_harness import (
@@ -62,6 +64,7 @@ if __package__:
         DriftProbeReport,
         GpuMemorySnapshot,
         MIN_TIMING_ROUNDS,
+        MeasurementInvalidError,
         NvmlWindowReport,
         ParentNvmlProfiler,
         ProfilerError,
@@ -76,6 +79,7 @@ if __package__:
 else:
     from float_reward import (  # type: ignore[no-redef]
         HardwareAnchor,
+        MEASUREMENT_INVALID_MARKER_NAME,
         RUBRIC_SUM_TOLERANCE,
         ScoredAxis,
         assert_no_double_concavity,
@@ -89,6 +93,7 @@ else:
         validate_float_reward,
         validate_rubric,
         write_float_reward_atomic,
+        write_measurement_invalid_marker,
         write_rubric_reward_atomic,
     )
     from ipc_harness import (  # type: ignore[no-redef]
@@ -132,6 +137,7 @@ else:
         DriftProbeReport,
         GpuMemorySnapshot,
         MIN_TIMING_ROUNDS,
+        MeasurementInvalidError,
         NvmlWindowReport,
         ParentNvmlProfiler,
         ProfilerError,
@@ -160,7 +166,9 @@ __all__ = [
     "GpuMemorySnapshot",
     "HardwareAnchor",
     "IpcHarnessError",
+    "MEASUREMENT_INVALID_MARKER_NAME",
     "MIN_TIMING_ROUNDS",
+    "MeasurementInvalidError",
     "NvmlWindowReport",
     "ParentNvmlProfiler",
     "PhaseIsolationError",
@@ -205,5 +213,6 @@ __all__ = [
     "validate_rubric",
     "worker_commit_then_reveal_loop",
     "write_float_reward_atomic",
+    "write_measurement_invalid_marker",
     "write_rubric_reward_atomic",
 ]
