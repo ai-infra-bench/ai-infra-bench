@@ -301,6 +301,77 @@ class ProfilerTests(unittest.TestCase):
         with self.assertRaisesRegex(profiler.ProfilerError, "timing CV"):
             profiler.compute_timing_stats([0.1, 0.1, 0.1, 0.1, 5.0], max_cv=0.10)
 
+    def test_measurement_invalid_error_opt_in_and_marker_writer(self):
+        # Default behavior stays DriftGateError for backwards compatibility.
+        seq_default = iter([1.0, 1.5])
+        with self.assertRaises(profiler.DriftGateError):
+            profiler.measure_with_drift_gate(
+                lambda: "ok",
+                probe_fn=lambda: next(seq_default),
+                max_drift=0.15,
+                max_retries=0,
+            )
+
+        # Opt-in raises MeasurementInvalidError (still subclassing ProfilerError/RuntimeError).
+        seq_opt_in = iter([1.0, 1.40, 1.0, 1.50])
+        with self.assertRaises(profiler.MeasurementInvalidError) as ctx:
+            profiler.measure_with_drift_gate(
+                lambda: "ok",
+                probe_fn=lambda: next(seq_opt_in),
+                max_drift=0.15,
+                max_retries=1,
+                retry_cooldown_sec=0.0,
+                raise_measurement_invalid=True,
+            )
+        exc = ctx.exception
+        self.assertIsInstance(exc, profiler.ProfilerError)
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertEqual(exc.reason, "drift_gate_exceeded")
+        self.assertTrue(exc.retryable)
+        self.assertIsNotNone(exc.drift_report)
+        assert exc.drift_report is not None
+        self.assertEqual(exc.drift_report.attempts, 2)
+        diag = exc.to_diagnostics()
+        self.assertEqual(diag["reason"], "drift_gate_exceeded")
+        self.assertTrue(diag["retryable"])
+        self.assertEqual(diag["drift_report"]["attempts"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "verifier"
+            logs_dir.mkdir()
+            # Pre-seed stale rubric.json to confirm marker writer unlinks it.
+            stale_rubric = logs_dir / "rubric.json"
+            stale_rubric.write_text('{"reward": 0.6}\n', encoding="utf-8")
+
+            marker_path = float_reward.write_measurement_invalid_marker(
+                logs_dir,
+                reason=exc.reason,
+                diagnostics=diag,
+                retryable=exc.retryable,
+            )
+            self.assertEqual(marker_path, logs_dir / "measurement_invalid.json")
+            self.assertEqual(stat.S_IMODE(marker_path.stat().st_mode), 0o644)
+            self.assertFalse(stale_rubric.exists())
+            self.assertEqual((logs_dir / "reward.txt").read_text(encoding="utf-8").strip(), "0.0")
+            self.assertEqual(json.loads((logs_dir / "reward.json").read_text(encoding="utf-8")), {"reward": 0.0})
+
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            self.assertEqual(marker["schema_version"], "verify_v2.measurement_invalid.v1")
+            self.assertEqual(marker["status"], "measurement_invalid")
+            self.assertEqual(marker["reason"], "drift_gate_exceeded")
+            self.assertTrue(marker["retryable"])
+            self.assertEqual(marker["reward"], 0.0)
+            self.assertEqual(marker["diagnostics"]["drift_report"]["attempts"], 2)
+
+        # Fail closed on blank reason or NaN diagnostics.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                float_reward.write_measurement_invalid_marker(tmp, reason="   ")
+            with self.assertRaises(ValueError):
+                float_reward.write_measurement_invalid_marker(
+                    tmp, reason="bad_diag", diagnostics={"x": float("nan")}
+                )
+
 
 class IpcHarnessTests(unittest.TestCase):
     def test_cloexec_pipe_and_framed_messages(self):

@@ -12,7 +12,7 @@ import tomllib
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SECTION_ORDER = (
     "", "task", "metadata", "environment", "agent", "verifier",
-    "verifier.collect",
+    "verifier.collect", "hardware_contract",
 )
 KEY_ORDER = {
     "": ("schema_version", "artifacts", "source"),
@@ -27,6 +27,9 @@ KEY_ORDER = {
         "environment_mode", "user", "network_mode", "allowed_hosts", "timeout_sec", "env",
     ),
     "verifier.collect": ("service", "user", "timeout_sec", "command"),
+    "hardware_contract": (
+        "hardware_bound", "min_cpus", "arch", "required_isa", "pin_single_core", "reason",
+    ),
 }
 HEADER = re.compile(r"^\s*\[\[?([A-Za-z0-9_.-]+)\]\]?(?:\s*#.*)?\s*$")
 KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*=")

@@ -21,6 +21,7 @@ Provides:
 from __future__ import annotations
 
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -32,6 +33,7 @@ from typing import Any, Mapping, Sequence
 _RUBRIC_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 RUBRIC_SUM_TOLERANCE = 1e-6
+MEASUREMENT_INVALID_MARKER_NAME = "measurement_invalid.json"
 _CONCAVE_TRANSFORM_NAMES: frozenset[str] = frozenset({
     "log",
     "log2",
@@ -541,3 +543,65 @@ def write_rubric_reward_atomic(
         also_write_json=also_write_json,
         rubric=rubric,
     )
+
+
+def write_measurement_invalid_marker(
+    logs_dir: Path | str,
+    reason: str,
+    diagnostics: Mapping[str, Any] | None = None,
+    *,
+    retryable: bool = True,
+    write_zero_reward: bool = True,
+    reward_path: Path | None = None,
+    also_write_json: bool = True,
+) -> Path:
+    """Atomically write `measurement_invalid.json` alongside fail-closed `reward = 0.0`.
+
+    Harbor and batch runners inspect `<logs_dir>/measurement_invalid.json` to
+    separate retryable noisy-host drift / infrastructure invalidation from
+    genuine agent failures while keeping reward artifacts fail-closed at `0.0`.
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+    if diagnostics is not None and not isinstance(diagnostics, Mapping):
+        raise ValueError("diagnostics must be a mapping or None")
+    diag_payload: dict[str, Any] = dict(diagnostics or {})
+    # Fail closed on non-JSON-serializable values or NaN/Inf before writing anything.
+    json.dumps(diag_payload, sort_keys=True, allow_nan=False)
+
+    logs_path = Path(logs_dir)
+    logs_path.mkdir(parents=True, exist_ok=True)
+    if write_zero_reward:
+        target_reward = (logs_path / "reward.txt") if reward_path is None else Path(reward_path)
+        if not also_write_json:
+            target_reward.with_name("reward.json").unlink(missing_ok=True)
+        write_float_reward_atomic(
+            target_reward,
+            0.0,
+            also_write_json=also_write_json,
+            rubric=None,
+        )
+
+    marker_path = logs_path / MEASUREMENT_INVALID_MARKER_NAME
+    payload: dict[str, Any] = {
+        "schema_version": "verify_v2.measurement_invalid.v1",
+        "status": "measurement_invalid",
+        "reason": reason.strip(),
+        "retryable": bool(retryable),
+        "reward": 0.0,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "diagnostics": diag_payload,
+    }
+    serialized = json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".measurement_invalid.", dir=logs_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, marker_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return marker_path
