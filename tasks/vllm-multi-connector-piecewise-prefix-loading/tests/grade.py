@@ -1403,7 +1403,11 @@ def main() -> int:
         os.chmod(worker_tmp, 0o700)
 
         try:
-            verifier_lib.copy_tree_nofollow(args.repo, snapshot_dir, strict=True)
+            snapshot_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(snapshot_dir, 0o755)
+            verifier_lib.copy_tree_nofollow(
+                args.repo / "vllm", snapshot_dir / "vllm", strict=True
+            )
         except Exception as exc:
             return _fail_closed(
                 reward_txt,
